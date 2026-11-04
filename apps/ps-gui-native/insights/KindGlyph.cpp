@@ -16,6 +16,7 @@ namespace omni::insights
             Bookmark,
             Schedule,
             Collection,
+            Folder,
             Image,
             Video,
             Audio,
@@ -37,7 +38,13 @@ namespace omni::insights
         {
             std::wstring extension = path.extension().wstring();
             for (wchar_t& character : extension) {
-                character = static_cast<wchar_t>(std::towlower(character));
+                // Classify runs over every hit of every batch, and std::towlower is a locale
+                // lookup per character.  An extension is ASCII in almost every real file name,
+                // so that range is folded from two comparisons; above U+007F the Unicode fold
+                // is kept, which is what decides a non-ASCII extension's family unchanged.
+                character = character >= L'A' && character <= L'Z'
+                    ? static_cast<wchar_t>(character + (L'a' - L'A'))
+                    : (character < 0x80 ? character : static_cast<wchar_t>(std::towlower(character)));
             }
             for (wchar_t const* candidate : extensions) {
                 if (extension == candidate) {
@@ -47,8 +54,36 @@ namespace omni::insights
             return false;
         }
 
+        // The backend's video table (ps_media::video::is_video_ext).  One
+        // list feeds both the row glyph and the preview decision, so a video
+        // the ingest plane can sample a keyframe from is never a row that
+        // refuses to ask for that keyframe.
+        bool HasVideoExtensionPath(std::filesystem::path const& path)
+        {
+            return HasExtension(path, { L".mp4", L".m4v", L".mkv", L".mov", L".avi", L".webm",
+                L".flv", L".wmv", L".mpg", L".mpeg", L".ts", L".m2ts" });
+        }
+
+        // Must stay identical to insights::IsDirectoryHit: the row glyph, the chip colour and the
+        // inspector's type name all read this one rule, and the launcher's type label reads the
+        // other.  LogicProbe asserts the two implementations agree on one shared corpus, so a
+        // change made in only one of them is caught by a test instead of by two disagreeing rows.
+        bool LooksLikeFolder(std::wstring const& kind, std::wstring const& path)
+        {
+            if (kind == L"folder") {
+                return true;
+            }
+            return !path.empty() && (path.back() == L'\\' || path.back() == L'/');
+        }
+
         Family Classify(std::wstring const& kind, std::wstring const& path)
         {
+            // A folder outranks every extension rule: "C:\foo\v1.0\" must not be classified by
+            // the ".0" its name happens to carry, and a plain file named "folder.d" inside a
+            // directory is not a folder because its path does not end with a separator.
+            if (LooksLikeFolder(kind, path)) {
+                return Family::Folder;
+            }
             if (kind == L"note") {
                 return Family::Note;
             }
@@ -65,7 +100,7 @@ namespace omni::insights
             if (HasImageExtension(path)) {
                 return Family::Image;
             }
-            if (HasExtension(filePath, { L".mp4", L".mkv", L".mov", L".avi", L".webm", L".wmv" })) {
+            if (HasVideoExtensionPath(filePath)) {
                 return Family::Video;
             }
             if (HasExtension(filePath, { L".mp3", L".flac", L".m4a", L".wav", L".aac", L".ogg" })) {
@@ -115,6 +150,13 @@ namespace omni::insights
             L".bmp", L".gif", L".svg", L".heic", L".tif", L".tiff" });
     }
 
+    bool HasVideoExtension(std::wstring const& path)
+    {
+        // Video previews are a cached first keyframe, never a source decode:
+        // the GUI only asks for a bitmap the ingest plane already stored.
+        return HasVideoExtensionPath(std::filesystem::path{ path });
+    }
+
     wchar_t const* ResultGlyph(std::wstring const& kind, std::wstring const& path)
     {
         switch (Classify(kind, path)) {
@@ -122,6 +164,7 @@ namespace omni::insights
         case Family::Bookmark: return L"\uE734";
         case Family::Schedule: return L"\uE787";
         case Family::Collection: return L"\uE8FD";
+        case Family::Folder: return L"\uE8D5";
         case Family::Image: return L"\uE722";
         case Family::Video: return L"\uE714";
         case Family::Audio: return L"\uE8D6";
@@ -162,6 +205,7 @@ namespace omni::insights
         case Family::Archive: return 0x00C8A000;
         case Family::Bookmark: return 0x00C8862B;
         case Family::Schedule: return 0x00E13B2E;
+        case Family::Folder: return 0x008A8886;
         case Family::Other: return 0x008A8886;
         }
         return 0x008A8886;
@@ -189,6 +233,7 @@ namespace omni::insights
         case Family::Archive: return L"压缩包";
         case Family::Bookmark: return L"书签";
         case Family::Schedule: return L"日程";
+        case Family::Folder: return L"文件夹";
         case Family::Other: return L"文件";
         }
         return L"文件";

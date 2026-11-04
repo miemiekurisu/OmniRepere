@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace omni::insights::duplicates
 {
@@ -75,6 +77,51 @@ namespace omni::insights::duplicates
         const bool floor = locations - 1u >= kSaturatedAdditionalLocations;
         return std::wstring{ floor ? L"至少另有 " : L"另有 " }
             + std::to_wstring(hidden) + L" 个位置";
+    }
+
+    // One physical location the wire named.  `key` is the caller's normalized path key, so this
+    // header stays free of platform path rules; `objectId` is the engine's file identity.
+    struct CopySample
+    {
+        std::uint64_t objectId = 0;
+        std::wstring path;
+        std::wstring name;
+        std::wstring key;
+    };
+
+    // The rows an open group may add below its parent.  Guide 7.1 counts the parent row as one of
+    // the physical locations, so the parent's own path must never come back as a child: that put
+    // one file on screen twice and read as a failed dedupe.  Also dropped: a sample with no path
+    // (nothing to open), a sample whose object id is the parent's (a nested configured root
+    // naming the same file), and any key already listed.  A missing key falls back to the path so
+    // two samples that describe the same location cannot both become rows.  The wire sends at most
+    // kSaturatedAdditionalLocations samples, so the duplicate scan is bounded by that constant.
+    inline std::vector<CopySample> ChildLocations(std::uint64_t parentObjectId,
+        std::wstring const& parentKey, std::vector<CopySample> const& samples)
+    {
+        std::vector<CopySample> children;
+        children.reserve(samples.size());
+        for (CopySample const& sample : samples) {
+            if (sample.path.empty() || sample.objectId == parentObjectId) {
+                continue;
+            }
+            const std::wstring& identity = sample.key.empty() ? sample.path : sample.key;
+            if (!parentKey.empty() && identity == parentKey) {
+                continue;
+            }
+            bool listed = false;
+            for (CopySample const& kept : children) {
+                const std::wstring& keptIdentity = kept.key.empty() ? kept.path : kept.key;
+                if (keptIdentity == identity) {
+                    listed = true;
+                    break;
+                }
+            }
+            if (!listed) {
+                children.push_back(sample);
+            }
+        }
+        return children;
     }
 
     // Describe a group from the wire's additional-copy count.  Total for every value the u16 wire can

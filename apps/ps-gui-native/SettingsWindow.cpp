@@ -3,15 +3,21 @@
 #include "insights/Appearance.h"
 #include "insights/BoundedActionQueue.h"
 #include "insights/Hotkey.h"
+#include "insights/IndexStats.h"
 #include "insights/Preferences.h"
+#include "insights/ServiceStatusLine.h"
 #include "RootSettingsItem.h"
 #include "insights/History.h"
+#include "BackgroundService.h"
+#include "ipc/CrashGuard.h"
 #include "ipc/Diagnostics.h"
 #include "ipc/SearchClient.h"
 #include "platform/ShellCapabilities.h"
 #include "SettingsWindow.g.cpp"
 #include <array>
+#include <chrono>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -23,6 +29,25 @@ namespace winrt::OmniRepere::implementation
 
     namespace
     {
+        // Why this exists rather than a plain TryEnqueue.
+        //
+        // A DispatcherQueue callback is a noexcept WinRT delegate, and XAML drains its queue from
+        // inside its own dispatcher tick (CXcpDispatcher::Tick).  An exception that leaves one is
+        // converted to an HRESULT by the projection and fail-fasts as STATUS_STOWED_EXCEPTION on
+        // the twinapi_core ForwardLocalError path -- which, unlike a XAML input handler, never
+        // reaches App::UnhandledException, so the process dies with nothing recorded.  Every
+        // MainWindow callback of this shape already runs inside GuardedBoundary; SettingsWindow
+        // was the one exception, and its crash dumps are exactly that signature.
+        template <typename Action>
+        void EnqueueGuarded(Microsoft::UI::Dispatching::DispatcherQueue const& dispatcher,
+            char const* site, Action&& action)
+        {
+            dispatcher.TryEnqueue([site, action = std::forward<Action>(action)]
+            {
+                omni::diag::GuardedBoundary(site, action);
+            });
+        }
+
         enum class ActionKind
         {
             None,
@@ -51,6 +76,17 @@ namespace winrt::OmniRepere::implementation
             Diagnostics,
             ClearPreviewCache,
             RebuildIndex,
+            // Runtime analysis lanes.  These live in their own action because the five
+            // switches are one policy (a partial write would be a lie about the panel),
+            // and the worker re-reads IndexStatus after the write to prove it landed.
+            SetAnalysisLanes,
+            // Service state strip.  ServiceProbe is the 1 Hz poll behind the lamp;
+            // ServiceToggle is the single operator control next to it.  Each is its own queue
+            // key, so the poll cannot displace a control the user asked for and a control
+            // cannot be doubled by a second click.
+            ServiceProbe,
+            ServiceToggle,
+            ServiceRestart,
         };
 
         struct PendingAction
@@ -84,6 +120,11 @@ namespace winrt::OmniRepere::implementation
             int previewHoverDelayIndex = 1;
             bool blurHide = true;
             bool invokeSelectAll = true;
+            bool l2 = false;
+            bool l2Clip = false;
+            bool videoFrames = true;
+            std::uint64_t videoAsrSeconds = omni::insights::DefaultVideoAsrSeconds;
+            bool concepts = true;
         };
 
         constexpr wchar_t const* DefaultHotkey = omni::insights::DefaultHotkey;
@@ -119,6 +160,26 @@ namespace winrt::OmniRepere::implementation
         constexpr std::size_t MaxPendingSettingsActions = 32;
         constexpr std::size_t MaxExportPathChars = 4096;
         constexpr wchar_t const* DiagnosticsLogVariable = L"OMNIREPERE_GUI_DIAG";
+
+        // The lamp and the progress line.  One probe per second is plenty for a progress
+        // read-out, and because the queue coalesces by kind a daemon that answers slowly can
+        // never be backed up by the timer (AGENTS.md 1: bounded queues, bounded retries).
+        constexpr int ServiceProbeIntervalMs = 1000;
+        // A control operation waits for the service it just changed and then reports what it
+        // actually observed.  Both waits are bounded, so a service that never comes up leaves
+        // the panel red rather than pinning the settings worker forever.  The pipe's own
+        // connect budget is 8 * 8 ms, far below either of these.
+
+        // The three lamp states and the status colour are literal ARGB rather than
+        // ThemeResource lookups.  This window owns no resource dictionary, so a missing theme
+        // brush would throw on a path that runs once per second, and a mid grey reads cleanly
+        // on both the light and the dark appearance.
+        // Windows::UI::Color aggregates { A, R, G, B }, so the alpha leads.  The XAML strip
+        // starts the dot at mid grey; the first probe replaces it with green or red.
+        constexpr Windows::UI::Color LampGreen{ 255, 0x2E, 0x7D, 0x32 };
+        constexpr Windows::UI::Color LampRed{ 255, 0xC6, 0x28, 0x28 };
+        constexpr Windows::UI::Color StatusNeutral{ 255, 0x8A, 0x93, 0xA3 };
+        constexpr Windows::UI::Color StatusFailure{ 255, 0xC4, 0x2B, 0x1C };
 
         std::wstring YesNoText(bool value)
         {
@@ -444,6 +505,102 @@ namespace winrt::OmniRepere::implementation
             }
             return label;
         }
+
+        Microsoft::UI::Xaml::Media::SolidColorBrush LampBrush(Windows::UI::Color const& colour)
+        {
+            Microsoft::UI::Xaml::Media::SolidColorBrush brush;
+            brush.Color(colour);
+            return brush;
+        }
+
+        // The IPC layer reports in UTF-8 and the strip is wide.  Input is capped before it
+        // reaches the converter, and text that is not valid UTF-8 degrades to an empty string
+        // instead of throwing on a path that runs once per second (AGENTS.md 30).
+        std::wstring ReportToWide(std::string const& text)
+        {
+            const std::string trimmed = text.substr(0, 512);
+            if (trimmed.empty()) {
+                return L"";
+            }
+            const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, trimmed.data(),
+                static_cast<int>(trimmed.size()), nullptr, 0);
+            if (length <= 0) {
+                return L"";
+            }
+            std::wstring wide(static_cast<std::size_t>(length), L'\0');
+            if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, trimmed.data(),
+                static_cast<int>(trimmed.size()), wide.data(), length) <= 0) {
+                return L"";
+            }
+            return wide;
+        }
+
+        // One observation of the background stack, taken on the worker thread.
+        //
+        // Ping is answered by the query plane itself (apps/ps-queryd/src/main.rs answers
+        // Request::Ping locally), so it proves the endpoint this GUI actually talks to.
+        // IndexStatus is forwarded to the ingest plane, so it proves the indexer.  The strip
+        // promises "索引服务已连接", so green requires both: a query plane that answers while
+        // the indexer is gone would otherwise show a progress line frozen at an old number.
+        void ProbeService(omni::ipc::SearchClient& client, ServiceSnapshot& snapshot)
+        {
+            snapshot = ServiceSnapshot{};
+            std::wstring version;
+            try {
+                version = client.Ping();
+            }
+            catch (std::exception const& error) {
+                std::wstring const reason = ReportToWide(error.what());
+                snapshot.detail = reason.empty()
+                    ? L"索引服务未连接。"
+                    : L"索引服务未连接：" + reason;
+                return;
+            }
+            catch (...) {
+                snapshot.detail = L"索引服务未连接。";
+                return;
+            }
+            try {
+                omni::ipc::IndexStatus const index = client.GetIndexStatus();
+                snapshot.connected = true;
+                snapshot.counts = true;
+                std::vector<std::wstring> rootPaths;
+                std::vector<std::uint64_t> rootIndexed;
+                std::vector<std::uint64_t> rootExpected;
+                std::vector<std::uint64_t> rootSkipped;
+                rootPaths.reserve(index.roots.size());
+                rootIndexed.reserve(index.roots.size());
+                rootExpected.reserve(index.roots.size());
+                rootSkipped.reserve(index.roots.size());
+                for (omni::ipc::IndexRootStatus const& root : index.roots) {
+                    rootPaths.push_back(root.path);
+                    rootIndexed.push_back(root.indexedFiles);
+                    rootExpected.push_back(root.expectedFiles);
+                    rootSkipped.push_back(root.skippedFiles);
+                }
+                // A scan root nested under a root that appears earlier on the wire is walked
+                // twice by the backend, so summing the raw per-root counters reports more files
+                // than the disk holds.  Aggregate the deduplicated set instead: "all folders"
+                // must count each file once.  Every counter is deduplicated on the same
+                // covered-root rule, and a lying peer saturates rather than wrapping.
+                snapshot.indexedFiles = insights::SumUniqueRootCounts(rootPaths, rootIndexed);
+                snapshot.expectedFiles = insights::SumUniqueRootCounts(rootPaths, rootExpected);
+                snapshot.skippedFiles = insights::SumUniqueRootCounts(rootPaths, rootSkipped);
+                snapshot.pendingChanges = index.pendingChanges;
+                snapshot.heavyPending = index.heavyPending;
+                snapshot.paused = index.paused;
+                snapshot.detail = L"索引服务已连接 · 服务版本 " + version;
+            }
+            catch (std::exception const& error) {
+                std::wstring const reason = ReportToWide(error.what());
+                snapshot.detail = L"查询服务在线（" + version + L"），索引服务未响应"
+                    + (reason.empty() ? L"。" : L"：" + reason);
+            }
+            catch (...) {
+                snapshot.detail = L"查询服务在线（" + version + L"），索引服务未响应。";
+            }
+        }
+
     }
 
     struct SettingsWindow::Implementation
@@ -455,11 +612,22 @@ namespace winrt::OmniRepere::implementation
         bool exitRequested = false;
         std::optional<std::thread> worker;
         Microsoft::UI::Dispatching::DispatcherQueue dispatcher{ nullptr };
+        // Drives the service lamp / progress line.  It is a DispatcherQueueTimer rather than
+        // a thread of its own so the poll is posted to the UI thread the moment the window is
+        // gone, and it is nulled with the window because a live timer roots its queue.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer probeTimer{ nullptr };
         winrt::Windows::Foundation::Collections::IObservableVector<winrt::OmniRepere::RootSettingsItem> rootItems{ nullptr };
         std::wstring capturedHotkey;
         // True only while the UI thread applies a load render, so the index-mode combo and
         // the include-hidden toggle can tell a programmatic assignment from a user edit.
         bool renderingPreferences = false;
+        // The strip exposes one button whose meaning is derived from the last observation:
+        // green means "close", red means "start".  The two fields below keep that button
+        // disabled and labelled for the duration of the worker action without waiting for
+        // the next 1 Hz probe to arrive.
+        bool serviceBusy = false;
+        bool lastServiceConnected = false;
+        std::wstring serviceBusyText;
 
         ~Implementation()
         {
@@ -475,8 +643,8 @@ namespace winrt::OmniRepere::implementation
     };
 
     // P1-01: every submit funnels through one bounded-FIFO entry point.  The helper
-    // stamps a monotonic action id (echoed back in the completion status), replaces a
-    // repeated kind in place, and rejects with a visible error when the queue is full.
+    // stamps a monotonic action id on the queued action, replaces a repeated kind in
+    // place, and rejects with a visible error when the queue is full.
     struct SettingsSubmitHelper
     {
         static bool Submit(SettingsWindow& window, PendingAction action, wchar_t const* busyStatus)
@@ -508,9 +676,11 @@ namespace winrt::OmniRepere::implementation
     SettingsWindow::SettingsWindow()
     {
         InitializeComponent();
-        if (StatusInfo() == nullptr) {
-            const std::array<const wchar_t*, 42> controlNames{
-                L"StatusInfo", L"NewRootBox", L"AddRootButton", L"RefreshButton",
+        if (StatusBar() == nullptr) {
+            const std::array<const wchar_t*, 54> controlNames{
+                L"StatusBar", L"ServiceDot", L"StatusText", L"IndexProgressText",
+                L"ServiceControlButton", L"ServiceRestartButton",
+                L"NewRootBox", L"AddRootButton", L"RefreshButton",
                 L"RootList", L"ToggleRootButton", L"RemoveRootButton", L"ReconcileRootButton",
                 L"RescanRootButton", L"ExcludeBox", L"SaveExcludesButton", L"BrowseExcludeButton",
                 L"HotkeyBox", L"SaveHotkeyButton", L"ResetHotkeyButton", L"TerminalCombo",
@@ -521,6 +691,9 @@ namespace winrt::OmniRepere::implementation
                 L"HistoryToggle", L"HistoryRetentionCombo", L"ClearHistoryButton",
                 L"ClearPreviewCacheButton", L"DiagnosticsButton", L"DiagnosticsBox",
                 L"ExportDiagnosticsButton", L"RebuildIndexButton",
+                L"AnalysisMasterToggle", L"AnalysisLlmToggle", L"AnalysisClipToggle",
+                L"AnalysisVideoFramesToggle", L"AnalysisAsrBox", L"AnalysisConceptsToggle",
+                L"SaveAnalysisLanesButton",
                 L"PreviewDefaultToggle", L"PreviewRememberToggle", L"PreviewHoverDelayCombo",
                 L"BlurHideToggle", L"InvokeSelectAllToggle", L"HotkeySummaryText"
             };
@@ -549,6 +722,40 @@ namespace winrt::OmniRepere::implementation
         implementation->dispatcher = DispatcherQueue();
         implementation->rootItems = winrt::single_threaded_observable_vector<winrt::OmniRepere::RootSettingsItem>();
         RootList().ItemsSource(implementation->rootItems);
+        // One probe per second, one slot deep: BoundedActionQueue replaces a pending probe in
+        // place, so a daemon that needs four seconds to answer backs up at most one probe
+        // rather than four, and the lamp cannot drift arbitrarily far behind the truth.
+        const winrt::weak_ref<SettingsWindow> weak = get_weak();
+        implementation->probeTimer = implementation->dispatcher.CreateTimer();
+        if (implementation->probeTimer) {
+            implementation->probeTimer.Interval(std::chrono::milliseconds(ServiceProbeIntervalMs));
+            implementation->probeTimer.Tick(
+                [weak](Microsoft::UI::Dispatching::DispatcherQueueTimer const&,
+                    winrt::Windows::Foundation::IInspectable const&) {
+                    // Same boundary as EnqueueGuarded: a tick is a noexcept delegate, so without
+                    // this a throwing probe turns the Settings lamp into a dead launcher.
+                    omni::diag::GuardedBoundary("timer.settingsProbe", [&weak]
+                    {
+                        if (auto window = weak.get()) {
+                            window->SubmitServiceProbe();
+                        }
+                    });
+                });
+            implementation->probeTimer.Start();
+        }
+        // Stopping the timer with the window is not decoration: a running DispatcherQueueTimer
+        // roots its queue, and a tick that lands after the window is gone is work aimed at a
+        // control tree that no longer exists.
+        Closed([weak](winrt::Windows::Foundation::IInspectable const&,
+            winrt::Windows::Foundation::IInspectable const&) {
+            if (auto window = weak.get()) {
+                if (window->implementation && window->implementation->probeTimer) {
+                    window->implementation->probeTimer.Stop();
+                }
+            }
+        });
+        // Paint the lamp now instead of leaving it grey for the first second.
+        SubmitServiceProbe();
         implementation->worker = std::thread{ [this] {
             omni::ipc::SearchClient client;
             while (true) {
@@ -566,8 +773,6 @@ namespace winrt::OmniRepere::implementation
                         continue;
                     }
                 }
-                const std::uint64_t actionId = action.id;
-
                 // Every control is only re-rendered when this action actually learned something
                 // about it.  A plain default-initialized local used to be rendered back into the
                 // panel as well, which silently wiped the scan-root list, the hotkey chord and the
@@ -594,7 +799,17 @@ namespace winrt::OmniRepere::implementation
                 std::optional<std::uint32_t> previewHoverDelayMs;
                 std::optional<bool> blurHide;
                 std::optional<bool> invokeSelectAll;
+                std::optional<bool> l2;
+                std::optional<bool> l2Clip;
+                std::optional<bool> videoFrames;
+                std::optional<std::uint64_t> videoAsrSeconds;
+                std::optional<bool> concepts;
                 std::optional<std::wstring> diagnostics;
+                // The service strip travels as one snapshot so the lamp, the progress line and
+                // the three buttons cannot be rendered from three observations taken at three
+                // different times.
+                std::optional<ServiceSnapshot> probe;
+                bool serviceProbe = false;
                 std::wstring status;
                 bool isError = false;
                 bool raisePreferencesChanged = false;
@@ -660,7 +875,16 @@ namespace winrt::OmniRepere::implementation
                             client.GetSetting(BlurHideSetting), true);
                         invokeSelectAll = insights::ToggleFromSetting(
                             client.GetSetting(InvokeSelectAllSetting), true);
-                        status = L"设置已同步";
+                        l2 = indexStatus.l2;
+                        l2Clip = indexStatus.l2Clip;
+                        videoFrames = indexStatus.videoFrames;
+                        videoAsrSeconds = indexStatus.videoAsrSeconds;
+                        concepts = indexStatus.concepts;
+                        // Loading is not an action the user took.  The progress line above
+                        // already reports service health and index counts; leaving the
+                        // action line blank until the first click avoids a permanent
+                        // "settings synced" banner that says nothing about the index.
+                        status.clear();
                         break;
                     }
                     case ActionKind::AddRoot:
@@ -1009,6 +1233,100 @@ namespace winrt::OmniRepere::implementation
                         }
                         break;
                     }
+                    case ActionKind::SetAnalysisLanes:
+                    {
+                        // The ack text is not the authority.  Read the policy back and
+                        // compare every lane, so a daemon that ignored or clamped a field
+                        // turns into a visible failure instead of a satisfied checkmark.
+                        client.SetAnalysisLanes(action.l2, action.l2Clip, action.videoFrames,
+                            action.videoAsrSeconds, action.concepts);
+                        omni::ipc::IndexStatus const stored = client.GetIndexStatus();
+                        l2 = stored.l2;
+                        l2Clip = stored.l2Clip;
+                        videoFrames = stored.videoFrames;
+                        videoAsrSeconds = stored.videoAsrSeconds;
+                        concepts = stored.concepts;
+                        const bool accepted = stored.l2 == action.l2
+                            && stored.l2Clip == action.l2Clip
+                            && stored.videoFrames == action.videoFrames
+                            && stored.videoAsrSeconds == action.videoAsrSeconds
+                            && stored.concepts == action.concepts;
+                        if (accepted) {
+                            status = L"高级分析设置已保存；只影响之后索引的文件，已有文件请重新扫描。";
+                        }
+                        else {
+                            isError = true;
+                            status = L"后台没有接受高级分析设置，已回读当前状态。";
+                        }
+                        break;
+                    }
+                    case ActionKind::ServiceProbe:
+                    {
+                        // A poll reports its own failure as a red lamp.  It must not also
+                        // overwrite the action line, and it must not clear the busy state that a
+                        // real operation set, so it carries its own flag into the render.
+                        serviceProbe = true;
+                        ServiceSnapshot snapshot;
+                        ProbeService(client, snapshot);
+                        probe = std::move(snapshot);
+                        break;
+                    }
+                    case ActionKind::ServiceToggle:
+                    {
+                        // The button means "close" while the endpoint answers and "start"
+                        // otherwise.  Both directions wait for their own effect, and the
+                        // worker is single threaded, so a second click cannot race the first.
+                        ServiceSnapshot before;
+                        ProbeService(client, before);
+                        if (before.connected) {
+                            if (omni::gui::StopBackgroundService(client,
+                                std::chrono::milliseconds(omni::gui::ServiceStopTimeoutMs))) {
+                                status = L"后台索引服务已停止。";
+                            }
+                            else {
+                                isError = true;
+                                status = L"已发送停止请求，但服务仍在应答，请稍后重试。";
+                            }
+                        }
+                        else {
+                            std::wstring failure;
+                            bool alreadyRunning = false;
+                            if (!omni::gui::LaunchBackgroundService(client, alreadyRunning,
+                                failure)) {
+                                isError = true;
+                                status = std::move(failure);
+                            }
+                            else if (alreadyRunning) {
+                                status = L"后台索引服务已经在运行。";
+                            }
+                            else {
+                                status = L"后台索引服务已启动。";
+                            }
+                        }
+                        ServiceSnapshot after;
+                        ProbeService(client, after);
+                        probe = std::move(after);
+                        break;
+                    }
+                    case ActionKind::ServiceRestart:
+                    {
+                        // Stop-then-start under the supervisor gate.  A restart is only
+                        // offered while the endpoint answers, so a failed stop is a real
+                        // failure rather than a stale lamp; the message carries it.
+                        std::wstring failure;
+                        if (omni::gui::RestartBackgroundService(client, failure)) {
+                            status = L"后台索引服务已重启。";
+                        }
+                        else {
+                            isError = true;
+                            status = failure.empty()
+                                ? L"后台索引服务重启失败。" : std::move(failure);
+                        }
+                        ServiceSnapshot after;
+                        ProbeService(client, after);
+                        probe = std::move(after);
+                        break;
+                    }
                     case ActionKind::None:
                         break;
                     }
@@ -1032,16 +1350,20 @@ namespace winrt::OmniRepere::implementation
                 }
 
                 const winrt::weak_ref<SettingsWindow> weak = get_weak();
-                implementation->dispatcher.TryEnqueue([weak,
-                    actionId,
+                // Guarded, not bare: this body writes to every control on the page, and a throw
+                // here used to take the whole launcher down with it.
+                EnqueueGuarded(implementation->dispatcher, "settings.render",
+                    [weak,
                     roots = std::move(roots), excludes = std::move(excludes),
                     hotkey = std::move(hotkey), terminal = std::move(terminal),
                     duplicateHoverExpand, hoverDelayMs, reducedMotion,
                     fuzzySearch, semanticSearch, modeIndex, includeHidden, paused,
                     themeIndex, densityIndex, historyEnabled, historyRetentionDays,
                     previewDefault, previewRemember, previewHoverDelayMs, blurHide, invokeSelectAll,
+                    l2, l2Clip, videoFrames, videoAsrSeconds, concepts,
                     diagnostics,
                     raisePreferencesChanged,
+                    probe, serviceProbe,
                     status = std::move(status), isError]
                 {
                     auto window = weak.get();
@@ -1119,6 +1441,31 @@ namespace winrt::OmniRepere::implementation
                     if (invokeSelectAll.has_value()) {
                         window->InvokeSelectAllToggle().IsOn(*invokeSelectAll);
                     }
+                    if (l2.has_value()) {
+                        window->AnalysisLlmToggle().IsOn(*l2);
+                    }
+                    if (l2Clip.has_value()) {
+                        window->AnalysisClipToggle().IsOn(*l2Clip);
+                    }
+                    if (videoFrames.has_value()) {
+                        window->AnalysisVideoFramesToggle().IsOn(*videoFrames);
+                    }
+                    if (videoAsrSeconds.has_value()) {
+                        window->AnalysisAsrBox().Text(
+                            winrt::hstring{ std::to_wstring(*videoAsrSeconds) });
+                    }
+                    if (concepts.has_value()) {
+                        window->AnalysisConceptsToggle().IsOn(*concepts);
+                    }
+                    // Derive the master from the persisted lanes after painting them.  The
+                    // handler this fires only parks/unparks child widgets, so a load never
+                    // submits anything back to the daemon.
+                    if (l2.has_value() && l2Clip.has_value() && videoFrames.has_value()
+                        && videoAsrSeconds.has_value() && concepts.has_value()) {
+                        window->AnalysisMasterToggle().IsOn(
+                            insights::AnyAnalysisLaneEnabled(*l2, *l2Clip, *videoFrames,
+                                *videoAsrSeconds, *concepts));
+                    }
                     if (modeIndex.has_value()) {
                         window->IndexModeCombo().SelectedIndex(*modeIndex);
                     }
@@ -1147,13 +1494,28 @@ namespace winrt::OmniRepere::implementation
                                 return value;
                             }() });
                     }
-                    if (diagnostics) {
-                        window->DiagnosticsBox().Text(winrt::hstring{ *diagnostics });
+                    // A completed operator action releases the button before its snapshot is
+                    // painted; a probe must never release it, because the worker is still busy.
+                    if (!serviceProbe && window->implementation) {
+                        window->implementation->serviceBusy = false;
+                        window->implementation->serviceBusyText.clear();
                     }
-                    window->RenderStatus(L"[" + std::to_wstring(actionId) + L"] " + status, isError);
-                    window->SetBusy(false);
-                    if (raisePreferencesChanged) {
-                        window->preferencesChanged(nullptr, nullptr);
+                    if (probe) {
+                        window->RenderServiceState(*probe);
+                    }
+                    // The one second poll owns the lamp strip and nothing else.  Painting the
+                    // action line from a probe would erase the message belonging to the action
+                    // still in flight, and clearing the busy flag would re-enable buttons whose
+                    // worker is genuinely still running.
+                    if (!serviceProbe) {
+                        if (diagnostics) {
+                            window->DiagnosticsBox().Text(winrt::hstring{ *diagnostics });
+                        }
+                        window->RenderStatus(status, isError);
+                        window->SetBusy(false);
+                        if (raisePreferencesChanged) {
+                            window->preferencesChanged(nullptr, nullptr);
+                        }
                     }
                 });
             }
@@ -1331,6 +1693,49 @@ namespace winrt::OmniRepere::implementation
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
         SubmitRebuildIndex();
+    }
+
+    void SettingsWindow::OnSaveAnalysisLanesClick(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation) {
+            return;
+        }
+        // The master switch is authoritative.  When it is off the pane applies "all lanes
+        // disabled" without consulting the per-lane widgets or the ASR box: a stale or
+        // malformed ASR number must not block the one action the operator asked for.
+        if (!AnalysisMasterToggle().IsOn()) {
+            SubmitSetAnalysisLanes(false, false, false, 0, false);
+            return;
+        }
+        const std::optional<std::uint64_t> seconds =
+            insights::ParseVideoAsrSeconds(std::wstring{ AnalysisAsrBox().Text().c_str() });
+        if (!seconds.has_value()) {
+            // Rejecting locally is deliberate: clamping a typo to 3600 would look like the
+            // panel accepted the number the user actually typed.
+            RenderStatus(L"视频 ASR 秒数必须是 0 到 3600 的整数。", true);
+            return;
+        }
+        SubmitSetAnalysisLanes(AnalysisLlmToggle().IsOn(), AnalysisClipToggle().IsOn(),
+            AnalysisVideoFramesToggle().IsOn(), *seconds, AnalysisConceptsToggle().IsOn());
+    }
+
+    void SettingsWindow::OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation) {
+            return;
+        }
+        // Toggling the master switch edits the panel only; the daemon changes on Save.
+        // Child widgets are parked while the master is off so a value they still hold
+        // cannot look like something the next Save would transmit.  The master control's
+        // own enabled state is the window's busy signal (SetBusy drives both).
+        const bool editable = AnalysisMasterToggle().IsOn() && AnalysisMasterToggle().IsEnabled();
+        AnalysisLlmToggle().IsEnabled(editable);
+        AnalysisClipToggle().IsEnabled(editable);
+        AnalysisVideoFramesToggle().IsEnabled(editable);
+        AnalysisAsrBox().IsEnabled(editable);
+        AnalysisConceptsToggle().IsEnabled(editable);
     }
 
     void SettingsWindow::OnExportDiagnosticsClick(winrt::Windows::Foundation::IInspectable const&,
@@ -1768,6 +2173,22 @@ namespace winrt::OmniRepere::implementation
         SettingsSubmitHelper::Submit(*this, std::move(action), L"正在提交完整重建…");
     }
 
+    void SettingsWindow::SubmitSetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
+        std::uint64_t videoAsrSeconds, bool concepts)
+    {
+        if (videoAsrSeconds > insights::MaximumVideoAsrSeconds) {
+            return;
+        }
+        PendingAction action;
+        action.kind = ActionKind::SetAnalysisLanes;
+        action.l2 = l2;
+        action.l2Clip = l2Clip;
+        action.videoFrames = videoFrames;
+        action.videoAsrSeconds = videoAsrSeconds;
+        action.concepts = concepts;
+        SettingsSubmitHelper::Submit(*this, std::move(action), L"正在应用高级分析设置…");
+    }
+
     bool SettingsWindow::ExportDiagnosticsText(std::wstring const& text, std::wstring const& folder,
         std::wstring& path, std::wstring& failure)
     {
@@ -1835,6 +2256,79 @@ namespace winrt::OmniRepere::implementation
             rescan ? L"已提交根目录重建…" : L"正在整理根目录…");
     }
 
+    void SettingsWindow::OnServiceControlClick(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        SubmitServiceToggle();
+    }
+
+    void SettingsWindow::OnServiceRestartClick(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        SubmitServiceRestart();
+    }
+
+    void SettingsWindow::SubmitServiceProbe()
+    {
+        PendingAction action;
+        action.kind = ActionKind::ServiceProbe;
+        // No busy status on purpose: a poll must not disable the controls of an operation that
+        // is still running, and BoundedActionQueue coalesces a pending probe in place so a
+        // slow daemon costs one queued probe rather than one per tick.
+        SettingsSubmitHelper::Submit(*this, std::move(action), nullptr);
+    }
+
+    void SettingsWindow::SubmitServiceToggle()
+    {
+        if (!implementation || implementation->serviceBusy) {
+            return;
+        }
+        PendingAction action;
+        action.kind = ActionKind::ServiceToggle;
+        const bool starting = !implementation->lastServiceConnected;
+        if (!SettingsSubmitHelper::Submit(*this, std::move(action),
+            starting ? L"正在启动后台索引服务…" : L"正在停止后台索引服务…")) {
+            return;
+        }
+        // Park the single button for the whole operation.  Start and stop block on a real
+        // effect - a Pong, or a connection that goes away - which can take up to the
+        // timeout, and a second click during that window would only race the first.
+        implementation->serviceBusy = true;
+        implementation->serviceBusyText = starting ? L"启动中…" : L"停止中…";
+        if (ServiceControlButton() != nullptr) {
+            ServiceControlButton().IsEnabled(false);
+            ServiceControlButton().Content(winrt::box_value(
+                winrt::hstring{ implementation->serviceBusyText }));
+        }
+        if (ServiceRestartButton() != nullptr) {
+            ServiceRestartButton().IsEnabled(false);
+        }
+    }
+
+    void SettingsWindow::SubmitServiceRestart()
+    {
+        if (!implementation || implementation->serviceBusy
+            || !implementation->lastServiceConnected) {
+            return;
+        }
+        PendingAction action;
+        action.kind = ActionKind::ServiceRestart;
+        if (!SettingsSubmitHelper::Submit(*this, std::move(action),
+            L"正在重启后台索引服务…")) {
+            return;
+        }
+        implementation->serviceBusy = true;
+        implementation->serviceBusyText = L"重启中…";
+        if (ServiceControlButton() != nullptr) {
+            ServiceControlButton().IsEnabled(false);
+        }
+        if (ServiceRestartButton() != nullptr) {
+            ServiceRestartButton().IsEnabled(false);
+            ServiceRestartButton().Content(winrt::box_value(
+                winrt::hstring{ implementation->serviceBusyText }));
+        }
+    }
+
     std::int64_t SettingsWindow::SelectedRootId()
     {
         auto item = RootList().SelectedItem().try_as<winrt::OmniRepere::RootSettingsItem>();
@@ -1857,14 +2351,79 @@ namespace winrt::OmniRepere::implementation
 
     void SettingsWindow::RenderStatus(std::wstring const& status, bool isError)
     {
-        StatusInfo().IsOpen(true);
-        StatusInfo().Severity(isError ? Microsoft::UI::Xaml::Controls::InfoBarSeverity::Error
-            : Microsoft::UI::Xaml::Controls::InfoBarSeverity::Informational);
-        StatusInfo().Message(winrt::hstring{ status });
+        if (StatusText() == nullptr) {
+            return;
+        }
+        if (status.empty()) {
+            StatusText().Text(winrt::hstring{});
+            StatusText().Foreground(LampBrush(StatusNeutral));
+            return;
+        }
+        StatusText().Foreground(LampBrush(isError ? StatusFailure : StatusNeutral));
+        StatusText().Text(winrt::hstring{ status });
+    }
+
+    // Paints lamp, progress line and the three service buttons from one snapshot.
+    //
+    // The strip deliberately never touches StatusText: the progress line answers "is the index
+    // service alive and how far is it", the action line answers "what happened to the last thing
+    // you clicked", and a per second refresh must not be able to swallow the second one.
+    void SettingsWindow::RenderServiceState(ServiceSnapshot const& snapshot)
+    {
+        if (ServiceDot() == nullptr || IndexProgressText() == nullptr) {
+            return;
+        }
+        ServiceDot().Fill(LampBrush(snapshot.connected ? LampGreen : LampRed));
+        if (implementation) {
+            implementation->lastServiceConnected = snapshot.connected;
+        }
+
+        // The wording lives in insights/ServiceStatusLine.h so LogicProbe can verify every
+        // branch without a window; this method only paints the result.
+        const std::wstring progress = insights::ServiceProgressLine(
+            snapshot.connected,
+            snapshot.counts,
+            snapshot.indexedFiles,
+            snapshot.expectedFiles,
+            snapshot.skippedFiles,
+            snapshot.pendingChanges,
+            snapshot.heavyPending,
+            snapshot.paused);
+        IndexProgressText().Text(winrt::hstring{ progress });
+        // SetToolTip rather than the XAML attached-property read: the projection exposes the
+        // attached property only as Get/Set, and a null value is how the tip gets cleared again
+        // once a failure reason turns into a healthy line.
+        winrt::Windows::Foundation::IInspectable const tip = snapshot.detail.empty()
+            ? nullptr : winrt::box_value(winrt::hstring{ snapshot.detail });
+        Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(IndexProgressText(), tip);
+
+        // One button, two meanings.  `serviceBusy` wins over the lamp so a second click
+        // cannot race the worker that is already waiting on the endpoint.
+        if (ServiceControlButton() != nullptr) {
+            const bool busy = implementation && implementation->serviceBusy;
+            const std::wstring text = insights::ServiceControlText(
+                snapshot.connected, busy, implementation->serviceBusyText);
+            ServiceControlButton().Content(winrt::box_value(winrt::hstring{ text }));
+            ServiceControlButton().IsEnabled(!busy);
+        }
+        if (ServiceRestartButton() != nullptr) {
+            const bool busy = implementation && implementation->serviceBusy;
+            const bool connected = snapshot.connected;
+            ServiceRestartButton().Visibility(connected
+                ? Microsoft::UI::Xaml::Visibility::Visible
+                : Microsoft::UI::Xaml::Visibility::Collapsed);
+            ServiceRestartButton().IsEnabled(connected && !busy);
+            if (!busy) {
+                ServiceRestartButton().Content(winrt::box_value(winrt::hstring{ L"重启服务" }));
+            }
+        }
     }
 
     void SettingsWindow::SetBusy(bool busy)
     {
+        // The service button is intentionally absent: its enabled state is a function of the
+        // connection, and disabling it here would leave a dead service with no way back.
+        // SubmitServiceToggle() parks it for the duration of its own action instead.
         AddRootButton().IsEnabled(!busy);
         BrowseRootButton().IsEnabled(!busy);
         BrowseExcludeButton().IsEnabled(!busy);
@@ -1880,6 +2439,16 @@ namespace winrt::OmniRepere::implementation
         DiagnosticsButton().IsEnabled(!busy);
         ExportDiagnosticsButton().IsEnabled(!busy);
         RebuildIndexButton().IsEnabled(!busy);
+        AnalysisMasterToggle().IsEnabled(!busy);
+        // Children follow both flags: a busy window parks them, and an off master keeps
+        // them parked after the worker releases the panel.
+        const bool lanesEditable = !busy && AnalysisMasterToggle().IsOn();
+        AnalysisLlmToggle().IsEnabled(lanesEditable);
+        AnalysisClipToggle().IsEnabled(lanesEditable);
+        AnalysisVideoFramesToggle().IsEnabled(lanesEditable);
+        AnalysisAsrBox().IsEnabled(lanesEditable);
+        AnalysisConceptsToggle().IsEnabled(lanesEditable);
+        SaveAnalysisLanesButton().IsEnabled(!busy);
         if (busy) {
             ToggleRootButton().IsEnabled(false);
             RemoveRootButton().IsEnabled(false);
@@ -1916,8 +2485,25 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         const winrt::hstring name = element.Name();
-        if (name == L"StatusInfo") {
-            StatusInfo(target.as<Microsoft::UI::Xaml::Controls::InfoBar>());
+        if (name == L"StatusBar") {
+            StatusBar(target.as<Microsoft::UI::Xaml::Controls::Border>());
+        }
+        else if (name == L"ServiceDot") {
+            ServiceDot(target.as<Microsoft::UI::Xaml::Shapes::Ellipse>());
+        }
+        else if (name == L"StatusText") {
+            StatusText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
+        }
+        else if (name == L"IndexProgressText") {
+            IndexProgressText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
+        }
+        else if (name == L"ServiceControlButton") {
+            ServiceControlButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            ServiceControlButton().Click({ self, &SettingsWindow::OnServiceControlClick });
+        }
+        else if (name == L"ServiceRestartButton") {
+            ServiceRestartButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            ServiceRestartButton().Click({ self, &SettingsWindow::OnServiceRestartClick });
         }
         else if (name == L"NewRootBox") {
             NewRootBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
@@ -2065,6 +2651,29 @@ namespace winrt::OmniRepere::implementation
             RebuildIndexButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
             RebuildIndexButton().Click({ self, &SettingsWindow::OnRebuildIndexClick });
         }
+        else if (name == L"AnalysisLlmToggle") {
+            AnalysisLlmToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
+        }
+        else if (name == L"AnalysisMasterToggle") {
+            AnalysisMasterToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
+            AnalysisMasterToggle().Toggled({ self, &SettingsWindow::OnAnalysisMasterToggled });
+        }
+        else if (name == L"AnalysisClipToggle") {
+            AnalysisClipToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
+        }
+        else if (name == L"AnalysisVideoFramesToggle") {
+            AnalysisVideoFramesToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
+        }
+        else if (name == L"AnalysisAsrBox") {
+            AnalysisAsrBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"AnalysisConceptsToggle") {
+            AnalysisConceptsToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
+        }
+        else if (name == L"SaveAnalysisLanesButton") {
+            SaveAnalysisLanesButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            SaveAnalysisLanesButton().Click({ self, &SettingsWindow::OnSaveAnalysisLanesClick });
+        }
         else if (name == L"DiagnosticsBox") {
             DiagnosticsBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
         }
@@ -2088,3 +2697,5 @@ namespace winrt::OmniRepere::implementation
     {
     }
 }
+
+

@@ -49,6 +49,12 @@ namespace omni::diag
         // for an already-decoded WriteableBitmap, which is the only way this column paints.
         std::uint32_t previewKind{};
         std::uint32_t previewWidth{};
+        // When the person asked.  Every other mark on a trace is taken inside this process's own code,
+        // so a trace opened after the input could never report the wait in front of it.  This is the
+        // earliest moment the GUI is able to name -- the keystroke handler, or the moment the show
+        // message reached its handler -- and it deliberately does not claim to be the moment the input
+        // was queued by the OS, which this plane cannot observe.
+        std::chrono::steady_clock::time_point inputAt{};
         std::chrono::steady_clock::time_point submitted{};
         std::chrono::steady_clock::time_point workerStart{};
         std::chrono::steady_clock::time_point requestSent{};
@@ -80,6 +86,10 @@ namespace omni::diag
         std::uint64_t BeginTrace(TraceKind kind);
         void SearchMetadata(std::uint64_t id, std::uint64_t generation,
             std::size_t queryChars, bool semantic, bool refine);
+        // Stamps the moment of the input onto a trace that is already open, so the line can report the
+        // wait in front of the trace as well as the work inside it.  The first call wins; a trace that
+        // has already closed is left alone, because an invented start point is worse than a -1.
+        void MarkInputAt(std::uint64_t id, std::chrono::steady_clock::time_point at);
         void WorkerStart(std::uint64_t id);
         void RequestSent(std::uint64_t id);
         void FirstFrame(std::uint64_t id, std::uint32_t rows);

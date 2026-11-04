@@ -9,12 +9,15 @@
 #include "insights/Hotkey.h"
 #include "insights/Insights.h"
 #include "insights/KeyState.h"
+#include "insights/KindGlyph.h"
 #include "insights/LaunchStatus.h"
 #include "insights/LauncherGeometry.h"
 #include "insights/LauncherLayout.h"
 #include "insights/Preferences.h"
+#include "insights/ServiceStatusLine.h"
 #include "insights/PreviewCache.h"
 #include "insights/PreviewDecode.h"
+#include "insights/ResultDedupe.h"
 #include "insights/RenderPacing.h"
 #include "insights/TypeFilter.h"
 #include "insights/Workspace.h"
@@ -290,6 +293,65 @@ namespace
                 (std::wstring{ L"preferences.preview_hover_round_trip_" }
                     + std::to_wstring(index)).c_str());
         }
+
+        CheckCount(insights::DefaultVideoAsrSeconds, 600u,
+            L"preferences.video_asr_default");
+        CheckCount(insights::MaximumVideoAsrSeconds, 3600u,
+            L"preferences.video_asr_maximum");
+        Check(!insights::ParseVideoAsrSeconds(L"").has_value(),
+            L"preferences.video_asr_empty_is_rejected");
+        Check(!insights::ParseVideoAsrSeconds(L"   ").has_value(),
+            L"preferences.video_asr_whitespace_is_rejected");
+        Check(!insights::ParseVideoAsrSeconds(L"abc").has_value(),
+            L"preferences.video_asr_text_is_rejected");
+        Check(!insights::ParseVideoAsrSeconds(L"-1").has_value(),
+            L"preferences.video_asr_negative_is_rejected");
+        Check(!insights::ParseVideoAsrSeconds(L"1.5").has_value(),
+            L"preferences.video_asr_fraction_is_rejected");
+        Check(!insights::ParseVideoAsrSeconds(L"600 1").has_value(),
+            L"preferences.video_asr_inner_space_is_rejected");
+        Check(!insights::ParseVideoAsrSeconds(L"3601").has_value(),
+            L"preferences.video_asr_above_ceiling_is_rejected");
+        Check(!insights::ParseVideoAsrSeconds(L"99999999999999999999").has_value(),
+            L"preferences.video_asr_huge_is_rejected_without_wrapping");
+        Check(!insights::ParseVideoAsrSeconds(
+            std::wstring(insights::MaxPreferenceSettingChars + 1u, L'9')).has_value(),
+            L"preferences.video_asr_too_long_is_rejected");
+        Check(insights::ParseVideoAsrSeconds(L"0").value_or(1u) == 0u,
+            L"preferences.video_asr_zero_is_exact");
+        Check(insights::ParseVideoAsrSeconds(L"1").value_or(0u) == 1u,
+            L"preferences.video_asr_minimum_positive_is_exact");
+        Check(insights::ParseVideoAsrSeconds(L"600").value_or(0u) == 600u,
+            L"preferences.video_asr_default_value_is_exact");
+        Check(insights::ParseVideoAsrSeconds(L" 600 ").value_or(0u) == 600u,
+            L"preferences.video_asr_surrounding_spaces_are_forgiven");
+        Check(insights::ParseVideoAsrSeconds(L"3600").value_or(0u) == 3600u,
+            L"preferences.video_asr_ceiling_is_exact");
+
+        // The master switch is a pure projection of the five persisted lanes.  Each lane
+        // must be able to turn it on alone, and the all-off tuple must turn it off.
+        Check(!insights::AnyAnalysisLaneEnabled(false, false, false, 0, false),
+            L"preferences.analysis_master_off_when_every_lane_is_off");
+        Check(insights::AnyAnalysisLaneEnabled(true, false, false, 0, false),
+            L"preferences.analysis_master_on_for_llm");
+        Check(insights::AnyAnalysisLaneEnabled(false, true, false, 0, false),
+            L"preferences.analysis_master_on_for_clip");
+        Check(insights::AnyAnalysisLaneEnabled(false, false, true, 0, false),
+            L"preferences.analysis_master_on_for_video_frames");
+        Check(insights::AnyAnalysisLaneEnabled(false, false, false, 1, false),
+            L"preferences.analysis_master_on_for_one_asr_second");
+        Check(insights::AnyAnalysisLaneEnabled(false, false, false, 0, true),
+            L"preferences.analysis_master_on_for_concepts");
+        Check(!insights::AnyAnalysisLaneEnabled(false, false, false, 0, false),
+            L"preferences.analysis_master_zero_asr_is_off");
+        Check(insights::AnyAnalysisLaneEnabled(false, false, false,
+                insights::MaximumVideoAsrSeconds, false),
+            L"preferences.analysis_master_on_at_asr_ceiling");
+        Check(insights::AnyAnalysisLaneEnabled(true, true, true,
+                insights::MaximumVideoAsrSeconds, true),
+            L"preferences.analysis_master_on_when_all_lanes_are_on");
+        Check(!insights::AnyAnalysisLaneEnabled(false, false, false, 0, false),
+            L"preferences.analysis_master_all_off_round_trip");
     }
 
     void Line(std::wstring const& text)
@@ -338,6 +400,96 @@ namespace
         hit.name = std::move(name);
         hit.path = std::move(path);
         return hit;
+    }
+
+    // The settings strip under the scan-position tab.  Every branch is exercised here so a
+    // regression in the wording is caught by `--logic-probe --case all` instead of by looking
+    // at the panel.
+    void TestServiceStatusLine()
+    {
+        CheckCount(insights::MaxCountChars, 26u, L"statusline.max_count_chars");
+
+        CheckCount(insights::CountText(0).size(), 1u, L"statusline.count_zero_length");
+        Check(insights::CountText(0) == L"0", L"statusline.count_zero");
+        Check(insights::CountText(999) == L"999", L"statusline.count_below_group");
+        Check(insights::CountText(1000) == L"1,000", L"statusline.count_first_group");
+        Check(insights::CountText(1234567) == L"1,234,567", L"statusline.count_two_groups");
+        Check(insights::CountText(std::numeric_limits<std::uint64_t>::max())
+            == L"18,446,744,073,709,551,615", L"statusline.count_u64_max");
+        CheckCount(insights::CountText(std::numeric_limits<std::uint64_t>::max()).size(),
+            insights::MaxCountChars, L"statusline.count_u64_max_fits_bound");
+
+        CheckCount(insights::ProgressPercent(0u, 0u), 100u, L"statusline.percent_zero_total");
+        CheckCount(insights::ProgressPercent(0u, 1u), 0u, L"statusline.percent_none_done");
+        CheckCount(insights::ProgressPercent(1u, 2u), 50u, L"statusline.percent_half");
+        CheckCount(insights::ProgressPercent(99u, 100u), 99u, L"statusline.percent_truncates");
+        CheckCount(insights::ProgressPercent(100u, 100u), 100u, L"statusline.percent_complete");
+        CheckCount(insights::ProgressPercent(101u, 100u), 100u,
+            L"statusline.percent_numerator_above_total_clamps");
+        CheckCount(insights::ProgressPercent(std::numeric_limits<std::uint64_t>::max(),
+            std::numeric_limits<std::uint64_t>::max()), 100u,
+            L"statusline.percent_u64_max_is_complete");
+
+        std::uint64_t total = 0;
+        total = insights::SaturatingAdd(total, 1u);
+        CheckCount(total, 1u, L"statusline.saturate_add_from_zero");
+        total = insights::SaturatingAdd(total, std::numeric_limits<std::uint64_t>::max());
+        Check(total == std::numeric_limits<std::uint64_t>::max(),
+            L"statusline.saturate_add_saturates");
+        total = insights::SaturatingAdd(total, std::numeric_limits<std::uint64_t>::max());
+        Check(total == std::numeric_limits<std::uint64_t>::max(),
+            L"statusline.saturate_add_at_limit_stays");
+
+        Check(insights::ServiceProgressLine(false, false, 0u, 0u, 0u, 0u, 0u, false)
+            == L"后台索引服务未连接", L"statusline.disconnected");
+        Check(insights::ServiceProgressLine(false, true, 725u, 725u, 8u, 0u, 0u, true)
+            == L"后台索引服务未连接", L"statusline.disconnected_ignores_paused");
+        Check(insights::ServiceProgressLine(true, false, 0u, 0u, 0u, 0u, 0u, false)
+            == L"索引状态暂不可读", L"statusline.counts_unavailable");
+
+        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 0u, 0u, 0u, false)
+            == L"已索引 12 · 正在扫描", L"statusline.no_census_scanning");
+        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 3u, 0u, 0u, false)
+            == L"已索引 12 · 跳过 3 · 正在扫描", L"statusline.no_census_with_skips");
+
+        Check(insights::ServiceProgressLine(true, true, 717u, 725u, 8u, 0u, 0u, false)
+            == L"共 725 个文件 · 已索引 717 · 跳过 8 · 进度 100% · 已完成",
+            L"statusline.complete_census");
+        Check(insights::ServiceProgressLine(true, true, 500u, 1000u, 0u, 12u, 3u, false)
+            == L"共 1,000 个文件 · 已索引 500 · 进度 50% · 待处理 12 · 重型任务 3",
+            L"statusline_in_progress_with_queues");
+        Check(insights::ServiceProgressLine(true, true, 500u, 1000u, 0u, 0u, 0u, true)
+            == L"共 1,000 个文件 · 已索引 500 · 进度 50% · 已暂停",
+            L"statusline_paused");
+        // A skip is finished work: indexed + skipped reaching the census completes the line
+        // even though the numerator saturates above the denominator.
+        Check(insights::ServiceProgressLine(true, true, 800u, 1000u, 300u, 0u, 0u, false)
+            == L"共 1,000 个文件 · 已索引 800 · 跳过 300 · 进度 100% · 已完成",
+            L"statusline_skips_count_as_completed");
+        // A peer that sends u64::MAX must not wrap the line (AGENTS.md 4).
+        Check(insights::ServiceProgressLine(true, true,
+            std::numeric_limits<std::uint64_t>::max(),
+            std::numeric_limits<std::uint64_t>::max(),
+            std::numeric_limits<std::uint64_t>::max(), 0u, 0u, false)
+            == L"共 18,446,744,073,709,551,615 个文件 · 已索引 18,446,744,073,709,551,615"
+               L" · 跳过 18,446,744,073,709,551,615 · 进度 100% · 已完成",
+            L"statusline_u64_max_does_not_wrap");
+        // Pending work past completion keeps "已完成" off the line.
+        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 4u, 0u, false)
+            == L"共 725 个文件 · 已索引 725 · 进度 100% · 待处理 4",
+            L"statusline_pending_blocks_complete_badge");
+        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 2u, false)
+            == L"共 725 个文件 · 已索引 725 · 进度 100% · 重型任务 2",
+            L"statusline_heavy_blocks_complete_badge");
+
+        Check(insights::ServiceControlText(true, false, L"") == L"关闭服务",
+            L"statusline.button_connected_closes");
+        Check(insights::ServiceControlText(false, false, L"") == L"启动服务",
+            L"statusline.button_disconnected_starts");
+        Check(insights::ServiceControlText(true, true, L"") == L"处理中…",
+            L"statusline.button_busy_default");
+        Check(insights::ServiceControlText(false, true, L"启动中…") == L"启动中…",
+            L"statusline.button_busy_text_wins");
     }
 
     void TestAppearanceLogic()
@@ -558,6 +710,52 @@ namespace
             Check(dup::SummarizeHiddenLocations(locations, locations).empty(),
                 L"duplicate/a_complete_expansion_never_adds_a_row");
         }
+
+        // The rows an opened group adds below its parent.  The parent already names its own
+        // location, so feeding that path back as a child was the bug that made one file look like
+        // two; every exclusion below is a distinct way the wire can repeat a location.
+        const std::vector<dup::CopySample> noSamples;
+        Check(dup::ChildLocations(7, L"c:/pictures/a.jpg", noSamples).empty(),
+            L"duplicate/no_samples_makes_no_children");
+
+        const dup::CopySample parentPath = { 8, L"C:\\Pictures\\A.jpg", L"A.jpg", L"c:/pictures/a.jpg" };
+        const dup::CopySample parentObject = { 7, L"D:\\Mirror\\A.jpg", L"A.jpg", L"d:/mirror/a.jpg" };
+        const dup::CopySample emptyPath = { 9, L"", L"", L"" };
+        const std::vector<dup::CopySample> repeats = { parentPath, parentObject, emptyPath };
+        Check(dup::ChildLocations(7, L"c:/pictures/a.jpg", repeats).empty(),
+            L"duplicate/parent_path_object_and_empty_rows_are_dropped");
+
+        // Same normalized key twice keeps the first occurrence only and preserves wire order.
+        const dup::CopySample first = { 10, L"E:\\Backup\\A.jpg", L"first", L"e:/backup/a.jpg" };
+        const dup::CopySample sameKey = { 11, L"F:\\Backup\\A.jpg", L"second", L"e:/backup/a.jpg" };
+        const dup::CopySample distinct = { 12, L"G:\\Backup\\B.jpg", L"third", L"g:/backup/b.jpg" };
+        const std::vector<dup::CopySample> ordered = { first, sameKey, distinct };
+        const std::vector<dup::CopySample> children =
+            dup::ChildLocations(7, L"c:/pictures/a.jpg", ordered);
+        CheckCount(children.size(), 2u, L"duplicate/same_key_becomes_one_child");
+        Check(children[0].name == L"first", L"duplicate/the_first_location_wins");
+        Check(children[1].name == L"third", L"duplicate/distinct_locations_keep_wire_order");
+
+        // A missing key falls back to the path, so an unnormalized sample cannot slip past either
+        // the parent test or the duplicate test.
+        const dup::CopySample unkeyed = { 13, L"c:/pictures/a.jpg", L"A.jpg", L"" };
+        const dup::CopySample unkeyedAgain = { 14, L"c:/pictures/a.jpg", L"A.jpg", L"" };
+        const std::vector<dup::CopySample> unkeyedRows = { unkeyed, unkeyedAgain };
+        Check(dup::ChildLocations(7, L"c:/pictures/a.jpg", unkeyedRows).empty(),
+            L"duplicate/unkeyed_parent_path_is_dropped");
+        Check(dup::ChildLocations(7, L"", unkeyedRows).size() == 1u,
+            L"duplicate/unkeyed_duplicates_become_one_child");
+
+        // The wire ceiling is exactly where truncation would lose a real location: 64 samples all
+        // distinct must all survive.
+        std::vector<dup::CopySample> ceiling;
+        ceiling.reserve(dup::kSaturatedAdditionalLocations);
+        for (std::uint32_t sample = 0; sample < dup::kSaturatedAdditionalLocations; ++sample) {
+            const std::wstring path = L"h:/backup/" + std::to_wstring(sample) + L".jpg";
+            ceiling.push_back(dup::CopySample{ sample + 1u, path, path, path });
+        }
+        CheckCount(dup::ChildLocations(0, L"c:/pictures/a.jpg", ceiling).size(),
+            dup::kSaturatedAdditionalLocations, L"duplicate/the_wire_ceiling_is_not_truncated");
 
         // The badge and the affordance agree, and the count they agree on is monotonic in the input.
         std::uint32_t previous = 0;
@@ -938,6 +1136,175 @@ namespace
         Check(layout::PreviewSurfaceCeilingDp(std::numeric_limits<int>::max())
             == layout::kMaxSurfaceHeightDp, L"layout.preview_ceiling_int_max_saturates");
 
+        // Paging one answer.  The first page is exactly one viewport, which is the whole design: the
+        // card holds what a person can see and asks for the rest only when they run out of rows.  The
+        // multiply is widened and saturated rather than wrapped because the page counter climbs with
+        // every scroll to the bottom of a long answer, and an overflow here would hand the render pass
+        // a negative window.
+        Check(layout::PagedRowWindow(0, layout::kVisibleRows) == 0,
+            L"layout.page_window_no_pages_is_no_rows");
+        Check(layout::PagedRowWindow(-1, layout::kVisibleRows) == 0,
+            L"layout.page_window_negative_pages_is_no_rows");
+        Check(layout::PagedRowWindow(std::numeric_limits<int>::min(), layout::kVisibleRows) == 0,
+            L"layout.page_window_int_min_pages_is_no_rows");
+        Check(layout::PagedRowWindow(1, 0) == 0, L"layout.page_window_no_page_rows_is_no_rows");
+        Check(layout::PagedRowWindow(1, -layout::kResultRowHeightDp) == 0,
+            L"layout.page_window_negative_page_rows_is_no_rows");
+        Check(layout::PagedRowWindow(std::numeric_limits<int>::max(), 0) == 0,
+            L"layout.page_window_int_max_pages_without_rows_is_no_rows");
+        Check(layout::PagedRowWindow(1, layout::kVisibleRows) == layout::kVisibleRows,
+            L"layout.page_window_first_page_is_one_viewport");
+        Check(layout::PagedRowWindow(1, layout::kExpandedVisibleRows) == layout::kExpandedVisibleRows,
+            L"layout.page_window_first_page_expanded_is_one_viewport");
+        Check(layout::PagedRowWindow(2, layout::kVisibleRows)
+            == 2 * layout::kVisibleRows, L"layout.page_window_second_page_is_two_viewports");
+        Check(layout::PagedRowWindow(3, layout::kVisibleRows) > layout::PagedRowWindow(2, layout::kVisibleRows),
+            L"layout.page_window_grows_with_the_page");
+        Check(layout::PagedRowWindow(1, 1) == 1, L"layout.page_window_one_by_one_is_one");
+        // The cap, and one row either side of it: the last window the render pass may be asked for,
+        // the exact product that reaches it, and the first product that has to be clamped down.
+        const int capBelowPages = (layout::kMaxRowWindow - 1) / layout::kVisibleRows;
+        Check(layout::PagedRowWindow(capBelowPages, layout::kVisibleRows)
+            == layout::kMaxRowWindow - 1, L"layout.page_window_one_below_the_cap_is_exact");
+        Check(layout::PagedRowWindow(capBelowPages + 1, layout::kVisibleRows)
+            == layout::kMaxRowWindow, L"layout.page_window_one_above_the_cap_saturates");
+        const int exactCapRows = layout::kVisibleRows + 1;
+        Check(layout::PagedRowWindow(layout::kMaxRowWindow / exactCapRows - 1, exactCapRows)
+            == layout::kMaxRowWindow - exactCapRows, L"layout.page_window_two_below_the_cap_is_exact");
+        Check(layout::PagedRowWindow(layout::kMaxRowWindow / exactCapRows, exactCapRows)
+            == layout::kMaxRowWindow, L"layout.page_window_exactly_at_the_cap_is_the_cap");
+        Check(layout::PagedRowWindow(std::numeric_limits<int>::max(), 1) == layout::kMaxRowWindow,
+            L"layout.page_window_int_max_pages_saturates");
+        Check(layout::PagedRowWindow(std::numeric_limits<int>::max(), std::numeric_limits<int>::max())
+            == layout::kMaxRowWindow, L"layout.page_window_int_max_product_saturates_without_overflow");
+
+        // The footer appears at the point where the card can no longer show everything it knows about
+        // the question.  An answer that fits the page needs no footer: what is on screen IS the answer.
+        Check(!layout::ShowsResultTray(0, layout::kVisibleRows),
+            L"layout.tray_no_results_shows_nothing");
+        Check(!layout::ShowsResultTray(-1, layout::kVisibleRows),
+            L"layout.tray_negative_total_shows_nothing");
+        Check(!layout::ShowsResultTray(layout::kVisibleRows - 1, layout::kVisibleRows),
+            L"layout.tray_one_below_a_page_shows_nothing");
+        Check(!layout::ShowsResultTray(layout::kVisibleRows, layout::kVisibleRows),
+            L"layout.tray_exactly_a_page_shows_nothing");
+        Check(layout::ShowsResultTray(layout::kVisibleRows + 1LL, layout::kVisibleRows),
+            L"layout.tray_one_above_a_page_shows_the_total");
+        Check(layout::ShowsResultTray(static_cast<long long>(layout::kMaxRowWindow), layout::kVisibleRows),
+            L"layout.tray_deep_answer_shows_the_total");
+        Check(!layout::ShowsResultTray(1, 0), L"layout.tray_without_page_rows_shows_nothing");
+        Check(!layout::ShowsResultTray(layout::kMaxRowWindow, -layout::kVisibleRows),
+            L"layout.tray_with_negative_page_rows_shows_nothing");
+        Check(!layout::ShowsResultTray(layout::VisibleRowsFor(false), layout::VisibleRowsFor(false)),
+            L"layout.tray_full_page_needs_no_footer");
+
+        // Where the next page has to be brought in.  A list that does not scroll is not "at the end",
+        // and the tolerance is one row so the page arrives before the wheel hits a wall.
+        const double endPage = static_cast<double>(layout::kVisibleRows * layout::kResultRowHeightDp);
+        const double endDeep = endPage * 3.0;
+        const double endRow = static_cast<double>(layout::kResultRowHeightDp);
+        Check(!layout::ScrolledNearEndDp(endPage, endPage, 0.0, endRow),
+            L"layout.scroll_a_list_that_does_not_scroll_is_never_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endPage + 1.0, endPage, 0.0, 0.0),
+            L"layout.scroll_one_pixel_of_extent_still_does_not_scroll");
+        Check(!layout::ScrolledNearEndDp(endPage + 2.0, endPage, 0.0, 0.0),
+            L"layout.scroll_at_the_top_of_a_scrolling_list_is_not_at_the_end");
+        Check(layout::ScrolledNearEndDp(endPage + 2.0, endPage, 2.0, 0.0),
+            L"layout.scroll_exactly_at_the_bottom_is_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endPage + 2.0, endPage, 1.0, 0.0),
+            L"layout.scroll_one_pixel_above_the_bottom_is_not");
+        Check(layout::ScrolledNearEndDp(endPage + 2.0, endPage, 3.0, 0.0),
+            L"layout.scroll_past_the_bottom_is_at_the_end");
+        const double endFloor = endDeep - endPage - endRow;
+        Check(layout::ScrolledNearEndDp(endDeep, endPage, endFloor, endRow),
+            L"layout.scroll_tolerance_edge_is_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endDeep, endPage, endFloor - 1.0, endRow),
+            L"layout.scroll_one_below_the_tolerance_is_not_at_the_end");
+        Check(layout::ScrolledNearEndDp(endDeep, endPage, endFloor + 1.0, endRow),
+            L"layout.scroll_one_above_the_tolerance_is_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endDeep, endPage, -1.0, endRow),
+            L"layout.scroll_negative_offset_counts_from_the_top");
+        Check(!layout::ScrolledNearEndDp(endDeep, endPage, endFloor, -endRow),
+            L"layout.scroll_negative_tolerance_is_no_tolerance");
+        Check(!layout::ScrolledNearEndDp(endDeep, endPage, endFloor, -1.0e9),
+            L"layout.scroll_huge_negative_tolerance_is_no_tolerance");
+        Check(!layout::ScrolledNearEndDp(0.0, endPage, 0.0, endRow),
+            L"layout.scroll_no_extent_is_not_at_the_end");
+        Check(!layout::ScrolledNearEndDp(-endPage, endPage, 0.0, endRow),
+            L"layout.scroll_negative_extent_is_not_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endDeep, 0.0, endDeep, endRow),
+            L"layout.scroll_no_viewport_is_not_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endDeep, -endPage, endDeep, endRow),
+            L"layout.scroll_negative_viewport_is_not_at_the_end");
+        const double notANumber = std::numeric_limits<double>::quiet_NaN();
+        Check(!layout::ScrolledNearEndDp(notANumber, endPage, 0.0, endRow),
+            L"layout.scroll_nan_extent_is_not_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endDeep, notANumber, 0.0, endRow),
+            L"layout.scroll_nan_viewport_is_not_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endDeep, endPage, notANumber, endRow),
+            L"layout.scroll_nan_offset_is_not_at_the_end");
+        Check(!layout::ScrolledNearEndDp(endDeep, endPage, 0.0, notANumber),
+            L"layout.scroll_nan_tolerance_keeps_the_real_answer");
+        Check(!layout::ScrolledNearEndDp(std::numeric_limits<double>::infinity(), endPage, 0.0, endRow),
+            L"layout.scroll_infinite_extent_is_never_at_the_end");
+        Check(layout::ScrolledNearEndDp(endDeep, endPage, std::numeric_limits<double>::infinity(), endRow),
+            L"layout.scroll_infinite_offset_is_at_the_end");
+
+        // The wheel is the page request when the page is the whole card.  Nothing held means no
+        // page to pull, a scrolling list only pages at its end, the preview shape pages at any
+        // downward notch, and a gesture that already spent its page stays quiet.
+        Check(!layout::WheelPullsNextPage(false, false, false, false),
+            L"layout.wheel_nothing_held_pulls_no_page");
+        Check(!layout::WheelPullsNextPage(false, true, true, false),
+            L"layout.wheel_nothing_held_at_end_pulls_no_page");
+        Check(!layout::WheelPullsNextPage(true, true, false, false),
+            L"layout.wheel_scrolling_list_not_at_end_pulls_nothing");
+        Check(layout::WheelPullsNextPage(true, true, true, false),
+            L"layout.wheel_scrolling_list_at_end_pulls_a_page");
+        Check(layout::WheelPullsNextPage(true, false, false, false),
+            L"layout.wheel_preview_page_pulls_without_extent");
+        Check(!layout::WheelPullsNextPage(true, true, true, true),
+            L"layout.wheel_consumed_gesture_pulls_nothing");
+        Check(!layout::WheelPullsNextPage(true, false, false, true),
+            L"layout.wheel_consumed_preview_gesture_pulls_nothing");
+
+        // The one-page-per-gesture gate has a second door: a continuous scroll never lets the settle
+        // timer fire, so a spent page re-opens on the clock alone.  A gate that was never spent is
+        // open, a non-positive cooldown disables the gate, and a clock that went backwards keeps it
+        // closed rather than trusting a negative age.
+        Check(layout::WheelPageCooldownElapsed(false, 0, 200),
+            L"layout.wheel_cooldown_not_consumed_is_open");
+        Check(layout::WheelPageCooldownElapsed(false, -1, 200),
+            L"layout.wheel_cooldown_not_consumed_ignores_the_clock");
+        Check(!layout::WheelPageCooldownElapsed(true, 199, 200),
+            L"layout.wheel_cooldown_199ms_stays_closed");
+        Check(layout::WheelPageCooldownElapsed(true, 200, 200),
+            L"layout.wheel_cooldown_200ms_reopens");
+        Check(layout::WheelPageCooldownElapsed(true, 201, 200),
+            L"layout.wheel_cooldown_201ms_reopens");
+        Check(!layout::WheelPageCooldownElapsed(true, 0, 200),
+            L"layout.wheel_cooldown_zero_age_stays_closed");
+        Check(!layout::WheelPageCooldownElapsed(true, -1, 200),
+            L"layout.wheel_cooldown_negative_age_stays_closed");
+        Check(!layout::WheelPageCooldownElapsed(true, std::numeric_limits<long long>::min(), 200),
+            L"layout.wheel_cooldown_clock_floor_stays_closed");
+        Check(layout::WheelPageCooldownElapsed(true, 1, 0),
+            L"layout.wheel_cooldown_zero_disables_the_gate");
+        Check(layout::WheelPageCooldownElapsed(true, 1, -1),
+            L"layout.wheel_cooldown_negative_disables_the_gate");
+        Check(!layout::WheelPageCooldownElapsed(true, 1, std::numeric_limits<long long>::max()),
+            L"layout.wheel_cooldown_huge_cooldown_stays_closed");
+        Check(layout::WheelPageCooldownElapsed(true, std::numeric_limits<long long>::max(),
+                std::numeric_limits<long long>::max()),
+            L"layout.wheel_cooldown_max_age_and_cooldown_reopen");
+
+        // The footer is one bounded line of ink, charged to the ceiling of the card rather than paid
+        // for out of the rows -- so a full page stays a full page when the total turns up.
+        Check(layout::kTrayHeightDp > 0 && layout::kTrayHeightDp < layout::kResultRowHeightDp,
+            L"layout.tray_height_is_one_line_cheaper_than_a_row");
+        Check(layout::kMaxRowWindow > layout::kExpandedVisibleRows,
+            L"layout.row_window_cap_outranks_one_expanded_page");
+
         // Guide 3.1: a short work area shortens what is visible under the anchor; it never moves the
         // surface up, and an unanswered monitor query is not a limit.
         Check(layout::ClampHeightToWorkAreaDp(compactStandard, 0, 0) == compactStandard,
@@ -1058,6 +1425,142 @@ namespace
         const LauncherHeightPolicy noSlack{ idle, ceiling, -5 };
         const LauncherHeightDecision repairedSlack = DecideLauncherHeight(noSlack, 299, 300, true);
         Check(repairedSlack.action == LauncherHeightAction::Defer, L"geometry.negative_slack_is_repaired");
+
+        // Where a fold lands.  A shrink with the merge timer armed is the only state that may wait.
+        LauncherFoldInputs fold{};
+        fold.haveHoldTimer = true;
+        Check(DecideLauncherFold(fold) == LauncherFoldDisposition::Park,
+            L"geometry.fold_shrink_parks");
+
+        // Growth with no reveal running is still a fold for the merge timer: a burst of growth is
+        // exactly what the short merge exists for.
+        fold.growing = true;
+        Check(DecideLauncherFold(fold) == LauncherFoldDisposition::Park,
+            L"geometry.fold_grow_parks");
+
+        // Growth inside a running reveal is settled -- the window is already being resized.
+        fold.revealRunning = true;
+        Check(DecideLauncherFold(fold) == LauncherFoldDisposition::Commit,
+            L"geometry.fold_grow_in_reveal_commits");
+
+        // A shrink inside a running reveal is not: the ramp is already heading somewhere smaller.
+        fold.growing = false;
+        Check(DecideLauncherFold(fold) == LauncherFoldDisposition::Park,
+            L"geometry.fold_shrink_in_reveal_parks");
+
+        // Two invariants over all 256 flag combinations, which is every state the gate can see: a
+        // fold with no timer has nowhere to wait, and an explicit tab click never queues.  Neither
+        // is a restatement of the gate -- they are the two promises the gate must keep.
+        bool foldNeverParksWithoutTimer = true;
+        bool foldExplicitClickNeverParks = true;
+        for (int mask = 0; mask < 256; ++mask) {
+            LauncherFoldInputs state{};
+            state.immediate = (mask & 1) != 0;
+            state.animate = (mask & 2) != 0;
+            state.shapeChange = (mask & 4) != 0;
+            state.growing = (mask & 8) != 0;
+            state.revealRunning = (mask & 16) != 0;
+            state.releasingPreviewBody = (mask & 32) != 0;
+            state.flushingParkedHeight = (mask & 64) != 0;
+            state.haveHoldTimer = (mask & 128) != 0;
+            if (!state.haveHoldTimer
+                && DecideLauncherFold(state) != LauncherFoldDisposition::Commit) {
+                foldNeverParksWithoutTimer = false;
+            }
+            state.immediate = true;
+            if (DecideLauncherFold(state) != LauncherFoldDisposition::Commit) {
+                foldExplicitClickNeverParks = false;
+            }
+        }
+        Check(foldNeverParksWithoutTimer, L"geometry.fold_never_parks_without_timer");
+        Check(foldExplicitClickNeverParks, L"geometry.fold_explicit_click_never_parks");
+
+        // A tab click's settled marker may fold exactly one frame: the final batch of its own
+        // generation.  Provisional frames, superseded generations and the no-click sentinel never do.
+        Check(LauncherFoldBatchIsSettled(true, 5, 5), L"geometry.settled_final_generation_folds");
+        Check(!LauncherFoldBatchIsSettled(false, 5, 5),
+            L"geometry.settled_provisional_does_not_fold");
+        Check(!LauncherFoldBatchIsSettled(true, 4, 5),
+            L"geometry.settled_older_generation_does_not_fold");
+        Check(!LauncherFoldBatchIsSettled(true, 6, 5),
+            L"geometry.settled_newer_generation_does_not_fold");
+        Check(!LauncherFoldBatchIsSettled(true, 5, 0),
+            L"geometry.settled_zero_marker_does_not_fold");
+        Check(!LauncherFoldBatchIsSettled(true, 0, 0),
+            L"geometry.settled_zero_sentinel_never_folds");
+        Check(LauncherFoldBatchIsSettled(true, std::numeric_limits<std::uint64_t>::max(),
+                std::numeric_limits<std::uint64_t>::max()),
+            L"geometry.settled_max_generation_folds");
+
+        // Only a frame that is the whole answer may spend that marker.  A page turn is more of the
+        // same answer and a provisional projection is not the answer at all, so the effective rule
+        // RenderResults applies is the conjunction, tested here over every input combination.
+        Check(LauncherFoldFrameMaySpendMarker(true, false), L"geometry.settled_final_may_spend");
+        Check(!LauncherFoldFrameMaySpendMarker(false, false),
+            L"geometry.settled_provisional_may_not_spend");
+        Check(!LauncherFoldFrameMaySpendMarker(true, true),
+            L"geometry.settled_page_turn_may_not_spend");
+        Check(!LauncherFoldFrameMaySpendMarker(false, true),
+            L"geometry.settled_provisional_page_turn_may_not_spend");
+        auto spendsMarker = [](bool finalBatch, bool pageExtension, std::uint64_t generation,
+            std::uint64_t marker)
+        {
+            return LauncherFoldFrameMaySpendMarker(finalBatch, pageExtension)
+                && LauncherFoldBatchIsSettled(finalBatch, generation, marker);
+        };
+        Check(spendsMarker(true, false, 7, 7), L"geometry.settled_daemon_final_spends_marker");
+        Check(!spendsMarker(true, true, 7, 7),
+            L"geometry.settled_page_turn_keeps_marker");
+        Check(!spendsMarker(false, false, 7, 7),
+            L"geometry.settled_projection_keeps_marker");
+        Check(!spendsMarker(true, false, 6, 7),
+            L"geometry.settled_superseded_keeps_marker");
+        Check(!spendsMarker(true, false, 7, 0),
+            L"geometry.settled_no_click_keeps_marker");
+
+        // A zero-row batch only means "nothing found" when a question was actually asked.  The
+        // predicate exists so the card holds its body for the frame in which the answer is still
+        // arriving instead of folding to chrome and growing back; every combination is checked.
+        Check(!LauncherAnswerStillArriving(true, 0, false),
+            L"geometry.blank_query_owes_pill_not_body");
+        Check(LauncherAnswerStillArriving(false, 0, false),
+            L"geometry.pending_answer_is_still_arriving");
+        Check(!LauncherAnswerStillArriving(false, 0, true),
+            L"geometry.confirmed_zero_is_an_answer");
+        Check(!LauncherAnswerStillArriving(false, 1, false),
+            L"geometry.one_row_is_not_arriving");
+        Check(!LauncherAnswerStillArriving(true, 0, true),
+            L"geometry.blank_query_with_notice_is_not_arriving");
+        Check(!LauncherAnswerStillArriving(true, 3, false),
+            L"geometry.blank_query_with_rows_is_not_arriving");
+        Check(LauncherAnswerStillArriving(false, -1, false),
+            L"geometry.negative_rows_are_treated_as_empty");
+        Check(!LauncherAnswerStillArriving(false, std::numeric_limits<int>::max(), false),
+            L"geometry.max_rows_is_not_arriving");
+
+        // The held body: what the committed rectangle has left after the bands already on screen,
+        // floored at one row and capped at the ceiling the caller already clamped to.
+        Check(LauncherHeldBodyDp(554, 106, 60, 448) == 448,
+            L"geometry.held_body_is_ceiling_when_committed_is_taller");
+        Check(LauncherHeldBodyDp(554, 160, 60, 394) == 394,
+            L"geometry.held_body_accounts_for_status_band");
+        Check(LauncherHeldBodyDp(340, 106, 60, 448) == 234,
+            L"geometry.held_body_is_committed_minus_bands");
+        Check(LauncherHeldBodyDp(56, 106, 60, 448) == 60,
+            L"geometry.held_body_floors_at_one_row");
+        Check(LauncherHeldBodyDp(56, 106, 60, 10) == 10,
+            L"geometry.held_body_ceiling_wins_over_floor");
+        Check(LauncherHeldBodyDp(0, 0, 0, 0) == 0, L"geometry.held_body_zero_zero");
+        Check(LauncherHeldBodyDp(-5, 0, 0, 448) == 0,
+            L"geometry.held_body_negative_committed_floors_at_zero");
+        Check(LauncherHeldBodyDp(554, 600, 60, 448) == 60,
+            L"geometry.held_body_bands_taller_than_card_still_one_row");
+        Check(LauncherHeldBodyDp(std::numeric_limits<int>::max(), std::numeric_limits<int>::min(),
+                60, 448) == 448,
+            L"geometry.held_body_widens_before_subtracting");
+        Check(LauncherHeldBodyDp(std::numeric_limits<int>::min(), std::numeric_limits<int>::max(),
+                60, 448) == 60,
+            L"geometry.held_body_extreme_negative_floors");
     }
 
     // The silhouette box list: the shape it cuts, the merge that keeps it short, and every refusal.
@@ -1369,6 +1872,27 @@ namespace
             L"typefilter.pdf_is_document");
         Check(TypeFilterIndexForHit(L"file", L"PHOTO.JPG") == 2u,
             L"typefilter.image_extension_case_folds");
+        // The ASCII fast path inside the extension fold: bench-results/gui-diag traced
+        // 1.6 ms of one render pass to std::towlower per character, so everything below
+        // U+0080 now folds by code point and nothing else.  Letters outside A-Z keep
+        // their own identity, digits survive, and a non-ASCII stem still reaches the
+        // ASCII extension that decides the tab.
+        Check(TypeFilterIndexForHit(L"file", L"Clip.MkV") == 3u,
+            L"typefilter.mixed_case_extension_folds");
+        Check(TypeFilterIndexForHit(L"file", L"clip.AVI") == 3u,
+            L"typefilter.fold_range_lower_edge_A_folds");
+        Check(TypeFilterIndexForHit(L"file", L"track.WAV") == 4u,
+            L"typefilter.fold_uppercase_three_letter_extension_folds");
+        Check(TypeFilterIndexForHit(L"file", L"song.M4A") == 4u,
+            L"typefilter.digit_in_uppercase_extension_survives");
+        Check(TypeFilterIndexForHit(L"file", L"报告.MP4") == 3u,
+            L"typefilter.non_ascii_stem_with_ascii_extension_still_matches");
+        Check(TypeFilterIndexForHit(L"file", L"快照.") == 5u,
+            L"typefilter.largest_ascii_control_extension_is_other");
+        Check(TypeFilterIndexForHit(L"file", L"快照.") == 5u,
+            L"typefilter.first_non_ascii_extension_is_other");
+        Check(TypeFilterIndexForHit(L"file", L"ЖУР.ЖУР") == 5u,
+            L"typefilter.non_ascii_uppercase_extension_is_other");
         Check(TypeFilterIndexForHit(L"file", L"clip.mkv") == 3u,
             L"typefilter.mkv_is_video");
         Check(TypeFilterIndexForHit(L"file", L"song.flac") == 4u,
@@ -1752,8 +2276,7 @@ namespace
             L"info.missing_mtime_row_absent");
         Check(FindRow(bareRows, L"\x5143\x6570\x636e\x6765\x6e90") == nullptr,
             L"info.no_provenance_row_without_index_metadata");
-        CheckEq(FindRow(bareRows, L"\x5927\x5c0f") == nullptr ? std::wstring{}
-            : FindRow(bareRows, L"\x5927\x5c0f")->value, L"\x2014", L"info.missing_size_marker");
+        Check(FindRow(bareRows, L"\x5927\x5c0f") == nullptr, L"info.no_size_row_for_folder");
         Check(FindRow(bareRows, L"\x6269\x5c55\x540d") == nullptr, L"info.no_extension_row_for_bare_name");
 
         auto longPath = MakeHit(L"file", L"a.bin", L"C:\\" + std::wstring(3000u, L'd') + L"\\a.bin");
@@ -1775,6 +2298,124 @@ namespace
         auto const flooded = BuildPersonalRows(false, many, false);
         Check(flooded.size() <= MaxInfoRows, L"personal.tag_flood_row_capped");
         Check(!flooded.empty() && flooded.front().value.size() <= 256u, L"personal.tag_flood_clamped");
+    }
+
+    // Listary-style row presentation: files and folders share one result list.  A file keeps the
+    // name the backend reported and shows the directory that contains it; a folder is titled with
+    // its own leaf name and shows the directory that contains the folder.  The physical path is
+    // never rewritten, and the folder rule is asserted to be the same one the glyph table uses.
+    void RunPathPresentation()
+    {
+        auto file = PresentResultPath(L"file", L"report.md", L"C:\\Work\\report.md");
+        Check(!file.directory, L"pathpresentation.file_not_directory");
+        CheckEq(file.title, L"report.md", L"pathpresentation.file_title_is_name");
+        CheckEq(file.parent, L"C:\\Work", L"pathpresentation.file_parent");
+
+        auto folder = PresentResultPath(L"folder", L"Work", L"C:\\Data\\Work\\");
+        Check(folder.directory, L"pathpresentation.folder_by_separator");
+        CheckEq(folder.title, L"Work", L"pathpresentation.folder_title_is_leaf");
+        CheckEq(folder.parent, L"C:\\Data", L"pathpresentation.folder_parent");
+
+        auto folderKind = PresentResultPath(L"folder", L"", L"C:\\Data\\Work");
+        Check(folderKind.directory, L"pathpresentation.folder_by_kind");
+        CheckEq(folderKind.title, L"Work", L"pathpresentation.folder_kind_title_is_leaf");
+        CheckEq(folderKind.parent, L"C:\\Data", L"pathpresentation.folder_kind_parent");
+
+        auto driveRoot = PresentResultPath(L"folder", L"C:", L"C:\\");
+        Check(driveRoot.directory, L"pathpresentation.drive_root_is_directory");
+        CheckEq(driveRoot.title, L"C:", L"pathpresentation.drive_root_title");
+        Check(driveRoot.parent.empty(), L"pathpresentation.drive_root_has_no_parent");
+
+        auto slashRoot = PresentResultPath(L"folder", L"/", L"/");
+        Check(slashRoot.parent.empty(), L"pathpresentation.posix_root_has_no_parent");
+        CheckEq(slashRoot.title, L"/", L"pathpresentation.posix_root_title_is_name");
+
+        auto uncRoot = PresentResultPath(L"folder", L"share", L"\\\\server\\share\\");
+        Check(uncRoot.parent.empty(), L"pathpresentation.unc_root_has_no_parent");
+        CheckEq(uncRoot.title, L"share", L"pathpresentation.unc_root_title");
+
+        auto multiTrailing = PresentResultPath(L"folder", L"bar", L"C:\\foo\\bar\\\\\\\\");
+        CheckEq(multiTrailing.title, L"bar", L"pathpresentation.multi_trailing_title");
+        CheckEq(multiTrailing.parent, L"C:\\foo", L"pathpresentation.multi_trailing_parent");
+
+        auto rootFile = PresentResultPath(L"file", L"a.txt", L"C:\\a.txt");
+        CheckEq(rootFile.parent, L"C:\\", L"pathpresentation.root_file_parent_keeps_separator");
+
+        // A dot belongs to the folder's name, never to an extension: "v1.0" is not a file of
+        // type ".0", and the kind row must not offer a filter value the daemon rejects.
+        auto dottedFolder = PresentResultPath(L"folder", L"v1.0", L"C:\\foo\\v1.0\\");
+        CheckEq(dottedFolder.title, L"v1.0", L"pathpresentation.dotted_folder_title");
+        CheckEq(ResultTypeName(L"folder", L"C:\\foo\\v1.0\\"),
+            L"\x6587\x4ef6\x5939", L"pathpresentation.dotted_folder_type_name");
+        auto const dottedRows = BuildInfo(MakeHit(L"folder", L"v1.0", L"C:\\foo\\v1.0\\"));
+        Check(FindRow(dottedRows, L"\x6269\x5c55\x540d") == nullptr,
+            L"pathpresentation.dotted_folder_has_no_extension_row");
+        auto const* dottedKind = FindRow(dottedRows, L"\x7c7b\x578b");
+        Check(dottedKind != nullptr && dottedKind->value == L"\x6587\x4ef6\x5939"
+            && dottedKind->action == FilterAction::None,
+            L"pathpresentation.folder_kind_row_without_filter");
+        auto const* dottedLocation = FindRow(dottedRows, L"\x4f4d\x7f6e");
+        Check(dottedLocation != nullptr && dottedLocation->value == L"C:\\foo"
+            && dottedLocation->action == FilterAction::Folder,
+            L"pathpresentation.folder_location_row");
+        // A folder has no byte count of its own, so even a hit that happens to carry an indexed
+        // size must not print one; the detail panel already applies the same rule.
+        auto sizedFolder = MakeHit(L"folder", L"v1.0", L"C:\\foo\\v1.0\\");
+        sizedFolder.indexedSize = 4096ull;
+        Check(FindRow(BuildInfo(sizedFolder), L"\x5927\x5c0f") == nullptr,
+            L"pathpresentation.folder_has_no_size_row");
+
+        auto const chinese = std::wstring{ L"\x4e2d\x6587" };
+        auto chineseFolder = PresentResultPath(L"folder", chinese, L"C:\\" + chinese + L"\\");
+        CheckEq(chineseFolder.title, chinese, L"pathpresentation.chinese_title");
+        CheckEq(chineseFolder.parent, L"C:\\", L"pathpresentation.chinese_parent_at_drive_root");
+
+        auto const emoji = std::wstring{ L"\xD83D\xDE00" };
+        auto emojiFolder = PresentResultPath(L"folder", emoji, L"D:\\x\\" + emoji + L"\\");
+        CheckEq(emojiFolder.title, emoji, L"pathpresentation.emoji_title_survives");
+        CheckEq(emojiFolder.parent, L"D:\\x", L"pathpresentation.emoji_parent");
+
+        auto empty = PresentResultPath(L"file", L"", L"");
+        Check(empty.title.empty() && empty.parent.empty() && !empty.directory,
+            L"pathpresentation.empty_input_is_empty");
+
+        auto separators = PresentResultPath(L"folder", L"", L"\\\\");
+        Check(separators.directory && separators.title.empty() && separators.parent.empty(),
+            L"pathpresentation.separators_only_names_nothing");
+
+        auto bareName = PresentResultPath(L"file", L"README", L"README");
+        Check(!bareName.directory && bareName.parent.empty(), L"pathpresentation.bare_name_has_no_parent");
+
+        auto makefile = PresentResultPath(L"file", L"Makefile", L"C:\\src\\Makefile");
+        Check(!makefile.directory && makefile.title == L"Makefile" && makefile.parent == L"C:\\src",
+            L"pathpresentation.extensionless_file_is_not_folder");
+
+        auto dottedFile = PresentResultPath(L"file", L"file", L"folder.d/file");
+        Check(!dottedFile.directory, L"pathpresentation.dotted_directory_is_not_folder");
+        CheckEq(dottedFile.parent, L"folder.d", L"pathpresentation.relative_parent");
+
+        auto glyphIsFolder = [](std::wstring const& kind, std::wstring const& path) {
+            return std::wstring{ ResultGlyph(kind, path) } == L"\uE8D5";
+        };
+        Check(glyphIsFolder(L"folder", L"C:\\foo\\"),
+            L"pathpresentation.folder_glyph_by_kind");
+        Check(glyphIsFolder(L"file", L"C:\\foo\\"),
+            L"pathpresentation.folder_glyph_by_separator");
+        Check(!glyphIsFolder(L"file", L"folder.d/file"),
+            L"pathpresentation.dotted_file_not_folder_glyph");
+        Check(ResultGlyphTint(L"folder", L"C:\\foo\\") == 0x008A8886u,
+            L"pathpresentation.folder_tint_is_neutral");
+
+        // The row glyph and the inspector label must answer the same question the same way.
+        Check(IsDirectoryHit(L"folder", L"C:\\Work")
+            == glyphIsFolder(L"folder", L"C:\\Work"),
+            L"pathpresentation.folder_rule_agrees_by_kind");
+        Check(IsDirectoryHit(L"file", L"C:\\Work\\")
+            == glyphIsFolder(L"file", L"C:\\Work\\"),
+            L"pathpresentation.folder_rule_agrees_by_separator");
+        Check(IsDirectoryHit(L"file", L"folder.d/file")
+            == glyphIsFolder(L"file", L"folder.d/file"),
+            L"pathpresentation.folder_rule_agrees_on_file");
     }
 
     void RunRelated()
@@ -1969,8 +2610,8 @@ namespace
             L"quicklook_overlay.image_kind_wants_preview");
         Check(KindWantsPreviewImage(L"photo", L"C:\\a.jpg"),
             L"quicklook_overlay.photo_kind_wants_preview");
-        Check(!KindWantsPreviewImage(L"video", L"C:\\a.mp4"),
-            L"quicklook_overlay.video_never_decoded");
+        Check(KindWantsPreviewImage(L"video", L"C:\\a.mp4"),
+            L"quicklook_overlay.video_asks_for_cached_cover");
         Check(!KindWantsPreviewImage(L"audio", L"C:\\a.mp3"),
             L"quicklook_overlay.audio_never_decoded");
         Check(!KindWantsPreviewImage(L"document", L"C:\\a.pdf"),
@@ -1983,14 +2624,23 @@ namespace
             L"quicklook_overlay.picture_extension_is_case_insensitive");
         Check(KindWantsPreviewImage(L"file", L"E:/Pictures/a.jpeg"),
             L"quicklook_overlay.forward_slash_picture_wants_preview");
-        Check(!KindWantsPreviewImage(L"file", L"C:\\Media\\a.mp4"),
-            L"quicklook_overlay.file_kind_video_still_never_decoded");
+        Check(KindWantsPreviewImage(L"file", L"C:\\Media\\a.mp4"),
+            L"quicklook_overlay.file_kind_video_asks_for_cached_cover");
         Check(!KindWantsPreviewImage(L"file", L"C:\\Notes\\a.png.txt"),
             L"quicklook_overlay.document_ending_in_txt_has_no_bitmap");
         Check(!KindWantsPreviewImage(L"file", L"C:\\Data\\no_extension"),
             L"quicklook_overlay.no_extension_has_no_bitmap");
         Check(!KindWantsPreviewImage(L"file", L"C:\\Pictures\\a.png\\nested"),
             L"quicklook_overlay.nested_path_after_picture_extension_has_no_bitmap");
+
+        Check(HasVideoExtension(L"C:\\Media\\A.MP4"),
+            L"quicklook_overlay.video_extension_is_case_insensitive");
+        Check(HasVideoExtension(L"C:/Media/a.m2ts"),
+            L"quicklook_overlay.forward_slash_video_extension");
+        Check(!HasVideoExtension(L"C:\\Notes\\a.mp4.txt"),
+            L"quicklook_overlay.video_extension_must_be_last");
+        Check(!HasVideoExtension(L"C:\\Movies\\a.mp4\\nested"),
+            L"quicklook_overlay.dot_directory_is_not_a_video");
 
 
         // The bitmap the box renders is chosen by BuildQuickLook, not by the caller, so the same
@@ -2005,9 +2655,15 @@ namespace
         CheckEq(BuildQuickLook(png, std::wstring{}, false).body,
             L"\x8fd9\x5f20\x56fe\x7247\x8fd8\x6ca1\x6709\x53ef\x7528\x7684\x7f13\x5b58\x9884\x89c8"
             L"\x3002", L"quicklook_overlay.file_kind_picture_explains_missing_cache");
+        auto const cover = BuildQuickLook(MakeHit(L"file", L"a.mp4", L"C:\\Media\\a.mp4"),
+            L"D:/data/previews/a.jpg", true);
+        CheckEq(cover.imagePath, L"D:/data/previews/a.jpg",
+            L"quicklook_overlay.video_hit_uses_cached_cover");
+        CheckEq(cover.footnote, L"\x89c6\x9891\x9996\x5e27",
+            L"quicklook_overlay.video_cover_names_the_source_frame");
         Check(BuildQuickLook(MakeHit(L"file", L"a.mp4", L"C:\\Media\\a.mp4"),
-            L"D:/data/previews/a.jpg", true).imagePath.empty(),
-            L"quicklook_overlay.video_hit_never_uses_bitmap");
+            std::wstring{}, false).imagePath.empty(),
+            L"quicklook_overlay.video_without_cover_has_no_bitmap");
     }
 
     void RunWorkspace()
@@ -7479,7 +8135,8 @@ namespace omni::diagnostics
         {
         public:
             explicit ErrorPeer(std::wstring const& endpoint)
-                : pipe_{ CreateNamedPipeW(endpoint.c_str(), PIPE_ACCESS_DUPLEX,
+                : pipe_{ CreateNamedPipeW(endpoint.c_str(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0,
                     nullptr) }
             {
@@ -7491,6 +8148,12 @@ namespace omni::diagnostics
             ~ErrorPeer()
             {
                 if (worker_.joinable()) {
+                    // Every wait in Serve() is bounded only for an overlapped handle.  A
+                    // cancel makes the outstanding operation complete even if the client
+                    // never reached this peer, so a failed row cannot wedge the join.
+                    if (pipe_ != INVALID_HANDLE_VALUE) {
+                        CancelIoEx(pipe_, nullptr);
+                    }
                     worker_.join();
                 }
                 if (pipe_ != INVALID_HANDLE_VALUE) {
@@ -7854,6 +8517,14 @@ namespace omni::diagnostics
             { L"index_include_hidden", [](std::vector<Arg> const& args, std::wstring&) {
                 SearchClient client; client.SetIncludeHidden(ArgFlag(args, L"value"));
             } },
+            { L"index_analysis_lanes", [](std::vector<Arg> const& args, std::wstring&) {
+                SearchClient client; client.SetAnalysisLanes(
+                    ArgFlag(args, L"l2"),
+                    ArgFlag(args, L"l2_clip"),
+                    ArgFlag(args, L"video_frames"),
+                    ArgNumber(args, L"video_asr_seconds"),
+                    ArgFlag(args, L"concepts"));
+            } },
             { L"index_exclude_dirs", [](std::vector<Arg> const& args, std::wstring&) {
                 SearchClient client; client.SetExcludeDirs(Split(ArgValue(args, L"dirs"),
                     L';'));
@@ -7872,6 +8543,16 @@ namespace omni::diagnostics
             } },
             { L"clear_preview_cache", [](std::vector<Arg> const&, std::wstring&) {
                 SearchClient client; client.ClearPreviewCache();
+            } },
+            // The two lifecycle drivers take no arguments on purpose.  Ping's client_version
+            // is a compiled-in literal on both sides, and the byte-exact frame comparison
+            // below already pins those bytes, so replaying the arg column here would only
+            // re-check a value the row is already checking harder.
+            { L"ping", [](std::vector<Arg> const&, std::wstring&) {
+                SearchClient client; client.Ping();
+            } },
+            { L"shutdown", [](std::vector<Arg> const&, std::wstring&) {
+                SearchClient client; client.ShutdownDaemon();
             } },
             { L"put_file_note", [](std::vector<Arg> const& args, std::wstring& reported) {
                 SearchClient client; client.PutFileNote(ArgValue(args, L"path"),
@@ -8115,6 +8796,7 @@ namespace omni::diagnostics
                 wire::AddFileToCollectionRequestMessageType, consumed, messageTypes);
             CheckConstant(c, L"MSG_ADD_ROOT", wire::AddRootRequestMessageType, consumed,
                 messageTypes);
+            CheckConstant(c, L"MSG_BYE", wire::ByeMessageType, consumed, messageTypes);
             CheckConstant(c, L"MSG_CANCEL_SEARCH", wire::CancelSearchRequestMessageType,
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_CAPABILITIES", wire::CapabilitiesRequestMessageType,
@@ -8194,6 +8876,10 @@ namespace omni::diagnostics
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_PHOTO_SIMILAR_LIST", wire::PhotoSimilarListMessageType,
                 consumed, messageTypes);
+            // Lifecycle pair: the settings-window lamp sends Ping and accepts Pong, so both
+            // numbers belong to the contract even though neither carries user data.
+            CheckConstant(c, L"MSG_PING", wire::PingRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_PONG", wire::PongMessageType, consumed, messageTypes);
             CheckConstant(c, L"MSG_PUT_FILE_FAVORITE", wire::PutFileFavoriteRequestMessageType,
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_PUT_FILE_NOTE", wire::PutFileNoteRequestMessageType,
@@ -8216,6 +8902,8 @@ namespace omni::diagnostics
             CheckConstant(c, L"MSG_SET_ROOT", wire::SetRootRequestMessageType, consumed,
                 messageTypes);
             CheckConstant(c, L"MSG_SETTING", wire::SettingMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_SHUTDOWN", wire::ShutdownRequestMessageType, consumed,
+                messageTypes);
             CheckConstant(c, L"MSG_SIMILAR_LIST", wire::SimilarListMessageType, consumed,
                 messageTypes);
             CheckConstant(c, L"MSG_SIMILAR_TO", wire::SimilarToRequestMessageType, consumed,
@@ -8292,6 +8980,8 @@ namespace omni::diagnostics
                 wire::RequestPhotoPreview, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"PhotoSimilar",
                 wire::RequestPhotoSimilar, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"Ping",
+                wire::RequestPing, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"PutFileFavorite",
                 wire::RequestPutFileFavorite, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"PutFileNote",
@@ -8308,6 +8998,8 @@ namespace omni::diagnostics
                 wire::RequestRemoveRoot, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"SearchFiltered",
                 wire::RequestSearchFiltered, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"Shutdown",
+                wire::RequestShutdown, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"SetRoot",
                 wire::RequestSetRoot, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"SimilarTo",
@@ -8321,6 +9013,8 @@ namespace omni::diagnostics
 
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"Ack",
                 wire::ResponseAck, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"Bye",
+                wire::ResponseBye, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"CapabilitiesList",
                 wire::ResponseCapabilitiesList, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"CollectionList",
@@ -8351,6 +9045,8 @@ namespace omni::diagnostics
                 wire::ResponseNoteStored, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"PhotoSimilarList",
                 wire::ResponsePhotoSimilarList, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"Pong",
+                wire::ResponsePong, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"PreviewPath",
                 wire::ResponsePreviewPath, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"RootList",
@@ -8367,9 +9063,9 @@ namespace omni::diagnostics
                 wire::ResponseVideoSimilarList, consumed, messageTypes);
             // IndexControl carries a discriminant of its own inside the payload, and the
             // filter kinds are written as SearchFilter discriminants.  Both are enums the
-            // GUI mirrors by hand.  INDEX_ACTION_RescanAll and INDEX_ACTION_
-            // SetAnalysisLanes stay unpaired on purpose: the GUI has no call for them, so
-            // asserting a number for an unused action would be a constant nobody exercises.
+            // GUI mirrors by hand.  INDEX_ACTION_RescanAll stays unpaired on purpose: the
+            // GUI has no call for it, so asserting a number for an unused action would be a
+            // constant nobody exercises.
             CheckConstant(fixture, L"INDEX_ACTION_Pause", wire::IndexActionPause, consumed,
                 messageTypes);
             CheckConstant(fixture, L"INDEX_ACTION_Resume", wire::IndexActionResume, consumed,
@@ -8380,6 +9076,8 @@ namespace omni::diagnostics
                 consumed, messageTypes);
             CheckConstant(fixture, L"INDEX_ACTION_SetIncludeHidden",
                 wire::IndexActionSetIncludeHidden, consumed, messageTypes);
+            CheckConstant(fixture, L"INDEX_ACTION_SetAnalysisLanes",
+                wire::IndexActionSetAnalysisLanes, consumed, messageTypes);
             CheckConstant(fixture, L"INDEX_ACTION_SetExcludeDirs", wire::IndexActionSetExcludeDirs,
                 consumed, messageTypes);
             CheckConstant(fixture, L"INDEX_ACTION_SetIndexMode", wire::IndexActionSetIndexMode,
@@ -8831,6 +9529,79 @@ namespace omni::diagnostics
                 L"preview_cache.clear_invalidates_every_lookup");
         }
     }
+    // The display boundary must never paint one physical file twice. The daemon folds content
+    // groups, but a nested configured root records the same object once per root; this probe pins
+    // the fold that keeps such an answer from showing a file as its own duplicate.
+    void RunResultDedupe()
+    {
+        auto const hit = [](std::uint64_t id, double score, std::wstring path)
+        {
+            SearchResult result;
+            result.objectId = id;
+            result.score = score;
+            result.path = std::move(path);
+            return result;
+        };
+        auto const fold = [](std::vector<SearchResult> hits)
+        {
+            return DedupeHits(std::move(hits),
+                [](SearchResult const& row) { return row.objectId; },
+                [](SearchResult const& row)
+                {
+                    return row.path.empty() ? std::wstring{}
+                        : insights::PreviewCachePathKey(row.path);
+                },
+                [](SearchResult const& candidate, SearchResult const& current)
+                {
+                    return candidate.score > current.score;
+                });
+        };
+
+        {
+            const auto out = fold({ hit(7, 1.0, L"E:\\Pictures\\A.JPG"),
+                hit(7, 5.0, L"E:\\Pictures\\A.JPG") });
+            CheckCount(out.size(), 1u, L"resultdedupe.same_object_is_one_row");
+            Check(out.front().score == 5.0, L"resultdedupe.higher_score_wins");
+        }
+        {
+            // The same file reached through an extended-length prefix and a differently cased
+            // root is still one row, even when the ids disagree.
+            const auto out = fold({ hit(1, 2.0, L"\\\\?\\E:\\Pictures\\A.JPG"),
+                hit(2, 4.0, L"e:\\pictures\\a.jpg") });
+            CheckCount(out.size(), 1u, L"resultdedupe.path_alias_is_one_row");
+            Check(out.front().score == 4.0, L"resultdedupe.path_alias_keeps_the_better_score");
+        }
+        {
+            const auto out = fold({ hit(1, 1.0, L"E:\\a\\report.txt"),
+                hit(2, 1.0, L"E:\\b\\report.txt") });
+            CheckCount(out.size(), 2u, L"resultdedupe.same_leaf_name_is_not_a_duplicate");
+        }
+        {
+            const auto out = fold({ hit(0, 1.0, L""), hit(0, 2.0, L"") });
+            CheckCount(out.size(), 2u, L"resultdedupe.identityless_hits_are_kept");
+        }
+        {
+            // A better path duplicate replaces in place: the row it displaced is gone and the
+            // surviving row keeps its earlier rank position.
+            const auto out = fold({ hit(1, 1.0, L"E:\\p\\a.jpg"),
+                hit(2, 2.0, L"E:\\q\\b.jpg"), hit(3, 5.0, L"E:\\p\\a.jpg") });
+            CheckCount(out.size(), 2u, L"resultdedupe.path_replacement_drops_the_loser");
+            Check(out[0].objectId == 3u && out[0].score == 5.0,
+                L"resultdedupe.path_replacement_keeps_the_row_position");
+            Check(out[1].objectId == 2u, L"resultdedupe.unrelated_row_survives");
+        }
+        {
+            // Conflict shape: the id matches slot A while the path matches slot B. Two passes
+            // collapse both aliases; a single pass could leave one duplicate behind.
+            const auto out = fold({ hit(1, 1.0, L"E:\\a\\x.jpg"),
+                hit(2, 2.0, L"E:\\b\\y.jpg"), hit(1, 5.0, L"E:\\b\\y.jpg") });
+            CheckCount(out.size(), 1u, L"resultdedupe.id_and_path_conflict_collapses_once");
+            Check(out.front().objectId == 1u && out.front().score == 5.0,
+                L"resultdedupe.conflict_keeps_the_better_identity");
+        }
+        Check(fold({}).empty(), L"resultdedupe.empty_batch_stays_empty");
+    }
+
     // Render pacing: how long a paint waits when a streamed answer sends more than one frame.
     //
     // The launcher buys coalescing with keyboard latency, and it has already paid for the wrong side
@@ -9084,10 +9855,12 @@ namespace omni::diagnostics
         matched = run(L"spans", TestLauncherSpanLogic) || matched;
         matched = run(L"duplicate", TestDuplicatePresentationLogic) || matched;
         matched = run(L"dpi", TestMonitorDpiLogic) || matched;
+        matched = run(L"statusline", TestServiceStatusLine) || matched;
         matched = run(L"appearance", TestAppearanceLogic) || matched;
         matched = run(L"preferences", TestPreferencesLogic) || matched;
         matched = run(L"matches", RunMatches) || matched;
         matched = run(L"info", RunInfo) || matched;
+        matched = run(L"pathpresentation", RunPathPresentation) || matched;
         matched = run(L"related", RunRelated) || matched;
         matched = run(L"quicklook", RunQuickLook) || matched;
         matched = run(L"quicklook_overlay", RunQuickLookOverlay) || matched;
@@ -9113,6 +9886,7 @@ namespace omni::diagnostics
         matched = run(L"launchstatus", RunLaunchStatus) || matched;
         matched = run(L"previewsurface", RunPreviewSurface) || matched;
         matched = run(L"previewcache", RunPreviewCache) || matched;
+        matched = run(L"resultdedupe", RunResultDedupe) || matched;
         if (arguments.caseName == L"all") {
             RunBreadcrumb();
             TestSearchCancellationLogic();
@@ -9124,8 +9898,10 @@ namespace omni::diagnostics
             TestMonitorDpiLogic();
             TestAppearanceLogic();
             TestPreferencesLogic();
+            TestServiceStatusLine();
             RunMatches();
             RunInfo();
+            RunPathPresentation();
             RunRelated();
             RunQuickLook();
             RunQuickLookOverlay();
@@ -9151,6 +9927,7 @@ namespace omni::diagnostics
             RunLaunchStatus();
             RunPreviewSurface();
             RunPreviewCache();
+            RunResultDedupe();
             matched = true;
         }
         if (!matched) {

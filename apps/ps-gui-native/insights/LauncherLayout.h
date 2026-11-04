@@ -222,6 +222,84 @@ namespace omni::insights::launcher
         return static_cast<int>(height);
     }
 
+    // One page of the answer is the stretch of rows the viewport shows before it scrolls, so a page
+    // and the preview box are the same height by construction -- the design never had a second word
+    // for "page", which is why the number that capped the card and the number that counts the rows
+    // on screen were the same constant all along.  Paging deeper is bounded twice: the row window
+    // below caps the arithmetic, and the render cap caps what the card may hold at all.
+    inline constexpr int kMaxRowWindow = 4096;
+    // Guide 3.2 leaves the row strip free; the tray is one line of 12 dp ink with the card's own
+    // breathing room, so it reads as a footer of the rows rather than a fourth band on the card.
+    inline constexpr int kTrayHeightDp = 28;
+
+    // Rows the card may hold once the person has paged `pages` deep into one answer.  Page one is
+    // exactly one viewport, which is the whole point: a batch of fifty must not become fifty live
+    // rows to answer a question whose first page is seven.  Widened before multiplying and
+    // saturated rather than wrapped -- `pages` grows with every scroll to the bottom, and an
+    // unbounded multiply is exactly the arithmetic this file exists to make boring.
+    inline int PagedRowWindow(int pages, int pageRows)
+    {
+        if (pages <= 0 || pageRows <= 0) {
+            return 0;
+        }
+        const long long rows = static_cast<long long>(pages) * static_cast<long long>(pageRows);
+        if (rows >= kMaxRowWindow) {
+            return kMaxRowWindow;
+        }
+        return static_cast<int>(rows);
+    }
+
+    // Whether an answer is long enough that its own total belongs on the card.  Seven results in a
+    // seven-row page need no footer: what is on screen IS the answer.  The tray appears at the point
+    // where the card can no longer show everything it knows about the question.
+    inline bool ShowsResultTray(long long totalCount, int pageRows)
+    {
+        return pageRows > 0 && totalCount > pageRows;
+    }
+
+    // Whether a scrolled list is close enough to the end of its extent that the next page has to be
+    // brought in.  A list that does not scroll is not "at the end" -- there is nothing to reveal --
+    // so it answers false rather than pulling pages in for a viewport that already holds them all.
+    // `toleranceDp` is one row: paging on the row before the last is what makes the load invisible.
+    inline bool ScrolledNearEndDp(double extent, double viewport, double offset, double toleranceDp)
+    {
+        if (!(extent > 0.0) || !(viewport > 0.0) || extent <= viewport + 1.0) {
+            return false;
+        }
+        const double from = offset > 0.0 ? offset : 0.0;
+        const double tolerance = toleranceDp > 0.0 ? toleranceDp : 0.0;
+        return from + viewport + tolerance >= extent;
+    }
+
+    // Whether a downward wheel notch should pull the next page out of the batch in hand.  A held
+    // answer is one the card has only paged part of.  When the list scrolls, the wheel only counts
+    // at the end of the extent; when the page IS the whole card -- the preview shape -- there is no
+    // extent to run out of and the wheel itself is the request for the rest.  One page per gesture:
+    // consumed keeps a burst of notches from realizing the whole batch in one flick.
+    inline bool WheelPullsNextPage(bool held, bool scrollable, bool nearEnd, bool consumed)
+    {
+        return held && !consumed && (!scrollable || nearEnd);
+    }
+
+    // Whether the one-page-per-gesture gate has re-opened after the page it spent.  A continuous
+    // scroll never lets the settle timer fire, so that timer alone left the card on page one; this
+    // cooldown is the second door.  A gate that was never spent is open, a non-positive cooldown
+    // disables the gate, and a clock that went backwards keeps it closed rather than trusting a
+    // negative age.
+    inline bool WheelPageCooldownElapsed(bool consumed, long long elapsedMs, long long cooldownMs)
+    {
+        if (!consumed) {
+            return true;
+        }
+        if (cooldownMs <= 0) {
+            return true;
+        }
+        if (elapsedMs < 0) {
+            return false;
+        }
+        return elapsedMs >= cooldownMs;
+    }
+
     // Guide 3.1: when the work area under the anchor is shorter than the ceiling, the visible area
     // shortens and the surface does not move up.  An unknown work area is not a limit, and an
     // anchor at or above the work-area top cannot buy height back from above.

@@ -182,6 +182,19 @@ namespace omni::ipc::wire
             return offset;
         }
 
+        // Additive-trailing decoding (ADR-IPC-WIRE-003): a shorter frame from an
+        // older daemon ends cleanly at a known field boundary, while a frame that
+        // stops halfway through a field still has to be rejected as truncated.
+        std::size_t Remaining() const
+        {
+            return input.size() - offset;
+        }
+
+        bool AtEnd() const
+        {
+            return offset == input.size();
+        }
+
     private:
         void Require(std::uint64_t count)
         {
@@ -258,7 +271,16 @@ namespace omni::ipc::wire
     std::vector<std::uint8_t> BuildFrame(std::uint16_t messageType, std::uint64_t requestId,
         std::vector<std::uint8_t> const& payload);
 
+    // The client_version Request::Ping carries.  A constant rather than an
+    // argument: crates/ps-ipc/tests/fixtures/wire/requests.txt pins the exact
+    // bytes of that frame, and tests/LogicProbe.cpp drives it through the public
+    // SearchClient method, so a caller-chosen string would make the golden
+    // unmatchable.
+    inline constexpr wchar_t const* PingClientVersion = L"omnirepere-gui";
+
     // Zero-field requests: the payload is the variant tag and nothing else.
+    std::vector<std::uint8_t> EncodePing();
+    std::vector<std::uint8_t> EncodeShutdown();
     std::vector<std::uint8_t> EncodeListRoots();
     std::vector<std::uint8_t> EncodeIndexStatus();
     std::vector<std::uint8_t> EncodeCapabilities();
@@ -279,14 +301,17 @@ namespace omni::ipc::wire
 
     // Request::IndexControl { action } -- IndexAction is itself a postcard enum, so
     // the action tag precedes its own argument.  These spellings are the whole
-    // surface this GUI uses; the daemon has SetAnalysisLanes too and the GUI never
-    // sends it.
+    // surface this GUI uses, including the runtime analysis-lane policy that the
+    // Advanced settings pane edits.
     std::vector<std::uint8_t> EncodeIndexControlAction(std::uint64_t action);
     std::vector<std::uint8_t> EncodeIndexControlRoot(std::uint64_t action, std::int64_t rootId);
     std::vector<std::uint8_t> EncodeIndexControlFlag(std::uint64_t action, bool value);
     std::vector<std::uint8_t> EncodeIndexControlMode(std::uint64_t modeTag);
     std::vector<std::uint8_t> EncodeIndexControlExcludeDirs(
         std::vector<std::wstring> const& directories);
+    std::vector<std::uint8_t> EncodeIndexControlAnalysisLanes(
+        bool l2, bool l2Clip, bool videoFrames,
+        std::uint64_t videoAsrSeconds, bool concepts);
 
     // MSG_CANCEL_SEARCH is addressed by the request id of a live search.
     std::vector<std::uint8_t> EncodeCancelSearch(std::uint64_t requestId);

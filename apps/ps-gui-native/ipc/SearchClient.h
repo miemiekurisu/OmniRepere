@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <chrono>
 #include <array>
 #include <functional>
 #include <optional>
@@ -9,6 +10,26 @@
 
 namespace omni::ipc
 {
+    // Every request has an absolute deadline, never an unbounded wait.  The settings
+    // lamp probes once per second, so a dead or busy daemon must cost a few hundred
+    // milliseconds rather than the old fixed 10 s per pipe chunk.
+    inline constexpr std::uint32_t DefaultControlTimeoutMs = 10000;
+    inline constexpr std::uint32_t DefaultPingTimeoutMs = 750;
+    inline constexpr std::uint32_t DefaultShutdownTimeoutMs = 10000;
+    inline constexpr std::uint32_t DefaultSearchTimeoutMs = 20000;
+    inline constexpr std::uint32_t DefaultStreamSearchTimeoutMs = 60000;
+
+    // postcard Option<bool> has three states, and "the daemon did not answer the
+    // platform signal" must not be painted as "false".  The status strip shows
+    // Unknown as unknown and only renders a concrete battery/presentation hint
+    // when the backend actually reported one.
+    enum class SignalTriState
+    {
+        Unknown,
+        False,
+        True,
+    };
+
     // ipc/WireFormat.h owns the definition; SearchClient.h may not include it (the
     // dependency runs the other way), so the encoder entry point forward declares it.
     namespace wire
@@ -132,6 +153,12 @@ namespace omni::ipc
         bool watcherAlive{};
         std::uint64_t permissionDeniedSkipped{};
         bool offline{};
+        // Additive trailing v20 fields (ADR-IPC-WIRE-003): the honest census
+        // denominator (`visited + skipped`) and the policy-skip count. A peer
+        // older than v20 simply never writes them, so both stay zero and the
+        // progress line falls back to `indexed + pending`.
+        std::uint64_t expectedFiles{};
+        std::uint64_t skippedFiles{};
     };
 
     struct IndexStatus
@@ -145,6 +172,18 @@ namespace omni::ipc
         std::vector<std::wstring> excludeDirs;
         bool includeHidden{};
         std::wstring indexMode;
+        // Trailing governor signals (`Option<bool>`): Unknown means the platform
+        // did not answer, which is different from a definite false.
+        SignalTriState onBattery{ SignalTriState::Unknown };
+        SignalTriState userUninterruptible{ SignalTriState::Unknown };
+        // Runtime analysis lanes (trailing v17 fields).  The defaults mirror the
+        // backend's default policy so a status frame from an older daemon still
+        // renders a truthful "these lanes are off / these are on" panel.
+        bool l2{};
+        bool l2Clip{};
+        bool videoFrames{ true };
+        std::uint64_t videoAsrSeconds{ 600 };
+        bool concepts{ true };
     };
 
     struct SearchRequest
@@ -161,6 +200,14 @@ namespace omni::ipc
         std::uint64_t generation{};
         std::vector<SearchResult> hits;
         std::wstring error;
+        // Start is protocol progress, not an empty result set. Consumers still
+        // receive its request id so cancellation can target the active burst.
+        bool startFrame = false;
+        // Paged replies carry the true ranking size (ADR-IPC-WIRE-005) and
+        // the cursor that walks it (None on the last page).
+        std::uint64_t total{};
+        bool hasTotal{ false };
+        std::optional<std::uint64_t> nextCursor;
     };
 
     // Personal plane (doc 25.3, rendered by the Inspector Info tab).
@@ -233,6 +280,12 @@ namespace omni::ipc
         SearchClient& operator=(SearchClient&&) = delete;
 
         SearchReply SearchFiltered(SearchRequest const& request);
+
+        // Paged search (ADR-IPC-WIRE-006): one bounded page cut from the same
+        // cursor-independent ranking as SearchPage, with fuzzy/semantic options
+        // so the quick bar keeps a single path for preview on and off.  Like
+        // SearchFiltered it never throws; failures arrive through `error`.
+        SearchReply SearchPage(SearchRequest const& request, std::uint64_t cursor);
         SearchReply StreamSearchFiltered(
             SearchRequest const& request,
             std::function<void(SearchReply const&)> const& onBatch);
@@ -253,9 +306,30 @@ namespace omni::ipc
         std::wstring SetIncludeHidden(bool includeHidden);
         std::wstring SetIndexMode(std::wstring const& mode);
         std::wstring SetExcludeDirs(std::vector<std::wstring> const& directories);
+        // Runtime analysis lanes.  videoAsrSeconds is clamped by the daemon to
+        // MAX_VIDEO_ASR_SECONDS; the GUI refuses values above 3600 before it
+        // builds a frame, and re-reads GetIndexStatus afterwards to prove the
+        // write landed rather than trusting the ack text.
+        std::wstring SetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
+            std::uint64_t videoAsrSeconds, bool concepts);
         void CancelSearch(std::uint64_t requestId);
         std::vector<std::wstring> Capabilities();
         std::wstring ClearPreviewCache();
+
+        // Service lifecycle.  These follow the throwing convention of the control calls
+        // above, because the only caller is the settings window's worker thread, which
+        // already turns a thrown IPC failure into the red lamp / failure text.
+        //
+        // Ping returns the daemon's server_version.  It is answered by the query plane
+        // itself, so a successful Ping means the endpoint the GUI actually queries is
+        // alive -- an endpoint that merely exists is not enough.
+        std::wstring Ping(std::chrono::milliseconds timeout =
+            std::chrono::milliseconds{ DefaultPingTimeoutMs });
+
+        // Requests Shutdown and waits for Bye, then drops this thread's pooled
+        // connection: the planes close their listeners immediately afterwards.
+        void ShutdownDaemon(std::chrono::milliseconds timeout =
+            std::chrono::milliseconds{ DefaultShutdownTimeoutMs });
 
         // Inspector and Quick Look on-demand planes (doc 17, 18, 59, 60, 62, 63).
         //

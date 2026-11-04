@@ -35,8 +35,32 @@ namespace omni::insights
     std::wstring Clamp(std::wstring const& text, std::size_t limit);
 
     // Parent directory of a physical path (doc 17.1 / 65 "Search This Folder").  Empty means the
-    // path carries no separator, which callers read as "there is no folder to scope a search to".
+    // path has no folder to scope a search to: a bare name with no separator, or a filesystem root
+    // such as "C:\", "/" or "\\server\share".  A folder hit carries its own trailing separator, so
+    // "C:\foo\bar\" reports "C:\foo" -- the directory holding the folder, never the folder itself --
+    // and the drive root keeps its separator ("C:\") because "C:" alone is not addressable.
     std::wstring ParentDirectory(std::wstring const& path);
+
+    // Whether a hit names a folder rather than a file.  The daemon says so with the `folder` kind
+    // and/or with a trailing separator on the physical path; the extension is never consulted,
+    // because `README`, `Makefile` and `folder.d` are ordinary files.
+    bool IsDirectoryHit(std::wstring const& kind, std::wstring const& path);
+
+    // Listary-style row presentation for one hit.  Files and folders share one result list, and a
+    // folder row is titled with the folder's own name while the location underneath names the
+    // directory that holds it, exactly as Explorer's Location column reads.  A file keeps the name
+    // the backend reported and shows the directory containing it.  Total: bounded work, never
+    // throws, and empty input yields empty strings rather than a placeholder.
+    struct ResultPathPresentation
+    {
+        std::wstring title;
+        std::wstring parent;
+        bool directory{};
+    };
+    ResultPathPresentation PresentResultPath(
+        std::wstring const& kind,
+        std::wstring const& name,
+        std::wstring const& path);
 
     // mm:ss, or h:mm:ss beyond an hour: the locator shown for a matched position inside media
     // (doc 40.3 / 61.6), reused by the Action Panel's Play from hit row.

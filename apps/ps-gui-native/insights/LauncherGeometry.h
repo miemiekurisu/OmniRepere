@@ -60,6 +60,31 @@ namespace omni::insights
         int heightDp{};
     };
 
+    // Whether this frame is the settled answer a tab click started.  The click's own paint is a
+    // provisional batch, so the fold it owes can only be committed by the final batch of the
+    // generation the click dispatched.  A click therefore arms a generation number and this
+    // predicate names the one frame allowed to spend it: a superseded click can never borrow the
+    // marker because the numbers must match, and 0 is the "no click" sentinel, so a session that
+    // never clicked can never match either.  A provisional frame never qualifies, whatever the
+    // marker says, because folding behind a batch that is still streaming would be undone by the
+    // next one.
+    inline bool LauncherFoldBatchIsSettled(bool finalBatch, std::uint64_t batchGeneration,
+        std::uint64_t settledGeneration)
+    {
+        return finalBatch && settledGeneration != 0 && batchGeneration == settledGeneration;
+    }
+
+    // Whether this frame is allowed to spend a tab click's settled marker at all.  The predicate
+    // above answers "is this the generation the click started"; this one answers "is this frame the
+    // whole answer for that generation".  A page turn is more of the same answer and a provisional
+    // projection painted ahead of the daemon request is not the answer at all, so neither may take
+    // the marker: if they did, the real final batch would lose the fold the click is owed and the
+    // card would instead wait out the settle pause like an ordinary keystroke.
+    inline bool LauncherFoldFrameMaySpendMarker(bool finalBatch, bool pageExtension)
+    {
+        return finalBatch && !pageExtension;
+    }
+
     // Decide what the launcher does about one requested content height.
     //
     // committedHeightDp is the height the window has already asked for this session; at or below the
@@ -108,6 +133,91 @@ namespace omni::insights
         }
         decision.action = LauncherHeightAction::Defer;
         return decision;
+    }
+
+    // ---------------------------------------------------------------------
+    // What a zero-row batch means.
+    //
+    // A batch that is empty is one of two very different things, and they get opposite geometry.
+    // An empty query is the pill: nothing was asked, so nothing is owed.  An empty *answer* for a
+    // question that was asked is an answer with nothing in it, and it is presented as such -- one
+    // message row under the tabs, settled.
+    //
+    // A zero-row batch that is neither is the answer still arriving.  The lexical leg streams, the
+    // semantic leg refines behind it, and the first frame of either can legitimately carry no rows.
+    // Treating that frame as "nothing found" folded the card onto the search box and grew it back a
+    // frame later; measured on a tab walk it read 554 -> 70 -> 554 dp, and each fold is a
+    // synchronous SetWindowPos plus a full-window SetWindowRgn.  The card therefore holds the body
+    // it already owns until a batch actually replaces it.
+    //
+    // Pure predicate so LogicProbe can drive all eight combinations without a window.
+    inline bool LauncherAnswerStillArriving(bool blankQuery, int realRows, bool noMatchVisible)
+    {
+        return !blankQuery && realRows <= 0 && !noMatchVisible;
+    }
+
+    // The body to keep while that answer is in flight: whatever the committed window can still
+    // afford after the bands that are already on screen, never below one row and never above the
+    // ceiling the caller just clamped to.  Windows are at most a few thousand dp, so the widening
+    // only exists to keep the subtraction signed-correct for malformed input.
+    inline int LauncherHeldBodyDp(int committedHeightDp, int chromeHeightDp, int minBodyDp,
+        int maxBodyDp)
+    {
+        const long long available = static_cast<long long>(committedHeightDp)
+            - static_cast<long long>(chromeHeightDp);
+        long long body = available < static_cast<long long>(minBodyDp)
+            ? static_cast<long long>(minBodyDp) : available;
+        if (body > static_cast<long long>(maxBodyDp)) {
+            body = static_cast<long long>(maxBodyDp);
+        }
+        if (body < 0) {
+            body = 0;
+        }
+        return static_cast<int>(body);
+    }
+
+    // ---------------------------------------------------------------------
+    // Where a fold lands: on screen now, or behind the geometry merge.
+    //
+    // Every commit is a synchronous SetWindowPos plus a full-window SetWindowRgn, so a fold that
+    // arrives inside a burst of input waits out GeometryHoldMs instead of paying that cost per
+    // frame.  The question is therefore not "is this fold big" but "is this request settled", and
+    // that is a property of intent rather than of the numbers: a tab click, an animation, a shape
+    // change and a withdrawn preview demand are all settled and none of them may queue.  Growth
+    // that lands while the reveal ramp is running is settled for the same reason -- the window is
+    // already being resized, and re-arming a merge timer would freeze it mid-open.
+    //
+    // Kept out of the window class so LogicProbe can drive every combination of the flags.
+    enum class LauncherFoldDisposition : std::uint8_t
+    {
+        Park = 0,
+        Commit = 1,
+    };
+
+    struct LauncherFoldInputs
+    {
+        // The caller is settled input (an explicit tab click) rather than a keystroke still arriving.
+        bool immediate{};
+        // The height change is an animation the window is already driving.
+        bool animate{};
+        // Entering or leaving the pill, which the design authority mandates immediately.
+        bool shapeChange{};
+        bool growing{};
+        bool revealRunning{};
+        // A preview column whose demand the user has just withdrawn.
+        bool releasingPreviewBody{};
+        // The parked fold itself being committed: parking it again would drop it on the floor.
+        bool flushingParkedHeight{};
+        // Without a timer there is nothing to park behind, so the fold has nowhere to wait.
+        bool haveHoldTimer{};
+    };
+
+    inline LauncherFoldDisposition DecideLauncherFold(LauncherFoldInputs const& inputs)
+    {
+        const bool settled = inputs.immediate || inputs.animate || inputs.shapeChange
+            || inputs.releasingPreviewBody || inputs.flushingParkedHeight
+            || (inputs.growing && inputs.revealRunning) || !inputs.haveHoldTimer;
+        return settled ? LauncherFoldDisposition::Commit : LauncherFoldDisposition::Park;
     }
 
     // ---------------------------------------------------------------------

@@ -4,8 +4,13 @@
 #include "XamlMetaDataProvider.g.cpp"
 #include "tests/LogicProbe.h"
 #include "tests/ShellProbe.h"
+#include "BackgroundService.h"
+#include "StagingEnvironment.h"
+#include "ipc/CrashGuard.h"
 #include <winrt/Microsoft.Windows.AppLifecycle.h>
 #include <thread>
+#include <iterator>
+#include <winrt/Microsoft.UI.Xaml.Settings.h>
 
 using namespace winrt::OmniRepere;
 using namespace winrt;
@@ -23,6 +28,11 @@ namespace
     constexpr DWORD RedirectWaitTimeoutMs = 2000;
 
     HANDLE g_redirectEvent = nullptr;
+    // One automatic launch per GUI process.  A failed attempt leaves the lamp red and the
+    // Settings controls available; it must not turn into a retry storm while the user keeps
+    // typing.  Settings manual Start/Restart share the same process-wide gate in
+    // BackgroundService.cpp, so this flag only bounds the automatic path.
+    std::atomic<bool> g_autoStartAttempted{ false };
 
     void OnInstanceActivated(winrt::Windows::Foundation::IInspectable const&,
         AppActivationArguments const&)
@@ -38,10 +48,39 @@ namespace winrt::OmniRepere::implementation
     App::App()
     {
         InitializeComponent();
+        // XAML catches what escapes one of our event handlers and hands it here.  Without this
+        // subscription the projection turns it into an HRESULT, the engine stores it as a stowed
+        // exception and the next frame fail-fasts (STATUS_STOWED_EXCEPTION) -- the launcher dies
+        // with nothing written anywhere, which is exactly what a text-input or a list-realization
+        // throw used to do.  Recording it and claiming it is handled costs a possibly stale visual
+        // and buys a live tray plus one line that names the failure.
+        unhandledExceptionToken = Microsoft::UI::Xaml::Application::Current()
+            .UnhandledException({ this, &App::OnUnhandledException });
+    }
+
+    void App::OnUnhandledException(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::UnhandledExceptionEventArgs const& args)
+    {
+        omni::diag::RecordBoundaryFailure("xaml.application",
+            static_cast<unsigned long>(args.Exception().value), args.Message().c_str());
+        args.Handled(true);
     }
 
     void App::OnLaunched(LaunchActivatedEventArgs const&)
     {
+        // A staged install is self-contained: staging.env beside OmniRepere.exe names the
+        // staging pipe endpoints plus the models/runtime inside this tree.  Apply it before
+        // MainWindow exists, because the window's first SearchClient/Ping and the auto-start
+        // thread both resolve PS_GUI_ENDPOINT.  LogicProbe/ShellProbe return from wWinMain
+        // before any XAML, so a verification run never consumes staging configuration.
+        const int stagingApplied = omni::gui::ApplyStagingEnvironment();
+        if (stagingApplied < 0) {
+            const std::wstring diagnostic =
+                L"OmniRepere: staging.env was not applied (status "
+                + std::to_wstring(stagingApplied) + L").\n";
+            OutputDebugStringW(diagnostic.c_str());
+        }
+
         bool openSettings = false;
         int argumentCount = 0;
         LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
@@ -64,6 +103,43 @@ namespace winrt::OmniRepere::implementation
         // after the user has opened and saved Settings once.
         mainWindow->ApplyPreferences();
         mainWindow->EnsureHotkeyRegistered();
+
+        // Auto-start belongs to the main instance only.  LogicProbe/ShellProbe and the
+        // single-instance redirect return before App::OnLaunched and therefore never reach
+        // this code, which is what keeps a test or a redirected launch from creating a
+        // second daemon.  The thread owns its own SearchClient (the client is non-copyable
+        // and a pipe handle belongs to one thread), probes before doing anything, and holds
+        // only a weak window reference so closing the API never strands a strong cycle.
+        if (!g_autoStartAttempted.exchange(true)) {
+            winrt::weak_ref<implementation::MainWindow> weak{ mainWindow };
+            auto dispatcher = mainWindow->DispatcherQueue();
+            std::thread{ [weak, dispatcher]
+            {
+                omni::ipc::SearchClient client;
+                if (omni::gui::ProbeAlive(client)) {
+                    return;
+                }
+                bool alreadyRunning = false;
+                std::wstring failure;
+                if (!omni::gui::LaunchBackgroundService(client, alreadyRunning, failure)) {
+                    std::wstring diagnostic = L"OmniRepere: background service auto-start failed: ";
+                    diagnostic.append(failure.substr(0, 400));
+                    diagnostic.append(L"\n");
+                    OutputDebugStringW(diagnostic.c_str());
+                    return;
+                }
+                if (alreadyRunning) {
+                    return;
+                }
+                dispatcher.TryEnqueue([weak]
+                {
+                    if (auto window = weak.get()) {
+                        window->ApplyPreferences();
+                        window->EnsureHotkeyRegistered();
+                    }
+                });
+            } }.detach();
+        }
 
         if (openSettings) {
             auto settingsWindow = mainWindow;
@@ -99,6 +175,7 @@ namespace winrt::OmniRepere::implementation
             } }.detach();
         }
     }
+
 }
 
 int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
@@ -112,6 +189,10 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     if (omni::diagnostics::ShellProbeRequested()) {
         return omni::diagnostics::RunShellProbe();
     }
+
+    // Before any XAML exists: the guard has to own the failure modes of starting the runtime, and a
+    // probe run must not leave a dump behind, so it is installed after the probes have returned.
+    omni::diag::InstallProcessGuard();
 
     g_redirectEvent = CreateEventW(nullptr, FALSE, FALSE, RedirectEventName);
     auto activatedArgs = AppInstance::GetCurrent().GetActivatedEventArgs();
@@ -137,6 +218,18 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     }
     instance.Activated(&OnInstanceActivated);
 
+    // The WinUI default-style optimizations (WinUI3 gh-11096) are deliberately NOT enabled.  The
+    // switch is process-wide, must run before the XAML core exists, and redirects every control
+    // default style to generic_perf2026.xaml / themeresources_perf2026.xaml.  The WinUI build we
+    // stage does not ship those dictionaries, so the first style realized after the launcher window
+    // is sized throws 0x802B000A ("Cannot locate resource from
+    // 'ms-appx:///Microsoft.UI.Xaml/Themes/themeresources_perf2026.xaml'") and then 0x800F1001
+    // ("'Unknown' is not a valid value for property 'FontFamily'").  XAML stows either one and
+    // fail-fasts the process on the next frame, which is exactly what looked like a tab-switch or
+    // IME crash; the stock dictionaries are the only set this runtime can realize.  Re-enable only
+    // against a WinUI build that ships perf2026, and re-verify with _tmp/scripts/Run-TabWalk.ps1.
+    // _tmp/audit/gui/20261026-1405-styleopt-ab.md.
+
     Application::Start([](auto&&)
     {
         winrt::make<implementation::App>();
@@ -148,3 +241,4 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     }
     return 0;
 }
+

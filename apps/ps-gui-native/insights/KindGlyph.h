@@ -39,4 +39,10 @@ namespace omni::insights
     // already draws with a picture glyph.  The glyph, the type name and the preview read this one
     // table, so the three cannot disagree about what a file is.
     bool HasImageExtension(std::wstring const& path);
+
+    // True when the path names a video container the ingest plane samples
+    // keyframes from.  The preview column uses it to ask for the cached
+    // first-frame cover, and the row glyph uses the same table, so the two
+    // cannot disagree about what counts as a video.
+    bool HasVideoExtension(std::wstring const& path);
 }

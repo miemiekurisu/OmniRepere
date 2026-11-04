@@ -1,8 +1,51 @@
 #pragma once
 #include "SettingsWindow.g.h"
+#include <cstdint>
+#include <string>
 
 namespace winrt::OmniRepere::implementation
 {
+    // One observation of the background index service, taken on the settings
+    // worker thread and painted on the UI thread by RenderServiceState.
+    //
+    // It is declared here rather than inside SettingsWindow.cpp because the
+    // renderer is a member: the counts come from Request::IndexStatus and the
+    // liveness bit from Request::Ping, and the two must reach the XAML tree as
+    // one atomic update so the lamp and the progress line can never disagree.
+    struct ServiceSnapshot
+    {
+        // True when Ping reached the query plane and a Pong came back.
+        bool connected = false;
+
+        // Extra wording for the secondary line: the failure reason while red,
+        // or a queue note while green.  Never replaces the action status text.
+        std::wstring detail;
+
+        std::uint64_t indexedFiles = 0;
+
+        // Union of the roots' honest census denominators (`visited + skipped`).
+        // Zero until a root has published a complete census, in which case the
+        // progress line reports only `indexed` and marks the tree as still scanning
+        // rather than inventing a denominator.
+        std::uint64_t expectedFiles = 0;
+
+        // Entries those censuses skipped by policy (hidden/dot names, symlinks,
+        // exclusion rules).  Display-only, and only shown when nonzero so the
+        // healthy line stays short.
+        std::uint64_t skippedFiles = 0;
+
+        std::uint64_t pendingChanges = 0;
+
+        std::uint64_t heavyPending = 0;
+
+        bool paused = false;
+
+        // False when IndexStatus could not be read at all.  The progress line then says
+        // so instead of rendering the zeros of a default-constructed snapshot, which would
+        // read as "0 files, finished" against a service that is actually answering.
+        bool counts = false;
+    };
+
     struct SettingsWindow : SettingsWindowT<SettingsWindow>
     {
         SettingsWindow();
@@ -34,6 +77,10 @@ namespace winrt::OmniRepere::implementation
         void OnDiagnosticsClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnExportDiagnosticsClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnRebuildIndexClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnSaveAnalysisLanesClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnServiceControlClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnServiceRestartClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void BeginLoad();
         winrt::event_token PreferencesChanged(winrt::Windows::Foundation::EventHandler<winrt::Windows::Foundation::IInspectable> const& handler);
         void PreferencesChanged(winrt::event_token const& token) noexcept;
@@ -64,11 +111,22 @@ namespace winrt::OmniRepere::implementation
         void SubmitClearPreviewCache();
         void SubmitDiagnostics();
         void SubmitRebuildIndex();
+        // Runtime analysis lanes.  LLM and CLIP are the expensive lanes, so they stay off
+        // until the user opts in here; video ASR is disabled by the number zero.
+        void SubmitSetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
+            std::uint64_t videoAsrSeconds, bool concepts);
+        void SubmitServiceProbe();
+        // Two operator controls: the primary button means start while disconnected and
+        // stop while connected; the restart button is only offered while connected and
+        // performs stop-then-start under the same process-wide gate.
+        void SubmitServiceToggle();
+        void SubmitServiceRestart();
         bool ExportDiagnosticsText(std::wstring const& text, std::wstring const& folder,
             std::wstring& path, std::wstring& failure);
         std::int64_t SelectedRootId();
         void RenderRoots(std::vector<omni::ipc::RootInfo> const& roots);
         void RenderStatus(std::wstring const& status, bool isError);
+        void RenderServiceState(ServiceSnapshot const& snapshot);
         void SetBusy(bool busy);
         HWND OwnerHandle();
         bool PickFolderWithNativeDialog(HWND owner, std::wstring const& title, std::wstring& result,

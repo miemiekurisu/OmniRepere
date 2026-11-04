@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cwctype>
+#include <optional>
 #include <string>
 
 namespace omni::insights
@@ -214,5 +215,59 @@ namespace omni::insights
     inline std::wstring ToggleSettingValue(bool enabled)
     {
         return enabled ? L"1" : L"0";
+    }
+
+    // Runtime analysis lanes edited by the Advanced settings pane.  The daemon owns the
+    // stored values and clamps video_asr_seconds to the same ceiling; the GUI refuses an
+    // out-of-range box before it builds a frame, exactly as SearchClient::SetAnalysisLanes
+    // refuses it again.  Zero is a real choice: it turns per-video ASR off.
+    inline constexpr std::uint64_t DefaultVideoAsrSeconds = 600;
+    inline constexpr std::uint64_t MaximumVideoAsrSeconds = 3600;
+
+    // Untrusted text -> seconds.  nullopt means "not a valid choice", so the caller must
+    // not submit it.  Surrounding spaces are forgiven because they survive a paste; any
+    // other character, an empty box, a value above the ceiling, or text longer than any
+    // legitimate choice is rejected rather than clamped -- the user has to see that the
+    // number they typed was not accepted.
+    inline std::optional<std::uint64_t> ParseVideoAsrSeconds(std::wstring const& stored)
+    {
+        if (stored.size() > MaxPreferenceSettingChars) {
+            return std::nullopt;
+        }
+        std::size_t begin = 0;
+        std::size_t end = stored.size();
+        while (begin < end && stored[begin] == L' ') {
+            ++begin;
+        }
+        while (end > begin && stored[end - 1] == L' ') {
+            --end;
+        }
+        if (begin == end) {
+            return std::nullopt;
+        }
+        std::uint64_t parsed = 0;
+        for (std::size_t index = begin; index < end; ++index) {
+            const wchar_t character = stored[index];
+            if (character < L'0' || character > L'9') {
+                return std::nullopt;
+            }
+            parsed = parsed * 10ull + static_cast<std::uint64_t>(character - L'0');
+            // Every prefix that cannot be a legal value is rejected immediately, so the
+            // accumulator never grows past 36009 and cannot overflow.
+            if (parsed > MaximumVideoAsrSeconds) {
+                return std::nullopt;
+            }
+        }
+        return parsed;
+    }
+
+    // The Advanced pane exposes five independent lanes; the master switch is
+    // UI-only and is considered on exactly when at least one lane is active.
+    // Keeping the derivation here makes the save/readback state testable
+    // without constructing a XAML tree.  ASR uses 0 as its off value.
+    inline bool AnyAnalysisLaneEnabled(bool l2, bool l2Clip, bool videoFrames,
+        std::uint64_t videoAsrSeconds, bool concepts)
+    {
+        return l2 || l2Clip || videoFrames || (videoAsrSeconds != 0) || concepts;
     }
 }

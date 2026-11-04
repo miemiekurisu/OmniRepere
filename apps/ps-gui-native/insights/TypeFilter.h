@@ -108,8 +108,14 @@ namespace omni::insights
 
         std::wstring lowered;
         lowered.reserve(extensionLength);
-        for (wchar_t character : path.substr(lastDot + 1u)) {
-            lowered.push_back(static_cast<wchar_t>(std::towlower(character)));
+        for (std::size_t index = lastDot + 1u; index < path.size(); ++index) {
+            const wchar_t character = path[index];
+            // Indexed rather than substr so the fold copies nothing, and ASCII folded from two
+            // comparisons because this runs per hit per projection: std::towlower reads the
+            // locale on every call.  Above U+007F the Unicode fold is unchanged.
+            lowered.push_back(character >= L'A' && character <= L'Z'
+                ? static_cast<wchar_t>(character + (L'a' - L'A'))
+                : (character < 0x80 ? character : static_cast<wchar_t>(std::towlower(character))));
         }
 
         for (std::uint32_t filterIndex = 1u; filterIndex < TypeFilterCount; ++filterIndex) {

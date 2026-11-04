@@ -25,6 +25,18 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t SearchFilteredMessageType = 48;
 
+    // Paged search (ADR-IPC-WIRE-005): the request carries query/top_k/filters/
+    // cursor and the reply carries one page, the `next_cursor` that walks the
+    // same ranking, and the `total` size of that ranking.  Frame types and
+    // postcard variant indices live in different numbering spaces.
+    inline constexpr std::uint16_t SearchPageMessageType = 54;
+
+    inline constexpr std::uint16_t SearchPageFoundMessageType = 55;
+
+    // ADR-IPC-WIRE-006: same page shape as SearchPage, plus fuzzy/semantic
+    // options so the GUI can keep one path for preview on and off.
+    inline constexpr std::uint16_t SearchPageOptionsMessageType = 99;
+
     inline constexpr std::uint16_t SearchReplyMessageType = 8;
 
     inline constexpr std::uint16_t AckMessageType = 24;
@@ -69,6 +81,19 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t ClearPreviewCacheRequestMessageType = 74;
 
+    // Liveness and lifecycle control frames (messages.rs MSG_PING / MSG_PONG /
+    // MSG_SHUTDOWN / MSG_BYE).  The settings page uses Ping as the connectivity
+    // probe behind its service lamp: Ping is answered by the query plane itself
+    // (should_serve_locally in apps/ps-queryd/src/main.rs), so a green lamp means
+    // the endpoint the GUI actually talks to is alive, not merely reachable.
+    inline constexpr std::uint16_t PingRequestMessageType = 1;
+
+    inline constexpr std::uint16_t PongMessageType = 3;
+
+    inline constexpr std::uint16_t ShutdownRequestMessageType = 5;
+
+    inline constexpr std::uint16_t ByeMessageType = 6;
+
     // Request enum postcard discriminants the frames below carry as the
     // first payload field. Kept as named constants so they can never be
     // confused with the MSG_* frame routing types again (see ADR-IPC-WIRE-002).
@@ -85,6 +110,14 @@ namespace omni::ipc::wire
     inline constexpr std::uint64_t ResponseIndexInfo = 20;
 
     inline constexpr std::uint64_t ResponseError = 17;
+
+    inline constexpr std::uint64_t RequestPing = 0;
+
+    inline constexpr std::uint64_t RequestShutdown = 2;
+
+    inline constexpr std::uint64_t ResponsePong = 0;
+
+    inline constexpr std::uint64_t ResponseBye = 2;
 
     // On-demand Inspector planes.  Values are the message types and postcard
     // variant indices of crates/ps-ipc/src/messages.rs (request 9/12/15/33/34/
@@ -285,6 +318,10 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint64_t RequestSearchFiltered = 49;
 
+    inline constexpr std::uint64_t RequestSearchPage = 57;
+
+    inline constexpr std::uint64_t RequestSearchPageOptions = 66;
+
     inline constexpr std::uint64_t RequestGetSetting = 65;
 
     inline constexpr std::uint64_t ResponseAck = 18;
@@ -292,6 +329,8 @@ namespace omni::ipc::wire
     inline constexpr std::uint64_t ResponseRootList = 19;
 
     inline constexpr std::uint64_t ResponseSearchFound = 3;
+
+    inline constexpr std::uint64_t ResponseSearchPageFound = 4;
 
     inline constexpr std::uint64_t ResponseSetting = 32;
 
@@ -309,6 +348,11 @@ namespace omni::ipc::wire
     inline constexpr std::uint64_t IndexActionSetExcludeDirs = 6;
 
     inline constexpr std::uint64_t IndexActionSetIndexMode = 7;
+
+    // Runtime analysis lanes (messages.rs IndexAction::SetAnalysisLanes).  The
+    // daemon persists these, so a saved GUI choice survives a restart; the
+    // backend still clamps video_asr_seconds to its own ceiling.
+    inline constexpr std::uint64_t IndexActionSetAnalysisLanes = 8;
 
     // SearchFilter variants the launcher categories and the path filter write
     // (messages.rs SearchFilter, declaration order).
@@ -331,6 +375,9 @@ namespace omni::ipc::wire
     inline constexpr std::size_t MaxQueryLength = 4096;
 
     inline constexpr std::size_t MaxTopK = 10000;
+
+    // messages.rs MAX_SEARCH_PAGE_CURSOR: the deepest offset a page may name.
+    inline constexpr std::uint64_t MaxSearchPageCursor = 100000;
 
     inline constexpr std::size_t MaxRoots = 1024;
 
@@ -369,7 +416,7 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t ProtocolMajor = 0;
 
-    inline constexpr std::uint16_t ProtocolMinor = 19;
+    inline constexpr std::uint16_t ProtocolMinor = 22;
 
     inline constexpr std::size_t MaxStreamFrames = 16;
 }

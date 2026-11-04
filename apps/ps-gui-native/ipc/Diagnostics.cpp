@@ -155,6 +155,22 @@ namespace omni::diag
         }
     }
 
+    void LatencyLog::MarkInputAt(std::uint64_t id, std::chrono::steady_clock::time_point at)
+    {
+        if (!enabled || at.time_since_epoch().count() == 0) {
+            return;
+        }
+        std::lock_guard lock{ mutex };
+        // Only the first stamp counts: a burst of coalesced keystrokes is one question, and the
+        // honest start of that question is its first character, not the last one before the dispatch.
+        // A closed trace is not found, so a late stamp is dropped rather than written nowhere.
+        if (Trace* trace = FindLocked(id)) {
+            if (trace->inputAt.time_since_epoch().count() == 0) {
+                trace->inputAt = at;
+            }
+        }
+    }
+
     void LatencyLog::WorkerStart(std::uint64_t id)
     {
         if (!enabled) {
@@ -365,7 +381,15 @@ namespace omni::diag
             name == nullptr ? "unnamed" : name, microSeconds,
             static_cast<unsigned long long>(detail), endedAt);
         if (written > 0) {
+            const unsigned long long blocksBefore = writtenBytes / 8192ull;
             writtenBytes += static_cast<unsigned long long>(written);
+            // A force-killed process keeps whatever the C runtime still holds, and on a short run
+            // that is the whole measurement -- a walk that looked like it had stopped at 800 ms had
+            // simply never flushed.  Pushing on every 8 KiB boundary bounds the loss to one block
+            // and costs one write per block, so the numbers stay the numbers.
+            if (writtenBytes / 8192ull != blocksBefore) {
+                fflush(static_cast<FILE*>(file));
+            }
         }
     }
 
@@ -417,11 +441,17 @@ namespace omni::diag
             const double renderCost = ElapsedMs(trace.renderStart, trace.renderDone);
             const double submitToRender = ElapsedMs(trace.submitted, trace.renderDone);
             const double submitToFinal = ElapsedMs(trace.submitted, trace.finalFrame);
+            // What the audit asked for: the wait in front of the trace, and the keystroke-to-painted
+            // span.  Both read -1.00 whenever the caller had no honest start point, so a gap in
+            // knowledge keeps the shape of a gap instead of becoming a number nobody measured.
+            const double inputQueue = ElapsedMs(trace.inputAt, trace.submitted);
+            const double inputToRender = ElapsedMs(trace.inputAt, trace.renderDone);
             written = fprintf(stream,
                 "%s id=%llu t0=%.2f tSent=%.2f tFirst=%.2f tRender=%.2f gen=%llu chars=%llu "
-                "sem=%d refine=%d toWorkerMs=%.2f toSentMs=%.2f "
+                "sem=%d refine=%d inputQueueMs=%.2f toWorkerMs=%.2f toSentMs=%.2f "
                 "toFirstFrameMs=%.2f frameToRenderMs=%.2f renderMs=%.2f submitToRenderMs=%.2f "
-                "submitToFinalMs=%.2f firstRows=%u finalRows=%u rows=%u frames=%u%s%s\n",
+                "submitToFinalMs=%.2f inputToRenderMs=%.2f "
+                "firstRows=%u finalRows=%u rows=%u frames=%u%s%s\n",
                 terminal ? "search" : "batch",
                 static_cast<unsigned long long>(trace.id),
                 SinceMs(origin, trace.submitted), SinceMs(origin, trace.requestSent),
@@ -429,8 +459,8 @@ namespace omni::diag
                 static_cast<unsigned long long>(trace.generation),
                 static_cast<unsigned long long>(trace.queryChars),
                 trace.semantic ? 1 : 0, trace.refine ? 1 : 0,
-                toWorker, toSent, toFirstFrame, frameToRender, renderCost,
-                submitToRender, submitToFinal, trace.firstRows, trace.finalRows,
+                inputQueue, toWorker, toSent, toFirstFrame, frameToRender, renderCost,
+                submitToRender, submitToFinal, inputToRender, trace.firstRows, trace.finalRows,
                 trace.renderedRows, trace.frames,
                 trace.failure.empty() ? "" : " error=", trace.failure.c_str());
         }
@@ -458,12 +488,19 @@ namespace omni::diag
                 ElapsedMs(trace.submitted, trace.painted), trace.previewWidth);
         }
         else if (trace.kind == TraceKind::Show) {
+            // `compositionMs` is the honest rename of `paintedMs`: the end point is this process's next
+            // CompositionTarget::Rendering callback, which is a frame handed to the compositor and not
+            // a panel that lit up.  The input numbers start where the show command reached its message
+            // handler; the time the message spent queued before that is not observable from here and
+            // is therefore not claimed by any name.
             written = fprintf(stream,
-                "show id=%llu t0=%.2f tShown=%.2f shown=%d shownMs=%.2f paintedMs=%.2f\n",
+                "show id=%llu t0=%.2f tShown=%.2f shown=%d shownMs=%.2f compositionMs=%.2f "
+                "inputToShownMs=%.2f inputToCompositionMs=%.2f\n",
                 static_cast<unsigned long long>(trace.id),
                 SinceMs(origin, trace.submitted), SinceMs(origin, trace.shown),
                 trace.shownMarked ? 1 : 0,
-                ElapsedMs(trace.submitted, trace.shown), ElapsedMs(trace.submitted, trace.painted));
+                ElapsedMs(trace.submitted, trace.shown), ElapsedMs(trace.submitted, trace.painted),
+                ElapsedMs(trace.inputAt, trace.shown), ElapsedMs(trace.inputAt, trace.painted));
         }
         else {
             written = fprintf(stream, "hide id=%llu t0=%.2f hiddenMs=%.2f\n",

@@ -70,9 +70,9 @@
                 <ResourceDictionary x:Key="HighContrast">
                     <SolidColorBrush x:Key="LauncherSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="LauncherStripBrush" Color="{ThemeResource SystemColorWindowColor}" />
-                    <SolidColorBrush x:Key="LauncherStrokeBrush" Color="{ThemeResource SystemColorWindowText}" />
-                    <SolidColorBrush x:Key="LauncherHairlineBrush" Color="{ThemeResource SystemColorWindowText}" />
-                    <SolidColorBrush x:Key="LauncherDividerBrush" Color="{ThemeResource SystemColorWindowText}" />
+                    <SolidColorBrush x:Key="LauncherStrokeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="LauncherHairlineBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="LauncherDividerBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                     <SolidColorBrush x:Key="LauncherAccentBrush" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="LauncherAccentTextBrush" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="LauncherAccentOnBrush" Color="{ThemeResource SystemColorHighlightTextColor}" />
@@ -88,7 +88,7 @@
                     <SolidColorBrush x:Key="LauncherRowSelectedHoverBrush" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="LauncherRowSelectedPressedBrush" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="LauncherPreviewFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
-                    <SolidColorBrush x:Key="LauncherTreeLineBrush" Color="{ThemeResource SystemColorWindowText}" />
+                    <SolidColorBrush x:Key="LauncherTreeLineBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
         <!-- 3.1/mock1: a selected type tab is accent text plus a 2dp accent underline on the
@@ -310,6 +310,9 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
+                    <!-- The footer band under the rows.  Auto rather than a fixed row so a card with
+                         nothing to report spends no height on it: the row collapses with the tray. -->
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
                 <!-- mock 03 decides this: at y=205, inside the tab strip, the list/preview split is
                      absent, and at y=262, just under it, the split is a hairline at x=789 of a card
@@ -407,7 +410,6 @@
                 PointerMoved="OnResultPointerMoved"
                 PointerPressed="OnResultPointerPressed"
                 PointerReleased="OnResultPointerReleased"
-                PointerWheelChanged="OnResultPointerWheelChanged"
                 PointerExited="OnResultPointerExited"
                 VerticalAlignment="Top">
                 <!-- A streamed batch moves the tail of the list, and every InsertAt used to run the
@@ -483,6 +485,15 @@
                 </ListView.ItemContainerStyle>
                 <ListView.ItemTemplate>
                     <DataTemplate x:DataType="local:ResultItem">
+                        <!--  The row binds with classic {Binding} on purpose.  Compiled bindings were
+                              tried here (_tmp/bench-results/gui-diag) and measured neutral, but every
+                              compiled binding in this template silently delivered its default value at
+                              run time: UI Automation read the container's classic-bound
+                              AutomationProperties.Name as "name . path" while the compiled Location
+                              TextBlock came back empty, so the list painted blank rows with stray tree
+                              ticks and duplicate badges.  A compiled binding that cannot resolve fails
+                              without a diagnostic and without a fallback, so the row keeps the binding
+                              that is proven to deliver.  x:DataType stays, the template is typed. -->
                         <!-- mock 02 draws each hit as two lines on the card: the file icon, then the
                              name in SemiBold over the folder in grey.  The modified time and the size
                              are inspector content there rather than columns, so a row only grows when
@@ -667,6 +678,48 @@
                     VerticalAlignment="Center"
                     Foreground="{ThemeResource LauncherMetaBrush}" />
             </StackPanel>
+            <!-- The count line.  It belongs to the list column alone (the preview column keeps the
+                 whole page beside it), and it is the only place the card says how big the answer is,
+                 because a page of rows cannot report a total it does not show. -->
+            <Grid
+                x:Name="ResultTray"
+                AutomationProperties.AutomationId="ResultTray"
+                Grid.Row="2"
+                Grid.Column="0"
+                Height="28"
+                Margin="8,0,8,0"
+                ColumnSpacing="8"
+                Visibility="Collapsed">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock
+                    x:Name="ResultTrayText"
+                    AutomationProperties.AutomationId="ResultTrayText"
+                    Grid.Column="0"
+                    FontSize="12"
+                    VerticalAlignment="Center"
+                    Foreground="{ThemeResource LauncherMetaBrush}" />
+                <!-- The wheel is one way to ask for the rest of an answer, but it is not the
+                     only one: a list dragged to its bottom has no notch at all, and an
+                     automation probe has no wheel.  The footer therefore owns a plain button
+                     that asks the same question through ExtendResultPage. -->
+                <Button
+                    x:Name="ResultTrayLoadMore"
+                    AutomationProperties.AutomationId="ResultTrayLoadMore"
+                    AutomationProperties.Name="加载更多"
+                    Grid.Column="1"
+                    Height="22"
+                    Padding="8,0"
+                    VerticalAlignment="Center"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    FontSize="12"
+                    Foreground="{ThemeResource LauncherAccentBrush}"
+                    Content="加载更多"
+                    Visibility="Collapsed" />
+            </Grid>
 
                 <!-- Guide 6.1 fixes the order of this column and mock 03 fixes its proportion:
                      icon and name, then kind and size, then the preview box, then the two commands,

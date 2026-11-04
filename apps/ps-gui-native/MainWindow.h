@@ -4,6 +4,7 @@
 #include "insights/PreviewDecode.h"
 #include "platform/ShellIcons.h"
 #include "MainWindow.g.h"
+#include <chrono>
 #include <functional>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 
@@ -30,6 +31,9 @@ namespace winrt::OmniRepere::implementation
         void OnResultPointerReleased(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnResultPointerWheelChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnResultPointerExited(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
+        // The footer's own "load more": a list dragged to its bottom has no notch, and an automation
+        // probe has no wheel, so the same bounded page turn has to be reachable by click.
+        void OnResultTrayLoadMore(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnPreviewToggleChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         // The one entry point for the preview switch: the checkbox and the shortcut both funnel here
         // so the flag, the control, the stored setting and the width cannot drift apart.
@@ -50,14 +54,17 @@ namespace winrt::OmniRepere::implementation
         void SubmitPendingSearch();
         void ApplyPreferences();
         void EnsureHotkeyRegistered();
-        void ShowLauncher();
+        // `invokedAt` is the moment the show command reached this process -- the hotkey, the tray
+        // click, the tray menu item -- or the epoch when a caller has no honest moment to offer.  The
+        // diagnostics show line is dated from it and reports -1 rather than inventing a start.
+        void ShowLauncher(std::chrono::steady_clock::time_point invokedAt = {});
         // Guide 2.6/9.2: the tray's "open full search" enters the same surface already in the S4
         // expanded browsing mode, so Esc may hide it directly instead of folding into a compact
         // state the user never asked for.
-        void ShowLauncherExpanded();
+        void ShowLauncherExpanded(std::chrono::steady_clock::time_point invokedAt = {});
         void HideLauncher();
         void ShowSettings();
-        void AdjustWindowBounds(int heightDp, bool animate = false);
+        void AdjustWindowBounds(int heightDp, bool animate = false, bool immediate = false);
         void SetResultViewport(std::size_t visibleRows);
 
     private:
@@ -79,7 +86,42 @@ namespace winrt::OmniRepere::implementation
         bool TypeFilterAnswerIsLocal(std::wstring const& query);
         // Paints the selected tab out of the batch already held, ahead of any answer for it.  Answers
         // whether anything was painted, which is how ApplyTypeFilter avoids a blank frame.
-        bool PaintTypeFilterProjection(std::wstring const& query, std::uint64_t traceId);
+        // settledAnswer is true only when the held batch IS this tab's whole answer (the local path,
+        // which dispatches nothing), and only that paint may spend the click's settled-geometry
+        // marker.  The projection painted ahead of a daemon request is provisional and must not.
+        bool PaintTypeFilterProjection(std::wstring const& query, std::uint64_t traceId,
+            bool settledAnswer);
+        // Brings the next page of rows onto the card.  Page one is one viewport out of the batch in
+        // hand; once that batch is exhausted the daemon is asked for the next page of the same
+        // ranking (ADR-IPC-WIRE-005), so the answer a person can reach is bounded by the daemon
+        // top-K ceiling rather than by one frame.  Answers whether anything was pulled, which is how
+        // a scroll that reached the end of a finished answer stays quiet.
+        bool ExtendResultPage();
+        // Whether the list is scrolled to its bottom, and if so page it.  Called when the wheel
+        // settles and when the keyboard walks off the last loaded row, never from a render pass.
+        void MaybeExtendForScroll();
+        // A downward wheel notch in the preview shape.  The page is the whole card there, so no
+        // scroll extent exists and ScrolledNearEndDp can never fire; the delta is the request.
+        void MaybeExtendOnWheelDown();
+        // Queues one page request for the answer on screen.  False when a request is already in
+        // flight, the walk has ended, or the answer carries no cursor -- which is how a scroll past
+        // the last row of a finished answer stops touching the pipe.
+        bool RequestNextResultPage();
+        // Folds a page reply into the batch the card holds and repaints one viewport deeper.  Runs on
+        // the UI thread; a reply whose answer epoch, generation or type tab has moved on is dropped,
+        // and a failed reply ends the walk without clearing rows already shown.
+        void MergeResultPage(std::uint64_t generation, std::uint32_t filter, std::uint64_t cursor,
+            std::uint64_t epoch, std::vector<omni::ipc::SearchResult> hits, bool hasTotal,
+            std::size_t total, std::optional<std::uint64_t> nextCursor, std::wstring error);
+        // The page reply is a state change and not a paint, so it must run even when a newer search
+        // frame already occupies the render slot: a dropped merge would leave the walk waiting on a
+        // flag nothing would ever clear.  Its own one-slot hand-off gives it that guarantee; at most
+        // one page is in flight, so one slot is the whole queue.
+        void PostPageMerge(std::function<void()> action);
+        void RunPageMerge();
+        // The footer row under the list: how many results the answer has, and whether the card is
+        // holding all of them.  Also the single place the tray height becomes known to geometry.
+        void RefreshResultTray();
         void DispatchSearch(std::wstring const& query);
         void DispatchSearch(std::wstring const& query, omni::ipc::SearchOptions const& options,
             bool newGeneration);
@@ -87,9 +129,20 @@ namespace winrt::OmniRepere::implementation
         void SearchWorker();
         // refineFollows says that this batch finished with nothing and a semantic refine for the same
         // generation is already on its way, which makes the empty answer pending rather than confirmed.
+        // semanticFrame says the request that produced it asked for the ANN leg, which is the only
+        // honest evidence the GUI gets that a batch is the FUSED answer rather than the lexical pass
+        // that ran ahead of it.  pageExtension says this pass is the SAME answer paged deeper rather
+        // than a new one, so the histogram, the announcement and the speculative preview warm -- all
+        // of which describe a batch arriving -- stay out of a scroll.
+        // heldBatch says the batch to paint is one this window recorded itself -- a type tab or a
+        // page turn inside an answer that has not changed.  Such a batch has already been folded,
+        // counted and recorded, so the pass reads it instead of copying the whole answer to prove
+        // that none of that has changed: the only copies it makes are the rows that go on the card.
+        // Only a final frame that is not a page turn may spend a tab click's settled marker.
         void RenderResults(std::uint64_t generation, std::wstring const& error,
             std::vector<omni::ipc::SearchResult> hits, bool final, std::uint64_t traceId,
-            bool refineFollows = false);
+            bool refineFollows = false, bool semanticFrame = false, bool pageExtension = false,
+            std::vector<omni::ipc::SearchResult> const* heldBatch = nullptr);
         void AttachPaintProbe(std::uint64_t traceId);
         void DetachPaintProbe();
         // Guide 11: the arrows move the Active Result and leave accessible focus where it was.  Claimed
@@ -193,10 +246,6 @@ namespace winrt::OmniRepere::implementation
         void ShowDelayedBusy();
         void SetNoMatchVisible(bool visible);
         void ResetRendered();
-        void WarmResultRows();
-        // Hands back the geometry and the placeholder rows a warm-up slice borrowed.
-        void ReleaseWarmRowsGeometry();
-        void FinishWarmRows();
         // Clears the frozen visible order for a new generation; callers hold the mutex.
         void ResetVisibleOrderLocked();
         void UpdateResultGeometry(bool animate);
@@ -205,6 +254,11 @@ namespace winrt::OmniRepere::implementation
         void ApplyLauncherHeight(int naturalHeightDp, bool animate);
         // The fold parked by LauncherHeightAction::Defer, once the pause has passed.
         void RecordUiBeat();
+        // Diagnostics-only zero-input tab walk: a timer drives the type tabs by itself through the
+        // same entry point a click uses, so a tab-switch regression can be measured without moving
+        // the real cursor, sending a real key, or activating a window.
+        void StartTabSelfTest();
+        void AdvanceTabSelfTest();
         void RefitLauncherHeight();
         void FlushParkedLauncherHeight();
         void ApplyDensity();
@@ -294,9 +348,12 @@ namespace winrt::OmniRepere::implementation
         // The file a list position shows, or nothing when the row names no file at all.  The one
         // answer to that question, shared by the inspector, Quick Look, Enter and the shell menu.
         std::optional<omni::ipc::SearchResult> SlotHit(int slot);
+        // How many list positions name a file.  The list holds the page as well as the answer, so
+        // the arrows, PageUp/PageDown and the page-extension trigger all count these.
+        int NavigableRowCount();
         // Rebuild the rows the list holds from the parents plus the open groups, move only the
         // stretch that changed, and return the position the Active Result came back to (-1: none).
-        int SyncRowSlots();
+        int SyncRowSlots(bool refreshSelection = true);
         void BeginDuplicateHover(std::int64_t objectId);
         void CompleteDuplicateHover();
         void AbortDuplicateHover();

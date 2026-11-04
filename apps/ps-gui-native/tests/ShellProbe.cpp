@@ -2,9 +2,11 @@
 #include "tests/ShellProbe.h"
 #include "platform/ShellCapabilities.h"
 #include "platform/ShellIcons.h"
+#include "ipc/CrashGuard.h"
 #include <shellapi.h>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string_view>
 #include <vector>
 
@@ -895,6 +897,62 @@ namespace
         ShellIconFrame wild = MakeFrame(8u, 255u);
         Check(!TryLoadShellIcon(L".a*b", wild) && wild.IsEmpty(),
             L"shellicon_glob_key_never_reaches_the_shell", std::wstring{});
+
+        // The reporter has to be able to reach its own file.  A line written into a path whose
+        // parent does not exist is no line at all, and the default per-user target is a
+        // two-level path that a clean machine has never seen -- the one shape that let a
+        // text-input crash leave nothing behind.  Create the chain, then the line lands.
+        {
+            constexpr wchar_t const* CrashDirectoryVariable = L"OMNIREPERE_CRASH_DIR";
+            wchar_t modulePath[MAX_PATH]{};
+            const DWORD moduleLength = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+            std::wstring root(modulePath, moduleLength);
+            const std::size_t lastSeparator = root.find_last_of(L"\\/");
+            std::wstring const leaf = lastSeparator == std::wstring::npos
+                ? std::wstring{}
+                : root.substr(0, lastSeparator) + L"\\_probe\\crash-reporter\\deep\\nest";
+            wchar_t previous[MAX_PATH]{};
+            const DWORD previousLength = GetEnvironmentVariableW(CrashDirectoryVariable,
+                previous, MAX_PATH);
+            const bool redirected = !leaf.empty()
+                && SetEnvironmentVariableW(CrashDirectoryVariable, leaf.c_str()) != 0;
+            Check(redirected, L"reporter_probe_can_point_at_a_directory", leaf);
+            if (redirected) {
+                omni::diag::RecordBoundaryFailure("probe.reporter", 0x2E75u, L"nested-create");
+                std::error_code error;
+                std::filesystem::path const log = std::filesystem::path{ leaf } / L"crash.log";
+                // AppendLine converts the wide line to UTF-8 before the write, so the report is a
+                // narrow file: reading it as wchar_t would only ever see interleaved NULs.
+                std::string content;
+                if (std::filesystem::exists(log, error)) {
+                    std::ifstream reader{ log, std::ios::binary };
+                    content.assign(std::istreambuf_iterator<char>{ reader },
+                        std::istreambuf_iterator<char>{});
+                }
+                Check(!content.empty(), L"reporter_creates_a_missing_parent_chain", leaf);
+                Check(content.find("boundary site=probe.reporter") != std::wstring::npos
+                    && content.find("code=0x00002E75") != std::wstring::npos,
+                    L"reporter_line_names_site_and_code", std::to_wstring(content.size()));
+                std::filesystem::remove(log, error);
+                std::filesystem::path walker{ leaf };
+                for (int depth = 0; depth < 4 && !walker.empty(); ++depth) {
+                    std::filesystem::remove(walker, error);
+                    walker = walker.parent_path();
+                }
+            }
+            if (previousLength > 0 && previousLength < MAX_PATH) {
+                SetEnvironmentVariableW(CrashDirectoryVariable, previous);
+            }
+            else {
+                SetEnvironmentVariableW(CrashDirectoryVariable, nullptr);
+            }
+            wchar_t checkBack[MAX_PATH]{};
+            const DWORD checkLength = GetEnvironmentVariableW(CrashDirectoryVariable,
+                checkBack, MAX_PATH);
+            const bool hadPrevious = previousLength > 0 && previousLength < MAX_PATH;
+            Check(hadPrevious == (checkLength > 0 && checkLength < MAX_PATH),
+                L"reporter_probe_restores_the_environment", std::to_wstring(checkLength));
+        }
     }
 }
 

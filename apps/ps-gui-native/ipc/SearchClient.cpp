@@ -2,8 +2,11 @@
 #include "SearchClient.h"
 #include "ipc/WireFormat.h"
 #include "ipc/ProtocolContract.h"
+#include "../StagingEnvironment.h"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace omni::ipc
@@ -36,9 +39,36 @@ namespace omni::ipc
         // bounded budget absorbs that window; the worst case stall is
         // PipeConnectAttempts * PipeConnectStepMs, far below PipeTimeoutMs
         // (AGENTS.md 1: bounded retries).
-        inline constexpr std::uint32_t PipeConnectAttempts = 8;
+        inline constexpr std::uint32_t PipeConnectAttempts = 16;
 
         inline constexpr std::uint32_t PipeConnectStepMs = 8;
+
+        using Clock = std::chrono::steady_clock;
+        using Deadline = Clock::time_point;
+
+        Deadline DeadlineAfter(std::chrono::milliseconds timeout)
+        {
+            const Clock::time_point now = Clock::now();
+            return timeout.count() <= 0 ? now : now + timeout;
+        }
+
+        // Absolute millisecond budget left for one WaitForSingleObject.  Zero means the
+        // request is already late and no further blocking I/O may start.
+        DWORD RemainingMillis(Deadline deadline)
+        {
+            const Clock::time_point now = Clock::now();
+            if (now >= deadline) {
+                return 0;
+            }
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - now).count();
+            if (remaining <= 0) {
+                return 1;
+            }
+            constexpr auto limit = static_cast<std::chrono::milliseconds::rep>(
+                std::numeric_limits<DWORD>::max() - 1);
+            return static_cast<DWORD>(remaining > limit ? limit : remaining);
+        }
 
         bool IsTransientConnectError(DWORD error)
         {
@@ -51,13 +81,13 @@ namespace omni::ipc
 
         std::wstring Endpoint()
         {
-            std::size_t length = GetEnvironmentVariableW(L"PS_GUI_ENDPOINT", nullptr, 0);
-            if (length == 0) {
+            // The process environment wins; a staged install also has staging.env beside
+            // the executable, so a direct double-click still reaches the staged pipe even
+            // when the launcher was not started through staging-env.ps1.
+            std::wstring endpoint = omni::gui::StagingValue(L"PS_GUI_ENDPOINT");
+            if (endpoint.empty()) {
                 return L"\\\\.\\pipe\\personal-searchd.sock";
             }
-            std::wstring endpoint(length, L'\0');
-            length = GetEnvironmentVariableW(L"PS_GUI_ENDPOINT", endpoint.data(), static_cast<DWORD>(length));
-            endpoint.resize(length);
             return endpoint;
         }
 
@@ -65,6 +95,9 @@ namespace omni::ipc
         {
             if (value.empty()) {
                 return {};
+            }
+            if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument{ "IPC string is too long" };
             }
             const int characterCount = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
                 value.data(), static_cast<int>(value.size()), nullptr, 0);
@@ -83,6 +116,9 @@ namespace omni::ipc
         {
             if (value.empty()) {
                 return {};
+            }
+            if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument{ "IPC string is too long" };
             }
             const int byteCount = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
                 static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
@@ -105,6 +141,9 @@ namespace omni::ipc
         {
             if (value.empty()) {
                 return 0;
+            }
+            if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                throw std::invalid_argument{ "IPC string is too long" };
             }
             const int byteCount = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
                 value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
@@ -158,13 +197,17 @@ namespace omni::ipc
         {
         public:
             Pipe()
-                : Pipe{ Endpoint() }
+                : Pipe{ Endpoint(), DeadlineAfter(std::chrono::milliseconds{ PipeTimeoutMs }) }
             {
             }
 
-            explicit Pipe(std::wstring const& endpoint)
+            explicit Pipe(std::wstring const& endpoint, Deadline deadline)
             {
                 for (std::uint32_t attempt = 0; attempt < PipeConnectAttempts; ++attempt) {
+                    const DWORD remaining = RemainingMillis(deadline);
+                    if (remaining == 0) {
+                        break;
+                    }
                     handle = CreateFileW(endpoint.c_str(), GENERIC_READ | GENERIC_WRITE,
                         0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
                     if (handle != INVALID_HANDLE_VALUE) {
@@ -183,9 +226,10 @@ namespace omni::ipc
                     // exactly the ERROR_PIPE_BUSY window.  ERROR_FILE_NOT_FOUND means
                     // no instance exists yet at all, so only a sleep helps.
                     if (error == ERROR_PIPE_BUSY) {
-                        WaitNamedPipeW(endpoint.c_str(), PipeConnectStepMs);
+                        WaitNamedPipeW(endpoint.c_str(),
+                            std::min<DWORD>(PipeConnectStepMs, remaining));
                     } else {
-                        Sleep(PipeConnectStepMs);
+                        Sleep(std::min<DWORD>(PipeConnectStepMs, remaining));
                     }
                 }
                 throw std::runtime_error{ "daemon is unavailable" };
@@ -199,9 +243,13 @@ namespace omni::ipc
             Pipe(Pipe const&) = delete;
             Pipe& operator=(Pipe const&) = delete;
 
-            void Read(std::uint8_t* destination, std::size_t count)
+            void Read(std::uint8_t* destination, std::size_t count, Deadline deadline)
             {
                 while (count > 0) {
+                    const DWORD remaining = RemainingMillis(deadline);
+                    if (remaining == 0) {
+                        throw std::runtime_error{ "IPC read timed out" };
+                    }
                     HANDLE completionEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                     if (!completionEvent) {
                         throw std::runtime_error{ "IPC synchronization failed" };
@@ -215,7 +263,7 @@ namespace omni::ipc
                         throw std::runtime_error{ "IPC read failed" };
                     }
                     DWORD read = 0;
-                    const DWORD wait = WaitForSingleObject(overlapped.hEvent, PipeTimeoutMs);
+                    const DWORD wait = WaitForSingleObject(overlapped.hEvent, remaining);
                     if (wait != WAIT_OBJECT_0 || !GetOverlappedResult(handle, &overlapped, &read, FALSE)) {
                         CancelIoEx(handle, &overlapped);
                         // CancelIoEx only requests cancellation.  Retrieve the terminal
@@ -231,10 +279,14 @@ namespace omni::ipc
                 }
             }
 
-            void Write(std::vector<std::uint8_t> const& source)
+            void Write(std::vector<std::uint8_t> const& source, Deadline deadline)
             {
                 std::size_t offset = 0;
                 while (offset < source.size()) {
+                    const DWORD remaining = RemainingMillis(deadline);
+                    if (remaining == 0) {
+                        throw std::runtime_error{ "IPC write timed out" };
+                    }
                     HANDLE completionEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
                     if (!completionEvent) {
                         throw std::runtime_error{ "IPC synchronization failed" };
@@ -248,7 +300,7 @@ namespace omni::ipc
                         throw std::runtime_error{ "IPC write failed" };
                     }
                     DWORD written = 0;
-                    const DWORD wait = WaitForSingleObject(overlapped.hEvent, PipeTimeoutMs);
+                    const DWORD wait = WaitForSingleObject(overlapped.hEvent, remaining);
                     if (wait != WAIT_OBJECT_0 || !GetOverlappedResult(handle, &overlapped, &written, FALSE)) {
                         CancelIoEx(handle, &overlapped);
                         // Cancellation is asynchronous; keep the OVERLAPPED alive until its
@@ -294,10 +346,15 @@ namespace omni::ipc
         {
         public:
             PooledPipe()
+                : PooledPipe{ DeadlineAfter(std::chrono::milliseconds{ PipeTimeoutMs }) }
+            {
+            }
+
+            explicit PooledPipe(Deadline deadline)
             {
                 slot = &Slot();
                 if (!*slot) {
-                    *slot = std::make_unique<Pipe>();
+                    *slot = std::make_unique<Pipe>(Endpoint(), deadline);
                 }
                 pipe = slot->get();
             }
@@ -343,12 +400,12 @@ namespace omni::ipc
         // The frame codec below owns the header layout; declared here so the pooled
         // transport can validate the declared length before it allocates.
         void ReadHeader(Pipe& pipe, std::uint16_t& messageType, std::uint64_t& requestId,
-            std::uint32_t& payloadLength);
+            std::uint32_t& payloadLength, Deadline deadline);
 
-        void Transmit(PooledPipe& pipe, std::vector<std::uint8_t> const& frame)
+        void Transmit(PooledPipe& pipe, std::vector<std::uint8_t> const& frame, Deadline deadline)
         {
             try {
-                pipe->Write(frame);
+                pipe->Write(frame, deadline);
             }
             catch (...) {
                 pipe.Discard();
@@ -362,13 +419,13 @@ namespace omni::ipc
         /// the whole frame has been consumed, so refusing a bad reply costs no
         /// reconnect.
         void ReceiveFrame(PooledPipe& pipe, std::uint16_t& messageType,
-            std::uint64_t& requestId, std::vector<std::uint8_t>& payload)
+            std::uint64_t& requestId, std::vector<std::uint8_t>& payload, Deadline deadline)
         {
             try {
                 std::uint32_t payloadLength = 0;
-                ReadHeader(*pipe, messageType, requestId, payloadLength);
+                ReadHeader(*pipe, messageType, requestId, payloadLength, deadline);
                 payload.resize(payloadLength);
-                pipe->Read(payload.data(), payload.size());
+                pipe->Read(payload.data(), payload.size(), deadline);
             }
             catch (...) {
                 pipe.Discard();
@@ -419,11 +476,36 @@ namespace omni::ipc
             return writer.Bytes();
         }
 
+        std::vector<std::uint8_t> EncodeSearchPageOptions(SearchRequest const& request,
+            std::uint64_t cursor)
+        {
+            if (request.query.empty() || request.query.size() > MaxQueryLength) {
+                throw std::invalid_argument{ "search query length is invalid" };
+            }
+            if (request.topK == 0 || request.topK > MaxTopK) {
+                throw std::invalid_argument{ "search result limit is invalid" };
+            }
+            // The backend rejects cursor >= MAX_TOP_K because the ranking it
+            // slices is itself capped there; refuse it before the pipe opens.
+            if (cursor >= MaxTopK) {
+                throw std::invalid_argument{ "search cursor is invalid" };
+            }
+            ByteWriter writer;
+            writer.Varint(RequestSearchPageOptions);
+            writer.String(request.query);
+            writer.Varint(request.topK);
+            WriteSearchFilters(writer, request.filters);
+            writer.Varint(cursor);
+            writer.Varint(request.options.fuzzy ? 1 : 0);
+            writer.Varint(request.options.semantic ? 1 : 0);
+            return writer.Bytes();
+        }
+
         void ReadHeader(Pipe& pipe, std::uint16_t& messageType, std::uint64_t& requestId,
-            std::uint32_t& payloadLength)
+            std::uint32_t& payloadLength, Deadline deadline)
         {
             std::array<std::uint8_t, HeaderLength> header{};
-            pipe.Read(header.data(), header.size());
+            pipe.Read(header.data(), header.size(), deadline);
             if (header[0] != 'P' || header[1] != 'S' || header[2] != 'I' || header[3] != 'P') {
                 throw std::runtime_error{ "invalid IPC frame" };
             }
@@ -482,6 +564,10 @@ namespace omni::ipc
                 // the daemon produced legitimately.
                 CollectionListMessageType, CollectionStoredMessageType,
                 FileCollectionsListMessageType,
+                // Lifecycle frames.  Pong answers the settings lamp's Ping and Bye answers
+                // Shutdown; without them RequestControl rejects a reply the daemon produced
+                // legitimately and the lamp would read red against a healthy service.
+                PongMessageType, ByeMessageType,
             };
             for (std::uint16_t candidate : allowed) {
                 if (candidate == messageType) {
@@ -497,15 +583,21 @@ namespace omni::ipc
             std::vector<std::uint8_t> payload;
         };
 
-        ControlReply RequestControl(std::uint16_t requestType, std::vector<std::uint8_t> const& payload)
+        // hangUp drops the thread's pooled connection once the reply is in hand.
+        // Only Shutdown sets it: the server closes its listener right after Bye, so a
+        // pooled handle to a dead plane must not survive for the next request to reuse.
+        ControlReply RequestControl(std::uint16_t requestType, std::vector<std::uint8_t> const& payload,
+            bool hangUp = false,
+            std::chrono::milliseconds timeout = std::chrono::milliseconds{ DefaultControlTimeoutMs })
         {
+            const Deadline deadline = DeadlineAfter(timeout);
             const std::uint64_t requestId = RequestSequence.fetch_add(1, std::memory_order_relaxed);
-            PooledPipe pipe;
-            Transmit(pipe, BuildFrame(requestType, requestId, payload));
+            PooledPipe pipe{ deadline };
+            Transmit(pipe, BuildFrame(requestType, requestId, payload), deadline);
             std::uint16_t messageType = 0;
             std::uint64_t replyId = 0;
             std::vector<std::uint8_t> response;
-            ReceiveFrame(pipe, messageType, replyId, response);
+            ReceiveFrame(pipe, messageType, replyId, response, deadline);
             if (replyId != requestId) {
                 throw std::runtime_error{ "stale IPC response" };
             }
@@ -518,6 +610,9 @@ namespace omni::ipc
             }
             if (!IsAllowedControlReply(messageType)) {
                 throw std::runtime_error{ "unexpected IPC control response" };
+            }
+            if (hangUp) {
+                pipe.Discard();
             }
             return ControlReply{ messageType, std::move(response) };
         }
@@ -893,6 +988,21 @@ namespace omni::ipc
         // exactly these functions, so a frame the probe has not compared is a frame the
         // GUI cannot send (repo rules 11, 21).
 
+        std::vector<std::uint8_t> EncodePing()
+        {
+            ByteWriter writer;
+            writer.Varint(RequestPing);
+            writer.String(PingClientVersion);
+            return writer.Bytes();
+        }
+
+        std::vector<std::uint8_t> EncodeShutdown()
+        {
+            ByteWriter writer;
+            writer.Varint(RequestShutdown);
+            return writer.Bytes();
+        }
+
         std::vector<std::uint8_t> EncodeListRoots()
         {
             ByteWriter writer;
@@ -1042,6 +1152,21 @@ namespace omni::ipc
             return writer.Bytes();
         }
 
+        std::vector<std::uint8_t> EncodeIndexControlAnalysisLanes(
+            bool l2, bool l2Clip, bool videoFrames,
+            std::uint64_t videoAsrSeconds, bool concepts)
+        {
+            ByteWriter writer;
+            writer.Varint(RequestIndexControl);
+            writer.Varint(IndexActionSetAnalysisLanes);
+            writer.Varint(l2 ? 1 : 0);
+            writer.Varint(l2Clip ? 1 : 0);
+            writer.Varint(videoFrames ? 1 : 0);
+            writer.Varint(videoAsrSeconds);
+            writer.Varint(concepts ? 1 : 0);
+            return writer.Bytes();
+        }
+
         std::vector<std::uint8_t> EncodeCancelSearch(std::uint64_t requestId)
         {
             ByteWriter writer;
@@ -1157,6 +1282,25 @@ namespace omni::ipc
             }
             return message;
         }
+
+        // postcard Option<bool>: 0 = None, 1 followed by one 0/1 byte = Some(value).
+        // Anything else is a corrupt frame rather than a guess; a frame that ends
+        // inside the option is caught by ByteReader as truncated.
+        SignalTriState DecodeSignalTriState(ByteReader& reader)
+        {
+            const std::uint8_t tag = reader.Byte();
+            if (tag == 0) {
+                return SignalTriState::Unknown;
+            }
+            if (tag != 1) {
+                throw std::invalid_argument{ "invalid IPC option tag" };
+            }
+            const std::uint8_t value = reader.Byte();
+            if (value > 1) {
+                throw std::invalid_argument{ "invalid IPC option bool" };
+            }
+            return value == 1 ? SignalTriState::True : SignalTriState::False;
+        }
     }
 
     using namespace wire;
@@ -1190,6 +1334,38 @@ namespace omni::ipc
     SearchClient::SearchClient() = default;
     SearchClient::~SearchClient() = default;
 
+    std::wstring SearchClient::Ping(std::chrono::milliseconds timeout)
+    {
+        ControlReply reply = RequestControl(PingRequestMessageType, EncodePing(), false, timeout);
+        if (reply.messageType != PongMessageType) {
+            throw std::runtime_error{ "unexpected ping response" };
+        }
+        ByteReader reader{ reply.payload };
+        if (reader.Varint() != ResponsePong) {
+            throw std::runtime_error{ "unexpected ping payload" };
+        }
+        // protocol_major / protocol_minor follow the version string.  The lamp only
+        // needs "a Pong came back", and RequestControl already rejected a frame whose
+        // id does not match, so the two numbers stay unread on purpose.
+        return reader.String();
+    }
+
+    void SearchClient::ShutdownDaemon(std::chrono::milliseconds timeout)
+    {
+        // The query plane forwards Shutdown to the ingest plane and then drains its own
+        // listener (apps/ps-queryd/src/main.rs), so Bye means "the whole background
+        // stack is going away", not "one plane restarted".
+        ControlReply reply = RequestControl(ShutdownRequestMessageType, EncodeShutdown(), true,
+            timeout);
+        if (reply.messageType != ByeMessageType) {
+            throw std::runtime_error{ "unexpected shutdown response" };
+        }
+        ByteReader reader{ reply.payload };
+        if (reader.Varint() != ResponseBye) {
+            throw std::runtime_error{ "unexpected shutdown payload" };
+        }
+    }
+
     SearchReply SearchClient::SearchFiltered(SearchRequest const& request)
     {
         SearchReply reply;
@@ -1197,12 +1373,14 @@ namespace omni::ipc
             std::vector<std::uint8_t> payload = EncodeSearchFiltered(request);
             const std::uint64_t requestId = 0x8000000000000000ull
                 | RequestSequence.fetch_add(1, std::memory_order_relaxed);
-            PooledPipe pipe;
-            Transmit(pipe, BuildFrame(SearchFilteredMessageType, requestId, payload));
+            const Deadline deadline = DeadlineAfter(
+                std::chrono::milliseconds{ DefaultSearchTimeoutMs });
+            PooledPipe pipe{ deadline };
+            Transmit(pipe, BuildFrame(SearchFilteredMessageType, requestId, payload), deadline);
             std::uint16_t messageType = 0;
             std::uint64_t replyId = 0;
             std::vector<std::uint8_t> response;
-            ReceiveFrame(pipe, messageType, replyId, response);
+            ReceiveFrame(pipe, messageType, replyId, response, deadline);
             if (replyId != requestId) {
                 throw std::runtime_error{ "stale IPC response" };
             }
@@ -1265,8 +1443,10 @@ namespace omni::ipc
             // MSG_CANCEL_SEARCH is addressed by this id, so callers must see it on
             // every batch and on the final reply.
             reply.requestId = requestId;
-            PooledPipe pipe;
-            Transmit(pipe, BuildFrame(StreamSearchFilteredMessageType, requestId, payload));
+            const Deadline deadline = DeadlineAfter(
+                std::chrono::milliseconds{ DefaultStreamSearchTimeoutMs });
+            PooledPipe pipe{ deadline };
+            Transmit(pipe, BuildFrame(StreamSearchFilteredMessageType, requestId, payload), deadline);
 
             // One buffer for the whole burst: every frame is decoded before the next
             // one is read, so the capacity is reused instead of re-allocated.
@@ -1274,7 +1454,7 @@ namespace omni::ipc
             for (std::size_t frameIndex = 0; frameIndex < MaxStreamFrames; ++frameIndex) {
                 std::uint16_t messageType = 0;
                 std::uint64_t replyId = 0;
-                ReceiveFrame(pipe, messageType, replyId, response);
+                ReceiveFrame(pipe, messageType, replyId, response, deadline);
                 if (replyId != requestId) {
                     throw std::runtime_error{ "stale IPC response" };
                 }
@@ -1299,6 +1479,7 @@ namespace omni::ipc
                 if (phase > 2) {
                     throw std::runtime_error{ "unexpected IPC stream phase" };
                 }
+                reply.startFrame = phase == 0;
                 reply.generation = reader.Varint();
                 const std::uint64_t hitCount = reader.Varint();
                 if (hitCount > request.topK) {
@@ -1334,6 +1515,79 @@ namespace omni::ipc
         }
         catch (std::exception const& error) {
             reply.hits.clear();
+            reply.error = FailureMessage(error);
+        }
+        return reply;
+    }
+
+    SearchReply SearchClient::SearchPage(SearchRequest const& request, std::uint64_t cursor)
+    {
+        SearchReply reply;
+        try {
+            std::vector<std::uint8_t> payload = EncodeSearchPageOptions(request, cursor);
+            const std::uint64_t requestId = 0x8000000000000000ull
+                | RequestSequence.fetch_add(1, std::memory_order_relaxed);
+            const Deadline deadline = DeadlineAfter(
+                std::chrono::milliseconds{ DefaultSearchTimeoutMs });
+            PooledPipe pipe{ deadline };
+            Transmit(pipe, BuildFrame(SearchPageOptionsMessageType, requestId, payload), deadline);
+            std::uint16_t messageType = 0;
+            std::uint64_t replyId = 0;
+            std::vector<std::uint8_t> response;
+            ReceiveFrame(pipe, messageType, replyId, response, deadline);
+            if (replyId != requestId) {
+                throw std::runtime_error{ "stale IPC response" };
+            }
+            if (messageType != SearchPageFoundMessageType && messageType != ErrorMessageType) {
+                throw std::runtime_error{ "unexpected IPC response type" };
+            }
+            ByteReader reader{ response };
+            if (messageType == ErrorMessageType) {
+                if (reader.Varint() != ResponseError) {
+                    throw std::runtime_error{ "unexpected IPC error response" };
+                }
+                reply.error = reader.String();
+                return reply;
+            }
+            if (reader.Varint() != ResponseSearchPageFound) {
+                throw std::runtime_error{ "unexpected IPC response" };
+            }
+            reply.requestId = requestId;
+            reply.generation = reader.Varint();
+            const std::uint64_t hitCount = reader.Varint();
+            if (hitCount > request.topK) {
+                throw std::runtime_error{ "IPC result count is invalid" };
+            }
+            reply.hits.reserve(static_cast<std::size_t>(hitCount));
+            for (std::uint64_t index = 0; index < hitCount; ++index) {
+                reply.hits.push_back(DecodeHit(reader));
+            }
+            // postcard Option<u64>: one presence byte, then the cursor.
+            if (reader.Byte() != 0) {
+                reply.nextCursor = reader.Varint();
+            }
+            const std::uint64_t evidenceCount = reader.Varint();
+            if (evidenceCount > hitCount) {
+                throw std::runtime_error{ "IPC evidence count is invalid" };
+            }
+            for (std::uint64_t index = 0; index < evidenceCount; ++index) {
+                if (index < reply.hits.size()) {
+                    DecodeEvidence(reader, reply.hits[index]);
+                } else {
+                    SearchResult ignored;
+                    DecodeEvidence(reader, ignored);
+                }
+            }
+            reply.total = reader.Varint();
+            reply.hasTotal = true;
+            if (reader.Offset() != response.size()) {
+                throw std::runtime_error{ "trailing IPC response data" };
+            }
+        }
+        catch (std::exception const& error) {
+            reply.hits.clear();
+            reply.nextCursor.reset();
+            reply.hasTotal = false;
             reply.error = FailureMessage(error);
         }
         return reply;
@@ -1398,6 +1652,10 @@ namespace omni::ipc
             static_cast<void>(reader.Varint());
             root.offline = reader.Byte() != 0;
             static_cast<void>(reader.Varint());
+            // Trailing v20 census fields; a shorter frame from an older daemon
+            // leaves the defaults, which is exactly the documented fallback.
+            root.expectedFiles = reader.Varint();
+            root.skippedFiles = reader.Varint();
             rootStatuses.push_back(std::move(root));
         }
         IndexStatus status;
@@ -1420,6 +1678,25 @@ namespace omni::ipc
         }
         const std::uint64_t modeTag = reader.Byte();
         status.indexMode = modeTag == 1 ? L"quiet" : modeTag == 2 ? L"fast" : L"auto";
+        // Additive trailing fields (ADR-IPC-WIRE-003).  An older daemon that ends
+        // at the mode tag leaves the defaults above; a frame that stops halfway
+        // through a trailing field is still truncated, not "old".
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.onBattery = DecodeSignalTriState(reader);
+        status.userUninterruptible = DecodeSignalTriState(reader);
+        // Some daemons landed the governor signals before the analysis lanes.
+        // A clean frame boundary right here means "lanes not reported", which is
+        // the same default the older daemon produced.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.l2 = reader.Byte() != 0;
+        status.l2Clip = reader.Byte() != 0;
+        status.videoFrames = reader.Byte() != 0;
+        status.videoAsrSeconds = reader.Varint();
+        status.concepts = reader.Byte() != 0;
         return status;
     }
 
@@ -1654,6 +1931,21 @@ namespace omni::ipc
             RequestControl(IndexControlRequestMessageType,
                 EncodeIndexControlExcludeDirs(directories)),
             L"exclude policy");
+    }
+
+    std::wstring SearchClient::SetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
+        std::uint64_t videoAsrSeconds, bool concepts)
+    {
+        // The daemon clamps this too, but refusing here keeps an out-of-range value
+        // from ever reaching the wire and matches the range the settings box offers.
+        if (videoAsrSeconds > 3600) {
+            throw std::invalid_argument{ "video ASR seconds is out of range" };
+        }
+        return ReadIndexControlAck(
+            RequestControl(IndexControlRequestMessageType,
+                EncodeIndexControlAnalysisLanes(
+                    l2, l2Clip, videoFrames, videoAsrSeconds, concepts)),
+            L"analysis lanes");
     }
 
     std::optional<FileNote> SearchClient::GetFileNote(std::wstring const& path, std::wstring& error)
@@ -2425,3 +2717,4 @@ namespace omni::ipc
         }
     }
 }
+

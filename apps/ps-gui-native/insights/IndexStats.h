@@ -77,13 +77,97 @@ namespace omni::insights
         return left > max - right ? max : left + right;
     }
 
-    inline std::uint64_t TotalIndexedFiles(std::vector<RootStatsInput> const& roots)
+    // Directory separators as the wire can spell them.  A path comparison must not care which one
+    // arrived, and must not treat them as ordinary characters, or "E:\Pic" would swallow
+    // "E:\Pictures".
+    inline bool IsRootSeparator(wchar_t character)
+    {
+        return character == L'\\' || character == L'/';
+    }
+
+    // ASCII case fold plus separator normalization.  Windows keeps the spelling of a path but
+    // compares it case-insensitively, and the daemon echoes back whatever the user typed, so the
+    // compare folds ASCII only.  Non-ASCII path characters compare exactly, which is what two
+    // byte-identical registrations need; keeping the fold here (no OS API) is what lets LogicProbe
+    // pin every branch without a window, a pipe or a daemon.
+    inline wchar_t FoldPathCharacter(wchar_t character)
+    {
+        if (character >= L'A' && character <= L'Z') {
+            return static_cast<wchar_t>(character - L'A' + L'a');
+        }
+        return IsRootSeparator(character) ? L'\\' : character;
+    }
+
+    // Length after dropping trailing separators, while keeping a lone separator and a drive root
+    // recognisable ("C:\" trims to "C:", a lone "\" stays one character).
+    inline std::size_t TrimmedPathLength(std::wstring const& path)
+    {
+        std::size_t length = path.size();
+        while (length > 1ull && IsRootSeparator(path[length - 1ull])) {
+            --length;
+        }
+        return length;
+    }
+
+    // True when `later` names the same directory as `earlier` or lives below it.  This is the test
+    // that decides whether a scan root is already covered by an ancestor root.
+    inline bool PathCoversOrEquals(std::wstring const& earlier, std::wstring const& later)
+    {
+        const std::size_t left = TrimmedPathLength(earlier);
+        const std::size_t right = TrimmedPathLength(later);
+        if (left == 0ull || right < left) {
+            return false;
+        }
+        for (std::size_t index = 0; index < left; ++index) {
+            if (FoldPathCharacter(earlier[index]) != FoldPathCharacter(later[index])) {
+                return false;
+            }
+        }
+        // The shared prefix is all of `earlier`.  Equal lengths mean the same directory; a longer
+        // `later` only counts as nested when it continues with a separator, so "E:\Pic" does not
+        // swallow "E:\Pictures".
+        return right == left || IsRootSeparator(later[left]);
+    }
+
+    // Deduplicated, saturating sum of one counter across roots.  `paths` and `counts` are parallel
+    // and in wire order.  A root nested inside, or identical to, an earlier root is skipped: the
+    // backend walks it twice (once for the ancestor, once for itself), so summing the raw counters
+    // reports more files than the disk holds.  The root count is bounded by the daemon's own root
+    // cap, which is why the quadratic scan here is acceptable.
+    inline std::uint64_t SumUniqueRootCounts(std::vector<std::wstring> const& paths,
+        std::vector<std::uint64_t> const& counts)
     {
         std::uint64_t total = 0;
-        for (RootStatsInput const& root : roots) {
-            total = SaturatingAdd(total, root.indexedFiles);
+        for (std::size_t index = 0; index < paths.size(); ++index) {
+            if (index >= counts.size()) {
+                break;
+            }
+            bool covered = false;
+            for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                if (PathCoversOrEquals(paths[earlier], paths[index])) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) {
+                total = SaturatingAdd(total, counts[index]);
+            }
         }
         return total;
+    }
+
+    // Convenience for a caller that already holds RootStatsInput rows.
+    inline std::uint64_t TotalIndexedFiles(std::vector<RootStatsInput> const& roots)
+    {
+        std::vector<std::wstring> paths;
+        std::vector<std::uint64_t> counts;
+        paths.reserve(roots.size());
+        counts.reserve(roots.size());
+        for (RootStatsInput const& root : roots) {
+            paths.push_back(root.path);
+            counts.push_back(root.indexedFiles);
+        }
+        return SumUniqueRootCounts(paths, counts);
     }
 
     // The badge at the right edge of a list row.  It stays short because the row is one line tall;

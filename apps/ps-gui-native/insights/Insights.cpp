@@ -40,8 +40,9 @@ namespace omni::insights
             return extension;
         }
 
-        wchar_t const* KindLabel(std::wstring const& kind)
+        wchar_t const* KindLabel(std::wstring const& kind, std::wstring const& path)
         {
+            if (IsDirectoryHit(kind, path)) return L"文件夹";
             if (kind == L"file") return L"文件";
             if (kind == L"document") return L"文档";
             if (kind == L"image" || kind == L"photo") return L"图片";
@@ -123,6 +124,96 @@ namespace omni::insights
             }
             return value;
         }
+
+        bool IsAsciiLetter(wchar_t value)
+        {
+            return (value >= L'A' && value <= L'Z') || (value >= L'a' && value <= L'z');
+        }
+
+        // End of a "\\server\share" form measured from the first character after the leading
+        // separators.  A share that never ends resolves to the end of the string, which keeps the
+        // helper total: a truncated UNC path is still presentation input, not an error.
+        std::size_t UncRootLength(std::wstring const& path, std::size_t begin)
+        {
+            std::size_t index = begin;
+            while (index < path.size() && !IsSeparator(path[index])) {
+                ++index;
+            }
+            if (index >= path.size()) {
+                return path.size();
+            }
+            ++index;
+            while (index < path.size() && !IsSeparator(path[index])) {
+                ++index;
+            }
+            return index;
+        }
+
+        // Length of the prefix that names a filesystem root: "C:\", "/", "\\server\share" and the
+        // device-namespace forms "\\?\C:" and "\\?\UNC\server\share".  Zero means the path is
+        // relative, so every separator it carries belongs to a directory name.  Everything after
+        // this prefix is what the folder/file rules have to reason about, which is why the root is
+        // computed once instead of being re-guessed by each caller.
+        bool IsUncToken(std::wstring const& path, std::size_t index);
+
+        std::size_t RootPrefixLength(std::wstring const& path)
+        {
+            const std::size_t length = path.size();
+            if (length == 0u) {
+                return 0u;
+            }
+            if (!IsSeparator(path[0])) {
+                if (length >= 2u && path[1] == L':' && IsAsciiLetter(path[0])) {
+                    return (length >= 3u && IsSeparator(path[2])) ? 3u : 2u;
+                }
+                return 0u;
+            }
+            std::size_t leading = 0u;
+            while (leading < length && IsSeparator(path[leading])) {
+                ++leading;
+            }
+            if (leading >= length) {
+                return length;
+            }
+            if (leading == 1u) {
+                return 1u;
+            }
+            if (length > leading + 1u && (path[leading] == L'?' || path[leading] == L'.')
+                && IsSeparator(path[leading + 1u])) {
+                const std::size_t body = leading + 2u;
+                if (body + 1u < length && path[body + 1u] == L':') {
+                    return body + 2u;
+                }
+                if (body + 3u < length && IsUncToken(path, body)
+                    && IsSeparator(path[body + 3u])) {
+                    return UncRootLength(path, body + 4u);
+                }
+            }
+            return UncRootLength(path, leading);
+        }
+
+        // "UNC" in any case, at a position already proven to hold three characters.
+        bool IsUncToken(std::wstring const& path, std::size_t index)
+        {
+            const wchar_t first = path[index];
+            const wchar_t second = path[index + 1u];
+            const wchar_t third = path[index + 2u];
+            return (first == L'U' || first == L'u') && (second == L'N' || second == L'n')
+                && (third == L'C' || third == L'c');
+        }
+
+        // The name a row shows for a path: the last component with no trailing separator.  A drive
+        // root has no component of its own, so it keeps its own text ("C:"); a path made of
+        // separators alone ("\\", "\\\\") names nothing and reports empty.
+        std::wstring LeafName(std::wstring const& path)
+        {
+            const std::wstring trimmed = TrimTrailingSeparators(path);
+            if (trimmed.empty()) {
+                return std::wstring{};
+            }
+            const std::size_t separator = trimmed.find_last_of(L"\\/");
+            return separator == std::wstring::npos ? trimmed : trimmed.substr(separator + 1u);
+        }
     }
 
     std::wstring Clamp(std::wstring const& text, std::size_t limit)
@@ -146,18 +237,50 @@ namespace omni::insights
 
     std::wstring ParentDirectory(std::wstring const& path)
     {
-        std::size_t index = path.size();
-        while (index > 0 && !IsSeparator(path[index - 1])) {
-            --index;
-        }
-        if (index == 0) {
+        const std::wstring trimmed = TrimTrailingSeparators(path);
+        if (trimmed.empty()) {
             return std::wstring{};
         }
-        std::wstring parent = path.substr(0, index - 1);
-        while (!parent.empty() && IsSeparator(parent.back())) {
-            parent.pop_back();
+        const std::size_t root = RootPrefixLength(trimmed);
+        if (root >= trimmed.size()) {
+            return std::wstring{};
+        }
+        const std::size_t separator = trimmed.find_last_of(L"\\/");
+        if (separator == std::wstring::npos) {
+            return std::wstring{};
+        }
+        std::wstring parent;
+        if (separator < root) {
+            // The only separator is the root's own: the parent is the root, and it keeps the
+            // separator, because "C:" and "\\?\C:" name a volume rather than a directory.
+            parent = trimmed.substr(0, root);
+        }
+        else {
+            parent = TrimTrailingSeparators(trimmed.substr(0, separator));
+        }
+        if (!parent.empty() && parent.back() == L':') {
+            parent.push_back(L'\\');
         }
         return parent;
+    }
+
+    bool IsDirectoryHit(std::wstring const& kind, std::wstring const& path)
+    {
+        return kind == L"folder" || (!path.empty() && IsSeparator(path.back()));
+    }
+
+    ResultPathPresentation PresentResultPath(std::wstring const& kind, std::wstring const& name,
+        std::wstring const& path)
+    {
+        ResultPathPresentation presentation;
+        presentation.directory = IsDirectoryHit(kind, path);
+        presentation.parent = ParentDirectory(path);
+        const std::wstring leaf = LeafName(path);
+        presentation.title = presentation.directory || name.empty() ? leaf : name;
+        if (presentation.title.empty()) {
+            presentation.title = name;
+        }
+        return presentation;
     }
 
     std::wstring FormatSeconds(std::uint32_t seconds)
@@ -311,16 +434,27 @@ namespace omni::insights
             rows.push_back(InfoRow{ label, Clamp(value, 512u), action, std::move(actionValue) });
         };
 
-        Push(L"类型", KindLabel(hit.kind), FilterAction::Kind, hit.kind);
+        const bool directory = IsDirectoryHit(hit.kind, hit.path);
+        // A folder offers no kind filter yet: the wire's filter set has no directory family, and
+        // offering a value the daemon rejects would turn "filter by this" into a failed query.
+        Push(L"类型", KindLabel(hit.kind, hit.path),
+            directory ? FilterAction::None : FilterAction::Kind, hit.kind);
         std::wstring const parent = ParentDirectory(hit.path);
         if (!parent.empty()) {
             Push(L"位置", Clamp(parent, 512u), FilterAction::Folder, parent);
         }
-        std::wstring const extension = FileExtension(hit.name.empty() ? hit.path : hit.name);
+        // A folder's dots belong to its name ("v1.0"), never to a file extension.
+        std::wstring const extension = directory
+            ? std::wstring{} : FileExtension(hit.name.empty() ? hit.path : hit.name);
         if (!extension.empty()) {
             Push(L"扩展名", extension, FilterAction::Extension, extension);
         }
-        Push(L"大小", FormatByteSize(hit.indexedSize), FilterAction::None, std::wstring{});
+        // A folder's byte count is the sum of its children, which the index never stores for a
+        // directory hit; the row would either show a dash or a misleading total, so it is omitted
+        // and the inspector keeps the same rule the detail panel already applies.
+        if (!directory) {
+            Push(L"大小", FormatByteSize(hit.indexedSize), FilterAction::None, std::wstring{});
+        }
         // Doc 59.3: the modification-time row is the entry point for the same-day
         // filter, so it carries the raw epoch milliseconds as its action payload.
         Push(L"修改时间", FormatEpochMs(hit.indexedMtimeMs),
@@ -520,9 +654,10 @@ namespace omni::insights
         content.playable = IsMediaKind(hit.kind);
 
         const bool picture = PresentsAsImage(hit.kind, hit.path);
-        if (picture && cachedPreviewExists) {
+        const bool video = HasVideoExtension(hit.path);
+        if ((picture || video) && cachedPreviewExists) {
             content.imagePath = std::move(cachedPreviewPath);
-            content.footnote = L"缓存预览图";
+            content.footnote = video ? L"视频首帧" : L"缓存预览图";
         }
 
         if (!hit.scenes.empty()) {
@@ -548,7 +683,9 @@ namespace omni::insights
         if (content.body.empty() && content.imagePath.empty()) {
             content.body = picture
                 ? std::wstring{ L"这张图片还没有可用的缓存预览。" }
-                : std::wstring{ L"这个项目没有可显示的预览内容。" };
+                : video
+                    ? std::wstring{ L"这个视频还没有可用的首帧预览。" }
+                    : std::wstring{ L"这个项目没有可显示的预览内容。" };
         }
         if (content.footnote.empty()) {
             std::wstring const parent = ParentDirectory(hit.path);
@@ -561,7 +698,9 @@ namespace omni::insights
 
     bool KindWantsPreviewImage(std::wstring const& kind, std::wstring const& path)
     {
-        return PresentsAsImage(kind, path);
+        // Videos only ever ask for the cached first-frame cover; the worker
+        // never decodes a video source in-process.
+        return PresentsAsImage(kind, path) || HasVideoExtension(path);
     }
 
     std::int64_t NeighborWindowMs(std::uint32_t scopeIndex)

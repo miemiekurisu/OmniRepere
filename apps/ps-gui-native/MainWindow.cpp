@@ -3,8 +3,10 @@
 #include "MainWindow.g.cpp"
 #include "ipc/SearchClient.h"
 #include "ipc/SearchCancellation.h"
+#include "ipc/ProtocolContract.h"
 #include "insights/TypeFilter.h"
 #include "ipc/Diagnostics.h"
+#include "ipc/CrashGuard.h"
 #include "insights/Insights.h"
 #include "insights/Hotkey.h"
 #include "insights/Appearance.h"
@@ -17,7 +19,9 @@
 #include "insights/FileMeta.h"
 #include "insights/Preferences.h"
 #include "insights/PreviewCache.h"
+#include "insights/ResultDedupe.h"
 #include "insights/RenderPacing.h"
+#include "insights/RowReconcile.h"
 #include "SettingsWindow.h"
 #include "platform/ShellCapabilities.h"
 #include "platform/MonitorDpi.h"
@@ -27,6 +31,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.Storage.Streams.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <robuffer.h>
 #include <winrt/Microsoft.UI.Input.h>
 #include <commctrl.h>
@@ -46,6 +51,7 @@
 #include <cstdio>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <atomic>
 #include <array>
@@ -63,8 +69,40 @@ namespace winrt::OmniRepere::implementation
 
     namespace
     {
+        // A hand-written connector field stays empty when the XAML runtime never raises Connect,
+        // and calling a method on an empty projected object is an access violation rather than an
+        // exception.  This helper keeps a missing field from taking the process down.
+        template <typename Element>
+        void SetElementVisibility(Element const& element, Visibility value)
+        {
+            if (element) {
+                element.Visibility(value);
+            }
+        }
+
         constexpr UINT TrayCallbackMessage = WM_APP + 1;
         constexpr UINT_PTR HotkeyId = 1;
+        // The one glyph the display layer draws for a folder hit (insights/KindGlyph.cpp).  A
+        // repaint sweep only has the row properties, not the SearchHit, so this literal is how a
+        // folder row is recognised as a directory without adding a field to the projection.
+        constexpr wchar_t FolderGlyph[] = L"\uE8D5";
+
+        // Pure: the shell icon cache key for one row.  A folder hit carries kind "folder" and may
+        // arrive without a trailing separator, which NormalizeShellIconKey cannot see, so the
+        // caller's directory fact wins over the path shape.  A refused key leaves the row on the
+        // coloured chip, exactly as before.
+        bool ResolveShellIconKey(
+            std::wstring const& path,
+            bool directory,
+            std::wstring& key)
+        {
+            if (directory) {
+                key.assign(platform::ShellIconDirectoryKey);
+                return true;
+            }
+            return platform::NormalizeShellIconKey(path, key);
+        }
+
         constexpr int CommandOpen = 1001;
         constexpr int CommandReveal = 1002;
         constexpr int CommandSystemMenu = 1004;
@@ -126,8 +164,21 @@ namespace winrt::OmniRepere::implementation
         constexpr int StatusChromeDp = 26;
         constexpr int CompactResultRowHeightDp = launcher::kCompactRowHeightDp;
         constexpr int NoMatchHeightDp = launcher::kEmptyRowHeightDp;
+        constexpr int ResultTrayHeightDp = launcher::kTrayHeightDp;
+        // One page per gesture is the bound, but a gesture is not always one settle cycle: a long
+        // scroll keeps the settle timer alive, so gating on "the wheel stopped" alone left the card
+        // stuck on page one until the person lifted their fingers.  This cooldown is the second
+        // door: after this much time the wheel may spend another page inside the same gesture.
+        constexpr auto WheelPageCooldown = std::chrono::milliseconds{ 200 };
         // The visible row count belongs to the browsing mode, so the geometry pass reads
         // launcher::VisibleRowsFor(expandedBrowse) instead of a fixed cap.
+        //
+        // It is a CEILING and not the number of live rows.  One page is what the card commits to
+        // showing (launcher::VisibleRowsFor), and the rest of an answer is paged in as the person
+        // scrolls to the bottom; this constant is only the hard bound that stops "scroll" from
+        // becoming "every row the daemon is allowed to name".  Measured, this was the tab-switch
+        // cost: a fifty-row answer inside a seven-row viewport spent 27-73 ms clearing rows nobody
+        // could see, at about 1.4 ms per collection notification.
         constexpr std::size_t MaxRenderedResults = 1000;
         constexpr std::size_t MaxPendingCancels = 8;
         constexpr std::size_t MaxPendingControls = 4;
@@ -201,37 +252,6 @@ namespace winrt::OmniRepere::implementation
         // most 32 ms of the height it is about to be given anyway.  Never merged: a change of shape,
         // a withdrawn preview demand, and any growth while a reveal owns the ramp.
         constexpr int GeometryMergeMs = 32;
-        // The first populated render of a session costs several times what every later render costs
-        // with the same rows on screen, and the difference is not the rows: it is the XAML types
-        // behind a row -- the ListViewItem template, its presenter, the row's brushes and its glyph
-        // font -- being loaded.  Realising a bounded handful of rows while nobody is looking moves
-        // that cost out of the first keystroke, which is the only place it was ever felt.
-        constexpr std::int32_t WarmRowCount = 12;
-        // The warm-up runs in slices rather than in one call.  Twelve containers plus their
-        // layout measured 58 ms on the UI thread, which is a pause anybody can see when the
-        // hotkey lands in the middle of it; four containers cost about a quarter of that, and
-        // the message queue gets worked in between.
-        constexpr std::int32_t WarmRowSlice = 4;
-        // How far apart the slices run.  One frame is enough for the pending input and render
-        // callbacks to be taken, which is the only thing slicing buys, and it still leaves the
-        // whole warm-up finished well inside a tenth of a second.
-        constexpr int WarmSliceDelayMs = 24;
-        // Long enough that the warm-up never competes with the startup path it follows, short
-        // enough that it has normally finished before the hotkey that opens the card arrives.
-        constexpr int WarmPresentationDelayMs = 700;
-        // How many times the warm-up is re-armed while the launcher keeps refusing to be out of the
-        // way.  At the retry interval this is a bounded stretch of an idle launcher, after which the
-        // process accepts that the first answer pays its own way, as it always did.
-        constexpr int WarmRetryDelayMs = 300;
-        // Bounded by design: at the retry interval this is a bounded stretch of a launcher that keeps
-        // being open, after which the process accepts that the first answer pays its own way, as it
-        // always did.
-        constexpr std::int32_t MaxWarmRowAttempts = 60;
-        // The card row of the surface is a star row, and with the launcher shut the window is exactly
-        // the height of the pill, so the star row measures to nothing and a list inside it realises no
-        // containers at all.  The warm-up therefore has to hand the surface the height the card would
-        // have, and 62 dp is the pill (56) plus the margin the card sits below it with (6).
-        constexpr int WarmSurfaceChromeDp = 62;
         // The shortest gap two render passes may sit at.  The daemon answers a keystroke with a
         // streaming frame and a final frame, and at about 5 ms a row both of them land inside one
         // frame used to be laid out, measured and painted twice -- which is what read as typing lag.
@@ -303,10 +323,30 @@ namespace winrt::OmniRepere::implementation
             return key;
         }
 
+        // The per-character fold behind every path, kind and extension key in this file.
+        //
+        // std::towlower is a locale lookup rather than a table read.  A path key for a
+        // fifty-hit batch called it about three thousand times and spent 1.6 ms of the
+        // render pass doing it (_tmp/bench-results/gui-diag: render.dedupe p50 1.61 ms,
+        // and a tab click runs the pass several times), which is more of one click's frame
+        // budget than the daemon answer that caused it.  The C locale the process runs in
+        // folds ASCII A-Z onto a-z and nothing else, so that range is answered from two
+        // comparisons; anything above U+007F keeps std::towlower and therefore keeps its
+        // Unicode case folding.  Path identity is also better pinned this way: a process
+        // that inherited a Turkish locale would otherwise fold 'I' to dotless i and split
+        // one file into two path keys.
+        inline wchar_t AsciiCaseFold(wchar_t character)
+        {
+            if (character >= L'A' && character <= L'Z') {
+                return static_cast<wchar_t>(character + (L'a' - L'A'));
+            }
+            return character < 0x80 ? character : static_cast<wchar_t>(std::towlower(character));
+        }
+
         std::wstring NormalizeLower(std::wstring value)
         {
             for (wchar_t& character : value) {
-                character = static_cast<wchar_t>(std::towlower(character));
+                character = AsciiCaseFold(character);
             }
             return value;
         }
@@ -451,7 +491,7 @@ namespace winrt::OmniRepere::implementation
         std::wstring NormalizePathKey(std::wstring value)
         {
             for (wchar_t& character : value) {
-                character = character == L'/' ? L'\\' : static_cast<wchar_t>(std::towlower(character));
+                character = character == L'/' ? L'\\' : AsciiCaseFold(character);
             }
             return value;
         }
@@ -510,6 +550,40 @@ namespace winrt::OmniRepere::implementation
             return value < MinTopK ? MinTopK : value;
         }
 
+        // Diagnostics: read one bounded decimal environment value.  Anything absent or malformed
+        // reads as the fallback, so a normal launch is untouched and a typo can never become a big
+        // loop.  The accumulator is clamped as it goes, so it cannot overflow a uint32.
+        std::uint32_t EnvironmentU32(wchar_t const* name, std::uint32_t fallback, std::uint32_t hardMax)
+        {
+            wchar_t buffer[32]{};
+            const DWORD length = GetEnvironmentVariableW(name, buffer, static_cast<DWORD>(std::size(buffer)));
+            if (length == 0 || length >= std::size(buffer)) {
+                return fallback;
+            }
+            std::uint64_t value = 0;
+            for (DWORD index = 0; index < length; ++index) {
+                const wchar_t character = buffer[index];
+                if (character < L'0' || character > L'9') {
+                    return fallback;
+                }
+                value = value * 10 + static_cast<std::uint64_t>(character - L'0');
+                if (value > hardMax) {
+                    return hardMax;
+                }
+            }
+            return static_cast<std::uint32_t>(value);
+        }
+
+        std::wstring EnvironmentText(wchar_t const* name, std::wstring fallback)
+        {
+            wchar_t buffer[512]{};
+            const DWORD length = GetEnvironmentVariableW(name, buffer, static_cast<DWORD>(std::size(buffer)));
+            if (length == 0 || length >= std::size(buffer)) {
+                return fallback;
+            }
+            return std::wstring(buffer, length);
+        }
+
         bool IsSurrogateContinuation(wchar_t character)
         {
             return (static_cast<std::uint16_t>(character) & 0xFC00u) == 0xDC00u;
@@ -564,35 +638,6 @@ namespace winrt::OmniRepere::implementation
                 --headLength;
             }
             return path.substr(0, headLength) + Ellipsis + path.substr(tailStart);
-        }
-
-        // Walks a laid-out subtree and counts the row containers it really holds.  Diagnostics only,
-        // and it exists because ListView::ContainerFromIndex answers null for every index on this
-        // WinAppSDK build: it cannot tell "the list realised all fifty rows" apart from "the list
-        // virtualised them and each one is heavy", and those two diagnoses need opposite fixes.  The
-        // depth bound is the guard on a recursive walk over a tree this file does not own.
-        std::uint64_t CountRowContainers(DependencyObject const& root, std::uint32_t depth)
-        {
-            constexpr std::uint32_t MaxTreeWalkDepth = 48;
-            if (depth > MaxTreeWalkDepth) {
-                return 0;
-            }
-            std::uint64_t found = 0;
-            // C++/WinRT projects this API as a count plus an indexer; GetChildren itself is one of the
-            // WinUI 3 statics the projection leaves out, so the walk asks for them the way it exists.
-            const std::int32_t count = Media::VisualTreeHelper::GetChildrenCount(root);
-            for (std::int32_t index = 0; index < count; ++index) {
-                const DependencyObject child = Media::VisualTreeHelper::GetChild(root, index);
-                if (child == nullptr) {
-                    continue;
-                }
-                if (child.try_as<ListViewItem>() != nullptr) {
-                    ++found;
-                    continue;
-                }
-                found += CountRowContainers(child, depth + 1);
-            }
-            return found;
         }
 
         int EaseOutCubic(int progressMilli)
@@ -762,7 +807,7 @@ namespace winrt::OmniRepere::implementation
         }
 
         // Finds the ScrollViewer the list scrolls through.  Needed because a row container is not
-        // always reachable on this build (see CountRowContainers), and the scroll viewer is the one
+        // always reachable on this build, and the scroll viewer is the one
         // element that always reports where the content actually sits.  Depth-bounded for the same
         // reason as the container count: this walks a tree the file does not own.
         ScrollViewer FindListScrollViewer(DependencyObject const& root, std::uint32_t depth)
@@ -1095,6 +1140,45 @@ namespace winrt::OmniRepere::implementation
             item.PinnedExpanded(false);
         }
 
+        // Paint one of the positions that hold a page open past the end of the answer.  Like the
+        // count line above it there is no hit behind the row, so it goes through no RenderItem and
+        // queues neither the stat worker nor the icon worker; unlike the count line it says nothing
+        // either, which is the whitespace guide 2.4.3 chose for an answer shorter than a page.
+        // Every property the row template binds is reset here because the object comes out of the
+        // position pool, where a real row was sitting until this answer replaced it.
+        void RenderBlankRow(winrt::OmniRepere::ResultItem const& item)
+        {
+            item.ObjectId(0);
+            item.Title(winrt::hstring{});
+            item.Path(winrt::hstring{});
+            item.PathText(winrt::hstring{});
+            item.Location(winrt::hstring{});
+            item.KindText(winrt::hstring{});
+            item.SourceText(winrt::hstring{});
+            item.ModifiedText(winrt::hstring{});
+            item.SizeText(winrt::hstring{});
+            item.Glyph(winrt::hstring{});
+            item.Icon(nullptr);
+            item.ShellIconVisibility(Visibility::Collapsed);
+            item.ChipVisibility(Visibility::Collapsed);
+            item.Evidence(winrt::hstring{});
+            // RenderItem leaves this one Visible for every real row and lets the empty text hold
+            // the line (9.3).  A blank has no line to hold, and both icon faces are already gone.
+            item.EvidenceVisibility(Visibility::Collapsed);
+            item.Metadata(winrt::hstring{});
+            item.MetadataVisibility(Visibility::Collapsed);
+            item.DuplicateBadge(winrt::hstring{});
+            item.DuplicateCount(0);
+            item.DuplicateVisibility(Visibility::Collapsed);
+            item.MediaHint(winrt::hstring{});
+            item.MediaHintVisibility(Visibility::Collapsed);
+            item.OfflineBadge(winrt::hstring{});
+            item.OfflineVisibility(Visibility::Collapsed);
+            item.ChevronGlyph(winrt::hstring{});
+            item.Expanded(false);
+            item.PinnedExpanded(false);
+        }
+
         std::vector<SearchResult> FreezeHitsToVisibleOrder(std::vector<SearchResult> const& hits, std::vector<std::uint64_t>& order)
         {
             if (order.empty()) {
@@ -1232,6 +1316,13 @@ namespace winrt::OmniRepere::implementation
         // UI-thread-only 8.5 bookkeeping: the last dispatched text and when it went out.
         std::wstring lastDispatchedQuery;
         std::chrono::steady_clock::time_point lastInputAt{};
+        // UI-thread-only and diagnostics-only: the earliest moment this process can name for the
+        // question currently being asked.  Stamped by the first character of a burst, carried across
+        // the coalescing pause and the debounce timer, and consumed by whichever dispatch finally
+        // opens a trace -- which is why it lives here rather than inside the trace.  `lastInputAt`
+        // above cannot stand in for it: that one is rewritten on every character and belongs to the
+        // coalescer, so it always describes the last keystroke rather than the first.
+        std::chrono::steady_clock::time_point pendingInputAt{};
         // UI-thread-only state for the opt-in show and hide latency traces.
         std::uint64_t showTraceId{};
         winrt::event_token paintProbeToken{};
@@ -1248,6 +1339,12 @@ namespace winrt::OmniRepere::implementation
         // Whether the frame holding the slot ends an answer, and so is not subject to the spacing.
         bool pendingRenderNow = false;
         bool renderPumpQueued = false;
+        // The page-merge hand-off.  Same one-slot shape as the render coalescer, but it is never
+        // coalesced away: a page reply mutates the batch and the in-flight flag, and losing it to a
+        // paint that arrived first would wedge paging until the answer changed identity.  Under
+        // `mutex` because the search worker fills the slot and the UI thread drains it.
+        std::function<void()> pendingPageMerge;
+        bool pageMergePumpQueued = false;
         std::chrono::steady_clock::time_point lastRenderAt{};
         HWND windowHandle = nullptr;
         HWND hotkeyWindow = nullptr;
@@ -1263,6 +1360,21 @@ namespace winrt::OmniRepere::implementation
         bool pointerControlsSelection = true;
         // UI-thread-only render state; never touched from the worker threads.
         std::vector<winrt::OmniRepere::ResultItem> rendered;
+        // The ResultItem objects behind the list, one per list position, kept for the life of the
+        // window.  Rows are pooled by position rather than by file on purpose: a type tab paints a
+        // different slice of the same answer, so every position changes hands, and when the object
+        // changes with it WinUI reads the SetAt as "this container is wrong" and hands the page to
+        // the recycle queue -- 3.4 ms per container with the row template, 1.7 ms with an empty one
+        // (_tmp/bench-results/gui-diag/base2 vs /minimal1).  The same object at the same position
+        // costs the differ nothing, and the list nothing.  Bounded by the render cap the page window
+        // already applied, so the pool can never outgrow the rows the list was allowed to hold.
+        std::vector<winrt::OmniRepere::ResultItem> rowPool;
+        // Which of the pooled positions are currently painted blank, index-parallel with rowPool.
+        // A blank position that is still blank owes nothing to the next pass.  Blankout is 28
+        // property writes, and a type tab moves six positions from answer to whitespace at once:
+        // 5.1 ms of a 17 ms click went into resetting rows that had not changed (gui-diag/prevon,
+        // rows.build).  A wrong flag in the conservative direction costs a repaint, never a row.
+        std::vector<char> poolBlank;
         // The rows the list actually shows, in list order: `hits` under the selected type tab and the
         // render cap.  A list position means a position in here, never in `hits`, so the Active
         // Result, Quick Look and the shell actions stay aimed at the row on screen whatever tab is
@@ -1275,6 +1387,26 @@ namespace winrt::OmniRepere::implementation
         // ordinary result".
         std::vector<winrt::OmniRepere::ResultItem> rows;
         std::vector<RowSlot> rowSlots;
+        // How many of `rows` name a file.  The positions past this count are blanks held open for
+        // the page (see insights::RowListCapacity), so every question about the answer itself --
+        // is it empty, how far do the arrows go, how tall does the card have to be -- reads this
+        // rather than rows.size().  UI-thread-only, like the two tables it counts.
+        std::size_t realRowCount{};
+        // The row window the last render pass committed to, kept for the row pass that follows it:
+        // one page of positions, so a type tab that answers shorter leaves the containers where
+        // they are instead of releasing the ones it no longer needs.
+        std::size_t rowWindow{};
+        // One observable source for the list. A row pass replaces it with a single
+        // CollectionChanged reset: per-row SetAt/InsertAt made WinUI rebuild every realized
+        // container (34 mutations = 93 ms measured on a type-tab switch).
+        winrt::Windows::Foundation::Collections::IObservableVector<winrt::OmniRepere::ResultItem>
+            rowCollection{ nullptr };
+        // Last row the render pass scrolled to, so an unchanged active row costs no layout.
+        int lastActiveRow = -1;
+        std::uint64_t lastActiveGeneration = 0;
+        // UI-thread-only transaction guard; intermediate selection events cannot
+        // read the new row metadata against the old ListView contents.
+        bool updatingRows{};
         // The copies an open group shows, synthesised from the batch the row already has.  Rebuilt
         // together with rowSlots in one call, so an index in rowSlots is only ever read against the
         // copyHits that were produced with it.
@@ -1316,6 +1448,75 @@ namespace winrt::OmniRepere::implementation
         // no matching file can exist outside it.  Only then is the slice a tab paints the same list
         // the daemon would answer with, rather than an early look at it.
         bool unfilteredHitsComplete = false;
+        // Whether the batch above came back from a request that ASKED for the ANN leg and finished.
+        // That is the only positive evidence the GUI gets that it is holding the fused answer rather
+        // than the lexical pass that ran ahead of it, and without it a type tab cannot claim to have
+        // its whole answer while semantics are switched on: the daemon sends the tab as an extension
+        // filter, extension-only filters keep semantic recall suppressed inside its own second phase,
+        // so a fused unfiltered batch is a superset of anything the tab request can add.
+        // Deliberately one-way within a batch -- only a semantic frame sets it, and a batch that is
+        // not this batch any more clears it -- because a local tab projection re-paints this same
+        // batch and must not talk itself out of the answer it just proved.
+        bool unfilteredHitsSemantic = false;
+        // Which batch unfilteredHitsSemantic was earned by.  Generation 0 is never dispatched, so it
+        // means "no batch", which is what an error path and a fresh window both want.
+        std::uint64_t unfilteredHitsGeneration = 0;
+        // The projected answer: this batch, under the selected type tab, before the page window has
+        // trimmed it.  Kept whole so scrolling to the bottom can reveal the next page out of memory
+        // the card already owns -- the wire protocol carries query and top_k and no offset, so the
+        // answer a person can reach is exactly one batch and the tray says so when it runs out.
+        // Bounded by MaxRenderedResults, replaced wholesale per pass, never a growing history.
+        std::vector<SearchResult> candidateHits;
+        // How deep into candidateHits the card is showing.  Page one is one viewport, and a new
+        // generation or a different tab is a new question, which starts again on page one.
+        int candidatePage = 1;
+        std::uint64_t candidateGeneration = 0;
+        std::uint32_t candidateFilter = 0;
+        // The size of candidateHits, i.e. how many results the answer is known to have.  The tray and
+        // the "is there a next page?" test both read this instead of the live row count, which is a
+        // window into it.
+        std::size_t projectedTotal = 0;
+        // Wire paging state (ADR-IPC-WIRE-005).  The batch above is only the first page of the
+        // answer; candidateNextCursor is the daemon cursor into the ranking that batch was cut
+        // from, and candidateTotal is that ranking size.  All three belong to one answer, so a new
+        // generation or a different type tab retires them together.
+        std::optional<std::uint64_t> candidateNextCursor;
+        std::size_t candidateTotal = 0;
+        bool candidateHasTotal = false;
+        // Bumped whenever the answer on screen changes identity.  A page reply carries the epoch it
+        // was asked under, so a reply that outlived its answer is dropped instead of being appended
+        // to rows it does not belong to.
+        std::uint64_t answerEpoch = 0;
+        // At most one wire page is outstanding: a scroll that fires while a request is in flight
+        // queues nothing, which keeps a fast wheel burst from opening a pipe per notch.
+        bool pageRequestInFlight = false;
+        bool pageRequestExhausted = false;
+        bool pageRequestFailed = false;
+        // The page job the worker owes the UI.  Written under the mutex when RequestNextResultPage
+        // accepts a request and consumed by SearchWorker, which runs requests on its own thread --
+        // paging must never use the UI thread, because a deep page costs the daemon a full rerank.
+        bool pendingPage = false;
+        std::uint64_t pendingPageCursor = 0;
+        std::uint64_t pendingPageEpoch = 0;
+        std::uint64_t pendingPageGeneration = 0;
+        std::uint32_t pendingPageFilter = 0;
+        std::size_t pendingPageTopK = 0;
+        SearchFilters pendingPageFilters;
+        SearchOptions pendingPageOptions;
+        std::wstring pendingPageQuery;
+        // Whether the footer under the list is on the card.  Geometry needs to know before it commits
+        // a height, so it is state rather than something read back off the element.
+        bool trayVisible = false;
+        // Whether the list was last told it may scroll.  The wheel is off while the answer fits one
+        // page (see UpdateResultGeometry), and the value is kept so a geometry pass that does not
+        // change it writes no property at all.
+        bool listScrollable{ true };
+        // One downward gesture may pull at most one page.  Reset when the wheel settles, so a long
+        // answer is walked page by page instead of being realized all at once.
+        bool wheelPageConsumed{ false };
+        // When that page was spent, so the cooldown above can let a continuous scroll keep walking
+        // instead of waiting for the settle timer that a continuous scroll never lets fire.
+        std::chrono::steady_clock::time_point wheelPageConsumedAt{};
         // The query text of the generation on screen.  pendingQuery is the job queue and the worker
         // empties it as soon as it picks a job up, so the render path needs its own copy.  Both
         // fields here belong to a generation, so the mutex guards them.
@@ -1351,6 +1552,10 @@ namespace winrt::OmniRepere::implementation
         // Whether the batch currently on screen completed its generation.  A fold is only allowed
         // behind a final batch, because a bigger one may still be on its way.
         bool lastBatchFinal{ false };
+        // True only for the render that spends the settled marker: the final batch of the generation
+        // a tab click started.  It lets that one fold skip the settle pause and the fold park.  The
+        // geometry pass clears it on read, so no later pass can inherit it.
+        bool lastBatchSettled{ false };
         // True once the card's NULL clip has been submitted for the current shape.  A rectangle
         // needs no clip at all, so a resize loop in the card shape must stop re-submitting one.
         // The launcher has exactly two shapes: the pill on its plate while the query is empty, and the
@@ -1413,6 +1618,21 @@ namespace winrt::OmniRepere::implementation
         // fixes; a beat that names its own gap answers it without wrapping the code being measured.
         Microsoft::UI::Dispatching::DispatcherQueueTimer beatTimer{ nullptr };
         std::chrono::steady_clock::time_point lastBeat{};
+        // Diagnostics only: the zero-input tab walk.  tabSelfTestSteps is the countdown and at the
+        // same time the only "am I running" flag, so a launch without the environment variable costs
+        // one integer and no timer; tabSelfTestStep numbers the walk for the log.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer tabSelfTestTimer{ nullptr };
+        int tabSelfTestSteps{};
+        std::uint32_t tabSelfTestStep{};
+        std::wstring tabSelfTestTerm;
+        // Diagnostics: the walk survives a hide when this is set.  On an unattended desktop the
+        // launcher cannot always take the foreground, the card folds back within a second of
+        // coming up, and the walk disarmed itself before it had a single tab switch to measure.
+        // Holding the surface up keeps the thing under test -- the realisation loop -- running.
+        bool tabSelfTestHold{};
+        // Set only while the self-test presents the launcher: the surface is shown without raising
+        // it and without taking the caret, so a measurement never moves the window in use.
+        bool passivePresent{};
         // Posted and not yet run.  Posted by any thread, read by the one that runs it.
         std::atomic<int> queuedCallbacks{};
         // One deferred re-read of the inspector column's demand, re-armed by every change to what the
@@ -1447,6 +1667,15 @@ namespace winrt::OmniRepere::implementation
         // demand sets it, because that fold is the user withdrawing the demand rather than the batch
         // arithmetic the band exists to ignore.
         bool releasingPreviewBody = false;
+        // True only while an explicit filter-tab switch is committing its own paint.  A tab click is
+        // settled input rather than a typing burst, so the fold it produces skips both the settle
+        // pause and the fold park and reaches the window inside the click.  UI-thread-only, restored
+        // by RestoreFlag at the end of ApplyTypeFilter.
+        bool filterSwitchCommit{ false };
+        // The generation a tab click started, or 0 for none.  The click's own paint is provisional, so
+        // the fold it owes is committed by this generation's final batch instead; RenderResults spends
+        // the marker on that one frame and every new question clears it.  UI-thread-only.
+        std::uint64_t settledGeometryGeneration{};
         // Worker-thread queues: bounded, drained by the status worker.
         std::deque<std::uint64_t> pendingCancels;
         std::deque<std::uint32_t> pendingControls;
@@ -1483,28 +1712,6 @@ namespace winrt::OmniRepere::implementation
         std::deque<PreviewRequest> previewSpeculative;
         std::optional<std::thread> previewWorker;
         std::optional<std::thread> previewSpeculativeWorker;
-        // One-shot, and set when the warm-up is *attempted* rather than when it succeeds: a card
-        // that was already open when the timer fired must not be re-warmed behind the user.
-        bool rowsWarmed{};
-        std::int32_t warmAttempts{};
-        // What the slices borrowed from the launcher between two ticks.  Slices are separate
-        // dispatcher callbacks, so the geometry that makes an empty list measurable has to live
-        // in the window rather than on a stack frame; it is handed back whole the moment the
-        // warm-up finishes or breaks off.  UI-thread-only, like the warm-up itself.
-        std::int32_t warmRowsDone{};
-        bool warmGeometryLive{};
-        Microsoft::UI::Xaml::Visibility warmHostVisibility{
-            Microsoft::UI::Xaml::Visibility::Collapsed };
-        Microsoft::UI::Xaml::Visibility warmListVisibility{
-            Microsoft::UI::Xaml::Visibility::Collapsed };
-        double warmListMaxHeight{ std::numeric_limits<double>::quiet_NaN() };
-        // The mutation counter and the value it held when the warm-up first touched the list.  Two
-        // slices are two dispatcher callbacks, so an answer can land between them, and the only
-        // question the warm-up has to answer about the list is whether that happened.  Counting
-        // rows does not answer it -- an answer can hold exactly as many rows as the warm-up.
-        std::uint64_t listMutations{};
-        std::uint64_t warmListEpoch{};
-        Microsoft::UI::Dispatching::DispatcherQueueTimer warmTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer previewTimer{ nullptr };
         // Guide 73: the decoded surface the inspector is showing, kept so that closing and reopening
         // the column on the row the person is looking at costs a lookup rather than a file read.
@@ -1611,6 +1818,7 @@ namespace winrt::OmniRepere::implementation
             }
             settingsWindow = nullptr;
             beatTimer = nullptr;
+            tabSelfTestTimer = nullptr;
             busyTimer = nullptr;
             hoverTimer = nullptr;
             collapseTimer = nullptr;
@@ -1643,6 +1851,7 @@ namespace winrt::OmniRepere::implementation
                 L"DetailsPreviewImage", L"DetailsIcon", L"DetailsChip", L"DetailsShellIcon",
                 L"DetailsTitle", L"DetailsSubtitle", L"ResultHeader", L"ResultList",
                 L"NoMatchPanel", L"NoMatchText", L"StatusText",
+                L"ResultTray", L"ResultTrayText", L"ResultTrayLoadMore",
                 L"BusyText", L"LiveRegion", L"AllFilter", L"DocumentFilter",
                 L"ImageFilter", L"VideoFilter", L"AudioFilter", L"OtherFilter",
                  L"SearchBox", L"PillHost", L"PreviewToggle", L"PreviewBox"
@@ -1655,6 +1864,14 @@ namespace winrt::OmniRepere::implementation
         }
         implementation = std::make_unique<Implementation>();
         implementation->dispatcher = DispatcherQueue();
+        // The list owns one source collection for its lifetime. Replacing its contents is a
+        // single reset event; rebinding ItemsSource per pass would throw the virtualizing
+        // panel away and re-realize it.
+        implementation->rowCollection =
+            winrt::single_threaded_observable_vector<winrt::OmniRepere::ResultItem>();
+        if (ResultList()) {
+            ResultList().ItemsSource(implementation->rowCollection);
+        }
         // A row's automation name belongs to the container that shows it, and the container is
         // only knowable once the virtualizing generator has finished placing rows, which is
         // here.  The hook lives as long as the list does -- the list is what raises it, so there
@@ -1662,7 +1879,13 @@ namespace winrt::OmniRepere::implementation
         if (ResultList()) {
             implementation->rowNamesAttached = true;
             implementation->rowNamesToken = ResultList().LayoutUpdated(
-                [this](IInspectable const&, IInspectable const&) { SyncRowNames(); });
+                [this](IInspectable const&, IInspectable const&)
+                {
+                    // Raised by the engine on every layout pass, so this is one of the boundaries
+                    // where an exception has no caller: it becomes a stowed exception and the
+                    // process fails fast in the middle of a tab switch.
+                    omni::diag::GuardedBoundary("layout.rowNames", [this] { SyncRowNames(); });
+                });
         }
         auto timer = DispatcherQueue().CreateTimer();
         timer.Interval(std::chrono::milliseconds{ CoalesceInputDelayMs });
@@ -1670,7 +1893,8 @@ namespace winrt::OmniRepere::implementation
         timer.Tick([weak = get_weak()](auto const&, auto const&)
         {
             if (auto window = weak.get()) {
-                window->SubmitPendingSearch();
+                omni::diag::GuardedBoundary("timer.debounce",
+                    [window] { window->SubmitPendingSearch(); });
             }
         });
         implementation->debounceTimer = std::move(timer);
@@ -1709,6 +1933,8 @@ namespace winrt::OmniRepere::implementation
         if (omni::diag::LatencyLog::Instance().Enabled() && implementation->beatTimer != nullptr) {
             implementation->beatTimer.Start();
         }
+        // Diagnostics only, and it returns without creating a timer unless the round count is set.
+        StartTabSelfTest();
         // The preview box band belongs to the launcher design table, because the height arithmetic
         // that decides how tall the card has to be reads the same two numbers.
         if (auto box = PreviewBox()) {
@@ -1861,9 +2087,6 @@ namespace winrt::OmniRepere::implementation
         // whichever picture the user asked for first, while the column sat empty.  The worker lives
         // for the window, so it starts with the window and warms the codec before it is needed.
         implementation->previewWorker = std::thread{ [this] { PreviewWorker(false); } };
-        implementation->warmTimer = CreateTimer(WarmPresentationDelayMs, true,
-            [this] { WarmResultRows(); });
-        implementation->warmTimer.Start();
         AdjustWindowBounds(LauncherIdleHeightDp);
         HideLauncher();
 
@@ -1884,7 +2107,9 @@ namespace winrt::OmniRepere::implementation
                 // The interval names which timer it was; the cost names what its action spent.
                 const omni::diag::ScopedSlowPhase tickCost("ui.timer", SlowCallbackUs,
                     static_cast<std::uint64_t>(intervalMs));
-                action();
+                // Tick bodies are WinRT delegates, which are noexcept: an exception leaving one is
+                // converted to an HRESULT and fail-fasts the process later.
+                omni::diag::GuardedBoundary("timer.tick", action);
             }
         });
         return timer;
@@ -1912,7 +2137,7 @@ namespace winrt::OmniRepere::implementation
                 omni::diag::LatencyLog::Instance().Phase("ui.queue",
                     std::chrono::steady_clock::now() - postedAt, queued);
                 const omni::diag::ScopedSlowPhase runCost("ui.run", SlowCallbackUs);
-                action();
+                omni::diag::GuardedBoundary("post.toUi", action);
             }
         });
     }
@@ -1952,6 +2177,63 @@ namespace winrt::OmniRepere::implementation
             // The urgency belongs to the frame, and the frame is gone, so the two are cleared as one.
             implementation->pendingRenderNow = false;
         }
+    }
+
+    // The page counterpart of PostRender, deliberately without the coalescer.  Two frames of one
+    // answer can be dropped for each other because the newer one describes a superset of what the
+    // older would paint; a page reply cannot be dropped at all, because it is the only thing that
+    // will ever clear pageRequestInFlight.  Only one page is in flight by construction, so a slot
+    // that holds one action is a queue of exactly the right size and a second post is a bug the
+    // guard in MergeResultPage already absorbs.
+    void MainWindow::PostPageMerge(std::function<void()> action)
+    {
+        if (!implementation || !action) {
+            return;
+        }
+        bool enqueue = false;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            implementation->pendingPageMerge = std::move(action);
+            if (!implementation->pageMergePumpQueued) {
+                implementation->pageMergePumpQueued = true;
+                enqueue = true;
+            }
+        }
+        if (!enqueue) {
+            return;
+        }
+        if (!implementation->dispatcher.TryEnqueue([weak = get_weak()]
+            {
+                if (const auto window = weak.get()) {
+                    window->RunPageMerge();
+                }
+            })) {
+            // The window is going away and the reply has nowhere to land.  The merge is dropped with
+            // the state it would have cleared, which only matters if the window survives, and it
+            // does not: a dispatcher that refuses the callback has already stopped pumping UI work.
+            std::lock_guard lock{ implementation->mutex };
+            implementation->pageMergePumpQueued = false;
+            implementation->pendingPageMerge = nullptr;
+        }
+    }
+
+    void MainWindow::RunPageMerge()
+    {
+        if (!implementation) {
+            return;
+        }
+        std::function<void()> action;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            implementation->pageMergePumpQueued = false;
+            action = std::move(implementation->pendingPageMerge);
+            implementation->pendingPageMerge = nullptr;
+        }
+        if (!action) {
+            return;
+        }
+        // Outside the lock: a merge reads the batch and repaints, and both take the mutex.
+        omni::diag::GuardedBoundary("page.merge", action);
     }
 
     // The UI-thread half.  A frame that lands inside RenderCoalesceMs of the pass before it is parked
@@ -1998,7 +2280,7 @@ namespace winrt::OmniRepere::implementation
         }
         // Outside the lock: a render pass reads the rows, and reads the same mutex to do it.
         const omni::diag::ScopedSlowPhase pumpCost("ui.pump", SlowCallbackUs);
-        action();
+        omni::diag::GuardedBoundary("render.pump", action);
     }
 
     void MainWindow::ApplyPreferences()
@@ -2191,10 +2473,17 @@ namespace winrt::OmniRepere::implementation
             }
             break;
         case WM_HOTKEY:
+            // 4: the moment the hotkey reached its handler, which is the earliest moment this process
+            // is able to name.  Whatever time the message spent queued before the UI thread got to it
+            // is not observable from here, so no number in the log claims to include it.  The braces
+            // are what let a case own a timestamp at all.
+        {
+            const auto invokedAt = std::chrono::steady_clock::now();
             if (wParam == HotkeyId && self != nullptr) {
-                self->ShowLauncher();
+                self->ShowLauncher(invokedAt);
             }
             return 0;
+        }
         case WM_DPICHANGED:
             // PerMonitorV2 requires the suggested rectangle: it preserves the window's
             // physical position while converting the same logical size to the new DPI.
@@ -2216,7 +2505,7 @@ namespace winrt::OmniRepere::implementation
             return 0;
         case TrayCallbackMessage:
             if (self != nullptr && lParam == WM_LBUTTONUP) {
-                self->ShowLauncher();
+                self->ShowLauncher(std::chrono::steady_clock::now());
             }
             else if (self != nullptr && lParam == WM_RBUTTONUP) {
                 self->ShowTrayMenu();
@@ -2224,7 +2513,7 @@ namespace winrt::OmniRepere::implementation
             return 0;
         case WM_COMMAND:
             if (self != nullptr && HIWORD(wParam) == 0 && LOWORD(wParam) == TrayShow) {
-                self->ShowLauncher();
+                self->ShowLauncher(std::chrono::steady_clock::now());
                 return 0;
             }
             if (self != nullptr && HIWORD(wParam) == 0 && LOWORD(wParam) == TrayHide) {
@@ -2232,7 +2521,7 @@ namespace winrt::OmniRepere::implementation
                 return 0;
             }
             if (self != nullptr && HIWORD(wParam) == 0 && LOWORD(wParam) == TrayExpanded) {
-                self->ShowLauncherExpanded();
+                self->ShowLauncherExpanded(std::chrono::steady_clock::now());
                 return 0;
             }
             if (self != nullptr && HIWORD(wParam) == 0 && LOWORD(wParam) == TraySettings) {
@@ -2261,6 +2550,21 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        // 4: a question starts when the person starts asking it, not when the code gets round to
+        // opening a trace.  Every consumer below clears this, so a stamp is never inherited by an
+        // answer that did not ask for it.
+        if (omni::diag::LatencyLog::Instance().Enabled()
+            && implementation->pendingInputAt.time_since_epoch().count() == 0) {
+            implementation->pendingInputAt = std::chrono::steady_clock::now();
+        }
+        // An Asian input method builds one word across several keystrokes, and TextChanged fires
+        // for every intermediate form: "zhongw" is not a question, it is a syllable on its way to
+        // becoming one.  The edit control paints the composition itself, so nothing is hidden --
+        // the query simply starts at the committed string.  This is the same guard the key
+        // handlers already use, extended to the dispatch that used to fire underneath it.
+        if (IsImeComposing(implementation->windowHandle)) {
+            return;
+        }
         const std::wstring query = SearchBox().Text().c_str();
         // A query starts on the first effective character, so a box that holds only spaces is
         // the zero-query state: cancel the in-flight search instead of asking the
@@ -2271,6 +2575,8 @@ namespace winrt::OmniRepere::implementation
             }
             implementation->lastDispatchedQuery.clear();
             implementation->lastInputAt = {};
+            // The box was emptied, which withdraws the question this stamp belongs to.
+            implementation->pendingInputAt = {};
             // P1-04: a blank box is not "no news", it is a request to stop.  Without this the
             // daemon keeps producing a batch that the generation guard then throws away, so the
             // person pays for work they explicitly cancelled.
@@ -2278,6 +2584,7 @@ namespace winrt::OmniRepere::implementation
             std::lock_guard lock{ implementation->mutex };
             implementation->pendingQuery.clear();
             ++implementation->searchGeneration;
+            implementation->settledGeometryGeneration = 0;
             implementation->hits.clear();
             ResetVisibleOrderLocked();
             PostToUi([this] { ClearResults(); });
@@ -2699,7 +3006,11 @@ namespace winrt::OmniRepere::implementation
 
     bool MainWindow::StepTypeFilter(bool forward)
     {
-        if (!implementation || FilterPanel().Visibility() != Visibility::Visible) {
+        if (!implementation) {
+            return false;
+        }
+        const auto filterPanel = FilterPanel();
+        if (!filterPanel || filterPanel.Visibility() != Visibility::Visible) {
             return false;
         }
         ApplyTypeFilter(omni::insights::StepTypeFilterIndex(implementation->typeFilter, forward));
@@ -2819,6 +3130,37 @@ namespace winrt::OmniRepere::implementation
         omni::diag::LatencyLog::Instance().Phase("xaml.container",
             std::chrono::steady_clock::duration::zero(),
             static_cast<std::uint64_t>(args.ItemIndex()) + 1);
+        // The decisive question about the same event, asked in _tmp/bench-results/tabwalk: the panel
+        // sometimes paints seven rows in twelve milliseconds and sometimes exactly one row per frame,
+        // and those are the two answers to "did layout hand me this container, or did the deferred
+        // realisation step hand it to me one at a time?".  detail carries the layout flag in bit 16 and
+        // the row position in the low bits; the phase rides along as microseconds so an analyser that
+        // only reads durations keeps reading a number that means something.
+        if (omni::diag::LatencyLog::Instance().Enabled()) {
+            // WinUI 3 projects neither InLayoutUpdate nor Phase, so the recycle flag is the one
+            // fact left that separates "the panel is building this row" from "the panel is handing
+            // the old row back".  The flag is written as its own phase so the gap histogram keeps
+            // reading xaml.container unchanged.
+            //
+            // The read is guarded because it is a cross-apartment property call made from inside a
+            // XAML callback, and C++/WinRT turns a failing HRESULT into a C++ exception.  An
+            // exception that leaves a XAML event handler does not come back to us: it surfaces as a
+            // stowed exception (0xc000027b) inside Microsoft.UI.Xaml.dll and takes the process with
+            // it, which is what the first version of this probe did on the very first container.
+            // A diagnostic that can kill the thing it is measuring is not a diagnostic.  The same
+            // shape is the leading suspect for the IME crash: a throwing property behind a XAML
+            // binding or handler has no path back to this code.
+            try {
+                const std::uint64_t flags =
+                    (args.InRecycleQueue() ? 0x10000ull : 0ull)
+                    | (static_cast<std::uint64_t>(args.ItemIndex()) + 1ull);
+                omni::diag::LatencyLog::Instance().Phase("xaml.container.flag",
+                    std::chrono::steady_clock::duration::zero(), flags);
+            } catch (...) {
+                omni::diag::LatencyLog::Instance().Phase("xaml.container.flag",
+                    std::chrono::steady_clock::duration::zero(), 0x80000000ull);
+            }
+        }
         // The event says which row changed hands and hands over no container for it, and asking
         // the generator for one mid-pass is where a row used to pick up another row's name.  All
         // this can honestly do is say that a pass is owed; SyncRowNames runs it once the list has
@@ -2937,11 +3279,16 @@ namespace winrt::OmniRepere::implementation
         SearchBox().Focus(FocusState::Programmatic);
     }
 
-    void MainWindow::OnResultPointerWheelChanged(IInspectable const&, Input::PointerRoutedEventArgs const&)
+    void MainWindow::OnResultPointerWheelChanged(IInspectable const&, Input::PointerRoutedEventArgs const& arguments)
     {
         if (!implementation) {
             return;
         }
+        // ScrollViewer marks the wheel handled whenever it actually scrolls, so a plain event
+        // subscription only sees the notches it refused.  The handler is registered
+        // handled-events-too (see Connect), and the delta is what turns a downward notch into a
+        // page request in the preview shape, where the list is exactly one page tall.
+        const double delta = arguments.GetCurrentPoint(ResultList()).Properties().MouseWheelDelta();
         {
             // 9.2: scrolling the result list freezes the visible order.
             std::lock_guard lock{ implementation->mutex };
@@ -2949,6 +3296,9 @@ namespace winrt::OmniRepere::implementation
         }
         SetListScrolling(true);
         AbortDuplicateHover();
+        if (delta < 0.0) {
+            MaybeExtendOnWheelDown();
+        }
     }
 
     void MainWindow::OnResultPointerExited(IInspectable const&, Input::PointerRoutedEventArgs const& arguments)
@@ -3011,6 +3361,24 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         omni::diag::ScopedPhase const switchPhase("filter.switch");
+        // A tab click is a settled interaction, so the geometry of its answer is committed inside the
+        // click rather than behind the settle pause and the fold park: left to those, the card reached
+        // the height of the answer 300 + 80 ms later -- and later still when Windows coalesced a
+        // background window's timers, which put the resize on screen long after the answer and read
+        // as a second hitch.  The commitment is done by the marker this flag arms in DispatchSearch,
+        // not by the projection painted below it: a provisional slice is filtered from the previous
+        // answer, so its row count is a guess and a fold sized to it is a resize the click never owed.
+        const RestoreFlag switchCommit{ implementation->filterSwitchCommit };
+        implementation->filterSwitchCommit = true;
+        // A fold still parked by the keystroke before the click predates the click.
+        implementation->parkedHeightDp = 0;
+        if (implementation->geometryHoldTimer != nullptr) {
+            implementation->geometryHoldTimer.Stop();
+        }
+        // A tab click is its own question and is measured by its own filter trace.  Any keystroke
+        // still parked here predates the click, and the local-answer path further down never
+        // dispatches at all, so an unconsumed stamp would date some later, unrelated answer.
+        implementation->pendingInputAt = {};
         const std::uint32_t selected = omni::insights::NormalizeTypeFilterIndex(filterIndex);
         // A tab click is a user-perceived interaction, so it gets its own trace rather than hiding
         // inside whatever search happened to be in flight: the number that matters is "keystroke to
@@ -3049,14 +3417,33 @@ namespace winrt::OmniRepere::implementation
         // the repaint refills it inside the same call stack, so the inspector never shows a frame of
         // nothing between the click and the answer.
         if (TypeFilterAnswerIsLocal(query)) {
-            if (!PaintTypeFilterProjection(query, filterTrace)) {
+            // A local answer is this click's whole answer and dispatches nothing, so the generation
+            // it paints on is the one the click started.
+            {
+                std::lock_guard lock{ implementation->mutex };
+                implementation->settledGeometryGeneration = implementation->searchGeneration;
+            }
+            // filter.switch is the number the user feels, and until now most of it had no name:
+            // only the tab write and the label write were timed, so the rest of the click read
+            // as one unexplained ~19 ms.  These two halves say whether a click is spent asking
+            // the daemon or painting the projection, which are opposite fixes.
+            omni::diag::ScopedPhase const paintPhase("filter.paint");
+            if (!PaintTypeFilterProjection(query, filterTrace, true)) {
                 omni::diag::LatencyLog::Instance().RenderDone(filterTrace, 0, true);
             }
             return;
         }
-        DispatchSearch(query);
-        if (!PaintTypeFilterProjection(query, filterTrace)) {
-            omni::diag::LatencyLog::Instance().RenderDone(filterTrace, 0, true);
+        {
+            omni::diag::ScopedPhase const dispatchPhase("filter.dispatch");
+            DispatchSearch(query);
+        }
+        // DispatchSearch opened a fresh generation for this click and armed it as settled, because
+        // filterSwitchCommit is still set here.  Its answer -- not the projection painted below --
+        // is the batch whose fold belongs inside the click, so the projection is reported as
+        // provisional and cannot spend the marker the answer needs.
+        omni::diag::ScopedPhase const paintPhase("filter.paint");
+        if (!PaintTypeFilterProjection(query, filterTrace, false)) {
+            omni::diag::LatencyLog::Instance().RenderDone(filterTrace, 0, false);
         }
     }
 
@@ -3137,14 +3524,21 @@ namespace winrt::OmniRepere::implementation
             std::lock_guard lock{ implementation->mutex };
             semantic = implementation->pendingOptions.semantic;
         }
-        return !semantic;
+        // The remaining case is a question asked with the ANN leg switched on.  It is still a local
+        // answer once the batch in hand is the fused one -- the daemon answers an extension-filtered
+        // request with the lexical leg for that filter, every lexical match is by construction inside
+        // the fused batch, and a batch that finished below its top-K is the whole of that batch.  A
+        // batch that has not had its ANN leg yet proves nothing about the fused answer, so it still
+        // goes out on the pipe.
+        return !semantic || implementation->unfilteredHitsSemantic;
     }
 
     // Paints the selected tab out of the batch that is already held.  It goes through RenderResults
     // rather than a copy of its logic, so the pooled rows, the tab histogram, the geometry pass and
     // the preview projection behave identically to a daemon frame -- including refusing a generation
     // this window no longer owns.
-    bool MainWindow::PaintTypeFilterProjection(std::wstring const& query, std::uint64_t traceId)
+    bool MainWindow::PaintTypeFilterProjection(std::wstring const& query, std::uint64_t traceId,
+        bool settledAnswer)
     {
         if (!implementation || implementation->unfilteredHits.empty()
             || implementation->unfilteredHitsQuery != query) {
@@ -3158,15 +3552,352 @@ namespace winrt::OmniRepere::implementation
         // The caller owns the trace: a projection painted for a tab click is timed as that click,
         // and a projection painted for anything else passes the no-trace value 0, which the
         // LatencyLog ignores.
-        RenderResults(generation, std::wstring{}, implementation->unfilteredHits,
-            implementation->unfilteredHitsComplete, traceId);
-        if (!implementation->unfilteredHitsComplete && implementation->busyTimer) {
-            // The slice on screen is provisional: RenderResults cleared the busy hint as part of
-            // painting it, and the answer that will confirm or replace it has not yet had its chance
-            // to be slow.
+        RenderResults(generation, std::wstring{}, std::vector<SearchResult>{},
+            settledAnswer, traceId, false, false, false,
+            &implementation->unfilteredHits);
+        if (!settledAnswer && implementation->busyTimer) {
+            // A provisional slice is not this click's answer: the daemon is still working on the
+            // generation the click dispatched, and the busy hint stays on screen until that frame
+            // lands -- whether or not the held batch happened to cover the whole answer before the
+            // tab narrowed it.
             implementation->busyTimer.Start();
         }
         return true;
+    }
+
+    // The footer under the rows answers two questions that are not the same question: how many results
+    // the answer has, and whether the card is holding all of them.  They differ because the batch stops
+    // at the daemon's top-K while the card stops at one page, and a footer that conflated them would
+    // promise a row the wire cannot deliver -- there is no offset on the pipe, so "load more" only ever
+    // means "the rest of what this one batch already returned".  The text is written only when it
+    // changed, so paging through a settled answer costs no property writes.
+    void MainWindow::RefreshResultTray()
+    {
+        if (!implementation) {
+            return;
+        }
+        const auto tray = ResultTray();
+        if (!tray) {
+            return;
+        }
+        const int pageRows = std::max(1, launcher::VisibleRowsFor(implementation->expandedBrowse));
+        const std::size_t listed = implementation->listedHits.size();
+        // "More" has two honest sources: rows already folded into the batch but not yet painted, and
+        // a wire walk that can still return rows.  Reaching top-K is not a promise that a total
+        // exists -- only a reported total says what the answer really holds.
+        const bool moreLocal = implementation->candidateHits.size() > listed;
+        const bool moreWire = !implementation->pageRequestFailed
+            && !implementation->pageRequestExhausted
+            && (implementation->candidateNextCursor.has_value()
+                || (!implementation->candidateHasTotal
+                    && implementation->candidateHits.size() >= implementation->topK));
+        const bool held = moreLocal || moreWire;
+        const bool capped = !implementation->candidateHasTotal
+            && implementation->candidateHits.size() >= implementation->topK;
+        const bool show = !implementation->noMatchVisible && listed != 0
+            && (launcher::ShowsResultTray(static_cast<long long>(implementation->projectedTotal),
+                    pageRows)
+                || held);
+        // Geometry reads this flag, so it is set even on the way out: a footer that stopped drawing
+        // while the card still reserved its line would leave a band of nothing at the bottom.
+        implementation->trayVisible = show;
+        if (!show) {
+            if (const auto more = ResultTrayLoadMore();
+                more && more.Visibility() != Visibility::Collapsed) {
+                more.Visibility(Visibility::Collapsed);
+            }
+            if (tray.Visibility() != Visibility::Collapsed) {
+                tray.Visibility(Visibility::Collapsed);
+            }
+            return;
+        }
+        // The count is what is on the card, not the batch in hand and not top-K: claiming "50+" for a
+        // page of seven was a promise the wire could not keep.  A real total is still reported when
+        // the daemon sent one.
+        std::wstring message;
+        if (implementation->candidateHasTotal) {
+            const std::wstring total = std::to_wstring(implementation->candidateTotal);
+            message = held ? L"共 " + total + L" 个结果 · 继续下滑加载更多"
+                           : L"已显示全部 " + total + L" 个结果";
+        }
+        else {
+            const std::wstring shown = std::to_wstring(listed);
+            if (held) {
+                message = L"已显示前 " + shown + L" 条 · 继续下滑加载更多";
+            }
+            else if (capped) {
+                message = L"已显示前 " + shown + L" 条 · 结果不止这些";
+            }
+            else {
+                message = L"已显示全部 " + shown + L" 个结果";
+            }
+        }
+        const winrt::hstring wanted{ message };
+        if (const auto label = ResultTrayText(); label && label.Text() != wanted) {
+            label.Text(wanted);
+        }
+        if (const auto more = ResultTrayLoadMore()) {
+            const auto wantedVisibility = held ? Visibility::Visible : Visibility::Collapsed;
+            if (more.Visibility() != wantedVisibility) {
+                more.Visibility(wantedVisibility);
+            }
+        }
+        if (tray.Visibility() != Visibility::Visible) {
+            tray.Visibility(Visibility::Visible);
+        }
+    }
+
+    // A click on the footer asks the same question the wheel asks.  ExtendResultPage already refuses
+    // when a page is in flight, when the walk is exhausted and when the batch is fully on the card,
+    // so the button cannot double-spend a page even if the click lands mid-round-trip.
+    void MainWindow::OnResultTrayLoadMore(IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation) {
+            return;
+        }
+        ExtendResultPage();
+    }
+
+    // Pages the card one viewport deeper into the answer it already holds.  Bounded by construction:
+    // the window it asks for grows by one viewport per call, is capped by the row-window constant and
+    // again by the render cap, and the function refuses as soon as the batch fits inside the window --
+    // which it must, because the batch is at most top-K rows.  So a scroll at the bottom of a long
+    // answer stops costing anything once the whole batch is on the card.
+    bool MainWindow::ExtendResultPage()
+    {
+        if (!implementation || implementation->candidateHits.empty()) {
+            return false;
+        }
+        const int pageRows = std::max(1, launcher::VisibleRowsFor(implementation->expandedBrowse));
+        const std::size_t window = std::min<std::size_t>(MaxRenderedResults,
+            static_cast<std::size_t>(launcher::PagedRowWindow(
+                implementation->candidatePage, pageRows)));
+        if (implementation->candidateHits.size() > window) {
+            ++implementation->candidatePage;
+            // Same generation, same tab, same batch: the pass repaints, and the pageExtension flag is
+            // what keeps it from reporting a batch that did not arrive.
+            RenderResults(implementation->candidateGeneration, std::wstring{},
+                std::vector<SearchResult>{}, implementation->lastBatchFinal, 0, false, false, true,
+                &implementation->candidateHits);
+            return true;
+        }
+        // The batch in hand is exhausted.  Ask the daemon for the next slice of the same ranking;
+        // the reply lands on the worker and MergeResultPage appends it, so a scroll costs a queued
+        // job and never a blocked UI thread.
+        return RequestNextResultPage();
+    }
+
+    // Queues one page request for the answer on screen.  The cursor is the daemon offset into the
+    // ranking the first batch was cut from, so the walk stays one coherent order rather than a
+    // concatenation of per-call rankings.  Bounded twice: at most one request is in flight, and the
+    // card stops at MaxRenderedResults regardless of how much ranking the daemon still has.
+    bool MainWindow::RequestNextResultPage()
+    {
+        if (!implementation) {
+            return false;
+        }
+        // The catch-all tab is the client-side complement of the four named sets -- the daemon has
+        // no predicate for "everything those do not claim", so a page requested under that tab would
+        // append rows the tab is defined not to show.  It pages locally only.
+        if (implementation->typeFilter == omni::insights::TypeFilterOther) {
+            return false;
+        }
+        std::lock_guard lock{ implementation->mutex };
+        if (implementation->pageRequestInFlight || implementation->pageRequestExhausted
+            || implementation->pageRequestFailed) {
+            return false;
+        }
+        if (implementation->candidateHits.size() >= MaxRenderedResults) {
+            implementation->pageRequestExhausted = true;
+            return false;
+        }
+        // The daemon cuts every page from the same fusion window the streamed batch came from
+        // (ADR-IPC-WIRE-005), so a streamed answer without a cursor continues exactly where the rows
+        // on screen stop.  Starts at zero were the pre-alignment workaround: they folded a prefix the
+        // card already held, added nothing, and made one scroll look like a no-op.
+        std::uint64_t cursor = static_cast<std::uint64_t>(implementation->candidateHits.size());
+        if (implementation->candidateNextCursor.has_value()) {
+            cursor = *implementation->candidateNextCursor;
+        }
+        else if (implementation->candidateHasTotal && implementation->candidateTotal == 0) {
+            // The answer is known to be empty; there is nothing to walk.
+            implementation->pageRequestExhausted = true;
+            return false;
+        }
+        // The daemon rejects a cursor at or past its ceiling, and beyond it no row is ranked.
+        if (cursor >= omni::ipc::wire::MaxTopK) {
+            implementation->pageRequestExhausted = true;
+            return false;
+        }
+        implementation->pageRequestInFlight = true;
+        implementation->pendingPage = true;
+        implementation->pendingPageCursor = cursor;
+        implementation->pendingPageEpoch = implementation->answerEpoch;
+        implementation->pendingPageGeneration = implementation->candidateGeneration;
+        implementation->pendingPageFilter = implementation->typeFilter;
+        implementation->pendingPageQuery = implementation->generationQuery;
+        implementation->pendingPageTopK = implementation->topK;
+        implementation->pendingPageFilters = CurrentFilters();
+        implementation->pendingPageOptions = implementation->submittedOptions;
+        implementation->signal.notify_all();
+        return true;
+    }
+
+    // Folds a page reply into the batch the card holds.  Runs on the UI thread, after the worker has
+    // done the IPC round trip.  A reply whose epoch, generation or tab has moved on is dropped whole:
+    // appending it would describe a ranking the current answer never asked for.  A failed reply ends
+    // the walk but keeps the rows already on screen -- a page that could not load is not an answer
+    // that went away.
+    void MainWindow::MergeResultPage(std::uint64_t generation, std::uint32_t filter,
+        std::uint64_t cursor, std::uint64_t epoch, std::vector<SearchResult> hits, bool hasTotal,
+        std::size_t total, std::optional<std::uint64_t> nextCursor, std::wstring error)
+    {
+        if (!implementation) {
+            return;
+        }
+        if (generation != implementation->candidateGeneration || epoch != implementation->answerEpoch
+            || filter != implementation->candidateFilter) {
+            return;
+        }
+        // The cursor identifies the request, not just the answer: a duplicate or retried reply for an
+        // older offset has the same generation, epoch and tab, and folding it again would move the
+        // walk backwards over rows the card already holds.  Only RequestNextResultPage writes this
+        // field, and it writes it on the UI thread, which is where this comparison runs.
+        if (cursor != implementation->pendingPageCursor) {
+            return;
+        }
+        implementation->pageRequestInFlight = false;
+        if (!error.empty()) {
+            implementation->pageRequestFailed = true;
+            RefreshResultTray();
+            return;
+        }
+        if (hasTotal) {
+            implementation->candidateTotal = total;
+            implementation->candidateHasTotal = true;
+        }
+        // Fold exactly like the display boundary does: object id first, then the normalized path, and
+        // the better score wins.  Order is otherwise the ranking order, so a page appends behind the
+        // rows already read instead of re-sorting under the person.
+        const std::size_t before = implementation->candidateHits.size();
+        std::vector<SearchResult> merged;
+        merged.reserve(std::min<std::size_t>(MaxRenderedResults, before + hits.size()));
+        std::unordered_set<std::uint64_t> seenIds;
+        std::unordered_set<std::wstring> seenPaths;
+        seenIds.reserve(before);
+        seenPaths.reserve(before);
+        for (SearchResult& hit : implementation->candidateHits) {
+            if (hit.objectId != 0) {
+                seenIds.insert(hit.objectId);
+            }
+            if (!hit.path.empty()) {
+                seenPaths.insert(NormalizePathKey(TrimTrailingSeparators(hit.path)));
+            }
+            merged.push_back(std::move(hit));
+        }
+        std::size_t added = 0;
+        for (SearchResult& hit : hits) {
+            std::wstring pathKey;
+            if (!hit.path.empty()) {
+                pathKey = NormalizePathKey(TrimTrailingSeparators(hit.path));
+            }
+            if ((hit.objectId != 0 && seenIds.count(hit.objectId) != 0)
+                || (!pathKey.empty() && seenPaths.count(pathKey) != 0)) {
+                continue;
+            }
+            if (merged.size() >= MaxRenderedResults) {
+                break;
+            }
+            if (hit.objectId != 0) {
+                seenIds.insert(hit.objectId);
+            }
+            if (!pathKey.empty()) {
+                seenPaths.insert(std::move(pathKey));
+            }
+            merged.push_back(std::move(hit));
+            ++added;
+        }
+        implementation->candidateHits = std::move(merged);
+        implementation->candidateNextCursor = nextCursor;
+        if (!nextCursor.has_value()) {
+            implementation->pageRequestExhausted = true;
+        }
+        if (implementation->candidateHits.size() >= MaxRenderedResults) {
+            implementation->pageRequestExhausted = true;
+        }
+        // One viewport deeper per delivered page, but only when the page actually widened the answer:
+        // the cursor-zero fold of a streamed batch normally adds a handful of boundary rows, and an
+        // empty fold must not turn the wheel into a page turn that shows nothing new.
+        if (added > 0) {
+            ++implementation->candidatePage;
+            // The gate stays spent: the cooldown in MaybeExtendOnWheelDown re-opens it, so a fast
+            // scroll walks one page at a time instead of one page per round trip.
+            RenderResults(implementation->candidateGeneration, std::wstring{},
+                std::vector<SearchResult>{}, implementation->lastBatchFinal, 0, false, false, true,
+                &implementation->candidateHits);
+            return;
+        }
+        // No new row, but the walk advanced: repaint the footer so the count and the "more" state
+        // stay honest without paying for a row pass.
+        RefreshResultTray();
+    }
+
+    // The scroll position is the only signal that someone has run out of rows, and reading it is
+    // cheap: the viewer is found by walking a bounded stretch of the visual tree, and the answer is
+    // three doubles.  One row of tolerance is what makes the next page arrive before the last one runs
+    // out rather than after the wheel has hit a wall.
+    void MainWindow::MaybeExtendForScroll()
+    {
+        if (!implementation || implementation->candidateHits.empty()) {
+            return;
+        }
+        auto const viewer = FindListScrollViewer(ResultList(), 0);
+        if (!viewer) {
+            return;
+        }
+        const double rowHeightDp = implementation->density == insights::GuiDensity::Compact
+            ? CompactResultRowHeightDp
+            : ResultRowHeightDp;
+        if (!launcher::ScrolledNearEndDp(viewer.ExtentHeight(), viewer.ViewportHeight(),
+                viewer.VerticalOffset(), rowHeightDp)) {
+            return;
+        }
+        ExtendResultPage();
+    }
+
+    // The preview shape has no scroll extent to run out of, so the wheel has to be read as the
+    // request itself.  Bounded by the same page window ExtendResultPage already enforces, and by
+    // the one-page-per-gesture gate, so a flick cannot walk the batch faster than a settle cycle.
+    void MainWindow::MaybeExtendOnWheelDown()
+    {
+        if (!implementation || implementation->candidateHits.empty()) {
+            return;
+        }
+        const bool held = implementation->candidateHits.size() > implementation->listedHits.size();
+        bool nearEnd = false;
+        if (implementation->listScrollable) {
+            if (auto const viewer = FindListScrollViewer(ResultList(), 0)) {
+                const double rowHeightDp = implementation->density == insights::GuiDensity::Compact
+                    ? CompactResultRowHeightDp
+                    : ResultRowHeightDp;
+                nearEnd = launcher::ScrolledNearEndDp(viewer.ExtentHeight(),
+                    viewer.ViewportHeight(), viewer.VerticalOffset(), rowHeightDp);
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const long long sincePage = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - implementation->wheelPageConsumedAt).count();
+        // A spent page re-opens after the cooldown even when the gesture never settles, so a long
+        // continuous scroll still walks one page at a time instead of stopping at page one.
+        const bool consumed = implementation->wheelPageConsumed
+            && !launcher::WheelPageCooldownElapsed(true, sincePage, WheelPageCooldown.count());
+        if (!launcher::WheelPullsNextPage(held, implementation->listScrollable, nearEnd, consumed)) {
+            return;
+        }
+        if (ExtendResultPage()) {
+            implementation->wheelPageConsumed = true;
+            implementation->wheelPageConsumedAt = now;
+        }
     }
 
     SearchFilters MainWindow::CurrentFilters()
@@ -3241,6 +3972,12 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        // Taken and cleared before anything can leave this function.  Every early exit below -- a
+        // box that went blank, a query over the byte cap -- is a dispatch that opens no trace, so a
+        // stamp allowed to outlive them would date the next unrelated answer by however long the
+        // person paused between the two questions.
+        const std::chrono::steady_clock::time_point inputAt = implementation->pendingInputAt;
+        implementation->pendingInputAt = {};
         // Bounded work: an over-long query is rejected rather than forwarded, and the
         // superseded request id is queued so the worker can cancel it.
         // MAX_QUERY_LEN is counted in UTF-8 bytes by the daemon, so the local gate
@@ -3255,6 +3992,8 @@ namespace winrt::OmniRepere::implementation
                 implementation->pendingQuery.clear();
                 implementation->generationQuery.clear();
                 ++implementation->searchGeneration;
+                // A blank box is not a click's question, so it owns no settled geometry either.
+                implementation->settledGeometryGeneration = 0;
                 implementation->hits.clear();
                 ResetVisibleOrderLocked();
                 const std::uint64_t superseded = implementation->inFlightRequestId;
@@ -3269,6 +4008,12 @@ namespace winrt::OmniRepere::implementation
         }
         const std::uint64_t traceId = omni::diag::LatencyLog::Instance().BeginTrace(
             omni::diag::TraceKind::Search);
+        // Only a new generation is the answer to that keystroke.  A semantic refine sits behind the
+        // settle pause deliberately, so dating it from the keystroke would book an intentional wait
+        // as latency; its line honestly reports inputQueueMs=-1.
+        if (newGeneration) {
+            omni::diag::LatencyLog::Instance().MarkInputAt(traceId, inputAt);
+        }
         std::uint64_t generation = 0;
         {
             std::lock_guard lock{ implementation->mutex };
@@ -3281,6 +4026,12 @@ namespace winrt::OmniRepere::implementation
                 implementation->generationUsesExtensionFilter
                     = !implementation->pendingFilters.extensions.empty();
                 ++implementation->searchGeneration;
+                // A keystroke is a typing burst, not a click: it must not inherit a click's marker, or
+                // its final batch would fold through a pause it is not part of.  A dispatch made from
+                // a tab click arms its own generation instead, so that answer folds inside the click.
+                implementation->settledGeometryGeneration = implementation->filterSwitchCommit
+                    ? implementation->searchGeneration
+                    : 0;
                 ResetVisibleOrderLocked();
                 const std::uint64_t superseded = implementation->inFlightRequestId;
                 implementation->inFlightRequestId = 0;
@@ -3302,7 +4053,13 @@ namespace winrt::OmniRepere::implementation
         // that collapse-and-regrow is what made the filter row and the list blink between keystrokes.
         // The first generation of a query still reserves only the chrome, so an empty box never opens
         // a hole the size of a list it does not have.
-        const bool surfaceShown = ResultsHost().Visibility() == Visibility::Visible;
+        const auto resultsHost = ResultsHost();
+        const bool surfaceShown = resultsHost && resultsHost.Visibility() == Visibility::Visible;
+        // A tab click re-asks the same query under a narrower tab, so the card the person is looking
+        // at is still the right card: folding it to the chrome height and growing it back to the
+        // answer was two window resizes per click, and the pair is what read as a hitch.  Only the
+        // settled answer the click itself armed may commit the geometry.
+        const bool keepSurface = surfaceShown || implementation->filterSwitchCommit;
         implementation->lastBatchFinal = false;
         // The rows from the previous keystroke deliberately stay on the card.  Clearing them here
         // folded the surface onto the search box and grew it back on every character, which is the
@@ -3321,23 +4078,28 @@ namespace winrt::OmniRepere::implementation
         // The tab strip is part of the results surface, not part of an answer: mock 2 draws it
         // together with the list, and hiding it while a query is in flight is exactly what made
         // the filter row flicker between keystrokes.  The reserved chrome already counts its 32 dp.
-        FilterPanel().Visibility(Visibility::Visible);
+        SetElementVisibility(FilterPanel(), Visibility::Visible);
         // mock 2/3/4 carry no permanent status row, so the row only earns height when it has
         // something the person still has to read: a notice.  The busy hint asks for the row
         // itself, in ShowBusy.
-        SetStatusPanelVisible(!StatusText().Text().empty());
-        if (surfaceShown) {
+        const auto statusText = StatusText();
+        SetStatusPanelVisible(statusText && !statusText.Text().empty());
+        if (keepSurface) {
             // Leave the card exactly as it stands; RenderResults resizes it once the batch is here,
             // so nothing moves while the new answer is in flight.
-            ResultsHost().Visibility(Visibility::Visible);
+            SetElementVisibility(resultsHost, Visibility::Visible);
         }
         else {
-            ResultsHost().Visibility(Visibility::Collapsed);
+            SetElementVisibility(resultsHost, Visibility::Collapsed);
             AdjustWindowBounds(SearchBoxHeightDp + ResultChromeHeightDp, false);
         }
     }
 
     void MainWindow::SearchWorker()
+    // A worker thread is a thread entry point: nothing above it can report a
+    // failure, so an exception that escapes becomes std::terminate and the launcher
+    // disappears.  The loop loses one feature instead, and the log says which.
+    try
     {
         SearchClient client;
         while (true) {
@@ -3346,23 +4108,76 @@ namespace winrt::OmniRepere::implementation
             SearchOptions options;
             std::uint64_t generation = 0;
             std::uint64_t traceId = 0;
+            // A page job is taken only when the query queue is empty, so a keystroke always outranks
+            // a scroll.  The copy is taken under the mutex that guards the pending slots; the fields
+            // themselves stay untouched afterwards, because MergeResultPage matches the reply against
+            // the cursor that asked for it and a cleared cursor would refuse every answer.
+            bool pageJob = false;
+            std::uint64_t pageCursor = 0;
+            std::uint64_t pageEpoch = 0;
+            std::uint64_t pageGeneration = 0;
+            std::uint32_t pageFilter = 0;
+            std::size_t pageTopK = 0;
             {
                 std::unique_lock lock{ implementation->mutex };
-                implementation->signal.wait(lock, [this, generation]
+                implementation->signal.wait(lock, [this]
                 {
-                    return implementation->exitRequested || !implementation->pendingQuery.empty();
+                    return implementation->exitRequested || !implementation->pendingQuery.empty()
+                        || implementation->pendingPage;
                 });
                 if (implementation->exitRequested) {
                     return;
                 }
-                query = implementation->pendingQuery;
-                filters = implementation->pendingFilters;
-                options = implementation->submittedOptions;
-                generation = implementation->searchGeneration;
-                traceId = implementation->pendingTraceId;
-                implementation->pendingTraceId = 0;
-                implementation->pendingQuery.clear();
-                implementation->searchInFlight = true;
+                if (!implementation->pendingQuery.empty()) {
+                    query = implementation->pendingQuery;
+                    filters = implementation->pendingFilters;
+                    options = implementation->submittedOptions;
+                    generation = implementation->searchGeneration;
+                    traceId = implementation->pendingTraceId;
+                    implementation->pendingTraceId = 0;
+                    implementation->pendingQuery.clear();
+                    implementation->searchInFlight = true;
+                }
+                else {
+                    pageJob = true;
+                    pageCursor = implementation->pendingPageCursor;
+                    pageEpoch = implementation->pendingPageEpoch;
+                    pageGeneration = implementation->pendingPageGeneration;
+                    pageFilter = implementation->pendingPageFilter;
+                    pageTopK = implementation->pendingPageTopK;
+                    query = implementation->pendingPageQuery;
+                    filters = implementation->pendingPageFilters;
+                    options = implementation->pendingPageOptions;
+                    implementation->pendingPage = false;
+                }
+            }
+            if (pageJob) {
+                // One bounded page cut from the same ranking the streamed batch came from.  The reply
+                // leaves this thread through PostPageMerge, which is the only path that can clear the
+                // in-flight flag, so a transport failure still ends the walk instead of wedging it.
+                SearchRequest pageRequest;
+                pageRequest.query = std::move(query);
+                pageRequest.topK = pageTopK;
+                pageRequest.filters = std::move(filters);
+                pageRequest.options = std::move(options);
+                SearchReply pageReply;
+                try {
+                    pageReply = client.SearchPage(pageRequest, pageCursor);
+                } catch (...) {
+                    pageReply.hits.clear();
+                    pageReply.nextCursor.reset();
+                    pageReply.hasTotal = false;
+                    pageReply.error = L"daemon is unavailable";
+                }
+                PostPageMerge([this, pageGeneration, pageFilter, pageCursor, pageEpoch,
+                    hasTotal = pageReply.hasTotal, total = pageReply.total,
+                    nextCursor = pageReply.nextCursor, error = std::move(pageReply.error),
+                    hits = std::move(pageReply.hits)]
+                {
+                    MergeResultPage(pageGeneration, pageFilter, pageCursor, pageEpoch,
+                        std::move(hits), hasTotal, total, nextCursor, std::move(error));
+                });
+                continue;
             }
 
             omni::diag::LatencyLog::Instance().WorkerStart(traceId);
@@ -3371,15 +4186,21 @@ namespace winrt::OmniRepere::implementation
             request.topK = implementation->topK;
             request.filters = std::move(filters);
             request.options = std::move(options);
+            // Read once here, outside the stream callback.  Whether the ANN leg was asked for is a
+            // property of the request this worker owns, and the callback is written so that it holds
+            // nothing but what it needs -- reading the request from inside it would mean capturing it.
+            const bool semanticRequested = request.options.semantic;
             omni::diag::LatencyLog::Instance().RequestSent(traceId);
             SearchReply reply;
             try {
                 reply = client.StreamSearchFiltered(request,
-                [this, generation, traceId](SearchReply const& batch)
+                [this, generation, traceId, semanticRequested](SearchReply const& batch)
             {
                 omni::diag::LatencyLog::Instance().CountFrame(traceId);
-                omni::diag::LatencyLog::Instance().FirstFrame(traceId,
-                    static_cast<std::uint32_t>(batch.hits.size()));
+                if (!batch.startFrame) {
+                    omni::diag::LatencyLog::Instance().FirstFrame(traceId,
+                        static_cast<std::uint32_t>(batch.hits.size()));
+                }
                 bool current = false;
                 bool keepListedRows = false;
                 std::vector<SearchResult> hits;
@@ -3390,6 +4211,12 @@ namespace winrt::OmniRepere::implementation
                     if (current) {
                         if (implementation->searchInFlight && batch.requestId != 0) {
                             implementation->inFlightRequestId = batch.requestId;
+                        }
+                        // Start has no ranking. Painting it would discard the
+                        // previous generation's reusable rows just before the
+                        // lexical batch arrives, and reset the reorder window.
+                        if (batch.startFrame) {
+                            return;
                         }
                         if (implementation->visibleOrderGeneration != generation) {
                             ResetVisibleOrderLocked();
@@ -3420,10 +4247,16 @@ namespace winrt::OmniRepere::implementation
                     }
                 }
                 if (current && !keepListedRows) {
-                    PostRender([this, generation, traceId, error = std::move(error),
+                    // Read on the worker, not on the UI thread.  Whether the ANN leg was asked for is a
+                    // property of the frame being painted, not of whatever the box has moved on to
+                    // asking by the time the UI thread gets here, and submittedOptions has already
+                    // moved ahead of a refine that is in flight.
+                    const bool semanticFrame = semanticRequested;
+                    PostRender([this, generation, traceId, semanticFrame, error = std::move(error),
                         hits = std::move(hits)]
                     {
-                        RenderResults(generation, error, std::move(hits), false, traceId);
+                        RenderResults(generation, error, std::move(hits), false, traceId, false,
+                            semanticFrame);
                     });
                 }
                 });
@@ -3469,12 +4302,14 @@ namespace winrt::OmniRepere::implementation
                 && reply.error.empty() && hits.empty()
                 && settledQueryBytes.has_value() && *settledQueryBytes <= MaxQueryLength;
             if (current) {
+                const bool semanticFrame = request.options.semantic;
                 omni::diag::LatencyLog::Instance().FinalFrame(traceId,
                     static_cast<std::uint32_t>(hits.size()));
-                PostRender([this, generation, traceId, refineAfterEmpty,
+                PostRender([this, generation, traceId, refineAfterEmpty, semanticFrame,
                     error = std::move(reply.error), hits = std::move(hits)]
                 {
-                    RenderResults(generation, error, std::move(hits), true, traceId, refineAfterEmpty);
+                    RenderResults(generation, error, std::move(hits), true, traceId, refineAfterEmpty,
+                        semanticFrame);
                     if (refineAfterEmpty) {
                         if (implementation && implementation->refineTimer) {
                             implementation->refineTimer.Stop();
@@ -3485,15 +4320,21 @@ namespace winrt::OmniRepere::implementation
             }
         }
     }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.search", std::current_exception());
+    }
 
     void MainWindow::RenderResults(std::uint64_t generation, std::wstring const& error,
-        std::vector<SearchResult> hits, bool final, std::uint64_t traceId, bool refineFollows)
+        std::vector<SearchResult> hits, bool final, std::uint64_t traceId, bool refineFollows,
+        bool semanticFrame, bool pageExtension, std::vector<SearchResult> const* heldBatch)
     {
         if (!implementation) {
             return;
         }
         std::wstring batchQuery;
         bool filteredBatch = false;
+        bool settledFrame = false;
         {
             std::lock_guard lock{ implementation->mutex };
             if (generation != implementation->searchGeneration) {
@@ -3501,6 +4342,44 @@ namespace winrt::OmniRepere::implementation
             }
             batchQuery = implementation->generationQuery;
             filteredBatch = implementation->generationUsesExtensionFilter;
+            // The marker is read and spent under the same lock that vouches for the generation, and
+            // only a frame that is the whole answer may spend it: a page turn is more of the same
+            // answer and a provisional projection is not the answer at all.  A failed answer is not
+            // an answer either, so an error frame must not spend it.
+            if (error.empty()
+                && omni::insights::LauncherFoldFrameMaySpendMarker(final, pageExtension)) {
+                settledFrame = omni::insights::LauncherFoldBatchIsSettled(
+                    final, generation, implementation->settledGeometryGeneration);
+                if (settledFrame) {
+                    implementation->settledGeometryGeneration = 0;
+                }
+            }
+        }
+        // A page window belongs to an answer, not to a render pass.  A new generation is a new
+        // question and a different type tab is a different narrowing of it, so either one starts
+        // again at the top of its own answer; a later frame for the same question -- the streamed
+        // batch, the semantic refine, a local tab projection -- keeps whatever depth the person has
+        // scrolled to, because yanking a card back to row one under someone who is reading row
+        // thirty is the one thing a streaming answer must never do.
+        if (generation != implementation->candidateGeneration
+            || implementation->typeFilter != implementation->candidateFilter) {
+            implementation->candidateGeneration = generation;
+            implementation->candidateFilter = implementation->typeFilter;
+            implementation->candidatePage = 1;
+            // A new question retires the walk into the old answer: its cursor indexes a ranking
+            // this query never asked for, and its epoch is what drops a page reply that is still
+            // on the wire.  The pending page is cleared under the mutex because the worker owns it.
+            implementation->candidateNextCursor.reset();
+            implementation->candidateTotal = 0;
+            implementation->candidateHasTotal = false;
+            implementation->pageRequestInFlight = false;
+            implementation->pageRequestExhausted = false;
+            implementation->pageRequestFailed = false;
+            ++implementation->answerEpoch;
+            {
+                std::lock_guard lock{ implementation->mutex };
+                implementation->pendingPage = false;
+            }
         }
         omni::diag::LatencyLog::Instance().RenderStart(traceId);
         // A repaint is where the frame is either kept or lost, and it is a chain of passes rather
@@ -3515,6 +4394,10 @@ namespace winrt::OmniRepere::implementation
         };
         // Whether folding the card is allowed at all while this answer is on screen.
         implementation->lastBatchFinal = final;
+        // The one frame a tab click's marker may be spent on: the final batch of the generation the
+        // click started, decided above.  The geometry pass clears this on read, so no later pass can
+        // inherit it.
+        implementation->lastBatchSettled = settledFrame;
         if (implementation->busyTimer) {
             implementation->busyTimer.Stop();
         }
@@ -3525,19 +4408,28 @@ namespace winrt::OmniRepere::implementation
                 if (generation == implementation->searchGeneration) {
                     implementation->hits.clear();
                     // A failed answer describes nothing, so it must not be what a later tab click
-                    // paints from.
+                    // paints from, and it certainly does not prove that the ANN leg ran.
                     implementation->unfilteredHits.clear();
                     implementation->unfilteredHitsQuery.clear();
                     implementation->unfilteredHitsComplete = false;
+                    implementation->unfilteredHitsSemantic = false;
+                    implementation->unfilteredHitsGeneration = 0;
+                    // A failed answer is not the answer a tab click was promised, so the marker it
+                    // armed retires here.  Leaving it armed would let a later frame of the same
+                    // generation -- a retry, a refine -- fold as though the click had been answered
+                    // without ever showing the fold was owed to a batch that succeeded.
+                    implementation->settledGeometryGeneration = 0;
                 }
             }
             ResetRendered();
+            implementation->trayVisible = false;
+            SetElementVisibility(ResultTray(), Visibility::Collapsed);
             const std::wstring message = omni::ipc::IsDaemonTransportFailure(error)
                 ? std::wstring{ L"正在重新连接索引服务\x2026" }
                 : L"搜索失败：" + error;
             ShowStatus(winrt::hstring{ message });
             SetStatusPanelVisible(true);
-            FilterPanel().Visibility(Visibility::Visible);
+            SetElementVisibility(FilterPanel(), Visibility::Visible);
             if (filteredBatch) {
                 RefreshTypeFilterLabels(batchQuery);
             }
@@ -3546,10 +4438,35 @@ namespace winrt::OmniRepere::implementation
             }
             SetNoMatchVisible(final);
             UpdateResultGeometry(false);
+            // A failed answer owes no picture either.  ResetRendered drops the rows without touching
+            // the preview on purpose -- every caller repaints what it is about to show -- and here
+            // what it shows is an empty list, so the picture of the file that is no longer listed has
+            // to be withdrawn before the inspector decides what the column has left to describe.
+            ClearPreview();
             UpdateDetailsPanel();
             omni::diag::LatencyLog::Instance().RenderDone(traceId, 0, final);
             return;
         }
+        // Defensive fold at the display boundary: the daemon already folds content groups and
+        // nested-root aliases, but an older daemon or a partially assembled batch must not paint
+        // the same physical file twice.  Deduping before the counts keeps the tab totals, the
+        // projected total, the page window and the listed rows describing one answer.  A batch this
+        // window recorded was folded on the way in, so folding it again spends a pass and an
+        // allocation to prove that the answer is still the same answer -- which is what a tab click
+        // used to do, and it measured 1.6 ms of an 18 ms paint.
+        if (heldBatch == nullptr) {
+            hits = omni::insights::DedupeHits(std::move(hits),
+                [](SearchResult const& hit) { return hit.objectId; },
+                [](SearchResult const& hit) {
+                    return hit.path.empty()
+                        ? std::wstring{}
+                        : NormalizePathKey(TrimTrailingSeparators(hit.path));
+                },
+                [](SearchResult const& candidate, SearchResult const& current) {
+                    return candidate.score > current.score;
+                });
+        }
+        phase("render.dedupe", heldBatch != nullptr ? heldBatch->size() : hits.size());
         // Counted here, before the projection and before the render cap: the six numbers describe
         // an unfiltered batch, because only such a batch can speak for all six tabs.  An answer
         // that already carries a type tab extension set leaves them as they were -- recounting it
@@ -3557,6 +4474,15 @@ namespace winrt::OmniRepere::implementation
         // the histogram no longer belongs to this text.
         if (filteredBatch) {
             RefreshTypeFilterLabels(batchQuery);
+        }
+        else if (pageExtension || heldBatch != nullptr) {
+            // The histogram, the six labels and the batch kept for the tabs all describe an answer
+            // that has just arrived.  A page turn is the same answer with more of it on screen, so
+            // recounting it would spend a keystroke's worth of label writes to say nothing, and
+            // re-recording the batch would let the window into it masquerade as the whole of it.
+            // A tab painted from the recorded batch is the same case from the other side: the
+            // numbers already on the labels are the numbers for this exact batch, and writing the
+            // batch back over itself was a second deep copy of all fifty hits per click.
         }
         else {
             NoteTypeFilterCounts(hits, batchQuery);
@@ -3567,18 +4493,48 @@ namespace winrt::OmniRepere::implementation
             // instead of waiting for the pipe.
             std::lock_guard lock{ implementation->mutex };
             if (generation == implementation->searchGeneration) {
+                const bool freshBatch = generation != implementation->unfilteredHitsGeneration
+                    || implementation->unfilteredHitsQuery != batchQuery;
+                implementation->unfilteredHitsGeneration = generation;
                 implementation->unfilteredHitsQuery = batchQuery;
                 implementation->unfilteredHits = hits;
                 implementation->unfilteredHitsComplete
                     = final && hits.size() < implementation->topK;
+                if (freshBatch) {
+                    implementation->unfilteredHitsSemantic = false;
+                }
+                if (semanticFrame && final) {
+                    implementation->unfilteredHitsSemantic = true;
+                }
             }
         }
         // The type tabs are a projection over this batch: the counts above read the whole batch and
         // the list below shows the selected slice, which is why the tab that is underlined reports a
         // total larger than the rows on screen.  Projecting before the cap also means the cap trims
         // what the person can reach rather than what was counted.
-        phase("render.counts", hits.size());
-        if (implementation->typeFilter != omni::insights::TypeFilterAll) {
+        phase("render.counts", heldBatch != nullptr ? heldBatch->size() : hits.size());
+        // Narrow to the selected tab.  A held batch belongs to the window, so its slice is copied
+        // rather than moved out -- which is still the cheap direction, because a tab usually matches
+        // a fraction of the batch while the call site copy it replaces was the whole of it.
+        if (heldBatch != nullptr) {
+            if (pageExtension) {
+                // The batch kept for paging is already narrowed to this tab, and the page window
+                // below reads it directly, so there is nothing to narrow here.
+            }
+            else if (implementation->typeFilter == omni::insights::TypeFilterAll) {
+                hits = *heldBatch;
+            }
+            else {
+                hits.reserve(heldBatch->size());
+                for (SearchResult const& hit : *heldBatch) {
+                    if (omni::insights::MatchesTypeFilter(
+                        implementation->typeFilter, hit.kind, hit.path)) {
+                        hits.push_back(hit);
+                    }
+                }
+            }
+        }
+        else if (implementation->typeFilter != omni::insights::TypeFilterAll) {
             std::vector<SearchResult> slice;
             slice.reserve(hits.size());
             for (SearchResult& hit : hits) {
@@ -3589,33 +4545,61 @@ namespace winrt::OmniRepere::implementation
             }
             hits = std::move(slice);
         }
-        if (hits.size() > MaxRenderedResults) {
-            hits.resize(MaxRenderedResults);
+        // One answer, one page window.  The batch stays whole in candidateHits and the card is handed
+        // the first rows of it, because a batch of fifty used to become fifty live rows to answer a
+        // question whose first page is seven -- and a pass that clears fourteen to fifty live rows
+        // measured 27..73 ms, about 1.4 ms per item notification, which is the lag this paging exists
+        // to remove.  The render cap stays as the outer bound on the window, so paging deeper into one
+        // answer can never grow the visual tree past what the card was already allowed to hold.
+        // The answer this pass pages from: the narrowed batch in hand, or -- for a page turn inside
+        // a batch the window already keeps -- that batch itself, read without a copy.
+        std::vector<SearchResult> const& source
+            = pageExtension && heldBatch != nullptr ? *heldBatch : hits;
+        implementation->projectedTotal = source.size();
+        const int pageRows = std::max(1, launcher::VisibleRowsFor(implementation->expandedBrowse));
+        const std::size_t rowWindow = std::min<std::size_t>(MaxRenderedResults,
+            static_cast<std::size_t>(launcher::PagedRowWindow(
+                implementation->candidatePage, pageRows)));
+        // The row pass pads a short answer out to one page so that a type tab can replace the
+        // answer without taking containers away from the panel.  Releasing a realized container
+        // costs about what painting one does -- 1.77..2.13 ms each, six of them in a row on a
+        // switch to a shorter tab -- and the padded positions come out of the same position-keyed
+        // pool, so the differ below finds nothing to move.  The window is the page and not the
+        // paged window: positions past one page only exist while the answer itself fills them, so
+        // a deep page can never inflate the padding held under a short answer.  Both shapes pad
+        // now.  An answer-shaped card has no room for positions it does not show, which is why the
+        // list is told it may not scroll while the answer fits one page (see UpdateResultGeometry).
+        implementation->rowWindow = static_cast<std::size_t>(pageRows);
+        std::vector<SearchResult> page;
+        page.reserve(std::min(source.size(), rowWindow));
+        for (std::size_t index = 0; index < source.size() && index < rowWindow; ++index) {
+            page.push_back(source[index]);
         }
+        // A page turn arrives holding a copy of the batch the card already has, so refreshing it here
+        // would copy the whole answer to record that nothing new arrived.
+        if (!pageExtension) {
+            implementation->candidateHits = std::move(hits);
+            implementation->wheelPageConsumed = false;
+        }
+        hits = std::move(page);
         phase("render.project", hits.size());
-        // 33: streaming batches reuse the bound ResultItem instances instead of
-        // rebuilding every row, so a late batch costs one pass over the changed
-        // tail rather than a full visual-tree rebuild.
-        std::unordered_map<std::int64_t, winrt::OmniRepere::ResultItem> reusable;
-        reusable.reserve(implementation->rendered.size());
-        for (winrt::OmniRepere::ResultItem const& item : implementation->rendered) {
-            reusable.insert_or_assign(item.ObjectId(), item);
-        }
+        // 33: streaming batches reuse the bound ResultItem instances instead of rebuilding every
+        // row, so a late batch costs one pass over the changed tail rather than a full visual-tree
+        // rebuild.  The reuse is keyed on the position in the page (see rowPool) and not on the
+        // file, because the reuse the panel actually pays for is the container's, not the object's.
+        // RenderItem writes every property the row template binds and compares before it writes, so
+        // a slot that changes occupant repaints only the parts that differ from the last occupant.
         std::vector<winrt::OmniRepere::ResultItem> next;
         next.reserve(hits.size());
-        for (SearchResult const& hit : hits) {
-            const std::int64_t objectId = static_cast<std::int64_t>(hit.objectId);
-            winrt::OmniRepere::ResultItem item{ nullptr };
-            auto const pooled = reusable.find(objectId);
-            if (pooled != reusable.end()) {
-                item = pooled->second;
-                reusable.erase(pooled);
+        for (std::size_t index = 0; index < hits.size(); ++index) {
+            if (index == implementation->rowPool.size()) {
+                implementation->rowPool.push_back(make<implementation::ResultItem>());
+                implementation->poolBlank.push_back(0);
             }
-            else {
-                item = make<implementation::ResultItem>();
-            }
-            RenderItem(item, hit);
-            next.push_back(std::move(item));
+            winrt::OmniRepere::ResultItem const& item = implementation->rowPool[index];
+            implementation->poolBlank[index] = 0;
+            RenderItem(item, hits[index]);
+            next.push_back(item);
         }
         implementation->rendered = std::move(next);
         // Everything that answers "which row is this?" reads the list, so it reads this.
@@ -3657,10 +4641,20 @@ namespace winrt::OmniRepere::implementation
         // rows.mutate inside them: 8.4 ms measured, 0.4 ms of it accounted for.  Which of the two
         // calls spends the rest is the difference between a row-synchronisation problem and a
         // scroll-into-view problem, and the two need opposite fixes.
-        const auto syncAt = std::chrono::steady_clock::now();
-        const int activeRow = SyncRowSlots();
+        const int activeRow = SyncRowSlots(false);
         phase("rows.slots", implementation->rows.size());
-        ScrollRowIntoView(ResultList(), activeRow);
+        // Only a new active row needs a layout pass: scrolling to the row already on screen was a
+        // full measure on every repaint and bought nothing.  There used to be a third trigger here,
+        // "the collection was just reset", because a reset drops the scroll offset and the card then
+        // has to re-anchor.  The row pass no longer resets -- it moves the changed middle -- so the
+        // offset survives a batch and the anchor only follows the row the person is on.
+        if (activeRow >= 0
+            && (activeRow != implementation->lastActiveRow
+                || generation != implementation->lastActiveGeneration)) {
+            ScrollRowIntoView(ResultList(), activeRow);
+            implementation->lastActiveRow = activeRow;
+            implementation->lastActiveGeneration = generation;
+        }
         phase("rows.intoview", static_cast<std::uint64_t>(activeRow + 1));
         phase("render.rows", implementation->rows.size());
         // Guide 2.4.2: an intermediate zero result must not be presented as the answer.  A lexical pass
@@ -3674,18 +4668,33 @@ namespace winrt::OmniRepere::implementation
         // A finished answer replaces the failure that explained why there was none, so a notice is
         // consumed here instead of sticking under every later query.  Shell failures do not re-render,
         // so those stay until the next answer, which is the behaviour the person expects.
-        if (final && !StatusText().Text().empty()) {
-            StatusText().Text(L"");
+        const auto statusText = StatusText();
+        const auto busyText = BusyText();
+        if (final && statusText && !statusText.Text().empty()) {
+            statusText.Text(L"");
         }
-        SetStatusPanelVisible(BusyText().Visibility() == Visibility::Visible
-            || !StatusText().Text().empty());
+        SetStatusPanelVisible((busyText && busyText.Visibility() == Visibility::Visible)
+            || (statusText && !statusText.Text().empty()));
         // The type tabs are always part of the results surface.  Gating them on the query text made
         // the row appear for a `文档:` prefix and vanish for a plain word, which the mockups never do.
-        FilterPanel().Visibility(Visibility::Visible);
+        SetElementVisibility(FilterPanel(), Visibility::Visible);
         SetNoMatchVisible(showNoMatch);
-        ResultsHost().Visibility(implementation->listedHits.empty() && !showNoMatch
-            ? Visibility::Collapsed
-            : Visibility::Visible);
+        // Before the geometry batch opens, because the tray is one of the bands the pass commits: the
+        // footer decides its own visibility and geometry is the only reader of it.
+        RefreshResultTray();
+        // An answer that has not arrived yet is not an answer with nothing in it, and with the inspector
+        // open the card has already committed to a page of body.  Folding the host for the stretch
+        // between two batches threw the card -- and every row inside it -- away and rebuilt it a frame
+        // later, which is the realisation the fixed page exists to avoid.  The pill still folds: a blank
+        // box owes nothing but the search box.
+        // Only the pill folds here.  A confirmed zero keeps its own message row, and a question whose
+        // batch has not landed keeps the card it already owns -- folding the host for that stretch
+        // threw away every realised row and rebuilt it a frame later, and it also left the surface
+        // "not shown", which is what made DispatchSearch open a 70 dp chrome strip on the next click.
+        const bool interimFold = implementation->listedHits.empty() && !showNoMatch
+            && omni::insights::IsBlankQuery(SearchBox().Text().c_str());
+        SetElementVisibility(ResultsHost(),
+            interimFold ? Visibility::Collapsed : Visibility::Visible);
         // One geometry commit for the whole pass.  The scope opens before anything in the card can ask
         // for a height and commits from the state the pass finishes in, which is the only state a person
         // can ever see -- the UI thread has been inside this function the entire time.
@@ -3722,43 +4731,12 @@ namespace winrt::OmniRepere::implementation
         const bool firstReveal = implementation->targetHeightDp <= LauncherIdleHeightDp;
         UpdateResultGeometry(firstReveal);
         phase("render.geometry", 0);
-        // Diagnostics only, and the reason it is honest: XAML arranges the tree it was just told
-        // about on the next layout opportunity, after this function has returned, so no phase
-        // wrapped around this call can see it.  Asking for the layout here charges the same work to
-        // a name, and the later pass finds the tree already arranged and costs nothing extra.
-        if (omni::diag::LatencyLog::Instance().Enabled()) {
-            const auto probeRows = static_cast<std::uint64_t>(implementation->rows.size());
-            // Each forced layout gets its own scope now: they sit one after another, so an outer scope
-            // charged the list's arrange to nothing and the root's to both, and the two numbers could
-            // not be added up.
-            {
-                const omni::diag::ScopedPhase listLayout("list.layout", probeRows);
-                ResultList().UpdateLayout();
-            }
-            {
-                const omni::diag::ScopedPhase forcedLayout("xaml.layout", probeRows);
-                RootGrid().UpdateLayout();
-            }
-            // The one number that separates "the list is laying out every row" from "the rows are
-            // virtualised and each one is expensive": a container count near the row total is a list
-            // that realises everything, a count near the viewport is a DataTemplate too heavy for the
-            // rows it does realise.  Those two need opposite fixes, and Extent against Viewport says
-            // which of them the card is in.
-            const auto list = ResultList();
-            omni::diag::LatencyLog::Instance().Phase("xaml.viewport",
-                std::chrono::steady_clock::duration::zero(),
-                static_cast<std::uint64_t>(std::max(0.0, list.ActualHeight())));
-            std::uint64_t realized = 0;
-            {
-                const omni::diag::ScopedPhase walk("xaml.walk", probeRows);
-                realized = CountRowContainers(list, 0);
-            }
-            omni::diag::LatencyLog::Instance().Phase("xaml.realized",
-                std::chrono::steady_clock::duration::zero(), realized);
-        }
         omni::diag::LatencyLog::Instance().RenderDone(traceId,
             static_cast<std::uint32_t>(implementation->listedHits.size()), final);
-        if (!final) {
+        // Two things do not belong to a page turn: the announcement, which describes an answer that has
+        // just stopped changing rather than more of one that had already stopped, and the viewport
+        // warm, which would spend the speculative lane on rows a scroll asked for.
+        if (!final || pageExtension) {
             return;
         }
         // The answer has stopped changing, so the viewport is worth warming: a picture the person can
@@ -3780,8 +4758,17 @@ namespace winrt::OmniRepere::implementation
         if (item == nullptr) {
             return;
         }
-        item.ObjectId(static_cast<std::int64_t>(hit.objectId));
-        const winrt::hstring title{ hit.name };
+        const std::int64_t objectId = static_cast<std::int64_t>(hit.objectId);
+        if (item.ObjectId() != objectId) {
+            item.ObjectId(objectId);
+        }
+        // Listary-style row: files and folders share one list, a folder is titled with its own
+        // name and the line underneath names the directory that holds it.  Only the display text
+        // changes here: the shell icon key, the dedup key and every file action keep receiving the
+        // raw physical path, so a trailing separator on a folder hit is preserved.
+        const omni::insights::ResultPathPresentation pathPresentation =
+            omni::insights::PresentResultPath(hit.kind, hit.name, hit.path);
+        const winrt::hstring title{ pathPresentation.title };
         if (item.Title() != title) {
             item.Title(title);
         }
@@ -3806,7 +4793,7 @@ namespace winrt::OmniRepere::implementation
         // frame serves every row of it.  A family whose frame has not landed yet keeps the chip
         // above and asks exactly once; the frame arrives from the worker and repaints the row.
         std::wstring iconKey;
-        if (platform::NormalizeShellIconKey(hit.path, iconKey)) {
+        if (ResolveShellIconKey(hit.path, pathPresentation.directory, iconKey)) {
             bool keyed = false;
             Media::ImageSource icon{ nullptr };
             for (std::pair<std::wstring, Media::ImageSource> const& entry : implementation->iconCache) {
@@ -3855,12 +4842,12 @@ namespace winrt::OmniRepere::implementation
         if (item.Evidence() != value) {
             item.Evidence(value);
         }
-        item.EvidenceVisibility(Visibility::Visible);
+        if (item.EvidenceVisibility() != Visibility::Visible) {
+            item.EvidenceVisibility(Visibility::Visible);
+        }
 
-        std::wstring directory{ hit.path };
-        const std::size_t separator = directory.find_last_of(L"\\/");
-        directory = separator == std::wstring::npos ? std::wstring{} : directory.substr(0, separator);
-        const winrt::hstring location{ ElidePathMiddle(directory, MaxLocationChars) };
+        const winrt::hstring location{
+            ElidePathMiddle(pathPresentation.parent, MaxLocationChars) };
         if (item.Location() != location) {
             item.Location(location);
         }
@@ -3875,11 +4862,21 @@ namespace winrt::OmniRepere::implementation
         else if (hit.indexedMtimeMs) {
             metadata = FormatTime(*hit.indexedMtimeMs);
         }
-        item.Metadata(winrt::hstring{ metadata });
+        const winrt::hstring metadataValue{ metadata };
+        if (item.Metadata() != metadataValue) {
+            item.Metadata(metadataValue);
+        }
         // The metadata slot shares its line with the always-present location, so
         // collapsing it cannot move anything.
-        item.MetadataVisibility(metadata.empty() ? Visibility::Collapsed : Visibility::Visible);
-        item.KindText(winrt::hstring{ hit.kind });
+        const Visibility metadataVisibility =
+            metadata.empty() ? Visibility::Collapsed : Visibility::Visible;
+        if (item.MetadataVisibility() != metadataVisibility) {
+            item.MetadataVisibility(metadataVisibility);
+        }
+        const winrt::hstring kindText{ hit.kind };
+        if (item.KindText() != kindText) {
+            item.KindText(kindText);
+        }
         // documents/效果图 always draws 修改时间 and 大小, but the query plane answers both as
         // absent on the launcher path.  The backend value wins whenever it exists; otherwise the
         // row asks the bounded stat worker for the file it is about to display and fills in from
@@ -3900,12 +4897,18 @@ namespace winrt::OmniRepere::implementation
                 RequestFileMeta(hit.path);
             }
         }
-        item.ModifiedText(winrt::hstring{ modifiedMs
+        const winrt::hstring modifiedText{ modifiedMs
             ? FormatTime(*modifiedMs)
-            : std::wstring{} });
-        item.SizeText(winrt::hstring{ sizeBytes
+            : std::wstring{} };
+        if (item.ModifiedText() != modifiedText) {
+            item.ModifiedText(modifiedText);
+        }
+        const winrt::hstring sizeText{ sizeBytes
             ? FormatSize(*sizeBytes)
-            : std::wstring{} });
+            : std::wstring{} };
+        if (item.SizeText() != sizeText) {
+            item.SizeText(sizeText);
+        }
 
         const winrt::hstring path{ hit.path };
         if (item.Path() != path) {
@@ -3983,6 +4986,10 @@ namespace winrt::OmniRepere::implementation
     }
 
     void MainWindow::FileMetaWorker()
+    // A worker thread is a thread entry point: nothing above it can report a
+    // failure, so an exception that escapes becomes std::terminate and the launcher
+    // disappears.  The loop loses one feature instead, and the log says which.
+    try
     {
         while (true) {
             std::wstring path;
@@ -4022,6 +5029,10 @@ namespace winrt::OmniRepere::implementation
                 });
             }
         }
+    }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.fileMeta", std::current_exception());
     }
 
     void MainWindow::ApplyFileMetas()
@@ -4132,6 +5143,10 @@ namespace winrt::OmniRepere::implementation
     }
 
     void MainWindow::ShellIconWorker()
+    // A worker thread is a thread entry point: nothing above it can report a
+    // failure, so an exception that escapes becomes std::terminate and the launcher
+    // disappears.  The loop loses one feature instead, and the log says which.
+    try
     {
         while (true) {
             std::wstring key;
@@ -4174,6 +5189,10 @@ namespace winrt::OmniRepere::implementation
                 });
             }
         }
+    }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.shellIcon", std::current_exception());
     }
 
     void MainWindow::ApplyShellIcons()
@@ -4256,8 +5275,9 @@ namespace winrt::OmniRepere::implementation
                 continue;
             }
             const std::wstring path{ item.Path() };
+            const std::wstring glyph{ item.Glyph() };
             std::wstring itemKey;
-            if (!platform::NormalizeShellIconKey(path, itemKey)) {
+            if (!ResolveShellIconKey(path, glyph == FolderGlyph, itemKey)) {
                 continue;
             }
             const auto found = paintedByKey.find(itemKey);
@@ -4297,18 +5317,37 @@ namespace winrt::OmniRepere::implementation
             }
             return;
         }
+        const auto panel = DetailsPanel();
+        const auto list = ResultList();
+        const auto icon = DetailsIcon();
+        const auto title = DetailsTitle();
+        const auto subtitleElement = DetailsSubtitle();
+        const auto preview = DetailsPreview();
+        const auto pathText = DetailsPathText();
+        const auto modifiedText = DetailsModifiedText();
+        const auto sizeText = DetailsSizeText();
+        const auto mediaLabelElement = DetailsMediaLabel();
+        const auto mediaTextElement = DetailsMediaText();
+        const auto statusTextElement = DetailsStatusText();
+        const auto statusLabelElement = DetailsStatusLabel();
+        const auto typeText = DetailsTypeText();
+        if (!panel) {
+            return;
+        }
         const winrt::OmniRepere::ResultItem item = SelectedItem();
         // The row answers for the location it shows, not for the batch entry it was born from: an
         // open group puts several physical locations on screen under one objectId, and the inspector
         // has to describe the one under the highlight.  Asked by list position through the same
         // table the hover and the shell actions use, so all three always agree.
-        std::optional<SearchResult> hit = SlotHit(ResultList().SelectedIndex());
+        std::optional<SearchResult> hit = SlotHit(list ? list.SelectedIndex() : -1);
         if (item == nullptr || !hit.has_value()) {
-            DetailsPanel().Visibility(Visibility::Collapsed);
+            panel.Visibility(Visibility::Collapsed);
             return;
         }
-        DetailsPanel().Visibility(Visibility::Visible);
-        DetailsIcon().Glyph(item.Glyph());
+        panel.Visibility(Visibility::Visible);
+        if (icon) {
+            icon.Glyph(item.Glyph());
+        }
         // Mockup 03 repeats the row's leading icon in the inspector header, so the header borrows
         // the row's already-resolved icon and the two visibilities that choose between the shell
         // glyph and the coloured chip.  They are copied, never recomputed, so the header can never
@@ -4323,15 +5362,26 @@ namespace winrt::OmniRepere::implementation
             }
             chip.Visibility(item.ChipVisibility());
         }
-        DetailsTitle().Text(item.Title());
+        if (title) {
+            title.Text(item.Title());
+        }
         const std::wstring typeName{ omni::insights::ResultTypeName(hit->kind, hit->path) };
+        const bool directoryHit = omni::insights::IsDirectoryHit(hit->kind, hit->path);
         std::wstring subtitle{ typeName };
-        if (hit->indexedSize) {
+        // A folder's indexed size is not rendered: the byte count either belongs to the directory
+        // entry itself or is missing, and neither answers "how big is this folder".
+        if (hit->indexedSize && !directoryHit) {
             subtitle += L" \xB7 " + FormatSize(*hit->indexedSize);
         }
-        DetailsSubtitle().Text(winrt::hstring{ subtitle });
-        DetailsPreview().Text(item.Evidence());
-        DetailsPathText().Text(item.Path());
+        if (subtitleElement) {
+            subtitleElement.Text(winrt::hstring{ subtitle });
+        }
+        if (preview) {
+            preview.Text(item.Evidence());
+        }
+        if (pathText) {
+            pathText.Text(item.Path());
+        }
         // Same rule as the row: the daemon wins, and the bounded stat worker covers the columns
         // the mock always draws.  The inspector asks for exactly one file, so it does not have to
         // share the per-pass budget of the list.
@@ -4351,12 +5401,16 @@ namespace winrt::OmniRepere::implementation
                 RequestFileMeta(hit->path);
             }
         }
-        DetailsModifiedText().Text(winrt::hstring{ modifiedMs
-            ? FormatTime(*modifiedMs)
-            : std::wstring{} });
-        DetailsSizeText().Text(winrt::hstring{ sizeBytes
-            ? FormatSizeWithBytes(*sizeBytes)
-            : std::wstring{} });
+        if (modifiedText) {
+            modifiedText.Text(winrt::hstring{ modifiedMs
+                ? FormatTime(*modifiedMs)
+                : std::wstring{} });
+        }
+        if (sizeText) {
+            sizeText.Text(winrt::hstring{ sizeBytes && !directoryHit
+                ? FormatSizeWithBytes(*sizeBytes)
+                : std::wstring{} });
+        }
         // mock 4 draws 文件信息 as one row per fact, and only the facts it knows.  The media row
         // therefore names itself after whatever the hit actually matched on, and the status row
         // only appears for a source the daemon reported as offline.
@@ -4370,29 +5424,39 @@ namespace winrt::OmniRepere::implementation
             mediaLabel = L"匹配时间点";
             mediaText = FormatMediaTimestamp(*hit->bestTimestampSeconds);
         }
-        DetailsMediaLabel().Text(winrt::hstring{ mediaLabel });
-        DetailsMediaText().Text(winrt::hstring{ mediaText });
-        DetailsMediaLabel().Visibility(mediaText.empty() ? Visibility::Collapsed : Visibility::Visible);
-        DetailsMediaText().Visibility(mediaText.empty() ? Visibility::Collapsed : Visibility::Visible);
+        if (mediaLabelElement) {
+            mediaLabelElement.Text(winrt::hstring{ mediaLabel });
+            mediaLabelElement.Visibility(mediaText.empty() ? Visibility::Collapsed : Visibility::Visible);
+        }
+        if (mediaTextElement) {
+            mediaTextElement.Text(winrt::hstring{ mediaText });
+            mediaTextElement.Visibility(mediaText.empty() ? Visibility::Collapsed : Visibility::Visible);
+        }
         const bool offline = IsOfflinePath(hit->path);
-        DetailsStatusText().Visibility(offline ? Visibility::Visible : Visibility::Collapsed);
-        DetailsStatusLabel().Visibility(offline ? Visibility::Visible : Visibility::Collapsed);
-        if (offline) {
+        if (statusTextElement) {
+            statusTextElement.Visibility(offline ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (statusLabelElement) {
+            statusLabelElement.Visibility(offline ? Visibility::Visible : Visibility::Collapsed);
+        }
+        if (offline && statusTextElement) {
             // 35: the badge keeps the literal token so it stays greppable.
-            DetailsStatusText().Text(winrt::hstring{ L"离线 Offline" });
+            statusTextElement.Text(winrt::hstring{ L"离线 Offline" });
         }
         std::wstring extension;
         const std::size_t lastSeparator = hit->path.find_last_of(L"\\/");
         const std::size_t lastDot = hit->path.find_last_of(L'.');
-        if (hit->kind == L"file" && lastDot != std::wstring::npos
+        if (!directoryHit && hit->kind == L"file" && lastDot != std::wstring::npos
             && (lastSeparator == std::wstring::npos || lastDot > lastSeparator)) {
             extension = hit->path.substr(lastDot + 1u);
         }
         // mock 4 spells the type out as "Microsoft Word 文档 (.docx)"; the raw business kind only
         // survives when there is no extension to name the format from.
-        DetailsTypeText().Text(winrt::hstring{ extension.empty()
-            ? typeName
-            : typeName + L" (." + extension + L")" });
+        if (typeText) {
+            typeText.Text(winrt::hstring{ extension.empty()
+                ? typeName
+                : typeName + L" (." + extension + L")" });
+        }
     }
 
     void MainWindow::WireItemContainer(
@@ -4421,6 +5485,15 @@ namespace winrt::OmniRepere::implementation
         // from the row's own text, so every row went silent.
         Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
             container, item.AutomationName());
+        // A blank is the page holding itself open, not a row.  It is drawn as nothing and a pointer
+        // that lands on it means "the whitespace under a short answer", which must leave the Active
+        // Result and the inspector on whatever real row held them.  The tail line of an open group
+        // is the other row with no objectId and it does take clicks, which is why the test also
+        // asks for no title.  Containers are recycled between items, so the flag goes both ways.
+        const bool blank = item.ObjectId() == 0 && item.Title().empty();
+        if (container.IsHitTestVisible() == blank) {
+            container.IsHitTestVisible(!blank);
+        }
     }
 
     // Give every realized row the name of the row it is showing.
@@ -4436,7 +5509,7 @@ namespace winrt::OmniRepere::implementation
     // disagree with itself.
     void MainWindow::SyncRowNames()
     {
-        if (!implementation || !implementation->rowNamesDirty) {
+        if (!implementation || implementation->updatingRows || !implementation->rowNamesDirty) {
             return;
         }
         implementation->rowNamesDirty = false;
@@ -4444,10 +5517,37 @@ namespace winrt::OmniRepere::implementation
         // count: a position the virtualizing panel has not realized answers with no container, and
         // asking it costs nothing beyond that.  WireItemContainer is a no-op for exactly those.
         const std::int32_t count = static_cast<std::int32_t>(ResultList().Items().Size());
+        // The question the audit could not answer: a pass over fifty positions that finds no
+        // container at all means the panel virtualised the rows and every one of them is heavy when
+        // it is placed, while fifty containers means the cost is in the rows themselves.  The two
+        // need opposite fixes.  The count rides along on a pass that was going to happen anyway and
+        // asks the list no layout question, so unlike the warm-up this recorder cannot change what
+        // the list does -- which is the whole reason it is allowed to sit here at all.
+        const bool traced = omni::diag::LatencyLog::Instance().Enabled();
+        const auto namesAt = std::chrono::steady_clock::now();
+        std::int32_t realized = 0;
         for (std::int32_t index = 0; index < count; ++index) {
             if (auto container = ResultList().ContainerFromIndex(index).try_as<ListViewItem>()) {
+                ++realized;
                 WireItemContainer(container, container.Content().try_as<winrt::OmniRepere::ResultItem>());
             }
+        }
+        if (traced) {
+            const auto returnedAt = std::chrono::steady_clock::now();
+            omni::diag::LatencyLog::Instance().Phase("rows.realized", returnedAt - namesAt,
+                static_cast<std::uint64_t>(realized));
+            // How tall the list is on screen, in dp, sitting beside the number of rows the panel
+            // actually made.  The pair is what the audit was missing: eight rows in a viewport that
+            // fits eight says the row itself costs, eight rows in a viewport that fits three says the
+            // panel is placing rows nobody can see, and those two want opposite fixes.
+            // ActualHeight is a read of what layout already computed, so unlike UpdateLayout it asks
+            // the list to do nothing; before the first measure it is NaN, which reports as zero
+            // along with any other non-finite or negative value rather than as a wrapped number.
+            const auto viewportAt = std::chrono::steady_clock::now();
+            const double viewportDp = ResultList().ActualHeight();
+            const auto measuredAt = std::chrono::steady_clock::now();
+            omni::diag::LatencyLog::Instance().Phase("rows.viewport", measuredAt - viewportAt,
+                viewportDp > 0.0 && viewportDp < 1.0e9 ? static_cast<std::uint64_t>(viewportDp) : 0);
         }
     }
 
@@ -4493,9 +5593,23 @@ namespace winrt::OmniRepere::implementation
         }
     }
 
+    // How far the arrows and Page keys may go.  The list holds the page as well as the answer, and
+    // a position that names no file is not a row somebody can be standing on: the Active Result,
+    // the inspector and Quick Look all answer "nothing" for it, so a walk that reached it would
+    // look like a row that lost its file.  Clamped by the collection too, because the count is
+    // published with the tables but the list itself is reconciled after them.
+    int MainWindow::NavigableRowCount()
+    {
+        if (!implementation) {
+            return 0;
+        }
+        return static_cast<int>(std::min(implementation->realRowCount,
+            static_cast<std::size_t>(ResultList().Items().Size())));
+    }
+
     void MainWindow::SelectNext()
     {
-        const int count = static_cast<int>(ResultList().Items().Size());
+        const int count = NavigableRowCount();
         if (count == 0) {
             return;
         }
@@ -4504,11 +5618,17 @@ namespace winrt::OmniRepere::implementation
         index = index < 0 ? 0 : std::min(index + 1, count - 1);
         ResultList().SelectedIndex(index);
         ScrollRowIntoView(ResultList(), index);
+        // The arrow key reached the last row the card is holding.  Whether the answer has more to give
+        // is a size comparison against the batch, so the key that reveals it costs nothing when it is
+        // already showing everything there is.
+        if (index >= count - 1) {
+            ExtendResultPage();
+        }
     }
 
     void MainWindow::SelectPrevious()
     {
-        const int count = static_cast<int>(ResultList().Items().Size());
+        const int count = NavigableRowCount();
         if (count == 0) {
             return;
         }
@@ -4524,7 +5644,7 @@ namespace winrt::OmniRepere::implementation
     // page size the step degenerates to one row, so a short list cannot jump past its own end.
     void MainWindow::PageResults(bool forward)
     {
-        const int count = static_cast<int>(ResultList().Items().Size());
+        const int count = NavigableRowCount();
         if (count == 0) {
             return;
         }
@@ -4537,6 +5657,9 @@ namespace winrt::OmniRepere::implementation
             : std::max(index < 0 ? 0 : index - page, 0);
         ResultList().SelectedIndex(next);
         ScrollRowIntoView(ResultList(), next);
+        if (next >= count - 1) {
+            ExtendResultPage();
+        }
     }
 
     bool MainWindow::ToggleSelectedDuplicate(bool expand)
@@ -4581,22 +5704,36 @@ namespace winrt::OmniRepere::implementation
                 continue;
             }
             SearchResult const& hit = implementation->listedHits[index];
-            // Guide 7.1: the badge counts physical locations and the expansion lists them, so the
-            // parent's own location is the first of the rows below rather than a fifth thing beside
-            // them.  The wire carries only a handful of samples per hit, so beyond those the group
-            // ends with one line that counts what it cannot name.
-            std::vector<SearchResult> copies;
-            copies.reserve(hit.duplicateSamples.size() + 1u);
-            copies.push_back(CopyRowHit(hit, hit.path));
+            // Guide 7.1: the badge counts physical locations and the expansion lists them.  The
+            // parent row already names one of them -- its own path -- so the rows below carry only
+            // the other locations.  Re-listing the parent's path put the same physical file on
+            // screen twice, once as the opened group and once as its first child, which reads as a
+            // failed dedupe.  The parent stays the actionable row for its own location.  The wire
+            // carries only a handful of samples per hit, so beyond those the group ends with one
+            // line that counts what it cannot name.
+            // The set of child rows is the same rule in both places: duplicate groups are easy to
+            // count twice because the parent already names one location.  Keep it in the tested
+            // header instead of growing a second copy here.
+            std::vector<insights::duplicates::CopySample> samples;
+            samples.reserve(hit.duplicateSamples.size());
             for (GroupSample const& sample : hit.duplicateSamples) {
-                if (sample.path.empty()) {
-                    // A location with no path can be neither opened, revealed nor described, so it
-                    // is not a row; the count at the end of the group accounts for it instead.
-                    continue;
-                }
-                SearchResult copy = CopyRowHit(hit, sample.path);
-                if (!sample.name.empty()) {
-                    copy.name = sample.name;
+                insights::duplicates::CopySample candidate;
+                candidate.objectId = sample.objectId;
+                candidate.path = sample.path;
+                candidate.name = sample.name;
+                candidate.key = NormalizePathKey(TrimTrailingSeparators(sample.path));
+                samples.push_back(std::move(candidate));
+            }
+            const std::wstring parentKey =
+                NormalizePathKey(TrimTrailingSeparators(hit.path));
+            const std::vector<insights::duplicates::CopySample> children =
+                insights::duplicates::ChildLocations(hit.objectId, parentKey, samples);
+            std::vector<SearchResult> copies;
+            copies.reserve(children.size());
+            for (insights::duplicates::CopySample const& child : children) {
+                SearchResult copy = CopyRowHit(hit, child.path);
+                if (!child.name.empty()) {
+                    copy.name = child.name;
                 }
                 copies.push_back(std::move(copy));
             }
@@ -4629,8 +5766,12 @@ namespace winrt::OmniRepere::implementation
             while (group->items.size() > copies.size()) {
                 group->items.pop_back();
             }
+            // The parent row is itself one of the counted locations, so the rows below plus that
+            // one are what the group has actually named.  Counting only the rows below would
+            // claim one extra unnamed location for every open group.
+            const std::uint32_t namedLocations = static_cast<std::uint32_t>(copies.size()) + 1u;
             const std::wstring hidden = insights::duplicates::SummarizeHiddenLocations(
-                parent.DuplicateCount(), static_cast<std::uint32_t>(copies.size()));
+                parent.DuplicateCount(), namedLocations);
             if (hidden.empty()) {
                 group->overflow = nullptr;
             }
@@ -4713,6 +5854,9 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::OnResultSelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
     {
+        if (!implementation || implementation->updatingRows) {
+            return;
+        }
         // Guide 6.1: the Active Result may have moved by keyboard or pointer; the right column
         // follows it instead of showing a stale object.
         UpdateDetailsPanel();
@@ -5162,14 +6306,21 @@ namespace winrt::OmniRepere::implementation
         }
         const auto list = ResultList();
         const int items = static_cast<int>(list.Items().Size());
-        if (items <= 0) {
+        // The cap is spent on rows that can be previewed.  The page past the end of the answer is
+        // drawn as nothing and asks the projection for nothing, so a queue that counted it would
+        // warm fewer real rows for nothing in return.  `items` stays the collection count: the
+        // extent below is divided by it, and blanks are part of what the panel lays out.
+        const int rows = static_cast<int>(
+            std::min<std::size_t>(implementation->realRowCount,
+                static_cast<std::size_t>(items)));
+        if (rows <= 0) {
             return;
         }
         std::vector<int> ordered;
         ordered.reserve(MaxPreviewViewportRows);
-        const auto append = [&ordered, items](int index)
+        const auto append = [&ordered, rows](int index)
         {
-            if (index < 0 || index >= items
+            if (index < 0 || index >= rows
                 || ordered.size() >= MaxPreviewViewportRows) {
                 return;
             }
@@ -5217,6 +6368,10 @@ namespace winrt::OmniRepere::implementation
 
 
     void MainWindow::PreviewWorker(bool speculative)
+    // A worker thread is a thread entry point: nothing above it can report a
+    // failure, so an exception that escapes becomes std::terminate and the launcher
+    // disappears.  The loop loses one feature instead, and the log says which.
+    try
     {
         // Two lanes on purpose.  A prefetch the person has already moved away from still has to finish
         // its pipe round trip before the queue can advance, and that round trip is not always cheap --
@@ -5302,6 +6457,12 @@ namespace winrt::OmniRepere::implementation
                 // key free for a file the thumbnail plane has not produced yet.
                 omni::insights::PreviewSurface fallback;
                 bool fallbackDecoded = false;
+                // A video source cannot be decoded by WIC here, and the
+                // ingest plane's cached first keyframe is the only bitmap a
+                // video row ever shows.  A miss therefore stays blank instead
+                // of spending a bounded read on a container this decoder
+                // cannot open.
+                const bool sourceIsVideo = omni::insights::HasVideoExtension(path);
                 std::optional<std::uint64_t> declared = hit.indexedSize;
                 if (!declared) {
                     WIN32_FILE_ATTRIBUTE_DATA data{};
@@ -5310,7 +6471,7 @@ namespace winrt::OmniRepere::implementation
                             | data.nFileSizeLow;
                     }
                 }
-                if (declared && *declared <= MaxPreviewFallbackSourceBytes) {
+                if (!sourceIsVideo && declared && *declared <= MaxPreviewFallbackSourceBytes) {
                     omni::diag::ScopedPhase phase("preview.source");
                     fallbackDecoded = omni::insights::DecodePreviewSurface(path.c_str(),
                         static_cast<std::uint32_t>(PreviewDecodePixelWidth), fallback);
@@ -5357,6 +6518,10 @@ namespace winrt::OmniRepere::implementation
                 PresentPreview(generation, path, hit, source, surface, neighbor);
             });
         }
+    }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.preview", std::current_exception());
     }
 
     // Builds the surface the inspector shows.  WriteableBitmap is the one image source a worker can
@@ -5750,6 +6915,12 @@ namespace winrt::OmniRepere::implementation
             // Same bounded speculative lane, so scrolling through a photo answer costs no foreground
             // time and still cannot delay the row under the pointer.
             WarmPreviewViewport();
+            // Same moment, opposite question: the warm asks what is now visible, this asks whether
+            // what is visible has run out.  After the warm on purpose, so a page turn never spends the
+            // speculative lane on rows the wheel has already scrolled past.
+            MaybeExtendForScroll();
+            // The gesture is over, so the next wheel burst may spend its one page.
+            implementation->wheelPageConsumed = false;
             return;
         }
         AbortDuplicateHover();
@@ -5809,14 +6980,11 @@ namespace winrt::OmniRepere::implementation
     // Turn the parents plus whatever the open groups produced into the rows the list holds, moving
     // only the stretch of rows that actually changed, and answer with the position the Active Result
     // came back to (-1 for none, which also tells the caller there is nothing to scroll to).
-    int MainWindow::SyncRowSlots()
+    int MainWindow::SyncRowSlots(bool refreshSelection)
     {
         if (!implementation) {
             return -1;
         }
-        // One of the two places the result list changes hands.  The row warm-up watches this so that
-        // an answer that landed between two of its slices is recognised as somebody else's rows.
-        ++implementation->listMutations;
         // The row pass in four named parts.  Its total was on the record and its inside was not, so
         // every number this function spends now says which of the four scans spent it: building the
         // next tables, decorating the duplicate tree, diffing against the live list, and restoring
@@ -5824,10 +6992,18 @@ namespace winrt::OmniRepere::implementation
         LapTimer laps;
         const auto items = ResultList().Items();
         const int previousSelection = ResultList().SelectedIndex();
-        winrt::OmniRepere::ResultItem previousItem{ nullptr };
+        // The Active Result comes back by file and not by row object.  Row objects are pooled by
+        // position now, so identity would answer "the same slot", which after a type tab is the
+        // same row showing a different file -- the Active Result would stay put while the file it
+        // named had left the answer.  DedupeHits makes objectId unique across the batch, so it is
+        // the one key that survives a projection, a page window and an inserted copy row.
+        std::int64_t previousObjectId = 0;
         if (previousSelection >= 0 && static_cast<std::size_t>(previousSelection) < items.Size()) {
-            previousItem = items.GetAt(static_cast<std::uint32_t>(previousSelection))
-                .try_as<winrt::OmniRepere::ResultItem>();
+            if (winrt::OmniRepere::ResultItem const previous = items
+                .GetAt(static_cast<std::uint32_t>(previousSelection))
+                .try_as<winrt::OmniRepere::ResultItem>()) {
+                previousObjectId = previous.ObjectId();
+            }
         }
         const int rowHeightDp = implementation->density == insights::GuiDensity::Compact
             ? CompactResultRowHeightDp
@@ -5857,6 +7033,30 @@ namespace winrt::OmniRepere::implementation
                 nextSlots.push_back(RowSlot{ -1, -1 });
             }
         }
+        // The positions past the answer stay on the list, painted blank.  Releasing a realized
+        // container costs about what painting one does -- 1.77..2.13 ms each, measured inside the
+        // collection notification on a type-tab switch (_tmp/bench-results/gui-diag) -- and a type
+        // tab changes the length of the answer, which used to take six containers away at once.
+        // The blanks come out of the same position-keyed pool as the real rows, so the object at a
+        // position survives its occupant and the differ below finds nothing to move.  A pool slot
+        // is only ever a blank or a parent, never both in one pass: the parents own pool indices
+        // below rendered.size() and padding starts at the full row count, which is never smaller.
+        const std::size_t realRows = nextRows.size();
+        for (std::size_t position = realRows;
+            position < insights::RowListCapacity(realRows, implementation->rowWindow);
+            ++position) {
+            if (position == implementation->rowPool.size()) {
+                implementation->rowPool.push_back(make<implementation::ResultItem>());
+                implementation->poolBlank.push_back(1);
+            }
+            winrt::OmniRepere::ResultItem const& blank = implementation->rowPool[position];
+            if (implementation->poolBlank[position] == 0) {
+                RenderBlankRow(blank);
+                implementation->poolBlank[position] = 1;
+            }
+            nextRows.push_back(blank);
+            nextSlots.push_back(RowSlot{ -1, -1 });
+        }
         laps.Lap("rows.build", nextRows.size());
 
         // 05_exact_duplicates_expanded.png draws one stem running through the copies with one tick
@@ -5869,7 +7069,11 @@ namespace winrt::OmniRepere::implementation
         // above -- 05 keeps the line clear of the parent -- and it also grows the row's automation
         // bounding box, after which the list can no longer say where its rows are.
         for (std::size_t slot = 0; slot < nextRows.size(); ++slot) {
-            const Visibility divider = slot == 0 ? Visibility::Collapsed : Visibility::Visible;
+            // Mockup 02 draws a hairline between consecutive rows only.  The first row of a batch
+            // has nothing above it to divide from, and above a blank there is no row at all.
+            const Visibility divider = slot == 0 || slot >= realRows
+                ? Visibility::Collapsed
+                : Visibility::Visible;
             if (nextRows[slot].RowDividerVisibility() != divider) {
                 nextRows[slot].RowDividerVisibility(divider);
             }
@@ -5901,69 +7105,78 @@ namespace winrt::OmniRepere::implementation
         }
         laps.Lap("rows.decor", nextRows.size());
 
-        // Diff the instances, then move only what differs: both scans walk the stretch that is the
-        // same object in both tables and stop at the first row that is not, so prefix and suffix
-        // bound the rows left alone and everything between them is what gets replaced.  Getting
-        // this backwards -- advancing while the rows differ -- silently degrades every pass into a
-        // rebuild of the whole list, which recycles every container and re-runs the item theme
-        // animations the same-instance reuse exists to avoid.  The new tables are installed before
-        // the first mutation because InsertAt/RemoveAt raise SelectionChanged on the way, and that
-        // handler answers "which file is this row?" from rows/rowSlots -- which therefore have to
-        // describe the list the handler is being asked about, not the one it is leaving.
-        std::size_t prefix = 0;
-        const std::size_t shared = std::min<std::size_t>(items.Size(), nextRows.size());
-        while (prefix < shared
-            && items.GetAt(static_cast<std::uint32_t>(prefix)) == nextRows[prefix]) {
-            ++prefix;
-        }
-        std::size_t suffix = 0;
-        while (suffix < shared - prefix
-            && items.GetAt(static_cast<std::uint32_t>(items.Size() - 1u - suffix))
-                == nextRows[nextRows.size() - 1u - suffix]) {
-            ++suffix;
-        }
-        laps.Lap("rows.diff", prefix + suffix);
-        const std::size_t removeCount = items.Size() - prefix - suffix;
-        const std::size_t insertEnd = nextRows.size() - suffix;
-        std::swap(implementation->rows, nextRows);
-        std::swap(implementation->rowSlots, nextSlots);
-        // Removing at the same index repeatedly is what drops the stretch: each removal pulls the
-        // tail one place up, so the row after the stretch arrives exactly where the next one goes.
-        const auto mutatedAt = std::chrono::steady_clock::now();
-        for (std::size_t removed = 0; removed < removeCount; ++removed) {
-            items.RemoveAt(static_cast<std::uint32_t>(prefix));
-        }
-        for (std::size_t index = prefix; index < insertEnd; ++index) {
-            items.InsertAt(static_cast<std::uint32_t>(index), implementation->rows[index]);
-        }
-        omni::diag::LatencyLog::Instance().Phase("rows.mutate",
-            std::chrono::steady_clock::now() - mutatedAt,
-            static_cast<std::uint64_t>(removeCount + (insertEnd > prefix ? insertEnd - prefix : 0)));
-
-        // A reused row item is the ordinary case in a streamed batch: the container never changes
-        // hands, so no event fires, and only a pass over the realized rows can notice that the
-        // file behind a row has become a different file.
-        implementation->rowNamesDirty = true;
-
-        // The Active Result survives by identity, which is the only thing that outlives a batch that
-        // inserted copies above it or a group that closed underneath it.
         int restored = -1;
-        if (previousItem != nullptr) {
-            for (std::size_t index = 0; index < implementation->rows.size(); ++index) {
-                if (implementation->rows[index] == previousItem) {
-                    restored = static_cast<int>(index);
-                    break;
+        std::uint64_t mutationCount = 0;
+        {
+            const RestoreFlag updating{ implementation->updatingRows };
+            implementation->updatingRows = true;
+            implementation->realRowCount = realRows;
+            std::swap(implementation->rows, nextRows);
+            std::swap(implementation->rowSlots, nextSlots);
+            const auto mutatedAt = std::chrono::steady_clock::now();
+            // Identity first: a streamed batch that only appended rows keeps the same prefix and
+            // costs zero collection events. Anything else moves only the middle the batch changed.
+            // ReplaceAll used to own that case with one reset, but a reset is what the virtualizing
+            // panel reads as "every container is wrong": it discards the page and re-realizes it
+            // after this function has already returned, which is why rows.slots cost 120 ms while
+            // the rows.mutate lap inside it read 4 us. The differ bounds the work to the changed
+            // middle and raises one targeted RangeChanged per edit, so a reused container stays
+            // reused and the scroll offset a reset threw away is not owed back by a re-anchor.
+            auto& collection = implementation->rowCollection;
+            const std::size_t previousSize = collection.Size();
+            const std::size_t nextSize = implementation->rows.size();
+            bool unchanged = previousSize == nextSize;
+            for (std::uint32_t index = 0; unchanged && index < previousSize; ++index) {
+                unchanged = collection.GetAt(index) == implementation->rows[index];
+            }
+            if (!unchanged) {
+                omni::insights::ReconcileRows(previousSize, nextSize,
+                    [this](std::size_t const live, std::size_t const wanted)
+                    {
+                        return implementation->rowCollection.GetAt(static_cast<std::uint32_t>(live))
+                            == implementation->rows[wanted];
+                    },
+                    [this, &mutationCount](std::size_t const index)
+                    {
+                        implementation->rowCollection.SetAt(static_cast<std::uint32_t>(index),
+                            implementation->rows[index]);
+                        ++mutationCount;
+                    },
+                    [this, &mutationCount](std::size_t const index)
+                    {
+                        implementation->rowCollection.RemoveAt(static_cast<std::uint32_t>(index));
+                        ++mutationCount;
+                    },
+                    [this, &mutationCount](std::size_t const index)
+                    {
+                        implementation->rowCollection.InsertAt(static_cast<std::uint32_t>(index),
+                            implementation->rows[index]);
+                        ++mutationCount;
+                    });
+            }
+            omni::diag::LatencyLog::Instance().Phase("rows.mutate",
+                std::chrono::steady_clock::now() - mutatedAt, mutationCount);
+            implementation->rowNamesDirty = true;
+            if (previousObjectId != 0) {
+                for (std::size_t index = 0; index < implementation->rows.size(); ++index) {
+                    if (implementation->rows[index].ObjectId() == previousObjectId) {
+                        restored = static_cast<int>(index);
+                        break;
+                    }
                 }
             }
-        }
-        if (restored >= 0) {
+            if (restored < 0 && implementation->realRowCount != 0) {
+                restored = 0;
+            }
             ResultList().SelectedIndex(restored);
         }
-        else if (!implementation->rows.empty() && ResultList().SelectedIndex() < 0) {
-            ResultList().SelectedIndex(0);
-            restored = 0;
-        }
         laps.Lap("rows.keep", static_cast<std::uint64_t>(restored + 1));
+        // RenderResults refreshes both after the entire batch is installed. Expansion and
+        // density changes call this directly and owe exactly one refresh of the final row.
+        if (refreshSelection) {
+            UpdateDetailsPanel();
+            UpdatePreview();
+        }
         return restored;
     }
 
@@ -5972,219 +7185,42 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
-        // See SyncRowSlots: emptying the list is a change of hands like any other.
-        ++implementation->listMutations;
-        ResultList().Items().Clear();
-        ResultList().SelectedIndex(-1);
-        implementation->rendered.clear();
-        implementation->listedHits.clear();
-        implementation->rows.clear();
-        implementation->rowSlots.clear();
-        implementation->copyHits.clear();
-        implementation->copyGroups.clear();
-        implementation->hoverObjectId = 0;
-        implementation->pinnedObjectId = 0;
-        implementation->hoverCandidateId = 0;
-        implementation->pendingChevronId = 0;
-        AbortDuplicateHover();
-    }
-
-    // Moves the cost of the first answer out of the first answer.
-    //
-    // The recorder put the first populated render of a session at 10-17 ms inside the list's layout
-    // where every later render of the same fifty rows costs 3 ms.  What the first one pays for is
-    // the row template, and the template is the same whatever the rows say, so a bounded number of
-    // empty rows realises it just as well as fifty real ones do.  Two guards keep the warm-up
-    // honest: it runs while the window is hidden, and it runs only while nothing else owns the list.
-    //
-    // It runs in slices because a guard can only be checked between slices.  Twelve containers and
-    // the layout that realises them measured 58 ms on the UI thread, and a hotkey that arrives at
-    // millisecond five waits for all of it; four rows a tick puts one slice of UI thread between the
-    // key and the card, and the ticks in between are ordinary dispatcher turns in which that key is
-    // taken and that card is drawn.
-    void MainWindow::WarmResultRows()
-    {
-        if (!implementation) {
-            return;
+        // Emptying the list is a change of hands like any other: Clear() and the dropped selection
+        // raise the same removal and selection events the row pass guards against, and those handlers
+        // answer "which file is this row?" out of the row tables.  Clearing the tables first would
+        // have them read an empty list against the rows of the answer that is leaving; letting the
+        // events through would repaint the inspector twice over a card that is on its way out.  So
+        // the metadata goes first, the collection second, and both inside the transaction guard.
+        // This function performs no refresh of its own: every caller already repaints the panels it
+        // is about to show, and doing it here as well would spend a repaint nobody can see.
+        {
+            const RestoreFlag updating{ implementation->updatingRows };
+            implementation->updatingRows = true;
+            implementation->rendered.clear();
+            implementation->listedHits.clear();
+            implementation->rows.clear();
+            implementation->rowSlots.clear();
+            implementation->realRowCount = 0;
+            // The objects keep whatever their last occupant left on them and the list no longer
+            // says which of them were whitespace, so no flag survives a reset.
+            implementation->poolBlank.assign(implementation->poolBlank.size(), 0);
+            implementation->copyHits.clear();
+            implementation->copyGroups.clear();
+            // The page window and the answer it indexes go together: leaving a deeper window behind
+            // would let the next answer of the same generation open straight into rows it has not
+            // painted, and leaving the tray text up would report a total nobody can scroll to.
+            implementation->candidateHits.clear();
+            implementation->projectedTotal = 0;
+            implementation->candidatePage = 1;
+            implementation->trayVisible = false;
+            implementation->hoverObjectId = 0;
+            implementation->pinnedObjectId = 0;
+            implementation->hoverCandidateId = 0;
+            implementation->pendingChevronId = 0;
+            AbortDuplicateHover();
+            implementation->rowCollection.Clear();
+            ResultList().SelectedIndex(-1);
         }
-        if (implementation->rowsWarmed) {
-            if (implementation->warmTimer) {
-                implementation->warmTimer.Stop();
-            }
-            return;
-        }
-        // Every tick counts as an attempt whether it advanced the warm-up or not, so one budget
-        // bounds two different waits: a launcher that stays open far longer than it is ever shut,
-        // and a slice that throws before it can report itself.
-        ++implementation->warmAttempts;
-        // Two facts have to hold and both are about not disturbing somebody: the window has to be
-        // out of the way, and the list has to be the warm-up's.  The results host deliberately is not
-        // one of them -- it stays open after the first card, so conditioning on it made every attempt
-        // after the first show give up, which is the bug the recorder showed as a warm-up that never
-        // appears in the log.  Its visibility is saved and handed back, so opening it here is a
-        // statement about layout and not about the launcher.
-        const bool mine = implementation->warmGeometryLive
-            ? implementation->listMutations == implementation->warmListEpoch
-            : ResultList().Items().Size() == 0;
-        const bool blocked = implementation->windowHandle == nullptr
-            || IsWindowVisible(implementation->windowHandle)
-            || !mine;
-        if (blocked) {
-            // Checked on every tick and not only at the start, because the whole reason to slice is
-            // that the card can arrive in the middle.  Whatever was borrowed goes back before the
-            // wait begins.
-            ReleaseWarmRowsGeometry();
-            if (implementation->warmTimer) {
-                // A blocked tick puts the patient interval back.  Slices re-arm at a frame, and a
-                // warm-up that kept that period while watching an open card would spend its entire
-                // budget before the launcher was shut again.  The first wait stays the long one,
-                // from the delay the timer was created with, so start-up is never competed with.
-                implementation->warmTimer.Interval(std::chrono::milliseconds{ WarmRetryDelayMs });
-                if (implementation->warmAttempts >= MaxWarmRowAttempts) {
-                    implementation->rowsWarmed = true;
-                    implementation->warmTimer.Stop();
-                }
-            }
-            return;
-        }
-        const std::int32_t sliceEnd = std::min(
-            WarmRowCount, implementation->warmRowsDone + WarmRowSlice);
-        const int rowHeightDp = implementation->density == insights::GuiDensity::Compact
-            ? CompactResultRowHeightDp
-            : ResultRowHeightDp;
-        try {
-            const auto list = ResultList();
-            const auto surface = LauncherSurface();
-            const auto items = list.Items();
-            if (!implementation->warmGeometryLive) {
-                // Saved on the first slice, from a launcher the warm-up has not spoken for yet.  It
-                // lives in the window rather than on a stack frame because two slices are two
-                // dispatcher callbacks, which is the only reason the fields exist.
-                implementation->warmHostVisibility = ResultsHost().Visibility();
-                implementation->warmListVisibility = list.Visibility();
-                implementation->warmListMaxHeight = list.MaxHeight();
-                implementation->warmListEpoch = implementation->listMutations;
-                implementation->warmGeometryLive = true;
-                ResultsHost().Visibility(Visibility::Visible);
-                list.Visibility(Visibility::Visible);
-            }
-            // Re-stated on every slice.  The list is not merely short while the card is shut: the
-            // geometry pass collapses it outright and sets its maximum to zero for an empty answer,
-            // and a collapsed element is never measured -- which is why the first attempts reported
-            // twelve items, a surface of the right height, and a list of zero.  The window itself is
-            // left alone and the preview column is told not to answer for its own size, because the
-            // card is not really open and none of this may ask the window to grow.
-            surface.Height(static_cast<double>(WarmSurfaceChromeDp + WarmRowCount * rowHeightDp));
-            list.MaxHeight(static_cast<double>(sliceEnd * rowHeightDp));
-            list.Height(static_cast<double>(sliceEnd * rowHeightDp));
-            const RestoreFlag measuring{ implementation->measuringPreviewBody };
-            implementation->measuringPreviewBody = true;
-            omni::diag::ScopedPhase warm("rows.warm", 0);
-            for (std::int32_t index = implementation->warmRowsDone; index < sliceEnd; ++index) {
-                try {
-                    items.Append(make<implementation::ResultItem>());
-                }
-                catch (...) {
-                    break;
-                }
-            }
-            // Read back rather than trusting sliceEnd.  The count is what the launcher later trusts
-            // about how many rows are its own, so an Append that gave up part-way has to show in it.
-            implementation->warmRowsDone = static_cast<std::int32_t>(items.Size());
-            list.UpdateLayout();
-            // The number this reports is how many row containers the layout actually made.  It is the
-            // whole point of the phase: a warm-up that realised zero rows warmed nothing, and without
-            // the count that failure is indistinguishable from a warm-up that worked.
-            warm.Detail(CountRowContainers(list, 0));
-            // Three heights and two counts, at zero cost.  Which of them is zero is the diagnosis:
-            // a root that kept the height of the last card was never re-measured, which means a
-            // hidden window does not lay out and no amount of handing it geometry will help; a root
-            // that did re-measure but a surface that did not take the height is a layout question
-            // about how the island arranges its root element.
-            auto& log = omni::diag::LatencyLog::Instance();
-            const auto dp = [](double const value) {
-                return static_cast<std::uint64_t>(std::max(0.0, value));
-            };
-            log.Phase("rows.warm.root", std::chrono::microseconds{ 0 }, dp(RootGrid().ActualHeight()));
-            log.Phase("rows.warm.surf", std::chrono::microseconds{ 0 }, dp(surface.ActualHeight()));
-            log.Phase("rows.warm.list", std::chrono::microseconds{ 0 }, dp(list.ActualHeight()));
-            log.Phase("rows.warm.items", std::chrono::microseconds{ 0 }, items.Size());
-            log.Phase("rows.warm.load", std::chrono::microseconds{ 0 }, list.IsLoaded() ? 1ULL : 0ULL);
-        }
-        catch (...) {
-            // A warm-up that failed is a warm-up that did not happen.  The path it exercises is the
-            // one the first real answer uses, and that one reports its own failures; the attempt
-            // budget is what keeps a slice that fails every time from becoming a permanent timer.
-        }
-        if (implementation->warmRowsDone >= WarmRowCount) {
-            FinishWarmRows();
-            return;
-        }
-        if (implementation->warmTimer) {
-            implementation->warmTimer.Interval(std::chrono::milliseconds{ WarmSliceDelayMs });
-        }
-    }
-
-    // Hands back what the warm-up borrowed.
-    //
-    // The three heights go back always: nothing else in the launcher writes them, and leaving them
-    // borrowed would keep an empty list measurable for the rest of the session.  The rows, the host
-    // and the list's own visibility and maximum go back only while the list is still the warm-up's,
-    // which the mutation counter decides -- an answer that landed between two slices owns all of
-    // those now, and clearing any of them to tidy up after a warm-up would throw away rows the
-    // person is reading.
-    void MainWindow::ReleaseWarmRowsGeometry()
-    {
-        if (!implementation || !implementation->warmGeometryLive) {
-            return;
-        }
-        implementation->warmGeometryLive = false;
-        // Read the borrowed state into locals and drop the live flag before anything that can throw,
-        // so a property that refuses its value cannot leave the warm-up believing it still holds the
-        // launcher.
-        const auto borrowed = static_cast<std::uint32_t>(
-            std::max<std::int32_t>(0, implementation->warmRowsDone));
-        const bool ours = implementation->warmListEpoch == implementation->listMutations;
-        const auto hostVisibility = implementation->warmHostVisibility;
-        const auto listVisibility = implementation->warmListVisibility;
-        const auto listMaxHeight = implementation->warmListMaxHeight;
-        implementation->warmRowsDone = 0;
-        implementation->warmHostVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
-        implementation->warmListVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
-        implementation->warmListMaxHeight = std::numeric_limits<double>::quiet_NaN();
-        try {
-            const auto list = ResultList();
-            if (ours) {
-                if (list.Items().Size() == borrowed) {
-                    list.Items().Clear();
-                }
-                list.SelectedIndex(-1);
-                list.MaxHeight(listMaxHeight);
-                list.Visibility(listVisibility);
-                ResultsHost().Visibility(hostVisibility);
-            }
-            list.Height(std::numeric_limits<double>::quiet_NaN());
-            LauncherSurface().Height(std::numeric_limits<double>::quiet_NaN());
-        }
-        catch (...) {
-            // The borrowed values left the fields either way and the next render commits the shape it
-            // wants.  A warm-up that could not put its own change back left the launcher where the
-            // answer already had it.
-        }
-    }
-
-    // The template has been paid for.  The warm-up does not run again this session, and the launcher
-    // gets its card back at once.
-    void MainWindow::FinishWarmRows()
-    {
-        if (!implementation) {
-            return;
-        }
-        implementation->rowsWarmed = true;
-        if (implementation->warmTimer) {
-            implementation->warmTimer.Stop();
-        }
-        ReleaseWarmRowsGeometry();
     }
 
     // The tallest card the surface may commit to right now.  Guide 2.6 makes the ceiling a property
@@ -6227,6 +7263,12 @@ namespace winrt::OmniRepere::implementation
         // sets the design ceiling and the work area keeps the last word, so a demand that does not
         // fit degrades into a preview that scrolls rather than a card hanging off the screen.
         int designHeightDp = launcher::SurfaceHeightCeilingDp(implementation->expandedBrowse, rowHeightDp);
+        // The footer is ink the design table predates, and it is one bounded line.  Charging it to the
+        // ceiling instead of to the rows is what lets a full page stay a full page when the total shows
+        // up: taking it out of the rows would trade half a row of results for one line of text.
+        if (implementation->trayVisible) {
+            designHeightDp += ResultTrayHeightDp;
+        }
         designHeightDp = std::max(designHeightDp,
             launcher::PreviewSurfaceCeilingDp(implementation->previewBodyDp));
         const int boxCeilingDp = launcher::ClampHeightToWorkAreaDp(designHeightDp, workHeightDp, anchorOffsetDp);
@@ -6395,38 +7437,104 @@ namespace winrt::OmniRepere::implementation
         // Counted over the rows rather than the batch: an open group puts copies on the card, and a
         // copy is a row that costs a row -- guide 7.2 says so in as many words by giving a copy the
         // same fixed height and the same semantics as an ordinary result.
-        const int visibleRows = static_cast<int>(std::min<std::size_t>(implementation->rows.size(),
-            static_cast<std::size_t>(launcher::VisibleRowsFor(implementation->expandedBrowse))));
+        const int pageRows = std::max(1, launcher::VisibleRowsFor(implementation->expandedBrowse));
+        const int visibleRows = static_cast<int>(
+            std::min<std::size_t>(implementation->realRowCount,
+                static_cast<std::size_t>(pageRows)));
         const int resultRowHeightDp = implementation->density == insights::GuiDensity::Compact
             ? CompactResultRowHeightDp
             : ResultRowHeightDp;
-        int listHeightDp = visibleRows * resultRowHeightDp;
+        // One page of rows, so called because it is also the page the arrows turn and the window the
+        // preview column is measured against.
+        const int pageHeightDp = pageRows * resultRowHeightDp;
+        // Guide 2.4.3 names the only events allowed to fold the surface back onto the search box -- a
+        // cleared query, an explicit close, an explicit exit from search -- and 2.4.4 point 6 forbids
+        // folding for a filter that answered empty.  It is settled here rather than below because the
+        // shape of the body depends on it: the pill is the one answer that owes no page.
+        const bool blankQuery = omni::insights::IsBlankQuery(SearchBox().Text().c_str());
+        const bool idleShape = implementation->realRowCount == 0
+            && !implementation->noMatchVisible
+            && blankQuery;
+        // A zero-row batch for a question that has been asked is the answer still arriving, not an
+        // answer with nothing in it, and the card must not fold for it -- see
+        // insights::LauncherAnswerStillArriving for why that fold was the tab-switch stutter.
+        const bool awaitingFirstBatch = omni::insights::LauncherAnswerStillArriving(blankQuery,
+            static_cast<int>(std::min<std::size_t>(implementation->realRowCount,
+                static_cast<std::size_t>(std::numeric_limits<int>::max()))),
+            implementation->noMatchVisible);
+        // With the inspector open the card is a fixed shape: the page is the body whether or not the
+        // answer fills it, and what is left under a short answer is the whitespace the design chose --
+        // the alternative is a card that changes height on every keystroke because the row count did.
+        // An answer with nothing in it belongs inside that rule too, and not only for symmetry.  A page
+        // that folded away for an empty tab and came back for the next one took the list down with it,
+        // and the list pays for coming back up by realising every container it owns: measured on a tab
+        // walk at about 20 ms a row, one per frame, near 140 ms of UI thread for seven rows with the
+        // collection itself untouched.  The fixed page is what makes a tab switch cost nothing.
+        const bool inspectorBody = implementation->previewEnabled && !idleShape;
+        // Recomputed rather than read straight off the flag: geometry is called from paths that did
+        // not just repaint the tray, and a band charged to a footer that stopped drawing is a band of
+        // nothing at the bottom of the card.  While the inspector is open the band belongs to the card
+        // even when the footer has nothing to say, because a footer that comes and goes moves the page
+        // resting on top of it, and moving the page is the one thing this function exists to avoid.
+        const int trayDp = inspectorBody
+            ? ResultTrayHeightDp
+            : implementation->trayVisible && implementation->realRowCount != 0
+                    && !implementation->noMatchVisible
+                ? ResultTrayHeightDp
+                : 0;
+        int listHeightDp = inspectorBody ? pageHeightDp : visibleRows * resultRowHeightDp;
         const int headerHeightDp = ResultHeaderHeightDp;
         // Both call sites set the status row before asking for geometry, so its cost is known here.
         const int statusChromeDp = StatusPanel().Visibility() == Visibility::Visible
             ? StatusChromeDp
             : 0;
         int maxHeightDp = MaxSurfaceHeightDp() - SearchBoxHeightDp - ResultChromeHeightDp
-            - headerHeightDp - statusChromeDp;
-        if (implementation->noMatchVisible) {
+            - headerHeightDp - statusChromeDp - trayDp;
+        if (implementation->noMatchVisible && !inspectorBody) {
             maxHeightDp -= NoMatchHeightDp;
         }
         maxHeightDp = std::max(maxHeightDp, resultRowHeightDp);
+        // The body a card already owns is the body it keeps until a batch replaces it.  Derived from
+        // the committed height rather than from a second stored number, so it cannot drift away from
+        // the rectangle on screen, and clamped to one row so the very first question still opens a
+        // card instead of a chrome-only strip the next batch has to grow.
+        if (!inspectorBody && awaitingFirstBatch) {
+            const int chromeDp = SearchBoxHeightDp + ResultChromeHeightDp + headerHeightDp
+                + statusChromeDp + trayDp;
+            listHeightDp = std::max(listHeightDp,
+                omni::insights::LauncherHeldBodyDp(implementation->targetHeightDp, chromeDp,
+                    resultRowHeightDp, maxHeightDp));
+        }
         listHeightDp = std::min(listHeightDp, maxHeightDp);
-        if (implementation->rows.empty() || implementation->noMatchVisible) {
+        if (!inspectorBody && (idleShape || implementation->noMatchVisible)) {
             listHeightDp = 0;
         }
         ResultList().MaxHeight(static_cast<double>(listHeightDp));
+        // Collapsing the list is how an empty answer gets charged twice: the message costs a row, and
+        // the element pool leaves with the visibility, so the next answer pays for realisation from
+        // scratch.  With the inspector open the list therefore stays realised and an empty answer draws
+        // nothing inside the page it already holds.
         ResultList().Visibility(listHeightDp == 0 ? Visibility::Collapsed : Visibility::Visible);
-        // Guide 2.4.3 names the only events allowed to fold the surface back onto the search
-        // box -- a cleared query, an explicit close, an explicit exit from search -- and 2.4.4
-        // point 6 forbids folding for a filter that answered empty: a confirmed zero keeps the
-        // tab row and one message row.  Deriving the header from listHeightDp is what made a
-        // no-match answer lose the six tabs along with the list, and with them the preview
-        // switch and the Tab key, because all three of those live inside the header.
-        const bool idleShape = implementation->rows.empty()
-            && !implementation->noMatchVisible
-            && omni::insights::IsBlankQuery(SearchBox().Text().c_str());
+        // The list holds a whole page of positions (see insights::RowListCapacity) while the card
+        // only pays for the rows it shows, so the padded tail sits below MaxHeight.  A tail that
+        // can be scrolled to is whitespace under a short answer, so the wheel is off exactly while
+        // every real row fits the height just committed: in that shape no position past the answer
+        // is reachable, and in any other the pad is empty and the scroll is how the rest arrives.
+        // Measured against the committed height and not the page, because a card clamped by the
+        // work area shows fewer rows than a page and those rows still have to be reachable.  The
+        // window is 1000 rows at most (MaxRenderedResults) and a row a few dozen dp, so the
+        // product is nowhere near a signed overflow.
+        const bool scrollable = static_cast<long long>(implementation->realRowCount)
+                * static_cast<long long>(resultRowHeightDp)
+            > static_cast<long long>(listHeightDp);
+        if (implementation->listScrollable != scrollable) {
+            implementation->listScrollable = scrollable;
+            ScrollViewer::SetVerticalScrollMode(ResultList(),
+                scrollable ? ScrollMode::Enabled : ScrollMode::Disabled);
+        }
+        // Deriving the header from listHeightDp is what made a no-match answer lose the six tabs along
+        // with the list, and with them the preview switch and the Tab key, because all three of those
+        // live inside the header.  A confirmed zero keeps the tab row and one message row.
         const int headerDp = idleShape ? 0 : headerHeightDp;
         ResultHeader().Visibility(idleShape ? Visibility::Collapsed : Visibility::Visible);
         // 蓝色流韵中的极简搜索栏.png and §5 together give an empty box nothing but the search box:
@@ -6437,15 +7545,26 @@ namespace winrt::OmniRepere::implementation
         // The preview's claim on the body, spent against the same ceiling the rows were clamped to.
         // The list keeps its own smaller MaxHeight, so it still lays out only its rows and the rest
         // of the card is the whitespace the preview bought.
-        int bodyHeightDp = listHeightDp;
-        if (!implementation->rows.empty() && !implementation->noMatchVisible
-            && implementation->previewBodyDp > bodyHeightDp) {
-            bodyHeightDp = std::min(implementation->previewBodyDp, maxHeightDp);
-        }
+        // The inspector demand used to be the taller demand and therefore the card height, which is
+        // how a snippet measured against a 340 dp box opened a card taller than the page beside it.
+        // Now the page is the body and the column lives inside it -- the preview box scrolls, the card
+        // does not -- which is also what stops an answer growing past a page from moving the picture.
+        const int bodyHeightDp = listHeightDp;
         const int totalHeightDp = idleShape
             ? LauncherIdleHeightDp
-            : SearchBoxHeightDp + ResultChromeHeightDp + statusChromeDp + headerDp
-                + (implementation->noMatchVisible ? NoMatchHeightDp : bodyHeightDp);
+            : SearchBoxHeightDp + ResultChromeHeightDp + statusChromeDp + headerDp + trayDp
+                + (implementation->noMatchVisible && !inspectorBody ? NoMatchHeightDp : bodyHeightDp);
+        // What the card actually committed to, next to what the list was allowed to keep.  A tab
+        // switch that is supposed to be a no-op must produce one pair of these, or none; a switch that
+        // produces one pair per row is moving the page under the panel that is trying to realise it.
+        if (omni::diag::LatencyLog::Instance().Enabled()) {
+            omni::diag::LatencyLog::Instance().Phase("geom.card",
+                std::chrono::steady_clock::duration::zero(),
+                static_cast<std::uint64_t>(totalHeightDp));
+            omni::diag::LatencyLog::Instance().Phase("geom.list",
+                std::chrono::steady_clock::duration::zero(),
+                static_cast<std::uint64_t>(listHeightDp));
+        }
         ApplyLauncherHeight(totalHeightDp, animate);
         if (idleShape) {
             CollapseLauncherSurfacePanels();
@@ -6507,9 +7626,9 @@ namespace winrt::OmniRepere::implementation
         // One authority for the idle shape: the pill carries the search box and nothing else.
         // StatusPanel owns the busy hint and ResultsHost owns the list and the no-match panel, so
         // collapsing those three is the whole surface.
-        FilterPanel().Visibility(Visibility::Collapsed);
-        StatusPanel().Visibility(Visibility::Collapsed);
-        ResultsHost().Visibility(Visibility::Collapsed);
+        SetElementVisibility(FilterPanel(), Visibility::Collapsed);
+        SetElementVisibility(StatusPanel(), Visibility::Collapsed);
+        SetElementVisibility(ResultsHost(), Visibility::Collapsed);
     }
 
     // One place decides the silhouette, and it is a pure function of the current rectangle, so every
@@ -6706,7 +7825,7 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::SetStatusPanelVisible(bool visible)
     {
-        StatusPanel().Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
+        SetElementVisibility(StatusPanel(), visible ? Visibility::Visible : Visibility::Collapsed);
     }
 
     void MainWindow::SetNoMatchVisible(bool visible)
@@ -6715,12 +7834,12 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         implementation->noMatchVisible = visible;
-        NoMatchPanel().Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
+        SetElementVisibility(NoMatchPanel(), visible ? Visibility::Visible : Visibility::Collapsed);
     }
 
     void MainWindow::ShowBusy(bool busy)
     {
-        BusyText().Visibility(busy ? Visibility::Visible : Visibility::Collapsed);
+        SetElementVisibility(BusyText(), busy ? Visibility::Visible : Visibility::Collapsed);
         // mock 2 leaves no permanent status row, so "正在搜索…" has to bring the row with it; the
         // terminal render pass takes it away again once there is an answer to look at.
         if (busy) {
@@ -7030,7 +8149,9 @@ namespace winrt::OmniRepere::implementation
     void MainWindow::ShowStatus(hstring const& text)
     {
         SetStatusPanelVisible(true);
-        StatusText().Text(text);
+        if (const auto statusText = StatusText()) {
+            statusText.Text(text);
+        }
         // §5 gives an empty box no body to read a notice in, and the idle pill does not grow for
         // one, so a notice that arrives while the launcher is still the pill would be invisible.
         // The tray is the surface the launcher always owns, so the notice goes there rather than
@@ -7064,6 +8185,10 @@ namespace winrt::OmniRepere::implementation
     }
 
     void MainWindow::StatusWorker()
+    // A worker thread is a thread entry point: nothing above it can report a
+    // failure, so an exception that escapes becomes std::terminate and the launcher
+    // disappears.  The loop loses one feature instead, and the log says which.
+    try
     {
         SearchClient client;
         // The generation this worker has caught up with is monotonic for its whole life. A
@@ -7131,6 +8256,10 @@ namespace winrt::OmniRepere::implementation
             }
         }
     }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.status", std::current_exception());
+    }
 
     void MainWindow::RenderStatus(std::uint64_t generation, IndexStatus status, bool unavailable)
     {
@@ -7180,8 +8309,11 @@ namespace winrt::OmniRepere::implementation
             // Nothing left to say, so the band is taken away instead of showing an empty strip; the
             // busy hint alone decides whether the row still has a reason to exist, which is the same
             // rule the search completion path applies.
-            StatusText().Text(L"");
-            SetStatusPanelVisible(BusyText().Visibility() == Visibility::Visible);
+            if (const auto statusText = StatusText()) {
+                statusText.Text(L"");
+            }
+            const auto busyText = BusyText();
+            SetStatusPanelVisible(busyText && busyText.Visibility() == Visibility::Visible);
             return;
         }
         ShowStatus(winrt::hstring{ text });
@@ -7214,8 +8346,8 @@ namespace winrt::OmniRepere::implementation
         implementation->pendingAnnouncement.clear();
         ShowBusy(false);
         SetNoMatchVisible(false);
-        ResultsHost().Visibility(Visibility::Collapsed);
-        FilterPanel().Visibility(Visibility::Collapsed);
+        SetElementVisibility(ResultsHost(), Visibility::Collapsed);
+        SetElementVisibility(FilterPanel(), Visibility::Collapsed);
         // The histogram belonged to the text that is now gone; a later query that happens to reuse
         // that text still has to earn its numbers from a fresh batch.
         implementation->typeFilterCountsQuery.clear();
@@ -7227,7 +8359,7 @@ namespace winrt::OmniRepere::implementation
         UpdateDetailsPanel();
     }
 
-    void MainWindow::ShowLauncher()
+    void MainWindow::ShowLauncher(std::chrono::steady_clock::time_point invokedAt)
     {
         if (!implementation) {
             return;
@@ -7253,6 +8385,12 @@ namespace winrt::OmniRepere::implementation
         // 4: the show trace starts before any placement or activation work so the
         // measured hotkey-to-visible cost includes the whole ShowLauncher path.
         implementation->showTraceId = omni::diag::LatencyLog::Instance().BeginTrace(omni::diag::TraceKind::Show);
+        // 4: the "hotkey to visible" number is dated from the moment the show command reached its
+        // handler, not from the moment this function happened to begin its own work.  A caller with
+        // no honest moment to offer -- the redirect from a second instance, the first show of a
+        // session -- leaves the epoch, and the log line reports -1 instead of a number nobody
+        // measured.
+        omni::diag::LatencyLog::Instance().MarkInputAt(implementation->showTraceId, invokedAt);
         // 43.2: the launcher belongs to the monitor the user just acted on, which is the
         // monitor under the cursor rather than whichever one owns the hidden window.
         POINT cursor{};
@@ -7310,17 +8448,31 @@ namespace winrt::OmniRepere::implementation
         // One session per show: the committed height is already the shape on screen, so a parked
         // fold and a finished-answer flag from the last show must not survive into this one.
         implementation->pendingRefitDp = 0;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            implementation->settledGeometryGeneration = 0;
+        }
         implementation->lastBatchFinal = false;
+        implementation->lastBatchSettled = false;
+        implementation->parkedHeightDp = 0;
+        implementation->parkedSince = {};
         if (implementation->refitTimer) {
             implementation->refitTimer.Stop();
         }
+        if (implementation->geometryHoldTimer) {
+            implementation->geometryHoldTimer.Stop();
+        }
         ShowWindow(windowHandle, SW_SHOW);
-        SetForegroundWindow(windowHandle);
+        if (!implementation->passivePresent) {
+            SetForegroundWindow(windowHandle);
+        }
         // Visible now, so the scale above is no longer an estimate.  Rebuild the rectangle from
         // dp at the dpi Windows actually reports; when the two agree the pixel rectangle is
         // unchanged and ApplyWindowHeight returns without touching the window at all.
         ApplyWindowHeight(initialContentDp);
-        SearchBox().Focus(FocusState::Keyboard);
+        if (!implementation->passivePresent) {
+            SearchBox().Focus(FocusState::Keyboard);
+        }
         // Guide 5.2/10.1: on invoke the retained query is either selected, so the first character
         // replaces it, or cleared, so the box opens empty with the caret at the start.
         if (implementation->selectAllOnInvoke) {
@@ -7379,8 +8531,40 @@ namespace winrt::OmniRepere::implementation
         // The committed height is the one the window already asked for, which AdjustWindowBounds
         // is the only writer of, so the policy can never be reasoning about a height that drifted
         // away from the rectangle on screen.
+        // A settled batch is final by construction, but the predicate is written so that settled
+        // status can never override the final gate: a batch still streaming is never folded.
+        const bool effectiveFinal = implementation->lastBatchFinal || implementation->lastBatchSettled;
         const insights::LauncherHeightDecision decision = insights::DecideLauncherHeight(policy,
-            naturalHeightDp, implementation->targetHeightDp, implementation->lastBatchFinal);
+            naturalHeightDp, implementation->targetHeightDp, effectiveFinal);
+        // Only the click's own paint, or the final batch of the generation the click started, sets
+        // this; see ApplyTypeFilter for why a click is settled input.  A settled batch is one-shot:
+        // taking it here means a later geometry pass by any other caller cannot inherit it.
+        const bool settledBatch = implementation->lastBatchSettled;
+        implementation->lastBatchSettled = false;
+        // A tab click's own projection is provisional: the batch it slices was answered for the
+        // query, not for the tab, so its row count is not the row count the click will end on.
+        // Letting that slice commit a fold bought a shrink followed by the answer's growth -- two
+        // SetWindowPos + SetWindowRgn pairs for one click, recorded as 554 -> 226 -> 554 dp with
+        // 13 ms and 8 ms spent on the UI thread for the second pair alone.  The click is still
+        // settled input: DispatchSearch arms settledGeometryGeneration and only the answer's final
+        // batch spends it, so that frame is the one carrying settledBatch and the only one allowed
+        // to fold inside the click.
+        const bool immediate = settledBatch;
+        // Diagnostic only, and only for the clicks this flag exists for: the decision's inputs and
+        // its outcome, so a retest can say whether a click's fold committed, parked, or -- the case
+        // worth catching -- was suppressed because the batch it painted was not final.
+        if (immediate && omni::diag::LatencyLog::Instance().Enabled()) {
+            omni::diag::LatencyLog::Instance().Phase("geom.tab.dec",
+                std::chrono::steady_clock::duration::zero(),
+                static_cast<std::uint64_t>(decision.action) * 2
+                    + (effectiveFinal ? 1 : 0));
+            omni::diag::LatencyLog::Instance().Phase("geom.tab.req",
+                std::chrono::steady_clock::duration::zero(),
+                static_cast<std::uint64_t>(std::max(0, naturalHeightDp)));
+            omni::diag::LatencyLog::Instance().Phase("geom.tab.com",
+                std::chrono::steady_clock::duration::zero(),
+                static_cast<std::uint64_t>(std::max(0, implementation->targetHeightDp)));
+        }
         // Whatever the outcome, this request supersedes the fold parked by an earlier one.
         if (implementation->refitTimer) {
             implementation->refitTimer.Stop();
@@ -7390,12 +8574,18 @@ namespace winrt::OmniRepere::implementation
         case insights::LauncherHeightAction::ApplyIdle:
             // Back to the pill.  A shape change, mandated by the design authority, so it never
             // waits for a pause.
-            AdjustWindowBounds(LauncherIdleHeightDp, false);
+            AdjustWindowBounds(LauncherIdleHeightDp, false, immediate);
             return;
         case insights::LauncherHeightAction::Apply:
-            AdjustWindowBounds(decision.heightDp, animate);
+            AdjustWindowBounds(decision.heightDp, animate, immediate);
             return;
         case insights::LauncherHeightAction::Defer:
+            // A settled answer is the one case the pause was never protecting: there is no next
+            // batch to undo the fold, so inside a tab click the fold goes straight to the window.
+            if (immediate) {
+                AdjustWindowBounds(decision.heightDp, animate, true);
+                return;
+            }
             implementation->pendingRefitDp = decision.heightDp;
             if (implementation->refitTimer) {
                 implementation->refitTimer.Start();
@@ -7404,6 +8594,67 @@ namespace winrt::OmniRepere::implementation
         case insights::LauncherHeightAction::None:
         default:
             return;
+        }
+    }
+
+    // Diagnostics: arm the zero-input tab walk.  Everything here is gated on an environment
+    // variable, so the shipping path is one read and a return.
+    void MainWindow::StartTabSelfTest()
+    {
+        if (!implementation) {
+            return;
+        }
+        const std::uint32_t rounds = EnvironmentU32(L"OMNIREPERE_GUI_TABSELF", 0, 512);
+        if (rounds == 0) {
+            return;
+        }
+        implementation->tabSelfTestTerm = EnvironmentText(L"OMNIREPERE_GUI_TABSELFTERM", L"e");
+        implementation->tabSelfTestStep = 0;
+        implementation->tabSelfTestHold = EnvironmentU32(L"OMNIREPERE_GUI_TABSELFHOLD", 0, 1) != 0;
+        // Two steps of framing -- plant the query, then put the surface on screen -- and after that
+        // one step per tab per round.  The query enters through the real TextChanged handler, and the
+        // tabs move through the same entry point a click uses, so the walk runs the chain a person
+        // triggers without a keystroke, a click, or the foreground.
+        implementation->tabSelfTestSteps =
+            static_cast<int>(rounds * omni::insights::TypeFilterCount) + 2;
+        const std::uint32_t intervalMs = EnvironmentU32(L"OMNIREPERE_GUI_TABSELFMS", 700, 60000);
+        implementation->tabSelfTestTimer = CreateTimer(static_cast<int>(intervalMs), true,
+            [this] { AdvanceTabSelfTest(); });
+        if (implementation->tabSelfTestTimer != nullptr) {
+            implementation->tabSelfTestTimer.Start();
+        }
+    }
+
+    // One step of the walk.  The step number is what the log carries, so a parse can line a step up
+    // with the filter.switch line its own call stack produced.
+    void MainWindow::AdvanceTabSelfTest()
+    {
+        if (!implementation || implementation->tabSelfTestSteps <= 0) {
+            return;
+        }
+        const std::uint32_t step = implementation->tabSelfTestStep++;
+        if (step == 0) {
+            if (auto box = SearchBox()) {
+                box.Text(winrt::hstring{ implementation->tabSelfTestTerm });
+            }
+        }
+        else if (step == 1) {
+            // ShowLauncher toggles, so it only presents while the surface is still hidden.  The query
+            // is already in the box by now, which is what makes the surface come up as the results
+            // card rather than the idle pill -- the shape every tab switch is actually felt in.
+            if (implementation->windowHandle == nullptr || !IsWindowVisible(implementation->windowHandle)) {
+                implementation->passivePresent = true;
+                ShowLauncher();
+                implementation->passivePresent = false;
+            }
+        }
+        else {
+            ApplyTypeFilter((step - 1u) % omni::insights::TypeFilterCount);
+        }
+        const int remaining = --implementation->tabSelfTestSteps;
+        omni::diag::LatencyLog::Instance().Phase("tab.selftest", std::chrono::microseconds{ 0 }, step);
+        if (remaining <= 0 && implementation->tabSelfTestTimer != nullptr) {
+            implementation->tabSelfTestTimer.Stop();
         }
     }
 
@@ -7453,7 +8704,7 @@ namespace winrt::OmniRepere::implementation
 
     // The launcher's one height request (guide 2.4.3 names WindowHost as the only writer).  Bookkeeping
     // happens here; the window manager is billed only by CommitLauncherBounds below.
-    void MainWindow::AdjustWindowBounds(int heightDp, bool animate)
+    void MainWindow::AdjustWindowBounds(int heightDp, bool animate, bool immediate)
     {
         if (!implementation || implementation->windowHandle == nullptr) {
             return;
@@ -7468,14 +8719,17 @@ namespace winrt::OmniRepere::implementation
         // that used to be paid again for every frame of a burst.  Three things are never parked: growth
         // (2.4.5 forbids a card hiding rows it already has), entering or leaving the pill (the design
         // authority mandates those immediately), and a preview demand the user has just withdrawn.
+        // `immediate` is the fourth: an explicit tab click is settled input, and the fold it produces
+        // belongs on screen inside the click rather than at the end of a pause it is not part of.
         const bool shapeChange = target <= LauncherIdleHeightDp
             || implementation->currentHeightDp <= LauncherIdleHeightDp;
         const bool growing = target > implementation->currentHeightDp;
         const bool revealRunning = implementation->revealTimer != nullptr
             && implementation->revealTimer.IsRunning();
-        if (!animate && !shapeChange && (!growing || !revealRunning)
-            && !implementation->releasingPreviewBody && !implementation->flushingParkedHeight
-            && implementation->geometryHoldTimer != nullptr) {
+        const insights::LauncherFoldInputs foldInputs{ immediate, animate, shapeChange, growing,
+            revealRunning, implementation->releasingPreviewBody,
+            implementation->flushingParkedHeight, implementation->geometryHoldTimer != nullptr };
+        if (insights::DecideLauncherFold(foldInputs) == insights::LauncherFoldDisposition::Park) {
             const bool firstFold = implementation->parkedHeightDp == 0;
             implementation->parkedHeightDp = target;
             const auto now = std::chrono::steady_clock::now();
@@ -7581,7 +8835,7 @@ namespace winrt::OmniRepere::implementation
     // Guide 9.2: the tray's "open full search" enters S4 on this same surface.  A surface that is
     // already on screen changes mode -- the user can see the compact state, so Esc may fold into it;
     // a hidden one is placed directly in the expanded state, where Esc hides (guide 2.6).
-    void MainWindow::ShowLauncherExpanded()
+    void MainWindow::ShowLauncherExpanded(std::chrono::steady_clock::time_point invokedAt)
     {
         if (!implementation) {
             return;
@@ -7591,12 +8845,15 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         implementation->openExpandedRequested = true;
-        ShowLauncher();
+        ShowLauncher(invokedAt);
     }
 
     void MainWindow::HideLauncher()
     {
         if (!implementation) {
+            return;
+        }
+        if (implementation->tabSelfTestHold && implementation->tabSelfTestSteps > 0) {
             return;
         }
         // 4: the hide trace starts before any teardown so the measured hotkey-to-hidden
@@ -7615,6 +8872,8 @@ namespace winrt::OmniRepere::implementation
         }
         implementation->lastDispatchedQuery.clear();
         implementation->lastInputAt = {};
+        // A hidden launcher owes no answer, and the next show must not inherit this keystroke.
+        implementation->pendingInputAt = {};
         if (implementation->busyTimer) {
             implementation->busyTimer.Stop();
         }
@@ -7636,6 +8895,26 @@ namespace winrt::OmniRepere::implementation
         implementation->revealClipPx = 0;
         if (implementation->refitTimer) {
             implementation->refitTimer.Stop();
+        }
+        // A hide ends the session, so the fold the hold was standing on and the height it would have
+        // committed must not survive it: the timer would otherwise fire against the next show's
+        // window and shrink the card to a height from a question nobody is looking at any more.
+        if (implementation->geometryHoldTimer) {
+            implementation->geometryHoldTimer.Stop();
+        }
+        implementation->parkedHeightDp = 0;
+        implementation->parkedSince = {};
+        implementation->lastBatchFinal = false;
+        implementation->lastBatchSettled = false;
+        // Hiding abandons the walk: a hidden list has no containers to re-realise, so a step spent
+        // on it measures nothing.  The guard is what lets the launcher's own startup hide pass
+        // through -- the surface begins hidden, and both the constructor and the app hide it before
+        // anybody has asked for it -- without disarming a walk that owes its first step.
+        if (implementation->tabSelfTestStep > 0) {
+            implementation->tabSelfTestSteps = 0;
+            if (implementation->tabSelfTestTimer) {
+                implementation->tabSelfTestTimer.Stop();
+            }
         }
         implementation->pendingRefitDp = 0;
         implementation->pointerButtonDown = false;
@@ -7845,7 +9124,13 @@ namespace winrt::OmniRepere::implementation
             ResultList().PointerMoved({ self, &MainWindow::OnResultPointerMoved });
             ResultList().PointerPressed({ self, &MainWindow::OnResultPointerPressed });
             ResultList().PointerReleased({ self, &MainWindow::OnResultPointerReleased });
-            ResultList().PointerWheelChanged({ self, &MainWindow::OnResultPointerWheelChanged });
+            // handledEventsToo: a ScrollViewer that actually scrolled marks the wheel handled, and
+            // the freeze plus the preview-shape paging still have to see the gesture.
+            ResultList().AddHandler(
+                winrt::Microsoft::UI::Xaml::UIElement::PointerWheelChangedEvent(),
+                winrt::box_value(winrt::Microsoft::UI::Xaml::Input::PointerEventHandler{
+                    self, &MainWindow::OnResultPointerWheelChanged }),
+                true);
             ResultList().PointerExited({ self, &MainWindow::OnResultPointerExited });
         }
         else if (name == L"DetailsPanel") {
@@ -7970,6 +9255,16 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"NoMatchText") {
             NoMatchText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
+        }
+        else if (name == L"ResultTray") {
+            ResultTray(target.as<Microsoft::UI::Xaml::Controls::Grid>());
+        }
+        else if (name == L"ResultTrayText") {
+            ResultTrayText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
+        }
+        else if (name == L"ResultTrayLoadMore") {
+            ResultTrayLoadMore(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            ResultTrayLoadMore().Click({ self, &MainWindow::OnResultTrayLoadMore });
         }
     }
 
