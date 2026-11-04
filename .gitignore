@@ -16,3 +16,13 @@
 /log/
 /testfile_but_nocommit/
 /third_party/*/target/
+# Runtime index locks - never commit (vendored tantivy fixtures are already tracked)
+.tantivy-meta.lock
+.tantivy-writer.lock
+*.tantivy-meta.lock
+*.tantivy-writer.lock
+# Transient profiling / crash artifacts
+*.profraw
+*.profdata
+*.dmp
+*.etl
