@@ -1,0 +1,1877 @@
+# OmniRepere 已知问题日志（Known Issues）
+
+**性质**：长期维护的问题清单。用于记录"已知、但按当前决策暂不修改"的缺陷与设计口径问题。
+**创建**：2026-11-01 CST
+**维护规则**：只追加、不静默删除；已修复条目保留并改为"已修复（附修复提交/日期）"；被推翻的结论改为"已作废"并说明原因。
+**证据原则**：每条必须有可复现的现场读数或代码行号，禁止只写推测。
+
+## 编号与字段约定
+
+- 编号：`KI-YYYY-MM-DD-NN`（按发现日期分配，永久不复用）。
+- 严重性：`P0` 数据损坏/崩溃；`P1` 用户可见状态误导或明显功能缺陷；`P2` 体验/性能缺陷；`P3` 清理与文案。
+- 状态：`已记录（未修改）` / `待修` / `修复中` / `已修复` / `已作废`。
+- 每条必须写明：现象、证据、根因、影响、修复方向、验收要点、代码参考。
+
+## 索引
+
+| 编号 | 标题 | 严重性 | 状态 |
+|---|---|---|---|
+| KI-2026-11-01-01 | 设置页"进度 100%"混用文件普查分母与 heavy 深度分析 | P1 | 已记录（未修改） |
+| KI-2026-11-01-02 | heavy backlog 深度被截断为 4097，真实剩余量不可观测 | P1 | 已记录（未修改） |
+| KI-2026-11-01-03 | 大写扩展名导致 heavy 误路由为 PhotoAnalyze | P1 | 已记录（未修改） |
+| KI-2026-11-01-04 | PhotoAnalyze 且 plane == None 时 durable 行永不结束 | P1 | 已记录（未独立复核） |
+| KI-2026-11-01-05 | 超过 64 MiB 的媒体文件不参与精确内容去重且用户侧静默 | P1 | 已记录（待统一修改，见 KI-13） |
+| KI-2026-11-01-06 | 视频关键帧 lane 每部视频跑 8 次完整 photo pipeline，VLM 时间约 80% 落在视频上 | P2 | 已记录（未修改） |
+| KI-2026-11-01-07 | `indexd.log` 每 1 MB 轮转，索引累计进度无法回溯 | P2 | 已记录（未修改） |
+| KI-2026-11-01-08 | heavy 队列无按对象状态查询，且深度被截断，"该文件是否已分析"不可判定 | P1 | 已记录（未修改） |
+| KI-2026-11-01-09 | `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出 | P3 | 已记录（未修改） |
+| KI-2026-11-01-10 | heavy 队列饱和期间 `refill_heavy_backlog` 永不触发，且丢弃计数不可观测 | P1 | 已记录（未修改） |
+| KI-2026-11-01-11 | `search` 的尺寸/时间过滤无条件返回空结果 | P1 | 已记录（未修改） |
+| KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已记录（待统一修改，见 KI-13） |
+| KI-2026-11-01-13 | 大体积媒体去重修复方案（采样哈希 + 视频相似折叠 + GUI 折叠，待统一实施） | P1 | 方案已记录（未实施） |
+| KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已记录（未修改） |
+
+---
+
+## KI-2026-11-01-01 — 设置页"进度 100%"混用文件普查分母与 heavy 深度分析
+
+- 严重性：P1（用户可见状态误导）
+- 发现时间：2026-11-01 10:26 CST
+- 状态：**已记录，未修改**。用户 2026-11-01 明确要求：现在不要改，统一延后修改。
+- 独立报告：`documents/audit/reports/OmniRepere_Index_Progress_Semantics_2026-11-01.md`
+
+### 用户复核（2026-11-01 11:23 CST）
+
+用户再次确认：索引尚未结束时，设置页显示"进度 100%"，该进度的口径存在问题；并明确提出可选方向为**剥离各阶段进度**。指令为**现在不要改**，先记录到问题日志与独立报告，将来统一修改。
+
+现场复核读数（索引持续运行，未暂停/未重启/未停止）：
+
+| CST 时刻 | object_docs | content_docs | pending | heavy | content_gen |
+|---|---:|---:|---:|---:|---:|
+| 11:19:09 | 15,524 | 86,575 | 0 | 4,097 | 5,926 |
+| 11:22:41 | 15,524 | 86,739 | 0 | 4,097 | 5,947 |
+| 11:23:17 | 15,524 | 86,823 | 0 | 4,097 | 5,957 |
+
+`content_docs` 在 248 秒内 +248（≈60 docs/min），`doctor` 仍报 `doctor warn heavy-pending`，`scan files=15522 expected=15658 skipped=136` 恒定。
+
+结论：现象持续可复现，"进度 100%"与"重型任务 4,097"在同一状态行并存，不是历史偶发。
+
+### 现象
+
+设置页扫描位置标签页下方显示"进度 100%"，但索引实际上仍在运行：
+
+| 字段 | 10:26:24 CST | 10:39:19 CST | 变化 |
+|---|---:|---:|---|
+| object_docs | 15,524 | 15,524 | 恒定（light 普查已完成） |
+| content_docs | 83,880 | 84,423 | +543（仍在增长） |
+| pending_changes | 0 | 0 | 无待处理变更事件 |
+| heavy_pending | 4,097 | 4,097 | 饱和哨兵 |
+| files / expected / skipped | 15,522 / 15,658 / 136 | 同左 | 恒定 |
+
+同时 `doctor` 输出 `doctor warn heavy-pending`，`indexd.log` 持续输出 `lane.vlm` / `lane.photo_pipeline` / `lane.picodet` / `heavy.video` 时序。
+
+### 根因
+
+1. UI 百分比的分母是**文件普查数量**，不是工作总量：
+   `completed = indexedFiles + skippedFiles`，`expectedFiles` 来自完整扫描的 `files_visited + files_skipped`。
+   实测 15,522 + 136 = 15,658 = expected 15,658 → 比例恰好 1.0 → 显示 100%。
+2. heavy（图片/视频深度分析）是独立的持久化队列，其进度完全不参与该百分比。
+3. UI 只在 `heavyPending == 0 && pendingChanges == 0 && completed >= expectedFiles` 时才追加"已完成"；因此当前不会显示"已完成"，但仍显示"进度 100%"且并列"重型任务 4,097"。
+
+### 影响
+
+- 用户把 100% 读成"索引已结束"，从而误判可以开始正式使用或做性能对比。
+- 无法分辨瓶颈在普查、light 文档、还是 heavy 阶段。
+- 没有阶段 ETA，无法判断 20 分钟还是 20 小时。
+
+### 修复方向（延后统一实施）
+
+- **路线 A（口径修正，最小改动）**：保留单一百分比，把 heavy 工作量并入分子/分母，未收敛时封顶 99%。
+- **路线 B（阶段剥离，用户倾向）**：拆分 S0 普查 / S1 light 文档 / S2 heavy fan-out / S3 收敛，各自独立百分比。
+- 路线 B 的前置依赖：必须先修 KI-2026-11-01-02（`heavy=4097` 截断），否则 S2 无法计算百分比。
+- 100% 只在所有阶段真正收敛后显示；"已完成"与"100%"语义必须一致。
+- 显示 heavy 已完成量、剩余量、当前速率与估算 ETA（标注为估算）。
+- 修复时必须同步更新已固化的测试断言（当前测试把"100% + 重型任务 2"当作正确行为）。
+
+### 实测补充（2026-11-02 01:00 CST，只读，口径证据）
+
+- doctor 实测：`index paused=false object_docs=15524 content_docs=131676 pending=0 heavy=4097`，
+  `generations object=10878 content=10864`，`files=15522 expected=15658 skipped=136`，`#6 ↻no`，仍 `warn heavy-pending`。
+- 我方采样器 `_tmp/scripts/heavy_counter.ps1` 统计的是日志行 `phase="heavy.photo"` / `phase="heavy.video"` 的**出现次数**，
+  即 heavy 阶段**任务执行次数**；同一视频的每个关键帧都会各计一次（KI-2026-11-01-06）。
+  实测 `photo_total` 已达 **2,200**，超过普查得到的 distinct 照片数 **2,095**；`video_total=1,276` 也超过 **1,242**。
+  ⇒ 该计数**不是去重文件数**，不能用于求「剩余文件数」。
+- 因此当前三方都拿不到可信的「剩余待分析文件数」：
+  UI 百分比分母是普查文件数（本 KI）；doctor 只有饱和哨兵 `heavy=4097`（KI-2026-11-01-02）；
+  采样器只有执行次数（本补充）。**任何基于这三者的 ETA 推导都不成立**，此前报告中的
+  「剩余 ≈11,061 项 / ETA ≈34 h」已在报告 §17.21 正式作废。
+- 修复建议追加：`IndexStatus` 必须同时暴露 **heavy 分类总数、去重后已完成数、去重后剩余数**，
+  以及每个阶段（S0/S1/S2/S3）的独立计数；否则即使修好百分比显示，也无法验证收敛与估算 ETA。
+### 代码参考
+
+- `apps/ps-gui-native/insights/ServiceStatusLine.h:39-51`（ProgressPercent）
+- `apps/ps-gui-native/insights/ServiceStatusLine.h:58-115`（ServiceProgressLine，含"已完成"判定）
+- `apps/ps-gui-native/SettingsWindow.cpp:564-592`（读取 IndexStatus 并按 root 去重汇总）
+- `apps/ps-gui-native/SettingsWindow.cpp:2371-2419`（RenderServiceState 渲染）
+- `apps/ps-gui-native/tests/LogicProbe.cpp:443-483`（已固化断言，含 481-483 的"100% + 重型任务 2"）
+- `crates/ps-engine/src/indexer.rs:1201-1234`、`:1376-1377`、`:1495-1511`（expected/skipped 口径）
+- `crates/ps-ipc/src/messages.rs`（RootStatus / IndexStatus 字段）
+
+---
+
+## KI-2026-11-01-02 — heavy backlog 深度被截断为 4097，真实剩余量不可观测
+
+- 严重性：P1（无法给出可信 ETA，也无法判断收敛）
+- 发现时间：2026-11-01 10:26 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+`ps index-status` 与 `doctor` 长期输出 `heavy=4097`，不随处理进展下降。
+
+### 根因
+
+- `HEAVY_QUEUE_CAP = 4096`（`crates/ps-engine/src/lib.rs:47`）。
+- `durable_heavy_pending()` 以 `max_items = HEAVY_QUEUE_CAP + 1` 调 `scan_range`（`lib.rs:10555-10576`），函数返回的 `count` 最多只能等于扫描上限，因此 4097 的含义是"**真实剩余 >= 4096，深度未知**"，不是精确计数。
+- `refill_heavy_backlog()` 只在 `queue.is_empty() && in_flight_len() == 0` 时补货（`lib.rs:10586-10595`），所以 4096 是装载窗口而非总量。
+
+### 影响
+
+- 无法区分"剩 4,096 个"与"剩 40,000 个"。
+- ETA 只能靠 docs 增速间接推算（误差 ±25%）。
+- 用户看到恒定 4,097 会误以为队列卡住不动。
+
+### 修复方向
+
+- 维护独立的单调计数器（入队 +1，完成 -1，崩溃后按 durable 行重算一次），或对 backlog 分页累计（bounded pages）。
+- 暴露 `heavy_total`、`heavy_done`、`heavy_remaining`、`last_activity_at`。
+- 明确 in-flight 是否计入 remaining，并在文档中写死口径。
+
+### 代码参考
+
+- `crates/ps-engine/src/lib.rs:47`、`:10551-10595`、`:2861`、`:3413`
+- `crates/ps-engine/src/service.rs`（refill 调用点）
+
+### 实测补充（2026-11-01 18:45 CST，只读）
+
+- heavy 的 object_id 处理顺序是**严格升序**（最近 60 分钟 363 个相邻 delta，363 正 / 0 负 / 0 零），
+  不是随机置换；游标 `5,392,866,322,837,227,728`，占 u64 空间 29.23%。
+- 用 id 密度反推 heavy 总项数：60 min → 16,835；180 min → 15,468；340 min → 15,234，
+  → **H ≈ 15.2k，与 `files=15,522` 基本一致**（本 root 几乎全部文件都进 heavy）。
+- 因此真实剩余 ≈ **10,790 项**；按 6.1 项/min ≈ 1,770 min ≈ **29.5 h，全量完成约 2026-11-03 00:00 CST**。
+  与 KI-2026-11-01-01（进度 100% 口径）叠加后，用户会看到"100% 但还要跑一天多"。
+- 该估算只对"已进入 heavy 队列的 root"成立；多 root 时需按 root 分别计时。
+
+---
+
+## KI-2026-11-01-03 — 大写扩展名导致 heavy 误路由为 PhotoAnalyze
+
+- 严重性：P1（性能与正确性：视频被当作图片重扫，包含冗余 ASR upsert）
+- 发现时间：2026-11-01（来源：`_tmp/e2e-measure/E2E-SUMMARY-2026-11-01.md` §11.1）
+- 状态：**已记录，未修改**；本轮未重新复核
+
+### 现象与根因
+
+durable 队列重载时使用 `path.extension()` 未做 `to_ascii_lowercase()`（`crates/ps-engine/src/lib.rs:3438-3441`），`.MP4` / `.AVI` 被判定为 `PhotoAnalyze`，走 `force_rescan` 而不是 `video_heavy_rescan`。
+
+### 影响
+
+实测 `heavy.photo` 平均 24.13 s vs `heavy.video` 16.93 s；该 root 下有 341 个大写扩展名视频文件。
+
+### 修复方向
+
+统一使用 `indexer.rs:4920-4930` 的 `path_extension`（已小写化）口径。
+
+---
+
+## KI-2026-11-01-04 — PhotoAnalyze 且 plane == None 时 durable 行永不结束
+
+- 严重性：P1（对象无限重入队，可能贡献 4097 饱和）
+- 发现时间：2026-11-01（来源：`_tmp/e2e-measure/E2E-SUMMARY-2026-11-01.md` §11.2）
+- 状态：**已记录，未独立复核**（仅静态阅读，未构造最小复现）
+
+### 现象与根因
+
+`crates/ps-engine/src/indexer.rs:4703-4706` 在 `finish_heavy_job` 之前提前 return，durable 行不被清除，导致同一对象反复入队。
+
+### 修复方向
+
+提前 return 路径必须走统一的 finish/fail 收尾，保证 durable 行原子清除；并加回归测试：给定 plane == None 的 PhotoAnalyze 作业，重入次数必须为 1。
+
+---
+
+## KI-2026-11-01-05 — 超过 64 MiB 的媒体文件不参与精确内容去重，且用户侧完全静默
+
+- 严重性：P1（用户可见功能缺失 + 状态误导：系统"没有重复"的结论是错的）
+- 发现时间：2026-11-01 11:52 CST
+- 状态：**已记录，未修改**（用户 2026-11-01 明确要求：先查规则，先别动手；修法见 KI-13）
+- 独立报告：`documents/audit/reports/OmniRepere_Media_Dedup_Coverage_2026-11-01.md`
+
+### 现象
+
+用户报告以下两个路径的同名视频没有被归并为一条，询问是"没扫描完"还是"没扫描到重复"：
+
+- A：`Z:\Library\电影\Other\zhcn\Korea\13 伪娘 小哥哥好厉害 啪啪啪攻速好快 操的小骚逼好舒服 仙女棒被操射了\13 伪娘 小哥哥好厉害 啪啪啪攻速好快 操的小骚逼好舒服 仙女棒被操射了.mp4`
+- B：`Z:\Library\电影\Other\zhcn\13 伪娘 小哥哥好厉害 啪啪啪攻速好快 操的小骚逼好舒服 仙女棒被操射了\13 伪娘 小哥哥好厉害 啪啪啪攻速好快 操的小骚逼好舒服 仙女棒被操射了.mp4`
+
+结论：**两个文件都已扫描完成并入库**（均可搜索、各有独立结果行），不是漏扫。未归并的原因是当前精确去重只对 **≤ 64 MiB** 的文件计算 BLAKE3，这两个文件 **225,610,042 B（215.15 MiB）**按设计跳过哈希，系统因此"不知道"它们内容相同，并且对此**没有任何提示**。
+
+### 现场证据（2026-11-01 11:52–11:58 CST，全部只读）
+
+磁盘事实：
+
+| 项 | A（`...\Korea\...`） | B（`...\zhcn\...`） |
+|---|---|---|
+| 大小 | 225,610,042 B | 225,610,042 B |
+| mtime（UTC） | 2023-08-18 19:03:50 | 2023-08-18 19:03:50 |
+| NTFS File ID | `0xc4950ac26ec1b67c` | `0x0000000019660eba` |
+| 首 1 MiB SHA-256 | `CD92094ED9A8CBDF1E97BE58B5BA0A76D4B60E85E78E2DA614074917CA40E51B` | 同左 |
+| 尾 1 MiB SHA-256 | `1C20B2F1C922D768A77745FA806E4F030AC44A706B9416CF8A937BA6119A3787` | 同左 |
+
+File ID 不同 → 两个真实物理文件，不是同一文件的硬链接（硬链接共享 File ID）。
+
+索引侧事实（`cd _tmp\staging\OmniRepere\Release; .\ps.exe config.toml <cmd>`）：
+
+| 命令 | A `0x560427c54018804d` | B `0xf90611e3934f11b7` |
+|---|---|---|
+| `duplicates 6 <id>` | `no confirmed duplicates` | `no confirmed duplicates` |
+| `video-similar 6 <id>` | 无 | n=3，全部是 `91先生\…` 下无关视频，不含 A |
+| `search "仙女棒被操射了"` | 独立一行，无 `duplicates=` | 独立一行，无 `duplicates=` |
+
+对照组（证明去重机制本身在工作）：同一搜索结果里，60 MiB 的 `guochan2048.com-CD小乔 (19).mp4` 带有
+`duplicates=1 group=bdf06d2ca3cba333b4ae1da610181fb690ffe7918c69731a583449444ad83199 also=…`，
+即 **≤ 64 MiB 的精确去重正常**。
+
+### 根因
+
+判定链路（`hash` 为 `None` 时整条链路静默短路）：
+
+1. `crates/ps-engine/src/identity.rs:44` `HASH_CAP_MAX = 2 GiB`；`:45` `HASH_CAP_DEFAULT = 64 * 1024 * 1024`（64 MiB）。
+2. `crates/ps-engine/src/identity.rs:858-860` `should_hash(size, cap) = cap > 0 && size > 0 && size <= cap`。
+   225,610,042 > 67,108,864 ⇒ `false`。
+3. `crates/ps-engine/src/indexer.rs:2338` 取 `hash_cap_clamped(config.hash_max_file_bytes)`；
+   `:2343` 记录初始化为 `hash: None`；`:2358` 只有 `should_hash` 为真才进入哈希分支。
+   因此 >64 MiB 的对象 `IdentityRecord.hash` 永远为 `None`。
+4. `crates/ps-engine/src/identity.rs:1069-1076` `duplicates_of` 在 `hash` 为 `None` 时直接 `return Ok(Vec::new())`
+   ⇒ `duplicates=0`，且不进入 content group ⇒ 搜索结果行不会被 `fold_content_hits`
+   （`crates/ps-engine/src/lib.rs:7923`）折叠。
+5. 配置无法覆盖：`crates/ps-config/src/lib.rs:104-147` 的 `IndexConfig` **没有** `hash_max_file_bytes` 字段；
+   `apps/ps-indexd/src/main.rs:74-83` 直接 `IndexerConfig { ..IndexerConfig::default() }`；
+   `_tmp/staging/OmniRepere/Release/config.toml` 的 `[index]` 段也没有该项。
+   ⇒ 用户无法通过配置提高 cap，也没有任何 UI/CLI 提示"该文件未参与精确去重"。
+
+`identity.rs` 模块注释自身写明了该策略："oversized and zero-byte files skip hashing … oversized files keep size+mtime identity until batch 2C/2E attach cheaper media features"。
+
+### 二次复核（2026-11-01 14:24 CST，heavy 进行中，只读）
+
+14:24:40 `index-status`：`paused=false object_docs=15524 content_docs=96193 pending=0 heavy=4097`，
+`generations object=6996 content=6982`，root `#6`：`files=15522 expected=15658 skipped=136 denied=0 hashes=16216c/0r`。
+`pending=0` 说明普查与哈希阶段都已跑完；`heavy=4097` 仍是截断哨兵（见 KI-2026-11-01-02）。
+
+| 复核项 | 结果 |
+|---|---|
+| head / tail 各 4 MiB SHA-256（A 与 B） | 完全一致 |
+| `search "小哥哥好厉害 仙女棒"` | `generation=6997 n=2`，两行独立，无 `duplicates=`、无 `group=` |
+| `duplicates 6 6198122715306033229` / `duplicates 6 17944049434431001015` | 均 `no confirmed duplicates` |
+| dup plane `current.json` | `revision=30 groups=1374 metas=3013 bytes=825734 truncated=false` |
+| dup plane 二进制按 LE u64 直查两个 object_id | 均未出现 |
+| 两个 object_id 在 `indexd.log` / `indexd.log.1` / 保全历史中 | 均出现 0 次（A 尚未进入 heavy） |
+
+补充结论：heavy 是否跑完与"归并"无关。折叠只走 dup plane 指针（identity 哈希）；
+pHash / `video-similar` 是另一条"相似"通道，不会产生 `group=`。
+完整数据见 `_tmp/e2e-measure/E2E-SUMMARY-2026-11-01.md` §30。
+
+### 三次复核（2026-11-01 16:44 CST，heavy 仍在运行，只读）
+
+16:43:57 `index-status`：`paused=false object_docs=15524 content_docs=104225 pending=0 heavy=4097`，
+`hashes=16753c/0r`。模型 `models` 报 6/6 READY（bge/ocr/picodet/clip/vlm/asr），`lanes` 报
+`l2=on clip=on frames=on asr_seconds=600 concepts=on`。
+
+| 复核项 | A `6198122715306033229` | B `17944049434431001015` |
+|---|---|---|
+| `duplicates 6 <id> 6` | `no confirmed duplicates` | `no confirmed duplicates` |
+| `video-similar 6 <id> 6` | `no confirmed video-similar` | `n=6`（11:52 时为 n=3，之后仍在增长），仍不含 A |
+
+关键帧抽取能力实测（同一组 ffmpeg 参数，复现 `crates/ps-media/src/frames.rs:109-140`）：
+对 A 直接执行 `ffmpeg -v error -skip_frame nokey -i <A> -map 0:v:0 -vf scale=w=512:h=-2 -frames:v 8 -c:v mjpeg -q:v 4 -f image2pipe -`，
+**rc=0，耗时 2.28 s，输出 208,456 B（8 帧）**，远低于 `FRAMES_WALL = 20 s`（`frames.rs:27`）。
+
+结论（区分两个问题）：
+
+1. **精确归并永远不会发生**——A、B 均为 225,610,042 B > 64 MiB，`should_hash` 返回 `false`，
+   `hash: None` ⇒ `duplicates_of` 直接返回空。这与 heavy 进度无关，是 KI-2026-11-01-05 的根因。
+2. **"相似视频"通道此刻也对不上**——B 的 pHash 已在平面内（`video-similar n=6`），A 尚未进入
+   heavy.video（两个 object_id 在 `indexd.log` / `indexd.log.1` 均 0 次命中；ffmpeg 复现证明不是解码失败，
+   而是队列还没轮到）。所以 A 侧 `no confirmed video-similar` 是"还没算"，不是"算过了判定不相似"。
+
+`index-status` 无法给出 A 在队列中的位置，因为 `heavy=4097` 是饱和哨兵（KI-2026-11-01-02），
+且没有按 object_id 查询 heavy 状态的接口（KI-2026-11-01-08）。
+
+### 覆盖影响面实测（2026-11-01 16:47 CST）
+
+对根 `Z:\Library\电影\Other\zhcn` 全量枚举视频扩展名（mp4/mkv/avi/wmv/mov/flv/ts/m4v/rmvb/webm）：
+
+| 指标 | 数值 |
+|---|---:|
+| 视频文件总数 | 5,908 |
+| 大于 64 MiB（永不参与精确去重） | 3,605（61.0%） |
+| 大于 64 MiB 的总字节 | 1.45 TB |
+| 小于等于 64 MiB（正常去重） | 2,303，合计 45.34 GB |
+
+即精确去重对**多数视频字节**不可见；只有 39% 的视频（按数量）能进入 BLAKE3 链路。
+
+### 与架构设计的偏离
+
+`documents/PersonalSearch_唯一权威架构设计与分期开发路线_v1.4_2026-09-23.md` 第 2797 行 §32.2 规定：
+
+```
+候选生成：same size + partial blocks
+候选确认：BLAKE3 full hash
+禁止首次扫描就给 10TB 全盘做 full hash
+```
+
+即架构本意是"先用 size + 局部块生成候选，只对候选做全量哈希"。当前实现缺少 partial-block 候选层，退化为"≤cap 全量哈希 / >cap 完全不哈希"，这正是本条缺陷的直接来源。
+
+### 影响面（2026-11-01 11:57 CST，独立复测 `Z:\Library\电影\Other\zhcn`，15,750 文件）
+
+| 大小区间 | 文件数 | 字节 | GiB | 参与精确去重 |
+|---|---:|---:|---:|---|
+| ≤ 64 MiB | 12,136 | 56,634,119,022 | 52.7 | 是 |
+| 64–128 MiB | 784 | 76,850,696,262 | 71.6 | 否 |
+| 128–256 MiB | 954 | 182,385,049,957 | 169.9 | 否 |
+| 256–512 MiB | 942 | 366,760,501,040 | 341.6 | 否 |
+| 512 MiB–2 GiB | 892 | 839,506,493,874 | 781.9 | 否 |
+| > 2 GiB | 42 | 131,559,124,757 | 122.5 | 否（超过 `HASH_CAP_MAX`，即使提高配置也无法覆盖） |
+| **合计** | **15,750** | **1,653,695,984,912** | **1,540.1** | |
+
+**>64 MiB：3,614 个文件（22.9%）、1,487.4 GiB（96.6% 的字节）不参与精确去重。**
+这不是这两个文件的个例，而是该媒体库绝大多数视频的普遍状态。
+
+### 成本测算（提高 cap 的代价）
+
+对同一文件在 Z: 顺序读 64 MiB 实测：**1.989 s，32.2 MiB/s**。
+换算：单个 225,610,042 B 文件全量哈希约 **6.7 s**；3,614 个 >64 MiB 文件全量哈希 ≈ 1,487.4 GiB ÷ 32.2 MiB/s ≈ **13 小时**（纯 I/O 下限，未计 CPU 与并行争用）。
+Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
+
+### 修复方向
+
+| 方案 | 做法 | 成本 | 误判风险 | 复杂度 | 是否贴合架构 |
+|---|---|---|---|---|---|
+| A | 提高 `HASH_CAP_DEFAULT` 并把 `hash_max_file_bytes` 暴露到 `IndexConfig`/`config.toml` | 首次扫描 +数小时 I/O（见上） | 无 | 低 | 否（违背 §32.2"禁止全盘 full hash"） |
+| B | 按 §32.2 实现 head/tail partial-block 预哈希生成候选，仅对候选做 BLAKE3 全量哈希 | 每文件仅读固定块（如 2×1 MiB），候选确认才全量读 | 无（候选确认仍全量哈希） | 中 | 是（架构原设计） |
+| C | 对 size+mtime 相同但未确认哈希的对象，在 UI 标注"疑似重复（未确认）" | 极低 | 标注为"疑似"，不是断言 | 低 | — |
+
+建议：**B 为正式修复路线，C 为必须同期落地的止血项**（杜绝静默），A 仅作为可选的手动暴力开关（并且 >2 GiB 对象需要同时提高 `HASH_CAP_MAX`）。
+
+### 验收要点
+
+- 同字节的 225 MiB 文件必须归并为一条（`duplicates >= 1`，搜索结果带 `group=`）。
+- 不同内容但 size 与 mtime 相同的文件**不得**被判为确认重复。
+- UI 必须区分"确认重复"与"疑似重复（未确认）"，任何未参与精确去重的对象都不能静默显示为"无重复"。
+- 提高 cap 时必须验证：partial-block 候选的读取量、峰值 I/O、以及在慢速卷（Z:）上的整体耗时回归。
+- 覆盖 `cap = 0`、`size = 0`、`size = cap`、`size = cap + 1`、`size > HASH_CAP_MAX` 的边界测试。
+
+### 代码参考
+
+- `crates/ps-engine/src/identity.rs:44-45`、`:852-860`、`:1059-1076`
+- `crates/ps-engine/src/indexer.rs:359`、`:460`、`:697`、`:2338`、`:2343`、`:2358`
+- `crates/ps-engine/src/lib.rs:7923`（`fold_content_hits`）
+- `crates/ps-config/src/lib.rs:104-147`（`IndexConfig`，缺 `hash_max_file_bytes`）
+- `apps/ps-indexd/src/main.rs:74-83`（`..IndexerConfig::default()`）
+- 架构：`documents/PersonalSearch_唯一权威架构设计与分期开发路线_v1.4_2026-09-23.md:2797`（§32.2）
+
+### 待复核观察（不作为本条结论）
+
+`_tmp\staging\OmniRepere\Release\data\logs\indexd.log` 中同一 `object_id=2307846058354917119` 共出现 26 行，
+其中 03:40:47–03:40:59 UTC（11:40 CST）约 10 秒内连续 6 次 `lane.vlm`（2.01–2.38 s）+ 6 次 `lane.photo_pipeline` + 6 次 `lane.picodet`。
+
+**2026-11-01 12:35 CST 更正**：该现象**不是**重试循环，也**不是** KI-2026-11-01-04 的 plane 泄漏。实测该对象 `heavy.video` 只运行 1 次，
+连续多轮 `lane.vlm` 对应的是**视频的多个关键帧**（每帧一次 picodet + VLM caption）。详见 KI-2026-11-01-06。
+
+另：`index-status` 显示 `hashes=15,672c/0r` 而 `files=15,522`，`hash_computes` 大于文件数（会话累计，含重扫），口径需在进度报告中说明，暂不断言为缺陷。
+
+---
+
+## KI-2026-11-01-06 — 视频关键帧 lane 每部视频跑 8 次完整 photo pipeline，VLM 时间约 80% 落在视频上
+
+- 严重性：P2（性能/资源；**不是**重复入队，**不是**数据错误）
+- 发现时间：2026-11-01 12:35 CST
+- 状态：**已记录，未修改**（用户 2026-11-01 明确要求：先查规则，先别动手）
+- 前序定性作废：本轮早期把"同一 object 重复 8 次 photo_pipeline"记为"疑似 light 重复入队 / 失败重试"。
+  该假设已被实测推翻，本条为其替代结论。KI-2026-11-01-04 与 KI-2026-11-01-05 的"待复核观察"同时更正。
+
+### 现象
+
+索引窗口 `2026-11-01 11:06:49 → 12:22:53 CST` 内，`lane.photo_pipeline` 共 **1527 次**，覆盖 **395** 个对象，
+其中 **162** 个对象出现多次，最多 **8 次**。早期据此推断"重复入队浪费 78% VLM 时间"。
+
+实测表明这 8 次是**同一部视频的 8 个关键帧**，每帧各跑一次完整 photo pipeline（PicoDet → VLM caption → 段落写回）。
+
+### 证据（日志实测，只读）
+
+1. **逐帧时序**：对象 `2211905391235737450` 在 03:24:45–03:25:01 UTC 出现 8 组
+   `lane.picodet` → `lane.vlm` → `lane.photo_pipeline`，间隔约 2.4 s，之后单次 `heavy.video`（16.67 s）。
+2. **按对象分类**（同窗口）：
+
+| 分类 | 对象数 | pipeline 次数分布 |
+|---|---:|---|
+| 视频对象（有 `heavy.video`） | 154 | 153 个 = 8 次，1 个 = 1 次 |
+| 非视频对象 | 241 | 232 个 = 1 次，8 个 = 8 次，1 个 = 6 次 |
+
+3. **每个视频的 `heavy.video` 只运行 1 次**（154/154，`runs=1`）→ 排除"重复入队"。
+4. **`light.identity` 在窗口内覆盖 240 个对象，每个恰好 1 次**（无任何重复）
+   → 排除"light 扫描重复 upsert 触发多次 heavy 入队"。
+5. **排除失败重试**：`HEAVY_FAILURE_LIMIT = 3`（`crates/ps-engine/src/indexer.rs:218`），
+   且 `indexd.log` + `indexd.log.1` 中 `WARN` 计数为 **0**（无 `heavy rescan degraded/abandoned`）。
+6. **`apply_heavy_job` 两条分支都调用 `finish_heavy_job`**（`indexer.rs:4710`、`:4742`）→ 排除 durable 行残留。
+
+### 代码依据
+
+- `crates/ps-engine/src/indexer.rs:179` — 「Hard cap on the visual block (§9.1): 8 keyframes」
+- `crates/ps-engine/src/indexer.rs:4271` `video_frame_lanes` — 对每个关键帧调用
+  `photo_frame_pipeline`（`:4315`），因此 `lane.picodet` / `lane.vlm` / `lane.photo_pipeline` 各触发 8 次。
+- pHash 已在 `video_frame_lanes` 中**先于**模型 lane 计算（同一 decode），但**未用于帧间门控**。
+
+### 影响
+
+| 指标 | 数值（窗口内） |
+|---|---:|
+| `lane.photo_pipeline` 总调用 | 1527 |
+| 视频关键帧调用 | 1225（80.2%） |
+| `lane.vlm` 累计 | 3450.2 s |
+| 估计落入视频关键帧的 VLM 时间 | ≈2760 s（约 80%） |
+| 单视频 `heavy.video` p50 / p95 | 19.29 s / 26.08 s |
+
+结论：**VLM 的主要成本是视频关键帧，而不是照片**。这是设计使然，但存在两个可优化点：
+相邻关键帧高度相似时仍各自调用一次 VLM；短视频也被凑满 8 帧。
+
+### 附带的真实缺陷（8 个对象，属 KI-2026-11-01-03 家族）
+
+8 个对象呈现 `light.identity = 2`、`heavy.photo = 2`、`lane.photo_pipeline = 9`（1 次视频封面 + 8 次关键帧），
+即视频被 `PhotoAnalyze` 误路由后 `force_rescan(&job.path)` 全量重跑了一遍（`indexer.rs:4703-4706`）。
+这属于 KI-2026-11-01-03（大写扩展名误路由）的直接后果，修复 KI-03 后应自然消失。
+
+### 修复方向
+
+1. **帧内近重复门控（优先级最高）**：`video_frame_lanes` 已先算出 pHash，可直接用它做门控——
+   与上一帧 hamming 距离低于阈值的关键帧不再调用 VLM，仅保留 phash 与首个 caption。
+2. **帧数按时长自适应**：短视频（如 < 60 s）不必凑满 8 帧，改为按 `min(8, ceil(duration/segment))`。
+3. **可选的按需降级**：把关键帧 caption 放到 idle backfill（既有 `DeepVisionScheduler` 设计），首轮索引只做 phash + CLIP。
+4. 修复 KI-2026-11-01-03，消除 8 个误路由对象的二次全量重跑。
+
+### 验收要点
+
+- 同一部视频的 `lane.vlm` 调用次数应 ≤ 关键帧数，且近重复帧被跳过（记录 `frames_skipped`）。
+- 新增回归测试：给定 8 帧中 10 帧中有 6 帧近乎相同，VLM 调用次数应显著少于帧数。
+- 修复后重跑同一窗口，视频占 VLM 时间比例应下降且照片语义召回不退化（Recall@20 对照）。
+
+### 实测补充（2026-11-01 18:45 CST，只读，窗口 10:29:09Z–10:39:09Z）
+
+- `lane.vlm` 240 次 / 56 个 id，分布为 **26 个视频 id × 8 次 + 29 张照片 × 1 次 + 1 个在跑视频 × 3 次**；
+  `heavy.video` 25 次 / 25 个 id，`heavy.photo` 30 次 / 30 个 id → 仍无重复入队。
+- `lane.vlm` 累计 469.8 s / 600 s = **78% 的 heavy lane 墙钟**；`heavy.video` 平均 17.42 s
+  ≈ 8 × 1.96 s(VLM) + OCR/PicoDet 余量 ≈ 3.2 × `heavy.photo`（5.34 s）。
+- 同期 llama-server 实测 **3.86 核**（约 3 核持续被 caption 占用），indexd 仅 0.10 核；
+  本窗口 heavy 吞吐 55 项 / 10 min，说明视频吞吐被 VLM 直接限流。
+
+### 实测补充（2026-11-01 21:44 CST，只读，第三次独立确认）
+
+对象 `6741541768122054812`（视频，末行为 `heavy.video micros=21485993`）：
+
+- `lane.photo_pipeline` 在 13:44:13.909Z / 16.400Z / 19.300Z / 21.621Z / 24.250Z / 26.965Z / 29.542Z / 32.021Z
+  共 **8 次**，每次 `lane.vlm` ≈ 2.20–2.76 s，合计约 **19.6 s**；
+- `lane.picodet` 9 次（含封面 1 次，13:44:11.513Z）；
+- `lane.bge` 1 次（1,431 bytes，104 ms）→ 8 帧 caption 只写回 1 次向量；
+- `heavy.video` 合计 **21.49 s**，其中约 **91%** 是 8 帧 VLM。
+
+同时段（`indexd.log` 末 40,000 行）统计：`lane.photo_pipeline` / `heavy.photo` / `heavy.video`
+共 **398** 个 (phase, object) 键，其中 **78** 个键重复且重复度全部为 **8**（与「视频 8 关键帧」一致），
+未出现 9 次以上；`heavy.photo` / `heavy.video` 均无重复入队。结论与 18:45 采样一致，KI-06 仍然成立。
+### 实测补充（2026-11-01 23:59 CST，只读，第四次独立确认）
+
+对象 `4191978001519987192`（root_id=0）在 `07:59:47.788Z–07:59:59.942Z` 的可见窗口内：
+
+- `lane.photo_pipeline` + `lane.vlm` 至少 **7 次**；VLM 单次耗时 1.511 / 1.560 / 1.571 / 1.611 / 1.511 / 1.846 / 1.604 s，
+  合计 **11.258 s**；该可见窗口为 **12.154 s**，VLM 占 **92.6%**；
+- `lane.picodet` 7 次，耗时 102.8 / 113.2 / 112.8 / 116.5 / 108.1 / 154.7 / 117.3 ms；
+- 同一个 `object_id` 连续出现，仍符合「视频按关键帧逐帧跑 photo_pipeline」的既有解释；
+  `heavy.photo` / `heavy.video` 未见重复入队。
+
+⇒ 这是同一对象 id 的连续关键帧序列，不是 heavy 队列重复入队；KI-06 的现象与根因结论不变。
+
+---
+
+## KI-2026-11-01-10 — heavy 队列饱和期间持久 backlog 永不回填，且丢弃计数不可观测
+
+- 严重性：P1（用户可见"深度分析永不完成"，且无法观测）
+- 发现时间：2026-11-01 16:58 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+`index-status` 从 15:29 到 16:59 的 6 组读数中，`heavy=4097` 始终不变
+（15:29:56 / 15:31:26 / 15:37:18 / 16:10:29 / 16:15:20 / 16:28:00 均为 4097）。
+同期 `content_docs` 从 99,976 增长到 104,893，说明 worker 仍在推进，
+但内存队列**始终处于饱和**（cap 4096 + 1 个在飞批次）。
+
+### 证据
+
+1. `crates/ps-engine/src/lib.rs:10586` `refill_heavy_backlog()` 的回填条件为
+   `queue.is_empty() && queue.in_flight_len() == 0`；
+   队列长期饱和 → 持久 backlog（`b'h'` 行）**一次都不会被回填**。
+2. 回填由 `tick_step`（`crates/ps-engine/src/service.rs:713-716`）每 tick 调用，
+   受同一条件门控。
+3. 队列满时 `push_inner`（`crates/ps-engine/src/heavy.rs:152-203`）丢弃**最旧**的 job，
+   只保留持久 `b'h'` 行，因此被丢弃的 job 必须等队列排空后回填才会重跑。
+4. `dropped_oldest()` 仅在 `crates/ps-engine/src/heavy/tests.rs` 中被断言
+   （40、750、759、772 行），production 侧无任何调用：
+   `rg "dropped_oldest\(\)" crates/ apps/ --glob '!**/heavy.rs'` 只命中测试。
+   `index-status` / `doctor` 均不暴露该计数。
+
+### 影响
+
+- 按实测 heavy 吞吐 ≈6.2 项/分钟（`heavy.video` 213 次 + `heavy.photo` 352 次，
+  窗口 2026-11-01T07:27:51Z–08:59:30Z，共 91.65 分钟 → 565/91.65 = 6.16 项/分钟），
+  排空 4096 项约需 **11.1 小时**，在此之前持久 backlog 完全停滞。
+- 用户在"扫描已完成（15522 + 136 = 15658）"之后仍会长时间看到
+  视频相似/分类结果缺失，且没有任何可观测信号说明"还在排队"。
+- 由于丢弃计数不可见，运维侧无法区分"队列在正常推进"与"队列在持续丢弃旧任务"。
+
+### 修复方向
+
+1. 回填条件改为"低于低水位即回填"（如 `len() < cap/2`），而不是"完全排空"；
+2. `index-status` 输出 `heavy_pending_len`、`heavy_in_flight`、`dropped_oldest`
+   三个真实值（与 KI-02、KI-08 合并处理）；
+3. 回填顺序需固定（按 `(root_id, object_id)` 扫描升序），避免丢弃-回填循环。
+
+### 验收要点
+
+- 饱和状态下持久 backlog 仍能以稳定速率被补充到队列；
+- `dropped_oldest` 在状态输出中单调可读；
+- 同一根目录跑完一次全量后，所有 `b'h'` 行归零。
+
+### 代码参考
+
+`crates/ps-engine/src/lib.rs:10586`、`crates/ps-engine/src/heavy.rs:109-203,318`、
+`crates/ps-engine/src/service.rs:713-716`。
+
+---
+
+## 追加新问题的方式
+
+## KI-2026-11-01-07 — `indexd.log` 每 1 MB 轮转，索引累计进度无法回溯
+
+- 严重性：P2（可观测性缺陷）
+- 发现时间：2026-11-01 16:18 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+`_tmp/staging/OmniRepere/Release/data/logs/` 下只有一个当前日志和一个历史文件：
+
+| 文件 | 大小（B） | 最后写入（CST） |
+|---|---:|---|
+| `indexd.log.1` | 1,048,522 | 16:17:55 |
+| `indexd.log` | 307,976（继续增长） | 16:31:45 |
+
+单文件上限约 1 MB，且只保留 1 个历史文件 ⇒ 日志可回看窗口约 **50 分钟**
+（07:27:51Z–08:32:07Z 一个窗口）。heavy 阶段按当前速率（约 6 个对象/分钟）需要数小时，
+因此"从日志统计累计已完成 heavy 数量"必然低估。
+
+### 影响
+
+- 无法用日志给出真实的 heavy 剩余量与 ETA。
+- 任何"重新读全量日志求和"的做法在轮转后失效，且重复读取会二次计数。
+
+### 应对（已实施的旁路，不是修复）
+
+`_tmp/scripts/heavy_counter.ps1`：按字节偏移增量读取，检测 `indexd.log` 长度回退（轮转）时，
+先用旧偏移读完 `indexd.log.1` 的尾部再重置偏移；只提交到最后一个换行为止，保证跨轮转不丢、不重。
+输出 `_tmp/e2e-measure/heavy-cumulative.csv`。
+
+### 修复方向
+
+1. 提高单文件上限（例如 16 MB）并保留 N 个历史文件；
+2. 在 daemon 内部维护 `heavy_completed_total` / `heavy_pending_real` 计数器并通过 `index-status` 暴露；
+3. 日志改为结构化统计行（每分钟一条汇总），而不是依赖逐对象行回算。
+
+## KI-2026-11-01-08 — heavy 队列无按对象状态查询，深度被截断
+
+- 严重性：P1（用户与开发者都无法判断"某文件分析完了没有"）
+- 发现时间：2026-11-01 16:40 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+`ps.exe index-status` 只给出 `pending=0 heavy=4097`；`heavy` 是 `HEAVY_QUEUE_CAP=4096` + 在飞任务
+的饱和哨兵（KI-2026-11-01-02），不随处理进度下降。CLI 没有 `object <ID>` 之类的命令，
+无法查询单个 `object_id` 的 heavy 阶段状态（photo/video/asr/vlm 是否完成、是否失败）。
+
+### 现场证据（2026-11-01 16:40 CST）
+
+同一份内容的两条路径（见 KI-2026-11-01-05）：
+
+| 对象 | `duplicates` | `video-similar` | 判断 |
+|---|---|---|---|
+| A `6198122715306033229` | 空 | 空 | 尚未进入 heavy.video |
+| B `17944049434431001015` | 空 | `n=6` | pHash 已在平面内 |
+
+只能通过"服务端返回有没有相似命中"反推 A 未处理，属于间接证据链；若 A 处理完但 pHash 因其他原因为空，
+这两种情况在现有接口下**无法区分**。
+
+### 修复方向
+
+1. 新增 `ps.exe object <ROOT_ID> <OBJECT_ID>`，输出每个 lane 的状态（done/pending/failed/skipped）、
+   耗时、产物是否存在；
+2. `index-status` 增加真实 `heavy_pending`（而不是截断值）与 `heavy_done`；
+3. UI 结果行显示"深度分析中/已完成/失败"标记。
+
+## KI-2026-11-01-09 — `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出
+
+- 严重性：P3（文案与实现不一致）
+- 发现时间：2026-11-01 16:41 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+`apps/ps-cli/src/main.rs:169` 的 help 文本写明 `video-similar` 输出
+"best keyframe-pair hamming distance as the score column"，`:162` 对 `photo-dupes` 也写了
+"pair score as [score] column"。但 `video-similar` 与 `duplicates` 共用
+`format_duplicates`（`apps/ps-cli/src/main.rs:1217`），该函数只打印
+`obj=/name=/path=` 与 `duplicates=/group=/also=`，**没有 score**。
+
+实测（16:40 CST）：`video-similar 6 17944049434431001015 6` 输出 n=6 行，全部无 score。
+
+### 影响
+
+用户无法判断相似度强弱，也无法区分"距离 0 的同内容"与"距离 6 的误报"。
+
+### 修复方向
+
+两个方案择一：`format_duplicates` 增加可选 score 输出（photo/video 通道传 `Some(hit.score)`，
+duplicates 通道传 `None`）；或修正 help 文本。**推荐前者**，因为 score 是判定误报的唯一可见依据。
+
+当 score 上线后，应同时复核 `SIMHASH_HAMMING_MAX=6` 一类阈值是否过松：
+当前 B 的 6 条命中在名称上毫无关联，疑似阈值过松导致的误报（尚未量化验证）。
+
+---
+
+## KI-2026-11-01-11 — `search` 的尺寸/时间过滤无条件返回空结果
+
+- 严重性：P1（用户可见功能完全失效）
+- 发现时间：2026-11-01 17:35 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+在同一个 `generation=8205`、同一查询下，只要带上任何数值过滤参数，结果就被清空：
+
+```
+search 伪娘                              -> n=3
+search 伪娘 --size-min 1                 -> n=0   ← 异常
+search 伪娘 --size-max 1000000000000     -> n=0   ← 异常
+search 伪娘 --mtime-start 0              -> n=0   ← 异常
+```
+
+`--size-min 1` 与 `--size-max 1TB` 都是"几乎放行全部"的过滤，仍返回 0，
+说明不是"无匹配"，而是过滤通道本身把候选全删了。
+
+### 证据
+
+复现命令（staging Release 目录，17:35 CST）：
+
+```
+.\ps.exe config.toml search 伪娘 --top-k 3
+.\ps.exe config.toml search 伪娘 --size-min 1 --top-k 3
+```
+
+前者的 `n=3`，后者 `n=0`，两次 `generation` 相同。
+
+### 根因（待确认，未逐行复核）
+
+1. `resolve_file_filters`（`crates/ps-engine/src/lib.rs:6460` 附近）只要出现任一数值过滤
+   就置 `plan.time_size_present = true`；
+2. `file_filter_allowlist`（同段）遍历 `IdentityScan` 行，再对每行调用
+   `state_get(store, root_id, object_id)` 取 `size`/`mtime_ms`；
+3. `hit_passes_file_filters`（`lib.rs:6540` 附近）在 `time_size_present` 为真时
+   强制要求 `allowlist.contains(object_id)`；
+4. 主要嫌疑：`state_get` 按 **file_key（`o` 前缀）** 查 `FileRecord`（`crates/ps-engine-state/src/state.rs:641`），
+   而 `IdentityScan` 按 **identity_key（`x` 前缀）** 遍历。两平面行集合不一致时
+   （例如 identity 行已建、file 行未建），`state_get` 全部返回 `None` →
+   allowlist 为空 → 所有命中被过滤掉。
+
+`FILE_FILTER_SCAN_ROWS = 100_000`（`lib.rs:1665`），当前根只有 15,524 行，
+未触发上限，因此不是"扫描超限报错"，而是"扫到但取不到记录"。
+
+### 影响
+
+- 设置页/高级搜索里的"按大小、按时间筛选"完全不可用；
+- 只是返回 0，不报错，用户会误判为"没有匹配文件"。
+
+### 修复方向
+
+1. 用只读探针确认 `state_get(root=6, object_id=<已知对象>)` 是否为 `Some`
+   （`search 伪娘 --top-k 3` 能查到的对象，其 file 记录必须存在）；
+2. 若为 `None`：`file_filter_allowlist` 改为直接读 identity 记录里的 `size`/`mtime_ms`，
+   或在 identity 行缺失时按 `ObjectIndex` 取，避免跨平面假设；
+3. 增加回归测试：`--size-min 1` / `--size-max u64::MAX` / `--mtime-start 0`
+   必须返回与不加过滤相同的集合。
+
+### 验收要点
+
+- 同上三条过滤在 15k 行根上返回 `n>0`，且集合等于无过滤集合；
+- `--size-min` 设为比所有文件都大的值时返回 `n=0`（真正的空结果）。
+
+### 代码参考
+
+`crates/ps-engine/src/lib.rs:1665,6460-6510,6540`、`crates/ps-engine-state/src/state.rs:641`。
+
+---
+
+## KI-2026-11-01-12 — 大体积视频永不参与任何内容级去重，"同一视频合并"不可达
+
+- 严重性：P1（用户可见：同一文件出现在结果里两次，且永远不会合并）
+- 发现时间：2026-11-01 17:40 CST
+- 状态：**已记录，未修改**（修法见 KI-13）
+
+### 现象
+
+`Z:\Library\电影\Other\zhcn\Korea\13 伪娘 …仙女棒被操射了\13 伪娘 …仙女棒被操射了.mp4`
+与
+`Z:\Library\电影\Other\zhcn\13 伪娘 …仙女棒被操射了\13 伪娘 …仙女棒被操射了.mp4`
+是两份物理副本（同尺寸、同 mtime、无硬链接），在搜索结果里始终是**两行**，从不折叠。
+
+### 证据
+
+1. 文件系统读数（17:22 CST）：
+   - A（`…\Korea\…`）：`size=225,610,042 B`，`mtime=2023-08-19T03:03:50`
+   - B（`…\zhcn\…`）：`size=225,610,042 B`，`mtime=2023-08-19T03:03:50`
+   - `LinkType` 为空 → 两份独立副本，非硬链接
+2. 扫描已完成：`files=15522 expected=15658 skipped=136 denied=0 ↻no`，
+   `pending=0`（`index-status` 17:33 CST）→ **不是没扫完**。
+3. object_id 校验：对两条绝对路径本地复算 FNV-1a 64（与 `path_object_id` 逐字节一致）
+   得到 `6198122715306033229`（A）与 `17944049434431001015`（B），
+   与搜索结果里的 `#560427c54018804d` / `#f90611e3934f11b7` 完全吻合。
+4. 精确去重不可达：`HASH_CAP_DEFAULT = 64 MiB`（`crates/ps-engine/src/identity.rs:45`），
+   `should_hash(size, cap)` 要求 `size <= cap`（`identity.rs:858`）。
+   两个文件都是 **215.1 MiB > 64 MiB** → `hash = None` → 没有 ContentIdentity 组 →
+   搜索折叠（`fold_content_hits`，`lib.rs:7920+`，靠 `dup.view().pointer()`）永远拿不到 token。
+   实测：`duplicates 6 6198122715306033229` / `duplicates 6 17944049434431001015`
+   均返回 `no confirmed duplicates`。
+5. 相似视频通道：`video-similar` 需要本对象有 keyframe pHash
+   （`lib.rs:8327-8336`，`mine.phashes.is_empty()` 直接返回空）。
+   - B 有 pHash：`video-similar 6 17944049434431001015` 返回 `n=6`，
+     但 6 条全是**完全无关**的视频（名字/目录毫无关联）；
+   - A 无 pHash：`video-similar 6 6198122715306033229` 返回 0。
+   A 与 B 内容完全相同，若 A 已分析则 hamming 距离必然为 0、一定出现在 B 的命中里；
+   A 不在其中 → **A 尚未进入 heavy 视频分析**。
+6. 规模（本地枚举 `Z:\Library\电影\Other\zhcn`）：视频 6,026 个、1,532.10 GB，
+   其中 **3,608 个（59.9%，1,486.54 GB）> 64 MiB**，按现行策略永久不参与精确去重。
+
+### 根因（三层叠加）
+
+1. **精确去重按尺寸永久排除**：64 MiB 上限对视频这类大文件基本等于关闭该通道，
+   且上限只能通过 `IndexerConfig::hash_max_file_bytes`（`indexer.rs:359`）调节，
+   `config.toml` 没有对应字段，用户侧完全静默（见 KI-05）；
+2. **相似视频通道未覆盖**：A 仍在持久 backlog（`b'h'` 行）等待回填
+   （KI-10：队列长期 4097 饱和，回填条件为"完全排空"）；
+3. **即使命中也不折叠**：`video-similar` 是独立查询，不参与
+   `fold_content_hits` 的行合并；GUI 侧 `SearchClient::FindVideoSimilar`
+   （`apps/ps-gui-native/ipc/SearchClient.cpp:2091`）在非测试代码中**没有任何调用点**
+   → 用户界面上根本不存在"相似视频"入口。
+
+### 20:26 CST 现场更新（推翻“证据 5”的后半句）
+
+- K（`…\Korea\…`，`6198122715306033229`）已于 **20:26:32 CST** 完成 `heavy.video`，
+  单对象耗时 **17.59 s**（`indexd.log` 第 794 行，`micros=17585887`）；
+  该轮 heavy 内 8 个关键帧各走一次 `lane.vlm`，VLM 累计 **14.73 s**（占 heavy 的 83.7%）。
+- 再次双向探测（`video-similar 6 <id> 20`，`_tmp/e2e-measure/b-probe-result.txt`）：
+  - K → n=8，包含 R `17944049434431001015`，另有 7 个无关对象；
+  - R → n=8，包含 K `6198122715306033229`，另有同样的 7 个无关对象。
+  ⇒ **近似通道确实覆盖了两份副本**；此前“A 不在 B 的命中里”是 A 尚未完成 heavy 的时序问题，
+  不能据此判定通道失效。
+- 但 `duplicates` 两侧仍返回 `no confirmed duplicates`（精确通道仍不可达，见证据 4）。
+- 误报 **7/8 = 87.5%**；`video-similar` 输出无 score 列（KI-09），无法给出 hamming 分布，
+  故本条数据仍不足以支撑折叠。
+- 当时索引未结束：`heavy=4097` 是 `HEAVY_QUEUE_CAP(4096)+1` 的饱和哨兵，不是剩余任务数。
+- **状态不变：已记录，未修改 production code。**
+
+### 影响
+
+- 同一文件的两份副本会长期以两行出现，且没有任何"这是副本"的提示；
+- 相似视频阈值 `SIMHASH_HAMMING_MAX = 6`（`crates/ps-engine/src/text_fp.rs:20`）
+  在 8×8 keyframe pHash 上过松：B 命中 6 条完全无关视频，误报率极高，
+  即使将来接入 UI 也会直接污染结果。
+
+### 修复方向
+
+1. **精确去重**：把 `hash_max_file_bytes` 提到可配置（上限 `HASH_CAP_MAX = 2 GiB`，
+   `identity.rs:44`），并先对大文件做"尺寸+mtime+前/中/尾各 1 MiB 采样哈希"预筛，
+   再对候选做全量哈希，避免对 1.45 TB 全量读盘；
+2. **相似视频**：把 keyframe pHash 命中也纳入折叠候选（与 ContentIdentity 组并列），
+   或至少在结果行上标注"相似视频 N 个"，并给出 GUI 入口；
+3. **阈值**：用真实样本标定 `SIMHASH_HAMMING_MAX`（建议对视频通道单独设阈值，
+   并与"关键帧数量接近"联合判定），先量化 B 那 6 条的误报率再定值；
+4. **可观测性**：`index-status` 暴露 A 这类对象的 heavy 状态（见 KI-08）。
+
+### 验收要点
+
+- 上述 A/B 两份在结果里折叠为一行，附带副本数；
+- B 的相似视频命中里不再出现无关内容（误报率有实测基线）；
+- 6,026 个视频中 > 64 MiB 的部分在配置允许时能被精确去重覆盖。
+
+### 代码参考
+
+`crates/ps-engine/src/identity.rs:44-45,858`、`crates/ps-engine/src/indexer.rs:359`、
+`crates/ps-engine/src/lib.rs:7920,8320-8390`、`crates/ps-engine/src/text_fp.rs:20`、
+`apps/ps-gui-native/ipc/SearchClient.cpp:2091`。
+
+---
+
+## 追加新问题的方式
+
+1. 分配下一个 `KI-YYYY-MM-DD-NN` 编号，加入索引表。
+2. 正文必须包含现场读数（时间戳 + 具体数值）或代码行号。
+3. 若需要长文分析，正文只写摘要并链接到 `documents/audit/reports/` 下的独立报告。
+4. 修复后不要删除条目，改为"已修复"并附验证命令。
+
+---
+
+## KI-2026-11-01-13 — 大体积媒体去重修复方案（方案已记录，未实施）
+
+- 严重性：P1（用户可见功能缺失：同一文件两份副本长期显示为两行）
+- 发现时间：2026-11-01 19:20 CST
+- 状态：**方案已记录，未实施；production code 未修改**（用户 2026-11-01 指示：先记录到报告，等统一决策后一起改）
+- 覆盖缺陷：KI-05、KI-12（顺带 KI-08、KI-09）
+- 完整方案：`documents/audit/reports/OmniRepere_Media_Dedup_Fix_Plan_2026-11-01.md`
+
+### 方案摘要
+
+| 通道 | 做法 | 关键参数 / 成本 |
+|---|---|---|
+| 精确（采样哈希） | L0 计算 `BLAKE3(LE64(size) ‖ 前/中/尾各 256 KiB)`，不受 64 MiB 上限影响；命中后由 MaintenancePool 低优先级流式全量 BLAKE3 二次确认，确认后写入正式 `hash`，走原有 `ContentIdentity` 组与 `fold_content_hits` | 采样 768 KiB/文件；root 6 超限部分约 2.7 GB 读取（对比全量 1.49 TB） |
+| 近似（视频） | 视频专用阈值 `VIDEO_HAMMING_MAX`（初值 2）+ 关键帧数量一致性 + 首/中/尾多段关键帧；命中只标"相似"，不复用 `duplicates` token | 先用 6,026 个视频标定，要求同内容召回 100%、无关误报 < 1% |
+| 界面 | `ResultDedupe` 增加 content/sim token 维度，同组折叠为一行并显示"副本 N / 相似 N"；展开走已有 `ps.exe group <token>` | 保持"关闭预览时高度随列表变化"既有行为 |
+| 可观测 | `duplicates` 在未计算哈希时输出真实原因（尺寸 vs cap vs 采样关闭）；`index-status` 暴露各 lane 剩余对象数；补 KI-09 的 score 列 | — |
+
+### 数据结构与配置（计划）
+
+- `IdentityRecord` 增加版本化字段 `sample: Option<SampleHash { len, chunk, digest[32] }>`，旧记录默认 `None`。
+- `crates/ps-config/src/lib.rs` `IndexConfig` 增加 `sample_hash_bytes`（默认 262144，0=关闭，上限 1 MiB）
+  与 `verify_duplicates`；`apps/ps-indexd/src/main.rs:74-83` 需改为从配置读取（当前直接 `..Default::default()`）。
+- 回填：新增幂等 `backfill.sample_hash` lane（按 `object_id` 升序、可中断续跑、仅先跑 >64 MiB），
+  期间必须在 `index-status` 暴露剩余量，避免重演"进度 100% 但实际未完成"（KI-01）。
+
+### 明确不做
+
+- 不在查询路径做任何全量哈希；
+- 不把"相似"当"重复"折叠（语义必须分开）；
+- 不为单个案例把 `HASH_CAP_DEFAULT` 直接调到 2 GiB（会造成 1.49 TB 额外读盘）。
+
+### 验收要点
+
+- 现场两副本（Korea `6198122715306033229` / zhcn 根目录 `17944049434431001015`）
+  在结果里折叠为一行并显示副本数，`group` 展开可见两条路径；
+- root 6 的 3,608 个 >64 MiB 视频在配置允许时全部获得采样哈希，并能在后台确认后参与折叠；
+- `video-similar` 对无关视频的误报率有实测基线且 < 1%（截至 2026-11-01 20:26 CST 基线：17:xx R 侧探针 6/6 全无关；20:26 K/R 双向探针 7/8 无关）；
+- 新增代码单测/边界/属性测试通过，覆盖率 100%，查询 p95 不劣化超过 10%。
+
+### 代码参考
+
+`crates/ps-engine/src/identity.rs:44-45,858,1059-1076`、`crates/ps-engine/src/indexer.rs:359,460,697,2338,2358`、
+`crates/ps-engine/src/lib.rs:7920,8320-8390`、`crates/ps-engine/src/text_fp.rs:20`、
+`crates/ps-config/src/lib.rs:104-147`、`apps/ps-indexd/src/main.rs:74-83`、
+`apps/ps-gui-native/insights/ResultDedupe.h`、`apps/ps-gui-native/ipc/SearchClient.cpp:2091`
+
+---
+
+## KI-2026-11-01-14 — 结果右键菜单的弹出锚点与动作对象都可能偏离鼠标所指的物理行
+
+**严重性**：P2（用户可见的交互错位；若动作对象错位则升级为 P1）
+**状态**：`已记录（未修改）`
+**发现**：2026-11-01 20:50 CST（用户现场反馈）
+**用户原话**：「系统右键菜单，没有打开在该打开的地方，应该出现在文件列表对应的文件上，也就是跟文件管理器的位置一致」
+**复报**：2026-11-01 21:17 CST（同一现象再次出现，措辞一致；用户强调与文件管理器位置一致）
+**复报（第三次）**：2026-11-01 21:36 CST（用户再次追加同一问题，明确要求「菜单应出现在文件列表对应的文件上，与文件管理器的右键位置一致」；属同一根因，本轮仍未修改 production code，仅记录）
+
+### 现象
+
+在结果列表中右键 → 弹出 OmniRepere 四项菜单 → 选择「系统右键菜单…」后，Windows Shell 菜单没有出现在
+被右键的那个文件行附近，落点与文件管理器（在文件上右键）的习惯位置不一致。
+
+### 证据（代码，当前工作树）
+
+- `apps/ps-gui-native/MainWindow.cpp:8112-8115`：四项菜单用 `GetCursorPos(&cursor)` 后
+  `TrackPopupMenuEx(..., cursor.x, cursor.y, window, nullptr)`，锚点为**当时**的光标位置。
+- `apps/ps-gui-native/MainWindow.cpp:8133-8142`：`ShowShellContextMenu()` 只把 `path` 交给平台层，
+  **没有把首次右键的行矩形或原始点击点传下去**。
+- `apps/ps-gui-native/platform/ShellCapabilities.cpp:787-800`：`ShowSystemContextMenu()` 再次
+  `GetCursorPos(&cursor)` 并以此作为 `TrackPopupMenuEx` 的锚点。
+  ⇒ 第二次取样发生在四项菜单已经关闭之后，光标停留在「系统右键菜单…」这一菜单项上，
+  因此 Shell 菜单的落点是**菜单项位置**，不是文件行位置。
+- `info.ptInvoke = cursor`（`ShellCapabilities.cpp:812-819`）同样使用这个二次取样点，
+  影响 Shell 扩展对「调用点」的判断。
+
+### 根因（两层）
+
+1. **锚点未持久化**：两级菜单各自调用 `GetCursorPos()`，第二次取到的是菜单项位置而非原始右键点；
+   键盘路径（`Shift+F10` / Menu 键，`MainWindow.cpp:2883-2891`、`3055-3064`）更是直接用当前鼠标位置，
+   与「Active Result」所在行完全无关。
+2. **动作对象依赖选中态**：`ShowSelectedContextMenu()` 与 `ShowShellContextMenu()` 都用
+   `SelectedPath()`（`MainWindow.cpp:8073-8080`、`8133-8140`）。右键只有在
+   `OnResultRightTapped`（`MainWindow.cpp:3103-3118`）把命中元素回溯到 `ListViewItem` 容器并
+   写入 `SelectedItem` 时才正确；分组子行 / 重复项子行 / 虚拟化未实例化的行若回溯失败，
+   菜单会作用于**上一次选中的行**，而不是鼠标指向的行。
+
+### 影响
+
+- 用户看到菜单「飘」在错误位置，判断不了它作用在哪个文件；
+- 若选中态未同步，可能对**另一个文件**执行打开 / 在文件管理器中显示 / 系统 Shell 动词，
+  属于潜在误操作（这也是严重性需要按 P1 复核的原因）。
+
+### 修复方向（未实施，等决策）
+
+1. 在 `RightTapped` 时把 `(rowRect, clickPoint, objectId/path)` 一起保存为 `menuAnchor`，
+   两级菜单都使用该锚点；键盘路径使用 Active Result 所在的 `ListViewItem` 矩形
+   （`ContainerFromItem` → `TransformToVisual` → 窗口坐标），而不是光标。
+2. `ShowSystemContextMenu(ownerWindow, path, anchorPoint)` 增加锚点参数，
+   `ptInvoke` 使用同一锚点。
+3. 右键命中回溯失败时**不要**回落到旧选中态：直接忽略该次右键并保留旧选择，
+   或对命中的 `ResultItem` 直接取 `path`，绕开选中态。
+4. 增加 GUI 测试：鼠标右键任意行 / `Shift+F10` / Menu 键三种路径，
+   验证菜单锚点位于目标行矩形内，且动作对象等于该行 `object_id`。
+
+### 验收要点
+
+- 在 List / Details / Gallery / Timeline 四类视图、含重复组展开态下，
+  右键菜单锚点均落在被右键行内（误差不超过行高）；
+- 键盘打开菜单时锚点落在 Active Result 行内，不受鼠标位置影响；
+- 连续右键不同行不出现「作用于上一行」；
+- 系统 Shell 菜单的 `ptInvoke` 与锚点一致。
+
+### 代码参考
+
+`apps/ps-gui-native/MainWindow.cpp:8073-8145`、`apps/ps-gui-native/MainWindow.cpp:3103-3118`、
+`apps/ps-gui-native/platform/ShellCapabilities.cpp:773-830`、
+`documents/GUI指南/OmniRepere_GUI_Interaction_Guide_v1.4.2.md:560-590`
+---
+
+## KI-2026-11-01-15 — 索引期 Tantivy 提交频率过高（每分钟 8–42 次 `save metas`），与查询 p95 抖动同窗
+
+- 严重性：P3（性能观察，尚未确认为缺陷）
+- 发现时间：2026-11-01 23:03 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+索引进行中，`tantivy::indexer::segment_updater: save metas` 在 2026-11-01T14:55Z–15:04Z
+按分钟统计为：30 / 18 / 24 / 22 / 8 / 36 / 20 / 42 / 26 / 8。
+即 **每分钟 8–42 次提交（每次都伴随 `Running garbage collection`）**，
+平均每 **1.4–7.5 s** 提交一次，期间 `lane.photo_pipeline` / `lane.vlm` / `lane.picodet` 仍在输出。
+
+同一窗口内查询探针（23:01:28 CST，generation 10,205）测得：
+`电影` p50 30.3 ms / p95 **49.0 ms**；`人物` p50 29.6 / p95 35.3 ms；`电影 风景` p50 17.3 / p95 28.7 ms。
+作为对照，22:51 的 `电影 风景` p95 为 17.9 ms、22:41 为 37.9 ms，抖动呈间歇性。
+
+### 影响
+
+1. 查询 p95 出现 18→49 ms 的间歇上跳，用户可感知为偶发卡顿（当前仍 <50 ms，未突破体验红线）。
+2. 高频 commit + GC 会增加写放大与磁盘 I/O，对 HDD/NAS 与低端 SSD 影响更大。
+3. 现有性能基线中 p95 采样点未区分「提交高峰」与「空闲期」，后续回归比较可能被噪声掩盖。
+
+### 是否缺陷（待决策）
+
+已定位到来源（只读审查，未改代码）：`crates/ps-search/src/tantivy_backend.rs:1949-1978` 的 `apply_batch`
+**对每个批次无条件 `writer.commit()`**（1964 行）；`MAX_BATCH_OPS` 只限制上限，不设下限与时间窗。
+`crates/ps-engine/src/lib.rs:9774-9789` 的 `apply_chunked` 只按 `MAX_BATCH_OPS` 切大块，**不合并小批次**；
+引擎内多处调用是单条提交（例如 `lib.rs:6998` 的 `apply_chunked(..., &[object_op], ...)`）。
+
+因此链路是：单条 op → 一次 commit → 一个 1 文档级小段；日志里 `max_doc: 4` 的合并输入正是这类小段。
+
+**是否算缺陷需业务取舍**：逐 op commit 提供最强崩溃恢复粒度（崩溃最多丢 1 条），
+代价是段碎片与 merge/GC 抖动。修改前必须同时给出恢复语义与性能数字，不能只优化吞吐。
+
+### 修复方向（未实施，等决策）
+
+1. 定位 writer commit 触发点，记录每批的字节数、条数与 commit 耗时（micros）。
+2. 将提交策略改为「字节阈值优先 + 时间窗兜底」（例如 ≥16 MB 或 ≥1 s，先实测标定）。
+3. 对 `save metas` + GC 单独计时，量化单次提交成本与写入放大。
+4. 查询侧性能测试分「commit 高峰」与「空闲」两种状态分别取 p50/p95，避免混样。
+5. 任何提交策略变更必须重跑 AGENTS.md §24 的恢复测试（kill before / during / after commit）。
+
+### 验收要点
+
+- 同等工作量下 `save metas` 次数下降 ≥80%；
+- 提交高峰期的查询 p95 不超过空闲期的 1.5 倍；
+- 崩溃恢复后索引一致，无重复或漏更新；
+- 写放大（写字节 / 索引字节）有前后对比数字。
+
+### 实测补充（2026-11-01 23:15 CST，只读）
+
+同一日志进一步显示「小段不断产生 → 不断合并」的循环：
+
+- `Starting merge` 按分钟统计（15:05Z–15:14Z）：6 / 6 / 10 / 4 / 4 / 7 / 3 / 4 / 8 / 5 次，即**每分钟 3–10 次合并**。
+- 最近 10 次 `End merge` 的输出 `max_doc` 分别为 16 / 87 / 8 / 4 / 4 / 28 / 15 / 66 / 4 / 5，
+  **绝大多数是两位数甚至个位数的微型段**。例如 15:11:09Z 一次合并把 4 个段合成 `max_doc: 4`。
+- 该合并窗口与查询探针 23:11:30 CST 的 `人物` p95 63.5 ms 完全重叠；同一分钟的 `电影` p95 仅 26.4 ms、
+  `电影 风景` p95 17.8 ms，说明抖动集中在合并发生时，而非全局退化。
+
+⇒ 结论（待决策，未修改）：问题更像是**写入批量过小**导致段碎片化，
+而非 Tantivy merge 策略本身有缺陷；应先量化每批条数与字节数，再考虑「字节阈值 + 时间窗」提交。
+### 段普查（2026-11-01 23:40 CST，只读读取 meta.json）
+
+- `content-index/meta.json`：**21 个活段**，`max_doc` 升序为
+  1,1,1,1,1,2,2,10,13,16,28,98,220,252,339,1010,4181,5417,17925,18098,80055，合计 127,671。
+  其中 **7 个段只有 1–2 篇文档**，另有 10/13/16/28 四段低于 30 篇。
+- `object-index/meta.json`：**9 个活段**，`max_doc` 为 17,17,17,18,67,70,275,276,15522，合计 16,279。
+- 段数本身不算失控（18–21 段在常规区间），但**微小段长期存活**说明合并阈值把它们留在活集合里，
+  每次查询都要跨 21 个段做 posting 迭代 ⇒ 与 p95 抖动一致，也与「1 条 op 一次 commit」吻合。
+- 该测量不改动任何文件，只读取 `meta.json`。
+
+### merge 资源代价实测（2026-11-02 01:29 CST，只读，因果证据）
+
+首次把采样器读数与日志 merge 窗口做到秒级对齐：
+
+- `resources.csv` 在 01:27:41 CST 采样到 `personal-indexd` Private **1,916.6 MB**、CPU **1.24 核**（当时会话最高）。
+- 日志在 `17:28:08.385Z`–`17:28:18.993Z`（CST 01:28:08–01:28:19）连续输出 5 组 `Starting merge` / `End merge`，
+  紧接着 `lexical segment governance merged object_segments=7 object_merges=2 content_segments=21 content_merges=2`。
+- 该行同时给出前后段数变化：上一轮为 `object_segments=12 content_segments=24`，本轮降到 `object 7 / content 21`。
+- 75 s 后（01:28:56）直接读数回落至 Private **1,887.0 MB**，即尖峰 +33.4 MB 在 merge 结束后释放。
+
+⇒ 结论：merge 期间 indexd 会出现 30–120 MB 量级的瞬时私有内存与 ~1.2 核 CPU 占用，
+     属「合并期峰值」而非持续泄漏；对 §17.22 / §17.25 中 >1,950 MB 的单点读数应按同一口径判读。
+     若要进一步降低这一峰值，需在 §「修复方向」第 1 条之外增加「merge 期间内存峰值」的采样指标。
+### 代码参考
+
+`crates/ps-search/src/tantivy_backend.rs:1949-1978`（`apply_batch` 每批 commit）、
+`:1964`（`writer.commit()`）、`:266-273`（`NoMergePolicy` + 同步合并）；
+`crates/ps-engine/src/lib.rs:9774-9789`（`apply_chunked`）、`:6998`（单条提交示例）。
+日志来源：`_tmp/e2e-measure/log-preserve/indexd-history.log`。
+本轮为只读观测，未改 production code。
+### 实测补充（2026-11-01 23:59 CST，只读）
+
+- `07:59:54.738Z` 与 `07:59:54.820Z` 连续出现两次 `Starting merge`，两次 `End merge` 的 `max_doc` 均为 **4**。
+- `07:59:54.790–54.876Z` 内出现 **4 次 `save metas`**，每次后紧跟 `Running garbage collection`。
+- 同秒 `lexical segment governance merged object_segments=10 object_merges=1 content_segments=22 content_merges=1`。
+- ⇒ 与 23:15 / 23:40 的观测一致：小批次持续制造微型段，同步合并与 GC 在查询窗口内造成抖动。
+
+## KI-2026-11-02-16 — 网络盘瞬时离线触发 source offline，doctor 状态塌陷且进度口径与真实扫描不一致
+
+- 严重性：P2（可用性与状态可信度，尚未修改）
+- 发现时间：2026-11-02 04:01 CST
+- 状态：**已记录，未修改；重建仍在进行**
+
+### 现象
+
+- `2026-11-01T20:00:56.799500Z` 日志：
+  `source scan failed with a transient I/O error; marking source offline root=6 path=Z:\Library\电影\Other\zhcn error=不能访问网络位置。… (os error 1231)`。
+- 紧随其后 `reconcile removed nothing: scan was incomplete; retaining unvisited state rows ... files_seen=0`。
+- doctor 04:01:11：`object_docs=2`、`content_docs=71,064`、`heavy=0`、`files=0`、`expected=0`、`offline=yes`。
+  03:44:42 的正常状态为 `object_docs=15,524`、`content_docs=139,585`、`heavy=3,406`。
+- doctor 04:05:43 与 04:10:54 已恢复 `offline=no`，但仍为 `object_docs=2`、`content_docs=71,064`、`files=0`、
+  `expected=15,658`；20 秒后仅 `hashes` 从 19,312c 增至 19,315c，其他字段不变。
+- 同期日志仍在输出视频 fan-out 扫描与 `single-pass video fan-out partially recovered`，
+  说明真实扫描并未停在 `files=0`。
+
+### 影响
+
+1. 用户看到的索引状态与真实扫描进度不一致，无法从 doctor / 设置页判断是否真正完成。
+2. 网络盘瞬时错误会把 source 标为 offline，并伴随可见文档数骤降；是否会导致重复重索引需继续观察。
+3. `light.reconcile` 在恢复后出现 3.4–4.2 次/s 的短时风暴，虽在 30 秒内归零，但会与查询/合并在同一窗口竞争。
+4. 若 `object_docs` 无法恢复，搜索召回与去重结果可能暂时失真。
+
+### 修复方向（未实施，等决策）
+
+1. 区分“扫描失败/不完整”与“源离线”，为瞬时 I/O 错误增加有限重试与 grace period，避免单次错误触发状态塌陷。
+2. 定义可对外展示的分阶段进度：扫描发现、元数据入库、轻量特征、heavy 队列、提交完成，分别给出分子/分母。
+3. doctor 的 `files` 字段应来自当前扫描快照，而不是仅在 reconcile 完成时更新；无活跃扫描时明确显示 `unknown/idle`，不能显示 0。
+4. reconcile 风暴需限速或合并触发，避免恢复后每秒多次启动。
+5. 为重连后的状态恢复增加测试：瞬时断网、权限拒绝、目录暂时消失、恢复后索引一致性。
+
+### 验收要点
+
+- 单次瞬时 I/O 错误不改变已提交的 `object_docs/content_docs` 可见值；
+- 恢复后 10 分钟内状态能回到离线前水平，且无重复文档；
+- 进度字段与实际扫描文件数误差可解释，并且每个阶段都有独立进度；
+- `light.reconcile` 恢复期触发频率有硬上限。
+
+### 证据来源
+
+`documents/audit/reports/OmniRepere_Index_Session_Report_2026-11-01.md` §17.40；
+`_tmp/e2e-measure/log-preserve/indexd-history.log` 第 254,792–254,793 行。
+本轮只读观测，未改 production code。
+
+## KI-2026-11-02-17 — llama-server 生命周期日志缺失；heavy 累计计数器时间戳停滞
+
+- 严重性：P3（可观测性/测量口径，尚未修改）
+- 发现时间：2026-11-02 04:11 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+- `llama-server` PID 71188 最后采样 04:00:50：Private 1,301.0 MB、CPU 0.00；
+  04:02:53 起进程表消失。与 60 秒空闲 TTL 卸载时间吻合，但保留日志中没有显式 unload/exit 记录。
+- `heavy-cumulative.csv` 第二列持续为 `2026-11-01T07:27:51Z`，数值在 04:02–04:06 保持 photo 4,875 / video 2,891；
+  而 03:44:30 为 photo 2,766 / video 1,593。该变化无法从现有日志解释。
+- `llama-server` 退出后 indexd Private 仍在 1.86–1.89 GB，说明 VLM 卸载并未降低该进程的常驻内存。
+
+### 影响
+
+1. 无法证明模型退出是正常 TTL 卸载还是异常终止，影响资源报告可信度。
+2. heavy 计数与时间字段不一致，后续 E2E 统计可能误把陈旧值当作实时值。
+3. 模型卸载后的内存收益被高估或误归因。
+
+### 修复方向（未实施，等决策）
+
+1. 为模型 worker 增加明确生命周期日志：spawn、ready、idle timer start、unload、exit code、stderr 摘要。
+2. heavy 计数器输出“采样时间、更新时间、重置原因、累计起点”，避免单一时间戳歧义。
+3. 资源采样记录进程是否存活，并对消失 PID 标注 `exited`，而不是静默缺行。
+4. 单独审计 indexd 在模型全部退出后的常驻内存归属。
+
+### 验收要点
+
+- 每次模型退出都能在日志中定位原因与退出码；
+- heavy 计数的时间戳与数值同步更新；
+- 模型退出后 5 分钟内资源报告能区分“模型已卸载”和“进程仍驻留”。
+
+### 证据来源
+
+同 §17.40；`_tmp/e2e-measure/resources.csv`、`_tmp/e2e-measure/heavy-cumulative.csv`。
+
+### KI-16 追加证据（2026-11-02 04:27 CST，只读）
+
+- `data/object-index/meta.json`（LastWriteTime 04:00:48，opstamp=116672）只剩一个活段
+  `2d9e0378-2315-42c2-a363-c715cebd35f2`，`max_doc=2`；旧段
+  `18190c44c756489fb39eaf51e3507717` 留有 `...116669.del`（346 B，04:00:42）。
+- 塌陷时间点 20:00:38–20:00:48Z，早于 20:00:56Z 的 `os error 1231` offline WARN 约 18 秒。
+  ⇒ `object_docs=2` 既不是纯显示口径问题，也不是“离线后重建”的必然结果；
+  reconcile 删除标记与显式段合并路径需要单独审计。
+- 同窗口 `light.reconcile` 频次从每分钟 1–2 次升至 20:01 的 115 次（`micros=3–6`），
+  20:01:26 后停止。需检查 reconcile 触发节流与失败退避。
+- 04:27:38 仍未恢复：`object_docs=2`、`files=0`、`hashes=19423c`，`meta.json` 无新写入。
+- 评级暂不修改；统一修复前建议按 P1 看待（用户可见数据长时间丢失）。
+### KI-16 追加证据（2026-11-02 04:48 CST，只读）
+
+- 04:48:43 CST：`object_docs=2`、`content_docs=71064`、`pending=0`、`heavy=0`、`files=0`、
+  `expected=15658`、`skipped=136`、`hashes=19645c`、`offline=no`；object 停滞已超过 48 分钟。
+- `object-index/meta.json` 仍为 04:00:48、`opstamp=116672`、1 个段、`max_doc=2`；
+  `content-index/meta.json` 为 04:00:42、16 个段、`max_doc=98032`、`deleted=26968`。
+- 代码核查：`crates/ps-engine/src/lib.rs:4635 rescan_all` 会先对 object/content 调用
+  `delete_all_documents()`；`crates/ps-search/src/tantivy_backend.rs:1803` 只 commit、不单独记录 delete_all 日志。
+  保留日志与当前日志均未见 `rescan armed; state rows cleared`，因此目前只能列为“可能路径”，不能断定。
+- 另一种同样成立的路径是 `light.reconcile` 批量删除：20:00:42Z reconcile 约 56.6 s，
+  20:00:48Z 旧段 `18190c44 (max_doc=1944)` 合并为 `2d9e0378 (max_doc=2)`，
+  20:00:56Z 才出现 NAS offline WARN。
+- 待审计：全量重建入口与日志、delete_all 可追溯性、reconcile 删除/保留边界、object 重建停滞、NAS 重试退避。
+- 当前仍判定为 **重建停滞，不是完成**；不重启、不暂停、不修改 production code。- 05:25:49 CST 部分恢复：`object_docs=2 → 1002`；`object-index/meta.json` 更新到 05:17:29，
+  `opstamp=118676`、3 段、`max_doc=1002`、无 deletes；content 仍为 71,064，heavy 仍为 0，
+  `hashes=20146c`，查询 hits 仍 2/8/11/2。结论：写入恢复，但重建未完成。
+- KI-16 追加证据（2026-11-02 06:07–06:08 CST，只读）：`doctor` 为 `doctor warn reconcile`，
+  `object_docs=1002`、`content_docs=71064`、`pending=0`、`heavy=0`、`files=0`、
+  `expected=15658`、`skipped=136`、`hashes=20724c/0r`、`offline=no`；
+  `object-index/meta.json` 仍为 05:17:29、`opstamp=118676`、3 段（513+487+2）、无 deletes，
+  已约 50 分钟无新写入；content 仍 16 段、`max_doc_sum=98032`、`deletes_sum=26968`。
+- 06:07:22 查询 hits 仍为 10/20/19/2（离线前基准 20/20/20/6），但 p50 回落至
+  16.4/19.6/23.6/13.2 ms，p95 为 30.3/23.8/25.0/15.0 ms；说明 05:57 的高延迟与
+  当轮 ASR/light 扫描突发相关，后台扫描对前台查询的干扰是波动的，而非固定退化。
+- 新增视频 fan-out 证据：06:08 前后两条视频日志为
+  `single-pass video fan-out partially recovered ... Output file does not contain any stream`，
+  `keyframes=8 cues=0`，samples 分别为 9,600,000 与 7,007,915。视频关键帧已抽取，
+  但 ASR/字幕 cue 为 0，属于“部分恢复”，需审计视频 fan-out 的成功判定与 cue 缺失处理。
+- 资源：indexd Private 1,877.8 MB / WS 1,071.9 MB；06:04→06:07 累计 CPU +38.8 s，
+  约 0.20 核；`llama-server` 仍未启动；`indexd-history.log` 达 36,521,612 B。
+- 当前判定：**object 平面部分恢复后持续停滞；重任务未恢复；整体索引未完成。**
+- KI-16 追加证据（2026-11-02 06:15–06:17 CST，只读）：object 平面从 1,002 推进到 **2,002**；
+  `object-index/meta.json` 在 **06:12:32** 写入，`opstamp=120683`、2 段（1,000+1,002）、
+  3,883 B、无 deletes。上一次写入为 05:17:29，间隔 **55 分 03 秒**新增 1,000 个文档，
+  约 **18.2 docs/min（≈1,090 docs/h）**；按 `expected=15658` 外推剩余约 13,656 个 object，
+  在当前速率下约需 **12.4 小时**。object 写入并非完全停滞，但吞吐异常低，
+  需作为独立索引性能问题审计（批次提交频率、每批上限、reconcile 重扫描、NAS I/O 等待）。
+- `content_docs` 仍为 71,064，`heavy=0`、`pending=0`、`files=0`、`hashes=20820c`、`offline=no`；
+  仍为 `doctor warn reconcile`。`llama-server` 仍不在进程表。
+- 06:17:23 查询：`风景` hits 15、p50 20.0/p95 28.2 ms；`电影` 20、21.7/25.1 ms；
+  `人物` 20、23.7/26.3 ms；`电影 风景` 2、13.6/14.8 ms。命中随 object 增加而回升，
+  但仍未完全达到离线前基准。
+- 资源：indexd Private 1,878.0 MB / WS 1,072.3 MB；06:07→06:15 约 0.46 核平均；
+  `indexd-history.log` 36,584,966 B；新增多条视频 fan-out `cues=0` WARN。
+- KI-16 追加证据（2026-11-02 06:27–06:29 CST，只读）：object 仍为 2,002，
+  `object-index/meta.json` 停在 06:12:32（约 17 分钟无写入），`opstamp=120683`、2 段；
+  `content_docs=71064`、`pending=0`、`heavy=0`、`files=0`、`hashes=20999c`、`offline=no`。
+  object 写入呈“约 1,000 文档一批”的间歇提交形态，批次间隔尚不稳定。
+- 查询 06:27：hits 15/20/20/2；p50 20.6/22.6/23.9/14.0 ms；p95 24.2/26.7/24.6/15.1 ms，稳定。
+- 资源：indexd Private 1,878.0 MB / WS 1,072.5 MB；06:15→06:29 约 0.33 核平均。
+- **KI-18 候选（待正式编号）视频字幕抽取系统性失败**：日志中
+  `single-pass video fan-out partially recovered` 共 1,550 条，`cues=0` 同为 1,550 条（100%）；
+  stderr 均为 `Output file does not contain any stream`（`[out#0/srt]`），
+  但 `keyframes=8` 正常、`samples` 为数百万至千万级。关键帧成功、SRT 输出失败，
+  需审计 ffmpeg 命令、字幕流选择、编解码器兼容与 cues=0 的成功判定。
+## KI-2026-11-02-18 — 视频 fan-out 字幕抽取 100% 产出 cues=0（候选，只记录未修）
+
+- 现场证据（2026-11-02 06:29 CST，只读）：`indexd-history.log` 中
+  `single-pass video fan-out partially recovered` 共 **1,550** 条，其中 `cues=0` 同为 **1,550** 条。
+- 典型日志：`stderr="[out#0/srt] Output file does not contain any stream"`，
+  同时 `keyframes=8`、`samples` 为数百万至千万级。
+- 影响：关键帧抽取成功，但 SRT/字幕输出系统性为空；ASR 文本是否也随之缺失需核实，
+  视频语音检索可能实际不可用。
+- 待审计（不改代码）：ffmpeg 参数与输出流选择、容器/编码兼容性、cues=0 是否被错误判定为“部分恢复”、
+  ASR lane 与字幕 lane 的职责边界、失败重试与幂等。
+- 当前仅记录，不重启、不停机、不修改 production code。
+- KI-16 追加证据（2026-11-02 06:46 CST，只读）：`doctor warn heavy-pending,reconcile`；
+  `object_docs=2378`、`content_docs=73004`、`pending=0`、**`heavy=2313`**、`files=2376`、
+  `expected=15658`、`skipped=136`、`hashes=21267c`、`offline=no`。
+  object meta 06:35:01 / `opstamp=121439` / 4 段 / 2,378；content meta 06:35:03 / 18 段 /
+  `max_doc_sum=99972` / deletes 26,968 / 可见 73,004。
+- heavy 队列已恢复，但 `llama-server`、`llama-cli` 均不在进程表；重任务处于排队而非推理。
+  `heavy-cumulative.csv` 仍停在 04:37:14，未反映 heavy=2313，测量口径需修正。
+- 06:37:26 查询：hits 17/20/20/2；p50 25.6/27.9/33.8/28.3 ms；
+  p95 35.7/45.9/61.7/**102.8** ms。两词查询 p95 超过 100 ms，与 heavy 队列恢复同窗；
+  尚不能归因于 VLM（进程未启动）。
+- 磁盘：C 剩余 23.68 GiB、D 剩余 36.91 GiB、Z 剩余 1,991.72 GiB。
+- 资源：indexd Private 1,877.8 MB / WS 1,072.5 MB；06:29→06:46 约 0.40 核平均；
+  GUI WS 由 114.8 MB 升至 133.8 MB。
+- KI-17 追加证据（2026-11-02 06:57–06:59 CST，只读）：`heavy=2313` 自 06:46 起至少 12 分钟
+  未消化；`object_docs=2378`、`content_docs=73004`、`pending=0` 均无变化；
+  `llama-server` / `llama-cli` 仍未出现在进程表。
+- `indexd-history.log`（36,992,440 B）与 `indexd.log`（492,743 B）均无 heavy 阶段行、
+  无 VLM 行、无 worker/模型加载行；indexd 累计 CPU 06:46→06:57 仍增加 251.5 s（约 0.36 核），
+  即进程在忙，但没有可归因的 heavy 产出。
+- `resource governor` 日志最后一条为 2026-11-01T20:05:33Z（CST 04:05），已约 2h53m 无输出；
+  heavy 排队期间缺少调度决策可见性，无法判断是 idle 门控、队列阻塞还是 worker 未拉起。
+- 06:57 查询 p50 20.3/25.7/25.5/15.3 ms，p95 27.8/27.6/29.3/16.6 ms，06:37 的 p95 102.8 ms 未复现。
+- KI-16 追加证据（2026-11-02 07:09 CST，只读）：`object_docs=2908`、`content_docs=76196`、
+  `pending=0`、`heavy=2836`、`files=2906`、`hashes=21551c`、`offline=no`；
+  object meta 07:04:17 / `opstamp=122506` / 3 段 / 2,908；content meta 07:04:18 / 17 段 /
+  `max_doc_sum=103164` / 可见 76,196。object/content 继续增长。
+- KI-17 追加证据（07:09 CST）：heavy 由 2,313 升至 **2,836**，仍无 `llama-server`/`llama-cli`；
+  两个日志轮转文件均无 heavy/VLM/worker/模型加载行；governor 最后一条仍为 04:05 CST。
+  heavy 队列在增长，未见消费。
+- 资源：indexd Private 1,879.0 MB、**WS 1,707.2 MB**（06:57→07:09 +634.4 MB），
+  累计 CPU 61,609.9 s，约 0.51 核平均。
+- 查询 07:07：hits 20/20/20/3（恢复至离线前水平）；p50 33.2/38.7/40.0/22.4 ms，
+  p95 58.9/53.5/60.7/38.2 ms，延迟随索引负载上升。
+- KI-16 追加证据（2026-11-02 07:26 CST，只读）：`object_docs=2908`、`content_docs=76196`、
+  `files=2906` 连续 17 分钟不变；object meta 停在 07:04:17、content meta 停在 07:04:18，
+  已约 22 分钟无提交；但 `hashes` 由 21551c 增至 **21783c**，扫描仍在推进。
+- KI-17 追加证据（07:26 CST）：`heavy=2836` 保持在 06:46 恢复后的高位且不消费；
+  `llama-server`/`llama-cli` 仍不存在；indexd WS 1,707.3 MB 未回落，累计 CPU 61,955.4 s，
+  07:09→07:26 约 0.335 核平均。
+- 查询 07:17：hits 20/20/20/3；p50 19.5/27.1/23.9/13.6 ms；p95 20.4/36.4/35.1/15.4 ms，
+  延迟回落，命中维持离线前水平。
+- 现场特征：**扫描持续 + object/content 提交停滞 + heavy 队列积压不消费**，需作为整体调度问题审计。
+- KI-16 追加证据（2026-11-02 07:43 CST，只读）：object 3,546、content 78,552、files 3,544；
+  object meta 07:42:18 / `opstamp=123786` / 5 段；content meta 07:42:19 / 19 段 /
+  `max_doc_sum=105520` / 可见 78,552。07:04→07:42 约 38 分钟无提交后恢复提交。
+- KI-17 追加证据（07:43 CST）：heavy 3,460；object 与 heavy 差值仅 65→86（06:46→07:43），
+  heavy 增量几乎 1:1 跟随新增 object，符合“新增对象全部入队、worker 未消费”。
+  仍无 `llama-server`/`llama-cli`、无 heavy/VLM 日志。
+- 资源：indexd Private 1,879.0 MB / WS 1,708.3 MB；07:26→07:43 约 0.354 核平均。
+- 查询 07:37：hits 20/20/20/3；p50 20.9/22.9/24.9/16.0 ms；p95 30.5/34.9/29.1/17.9 ms。
+- 磁盘：C 剩余 23.55 GiB（较 07:26 减少约 0.13 GiB）；D 36.88 GiB；Z 1,991.72 GiB。
+- KI-16 追加证据（2026-11-02 08:02 CST，只读）：`object_docs=3546`、`content_docs=78552`、
+  `files=3544` 与 07:59 完全一致；object meta 停在 07:42:18、content meta 停在 07:42:19，
+  已约 20 分钟无提交；`hashes` 由 22180c 增至 **22194c**，扫描仍在推进。
+- KI-17 追加证据（08:02 CST）：`heavy=3460` 自 07:43 起 19 分钟零变化；
+  `llama-server`/`llama-cli` 不存在；resource governor 日志最后一条为 04:05 CST，静默约 4 小时。
+- KI-18 追加证据（08:02 CST）：`single-pass video fan-out partially recovered` 累计 **2,147 条，
+  全部 `cues=0`**；重扫中仍在新增（08:02:03Z / 08:02:09Z / 08:03:06Z），
+  说明字幕/ASR 输出失败不是一次性历史问题，而是当前路径持续失败。
+- 测量缺口（08:02 CST，非产品缺陷）：`heavy_counter.ps1`（PID 101772）已退出，
+  `_tmp/e2e-measure/heavy-cumulative.csv` 最后一行 04:37:14。
+  按只读约束未重启，heavy 深度后续仅依赖 doctor 快照。
+- 观察项（08:02 CST）：OmniRepere GUI（隐藏窗口）Private 197.8→233.7 MB、
+  WS 114–134→204.1 MB，约 19 分钟内上升，需在下一轮确认是否为稳定缓存或泄漏。
+- KI-16 追加证据（08:28 CST）：object/content meta 停在 07:42:18/07:42:19，
+  **停滞 46 分钟**，超过此前 38 分钟记录；`object_docs=3546`、`files=3544` 不变，
+  但 `hashes` 22,194→22,565（08:02→08:28，约 14/min），扫描仍在推进。
+- KI-17 追加证据（08:28 CST）：`heavy=3460` 自 07:43 起 45 分钟零变化；
+  indexd 累计 CPU 仅约 0.36 核平均，未见 heavy worker 活动；模型进程仍不存在。
+- KI-18 追加证据（08:28 CST）：fan-out WARN 累计 **2,338 条，全部 `cues=0`**；
+  新增 stderr 形态 `[h264] SEI type 5 size 634 truncated`（源文件截断/损坏），
+  仍需区分“源文件不可解”与“抽取命令本身错误”两类成因。
+- 观察项修正（08:28 CST）：indexd Private/WS 在 1,879–1,916 MB / 1,707–1,744 MB 波动，
+  08:15 的 +25 MB 已回落，暂不判定为泄漏。
+- KI-16 追加证据（08:45 CST）：提交于 **08:39:18** 恢复，object meta 由 07:42:18（5 段/3,546）
+  变为 08:39:18（**4 段/4,546**，`opstamp=125793`，`generations` +1），一次提交 1,000 条；
+  停滞时长按时间戳修正为 **57 分钟**。content meta 仍为 07:42:19，object/content 提交不同步。
+- KI-17 追加证据（08:45 CST）：`heavy=3460` 在 object +1,000 后仍不变，
+  推翻“heavy 随每个对象 1:1 增长”的简单解释；heavy 口径需代码确认。
+- 资源（08:45 CST）：提交后 indexd Private 1,879.0 MB / WS 1,707.6 MB，
+  验证 1,904–1,916 MB 峰值为未提交批次缓冲，提交即释放。
+## KI-2026-11-02-19 — content 索引平面提交停摆：object 持续 +1,000/批，content 冻结 1 小时以上
+
+### 现象
+- 2026-11-02 07:42:19 之后，`content-index/meta.json` 的 `LastWriteTime`、段数（19）、
+  `max_doc_sum`（105,520）、`deletes_sum`（26,968）、`opstamp`（714,974）全部不再变化；
+  `doctor` 的 `content_docs` 恒为 78,552。
+- 同期 object 平面正常提交：08:39:18（+1,000，4 段/4,546）、09:19:04（+1,000，6 段/5,546），
+  `generations object` 11848→11849→11850。
+- 截至 09:24，content 已冻结 **1 小时 37 分**，期间扫描 `hashes` 由 21,981 增至 23,608。
+
+### 影响
+- 新扫描文件只进入 object（文件名/路径）平面，不进入 content（正文/OCR/ASR/语义）平面，
+  文本与语义检索看不到新增内容；
+- 查询命中长期停在 20/20/20/3，无法用 hits 判断索引是否真正推进；
+- 若 content 提交依赖合并或预算触发，当前节奏可能导致首轮索引“看起来在跑、实际不可检索”。
+
+### 待确认（未改代码）
+- content writer 是否被 merge 阻塞、预算耗尽或批次未达提交阈值；
+- object 与 content 提交是否共用同一 commit 节拍（当前明显不同步）；
+- `content_docs` 是否包含 deletes 口径差异（105,520-26,968=78,552，与可见数一致）。
+
+### 证据来源
+- `doctor` 08:02 / 08:15 / 08:28 / 08:45 / 09:24 快照；
+- `data/content-index/meta.json` 与 `data/object-index/meta.json` 的 `LastWriteTime`/`opstamp`；
+- `_tmp/e2e-measure/log-preserve/indexd-history.log`（同期持续有 `light.build_docs`/`lane.asr`）。
+
+### 状态
+只记录，未修复，未重启进程。
+- KI-19 追加证据（09:41 CST）：content 于 **09:28:56** 恢复提交，
+  `opstamp=718861`、段数 19→**18**、`max_doc_sum=107460`、`deletes_sum=26968` →
+  可见 80,492（净增 1,940）；冻结时长 **1 小时 46 分**。本次提交伴随 merge（段数减少）。
+- KI-17 修正（09:41 CST）：`files` 3,544→**5,827**、`heavy` 3,460→**4,097** 均在 09:28 提交后跳变，
+  说明两者跟随 content/文件级批次刷新，而非逐 object 提交更新；
+  此前“heavy 1:1 跟随 object”的推断仅适用于部分区间，口径需代码确认。
+- KI-18 追加证据（09:41 CST）：fan-out WARN 累计 **3,796 条**（08:28→09:41 新增 1,458），
+  仍全部 `cues=0`。
+- KI-17 追加证据（10:16 CST，heavy 饱和推断）：heavy 自 09:28 起恒为 **4,097**，
+  期间 files 5,827→7,163（+1,336）、object 5,829→7,165；4,097 = 2¹²+1（4,096+1），
+  形态与“队列上限 4,096 + 1 个在飞任务”吻合，疑为 heavy 队列饱和后不再增长/消费。
+  需代码确认 heavy 字段来源、容量常量与满队列策略。
+- KI-19 追加证据（10:16 CST）：content 第二次提交 **10:15:16**，`opstamp=727889`、
+  18→**20 段**、`max_doc_sum=111972`、可见 85,004（净增 4,512）；
+  object 同时提交 10:15:19（8→**6 段**，+1,336），双平面同步恢复。
+- KI-17 追加证据（10:34 CST）：heavy 4,097 持续 1 小时以上不变（files 5,827→7,567，+1,740），
+  饱和判断进一步加强；VLM/heavy worker 始终无进程、无日志。
+- KI-15 追加证据（10:34 CST，merge 写放大）：content 段数 20→15、`max_doc_sum` 111,972→96,313、
+  `deletes_sum` 26,968→**7,479**，可见 doc +3,830；本次 merge 清除约 1.95 万条删除记录，
+  提交期（09:28/10:15/10:31）与查询 p95 波动同窗，写放大代价可量化。
+- KI-19 追加证据（10:52 CST）：content 第四次提交 **10:44:13**，`opstamp=741253`、
+  15→**17 段**、`max_doc_sum=99158`、`deletes_sum=7479` → 可见 **91,679**（净增 2,845）；
+  object 同时提交 10:44:21（8→**7 段**，+340，`opstamp=132552`）。
+  提交频率 09:28→10:15→10:31→10:44 为 47/16/13 分钟，已恢复稳定推进。
+- KI-17 追加证据（10:52 CST）：heavy **4,097** 自 09:28 起持续 **1 小时 24 分** 不变，
+  期间 files 5,827→7,907（+2,080）、object 5,829→7,909；`llama-server`/`llama-cli`
+  仍不存在，resource governor 日志自 2026-11-01T20:05:33Z 起静默约 6.8 小时。
+- KI-16 追加证据（10:52 CST）：object 7,909、files 7,907、expected 15,658，
+  `offline=no` 已稳定约 6 小时 50 分；无新增 `os error 1231` 或 source offline WARN，
+  塌陷后重建在持续进行，但尚未回到 04:00 前水位。
+- KI-19 追加证据（11:09 CST）：content 第五次提交 **11:03:38**，`opstamp=745972`、
+  17→**16 段**（merge）、`max_doc_sum=101514`、`deletes_sum=7479` → 可见 **94,035**（净增 2,356）；
+  object 同时提交 11:03:30（7→**9 段**，+543，`opstamp=133642`）。
+  提交间隔 09:28/10:15/10:31/10:44/11:03 = 47/16/13/19 分钟，节奏稳定。
+- KI-17 追加证据（11:09 CST）：heavy **4,097** 已持续 **1 小时 41 分** 零变化，
+  files 7,907→8,450（+543）、object 7,909→8,452；期间 `lane.asr`/`light.*` 正常推进，
+  说明轻量流水线未被阻塞，仅 heavy 队列不消费。
+- KI-18 追加证据（11:09 CST）：fan-out `cues=0` 累计 **4,710 条**（10:34 4,331，+379），
+  全部 `keyframes=8 cues=0`；`cues != 0` 的样本数仍为 **0**。
+- KI-16 追加证据（11:09 CST）：`offline=no`、无新增 offline WARN；object 8,452、
+  files 8,450，距 expected 15,658 仍有 7,206 个文件未建立 object，塌陷后重建仍在进行。
+- KI-19 追加证据（11:23 CST）：距 11:03 提交已 **20 分钟**无新提交（超过此前 13–19 分钟区间），
+  object/content 的 `generations`、段数、`max_doc` 全部静止；但 `hashes` 25,892→26,186（+294）
+  与日志持续输出表明处于批内累积期，暂不判定停滞。
+- KI-17 追加证据（11:23 CST）：heavy **4,097** 已持续 **1 小时 55 分**；
+  object 8,452 不变期间 hashes 仍在增长，说明轻量阶段正常、heavy 车道依旧零消费。
+- KI-16 追加证据（11:23 CST）：files 8,450 / object 8,452 静止一轮，`offline=no` 稳定；
+  距 expected 15,658 仍有 7,206 个文件未建立 object。
+- KI-19 追加证据（11:38 CST）：content 平面停在 **11:03:38**，至 11:42 已 **39 分钟**未提交，
+  而 object 于 11:38:01 提交（+1,000）。双平面再次出现“object 先行、content 滞后”的窗口；
+  11:23→11:37 期间两者同时静止 34 分钟，属批内累积（hashes +323 佐证），非冻结。
+- KI-17 追加证据（11:38 CST）：heavy **4,097** 已持续 **2 小时 10 分**；object 单批 +1,000
+  提交后仍不下降，`llama-server` 依旧缺失，重分析车道持续零消费。
+- KI-16 追加证据（11:38 CST）：object 9,452、files 8,450（files 按批刷新，滞后 object），
+  `offline=no` 稳定；塌陷后重建继续。
+- 新观测（11:38 CST，object 批量化口径）：object 提交步长反复出现 **+1,000**
+  （06:12、08:39、09:19、11:38），说明提交按 1,000 doc 批次触发；
+  该口径解释了为何 object_docs 长时间不动后突然跳变，与“停滞”需区分。
+- KI-19 追加证据（11:55 CST）：content 仍停在 **11:03:38**，滞后已达 **52 分钟**，
+  `generations content=11837` 不变；object 于 11:38 已推进到 9,452。
+  滞后接近历史冻结值（106 分钟）的一半，需持续观察是否重现完整冻结。
+- KI-17 追加证据（11:55 CST）：heavy **4,097** 已持续 **2 小时 27 分**；`llama-server` 缺失。
+- 测量缺口（11:55 CST）：`indexd` 日志中**没有提交/合并的 INFO 记录**，
+  提交时机只能通过 `meta.json` 的 `LastWriteTime` 观察；
+  建议后续在提交路径增加结构化日志（已在报告中记录建议，未修改代码）。
+- KI-19 追加证据（12:08 CST）：content 停在 **11:03:38**，滞后 **65 分钟**；
+  object 停在 11:38:01，两者均无提交，但 hashes 仍在增长（+267/13 分钟），
+  说明系统在批内推进而非整体卡死。
+- 资源观测（12:08 CST，非缺陷候选）：indexd Private **1,886.5 → 1,923.2 MB（+36.7）**、
+  WS 1,736.1 → 1,772.8 MB，为 10:44 以来首次明显上升；无新段文件，推测为批内缓冲。
+  需下轮确认是否随提交回落，若持续单调增长则升级为内存累积问题。
+- KI-18 速率观测（12:08 CST）：fan-out `cues=0` 11:42 5,078 → 12:08 **6,086**
+  （+1,008 / 26 分钟，≈38.8/min），远高于此前 10.8/min，说明当前集中处理视频对象；
+  `cues != 0` 仍为 **0**。
+- KI-19 追加证据（12:22 CST）：content 与 object 于 **12:15:49 / 12:15:56** 同步提交，
+  滞后窗口 **11:03→12:15（72 分钟）**闭合；content 可见 94,035→**95,976**（+1,941）、
+  object 8,452→10,443（+991，含 12:15 前批次）。说明双平面不同步为“提交时机错位”，
+  并非不可恢复的冻结。
+- KI-17 追加证据（12:22 CST）：heavy **4,097** 已持续 **2 小时 47 分**；object 已达 10,443，
+  heavy 计数仍完全不变。
+- 资源观测（12:22 CST）：indexd Private 1,923.2 → **1,917.4 MB**，提交后回落 5.8 MB，
+  与“批内缓冲”解释一致；暂不列为内存累积缺陷，继续观察。
+- 资源观测（12:36 CST）：indexd Private 轨迹 1,886.2（10:44）→1,923.2（12:08）→
+  1,917.4（12:22）→1,923.2（12:36），呈 ±6 MB 锯齿；判为批内缓冲周期，
+  与 1,000 doc 批次提交对齐，未构成单调增长。
+- KI-17 追加证据（12:36 CST）：heavy **4,097** 已持续 **3 小时 01 分**零变化。
+- KI-19 追加证据（12:36 CST）：12:15 双平面同步后进入新批次，21 分钟未提交，属正常累积期。
+- KI-19 追加证据（12:51 CST）：距 12:15 提交已 **35 分钟**未推进，object/content 均静止；
+  hashes 仍 +185/15 分钟，属尾部批内累积。
+- KI-17 追加证据（12:51 CST）：heavy **4,097** 已持续 **3 小时 16 分**。
+- 观测（12:51 CST）：哈希速率单调下降 +367→+294→+323→+353→+267→+281→+211→**+185**，
+  提示已进入大文件尾部；可作为“剩余工作量仍大”的量化依据。
+- KI-19 追加证据（13:06 CST）：object 于 **13:01:32** 提交（+1,000 → 11,443，7→9 段），
+  content 仍停 12:15:49，滞后 **45 分钟**；双平面错位再次出现，属周期性现象。
+- 修正（13:06 CST）：上一轮“哈希速率单调下降”判断不成立——12:51 +185 后回升 **+341**，
+  速率随批次文件体积波动，不作为尾部收敛依据。
+- KI-16 追加证据（13:06 CST）：`files=10441` 与 `object_docs=11443` **相差 1,002**，
+  files 计数器明显滞后于 object 文档数；设置页若使用 files 口径会低估进度。
+- KI-17 追加证据（13:06 CST）：heavy **4,097** 已持续 **3 小时 31 分**。
+- KI-19 追加证据（13:22–13:25 CST）：content 自 12:15:49 起未提交已达 **70 分钟**，
+  object 于 13:01:32 提交后已过 24 分钟仍未带动 content；双平面错位窗口进一步扩大
+  （45 → 66 → 70 分钟）。object 11,443 / content 95,976 均无变化。
+- KI-17 追加证据（13:25 CST）：heavy **4,097** 自 09:28 起零变化，已持续 **3 小时 57 分**；
+  `generations content=11838` 与 object=11859 差 21，未收敛。
+- KI-18 追加证据（13:25 CST）：历史日志全量统计 fan-out 行 **6,797** 条，
+  `cues=0` **6,797** 条、`cues!=0` **0** 条；13:24–13:25 仍在新增
+  （12:51 6,467 → 13:06 6,625 → 13:22 6,773 → 13:25 6,797），字幕抽取成功率恒为 0%。
+- KI-16 追加证据（13:22–13:25 CST）：`files=10441` 与 `object_docs=11443` 差值仍为 **1,002**，
+  未随新批次提交刷新；设置页进度若取 files 口径将持续低估。
+- 正向观测（13:24–13:25 CST）：`lane.asr` 持续产出 phase timing
+  （bytes 2.3–38.4 MB，micros 0.19–3.26 s），音频/语音车道实际在工作；
+  与 KI-18（字幕 cues=0）区分：ASR lane 活跃不代表字幕抽取成功。
+- 观测（13:25 CST）：C: 剩余空间 23.53 → **23.36 GiB**（−0.17 GiB / 3 分钟）；
+  staging 在 D:，C: 变动来源未定位，暂记待查，不列为缺陷。
+- KI-19 追加证据（13:38–13:41 CST）：object 与 content 于 **13:38:12 同步提交**，
+  滞后窗口 12:15:49→13:38:12 = **82.4 分钟**闭合；content 一次补齐 +4,843
+  （95,976→100,819），object +976（11,443→12,419），content 段 18→16（发生 merge）。
+  再次确认双平面错位为周期性提交时机问题，可自行恢复。
+- KI-16 追加证据（13:41 CST）：`files` 由 10,441 跃至 **12,417**，与 `object_docs=12,419`
+  仅差 2，差值 1,002 消失。结论：files 为批次刷新计数，滞后不代表丢文档；
+  但设置页若高频读取该字段会呈现“进度停滞/跳跃”，需统一口径。
+- KI-17 追加证据（13:41 CST）：heavy **4,097** 持续 **4 小时 13 分**零变化；
+  16 分钟对象处理量约 120（generations +2 批），heavy 队列完全未被消费。
+- KI-18 追加证据（13:41 CST）：`cues=0` 累计 **6,962**；新增错误形态
+  `channel element 0.0 duplicate / Error while decoding stream #0:1: Invalid data`
+  （AAC 解码失败），与 `Output file does not contain any stream` 并存；
+  `cues!=0` 仍为 **0**。
+- 观测（13:41 CST）：content merge 使段数 18→16、object 段 9→10，提交同时触发；
+  merge 与提交的耦合可在性能报告里量化写放大。
+- KI-17 追加证据（13:57 CST）：heavy **4,097** 持续 **4 小时 29 分**；同批次 objects 仍推进
+  （hashes +338/16 分钟），证明对象流水线在跑、heavy 队列不被调度。
+- KI-19 追加证据（13:57 CST）：13:38:12 双平面提交后 19 分钟无新提交，generations 两平面
+  均未前进，属批内累积；content 单批增量约 4,800、object 约 1,000，批量差异是错位成因。
+- 观测（13:57 CST）：indexd Private 1,923.4 → **1,886.7 MB**（−36.7），与批次缓冲释放
+  周期稳定一致；锯齿幅度约 36.7 MB，不作为内存泄漏证据。
+- KI-18 追加证据（13:57 CST）：`cues=0` 累计 **7,124**，速率约 10.1/min，仍无成功样本。
+- KI-17 追加证据（14:12 CST）：heavy **4,097** 持续 **4 小时 44 分**；对象处理仍在继续
+  （hashes +291/15 分钟），heavy 队列调度缺失的证据进一步强化。
+- KI-19 追加证据（14:12 CST）：13:38:12 提交后 **34 分钟**未提交，object/content 均静止。
+- 口径澄清（14:12 CST）：`generations` 按批次/代际推进，不随对象实时递增；
+  13:41/13:57/14:12 三轮恒为 object=11861、content=11840。度量吞吐必须用 hashes 或提交时间，
+  不能用 generations。
+- KI-18 追加证据（14:12 CST）：`cues=0` 累计 **7,263**，速率 9.3/min，仍无成功样本。
+- KI-17 追加证据（14:27 CST）：heavy **4,097** 持续 **4 小时 59 分**，逼近 5 小时；
+  object 已从 9,418 增长到 13,419（+4,001），heavy 计数始终不变。
+- KI-19 追加证据（14:27 CST）：object 于 14:15:58 提交（+1,000 → 13,419，10→12 段），
+  content 仍 13:38:12，滞后 **37 分钟**；双平面错位第 4 次稳定复现。
+- KI-16 追加证据（14:27 CST）：`files=12417` 再次落后 `object_docs=13419`，差值回到 **1,002**。
+  与 13:41 的“追上到差 2”对照，确认该字段滞后恒为一个批次，属刷新时机问题。
+- KI-18 追加证据（14:27 CST）：`cues=0` 累计 **7,404**，速率 9.4/min，仍无成功样本。
+- 观测（14:27 CST）：object 批次提交耗时约 37.8 分钟/1,000 对象，较 13:38 前的
+  36.7 分钟/976 对象略慢，符合大文件尾部趋势。
+- KI-18 追加证据（14:42 CST）：`cues=0` 14:27 7,404 → 14:42 **8,287**，单轮 **+883**
+  （58.9/min），为上轮 9.4/min 的 6.3 倍；视频密集批每次 fan-out 产生多路 cue 尝试，
+  全部失败。`cues!=0` 仍 0。
+- KI-19 追加证据（14:42 CST）：object 14:15:58 提交后 26 分钟未推进；content 仍 13:38:12，
+  滞后 **64 分钟**。
+- KI-17 追加证据（14:42 CST）：heavy **4,097** 持续 **5 小时 14 分**。
+- 观测（14:42 CST）：indexd CPU 本轮仅 **0.33 核**（近几轮最低），而 fan-out 尝试量最大，
+  提示耗时主要发生在外部 ffmpeg 子进程/IO 等待，Rust 主循环未饱和。
+- KI-19 追加证据（14:57 CST）：object 14:56:46 提交（+1,000 → 14,419，12→11 段 merge），
+  content 仍 13:38:12，滞后 **79 分钟**；未投影对象约 2,781。
+- KI-17 追加证据（14:57 CST）：heavy **4,097** 持续 **5 小时 29 分**。
+- KI-18 追加证据（14:57 CST）：`cues=0` 累计 **8,460**；速率由 58.9/min 回落至 11.5/min，
+  视频密集子批次结束。
+- 观测（14:57 CST）：object 达 **14,419 / 15,658 = 92.1%**，剩余约 1,239 对象；
+  但 content 只到 100,819，全局可用性受 content 平面与 heavy 队列拖累。
+- KI-19 追加证据（15:00–15:10 CST）：object 15:00:35 / content 15:00:40 双平面 **5 秒内同步提交**，
+  滞后窗口 13:38:12→15:00:40 = **82.4 分钟**闭合；content 一次补齐 +1,944。
+  三次观测（12:15 / 13:38 / 15:00）的窗口长度高度一致，可判定为固定周期行为。
+- KI-17 追加证据（15:10 CST）：heavy **4,097** 持续 **5 小时 42 分**。
+- KI-16 追加证据（15:10 CST）：`files=14522` 与 `object_docs=14524` 差 2，提交后再次追上；
+  滞后—追上的周期与双平面提交同步。
+- KI-18 追加证据（15:10 CST）：`cues=0` 累计 **8,591**，速率 10.1/min，仍无成功样本。
+- 观测（15:10 CST）：content 可见 102,763 / object 14,524 ≈ 每对象 7.07 条内容文档，
+  可用于校验 fan-out 分块规模是否合理。
+- KI-17 追加证据（15:23 CST）：heavy **4,097** 持续 **5 小时 55 分**。
+- KI-18 追加证据（15:23 CST）：`cues=0` 累计 **8,746**，速率 11.9/min。
+- 观测（15:23 CST）：哈希速率回升 21.3 → **25.5/min**，剩余对象偏小；
+  object/content 仍停在 15:00 提交点，剩余约 1,134 对象待并入。
+
+### KI-17 更正（2026-11-02 15:43 CST）— `heavy=4097` 是饱和哨兵，不是待办量
+
+- **结论更正**：`heavy=4097` 恒等于 `HEAVY_QUEUE_CAP(4096) + 1`，是**饱和哨兵值**，不是待办条数。
+  依据：`crates/ps-engine/src/lib.rs:10555` 的 `durable_heavy_pending()` 使用
+  `max_items = HEAVY_QUEUE_CAP.saturating_add(1)`，计数上限即 4,097；
+  `ADR-HEAVY-001` 定义 `HEAVY_QUEUE_CAP = 4096`；`ADR-GOV-001:294` 明确写明
+  “reads the saturated 4097 sentinel”。本文件与报告 §15.5 早已记录该语义。
+- **受影响的历史记录**：KI-17 从 2026-11-02 06:46 起的多条“heavy 未消化 / 零消费 / 停摆 X 小时”
+  追加证据，凡把 4,097（或 3,460 等中间值）当作剩余工作量的解读，均**视为误判**。
+  原始读数保留不改，作为对照；研判结论以上述哨兵语义为准。
+- **反证**：15:36–15:43 日志中存在 `heavy.video`（17.13 s）与 `heavy.photo`（2.58–5.74 s）的
+  `ps_index_timing` 记录，且 `llama-server`（pid 7196，15:33:12 启动，Q4_K_M + mmproj Q8_0，-t 4）
+  持续消耗 CPU 约 2.6 核。heavy 车道确实在运行。
+- **真实缺陷（保留为 KI-17 的有效部分）**：
+  1. 状态面只能给出 `heavy >= 4096` 的下界，**无法暴露真实剩余量**，GUI/CLI/UAT 无法判断重模型何时收敛；
+  2. 缺少按对象查询 heavy 状态的能力（与 KI-8 重叠）；
+  3. governor 决策日志自 **2026-11-01T20:05:33Z** 起无输出（约 11.5 小时），调度决策不可观测。
+- **建议修法（未改 production code，待决策）**：`doctor`/status 增加真实 heavy 待办计数
+  （不受哨兵截断），并区分“排队中 / 推理中 / 已退避”；governor 恢复周期性 INFO 采样
+  （例如状态变化时输出，而非固定高频）。
+- 记录方式：只读观测，不重启、不停机、不修改 production code。
+
+- KI-15 追加证据（2026-11-02 16:30–16:42 CST，只读）：object 索引在 16:42 执行整体 merge，
+  段数 21→14，`max_doc_sum` 16,044→15,549、deletes 520→25，**回收 495 条删除文档**；
+  indexd Private 同步升至 **2,269.1 MB**（基线约 1,900 MB，峰值 +370 MB），WS 2,040.3 MB。
+  content 侧尚未回收：deletes 10,191（最大段 39,209 中 8,509 为删除，占 21.7%），
+  12 分钟写入 616 删除 vs 可见 +329，写放大约 1.87:1。
+  待评估：合并触发的内存峰值是否需要限流（例如按可用内存择机合并），以及 content 大段的回收策略。
+## KI-2026-11-02-20 — 日志留存脚本在轮转 shrink 时整文件重放，导致测量数据重复与漏行
+
+### 现象
+- `_tmp\e2e-measure\log-preserve\indexd-history.log` 统计为
+  总行 **361,341**、唯一行 **209,042**、重复组 **152,296**、多余重复行 **152,299**。
+- `_tmp\e2e-measure\log-preserve\events.log` 记录：
+  `2026-11-02 17:35:23 rotate-shrink indexd.log.1 1048528->1048484`、
+  `2026-11-02 17:35:23 rotate-shrink indexd.log 1046661->23306`。
+
+### 影响
+- `log_preserve_resume.ps1` 检测到 shrink 后从头重放整个 `.1` 文件，同一批日志被再次写入留存文件；
+- 叠加早期查询只取有限 `tail`，部分窗口同时存在**重复与漏行**；
+- 报告 §17.92、§17.93 的车道计数与均值因此偏移，已由 §17.94-C 追加更正表。
+
+### 证据
+- 去重后 §17.92 窗口 `heavy.photo` 27→30、`lane.vlm` 191→211；
+  §17.93 窗口 `heavy.photo` 68→70、`lane.vlm` 342→360；
+- 不同窗口重复率约 1.0–2.0，不能按固定倍数换算。
+
+### 状态
+- 属**测量脚本**问题，不是产品日志重复输出；未修改运行中的采样器，未重启进程；
+- 后续统计口径：去重 + 覆盖整个时间窗的大 tail；
+- 待决策：修复 `log_preserve_resume.ps1` 的重放逻辑（按 inode/offset 续读，而非整文件重放）。
+
+## KI-2026-11-02-21 — `light.reconcile` 单次 24.48 s，且无触发原因日志（观察项）
+
+### 现象
+- 2026-11-02 17:34:17 CST，`ps_index_timing` 记录 `phase="light.reconcile"`，
+  `root_id=6`，`micros=24483231`（**24.48 s**）；同期 `light.*` 其它车道均为 50 ms 量级。
+- 原始日志出现两条完全相同的行（同 timestamp、同 micros），去重后为 1 条。
+
+### 影响
+- reconcile 是扫描一致性关键路径，24.48 s 会阻塞该 root 的后续 light 工作；
+- 当前日志未记录触发原因（USN overflow / watcher 丢失 / 手动 reconcile / 周期校准），无法判断是否正常。
+
+### 证据
+- `_tmp\e2e-measure\log-preserve\indexd-history.log`，09:34:17 UTC 窗口；
+- 该窗口无 WARN/ERROR，`doctor` 仍为 `↻no`、`offline=no`。
+
+### 状态
+- 只记录，未改代码、未重启；
+- 待确认：reconcile 触发条件与耗时分解（目录遍历 / stat / 哈希），以及是否需要 INFO 记录触发原因。
+
+## KI-2026-11-02-22 — queryd 常驻 Private 内存在 117–119 MB 区间缓慢波动（观察项）
+
+### 现象
+- 16:55 **117.4 MB** → 17:45 **119.0 MB** → 17:57 **117.7 MB**；
+  同期 GUI 233.7 MB、searchd 2.2 MB 基本不变。
+
+### 影响
+- 目前波动幅度约 1.6 MB，未呈现单调增长，暂不构成泄漏证据；
+- 若后续持续抬升并伴随查询延迟抖动，需要按 cache/reader 持有量排查。
+
+### 状态
+- 只记录，未改代码、未重启；继续每轮采样观察趋势。
+
+### KI-06 追加证据（2026-11-02 17:45–17:58 CST，只读）
+- 本窗口 `lane.vlm` **329** 次 = **62 张照片 + 267 次视频关键帧 caption**；
+  34 个视频平均 **7.85 帧/视频**，多数打满 `indexer.rs:179` 的 8 帧上限。
+- 按均值 1,646.8 ms 估算累计 **541.8 s**，其中视频关键帧约 **439.6 s ≈ 81%**。
+- 结论不变：VLM 成本绝大部分来自视频关键帧，是 LLM 轻量化与降频的首要收益点。
+## KI-2026-11-02-23 — 索引尾段单对象耗时持续上升，且与合并频率反向（观察项）
+
+### 现象
+- 09:56–10:03：`heavy.photo` 34（3,919.8 ms）、`heavy.video` 21（14,887.8 ms）、`lane.ocr` 34（1,558.0 ms）；
+- 10:04–10:11：`heavy.photo` 40（4,672.7 ms）、`heavy.video` 17（15,098.7 ms）、`lane.ocr` 40（1,791.2 ms）；
+- 10:11–10:24：`heavy.photo` 41（**5,807.5 ms**）、`heavy.video` 30（**18,908.9 ms**）、`lane.ocr` 41（**2,182.0 ms**）。
+- 同期对象速率下降：photo 4.9→3.2/min、video 3.0→2.3/min；`Starting merge` 由 6.5/min 降至 **4.8/min**。
+
+### 影响
+- content 净增速率由 29.1/min 逐段降至 **13.5/min**，收敛时间被尾段拉长；
+- 若尾段主要是大视频，首轮索引的总 wall 时间与 CPU 核秒会显著高于按文件数估算值。
+
+### 研判（未证实）
+- 合并频率下降而耗时上升 ⇒ 延迟回归**不是** merge churn 驱动；
+- 更可能是剩余对象以大视频为主（`heavy.video` 均值 +25.2%），叠加 llama 2.97–3.3 核的持续争用与磁盘 IO；
+- 需按对象类型/大小分层采样后才能定量归因。
+
+### 状态
+只记录，未改代码、未重启；继续按窗口采样，后续用"对象类型 × 耗时"矩阵验证。
+
+### KI-15 追加证据（2026-11-02 18:24 CST，只读）
+- indexd Private 在 18:24 达到 **2,025.4 MB**（基线约 1,909 MB，峰值 **+116 MB**），
+  为 16:42（2,269 MB）以来新高；WS 1,876.1 MB。
+- 合并后 content 段数 30→26，`maxdoc` 121,572→122,212、`deletes` 14,380→14,860，
+  删除占比仍高，写放大约 **3.5:1（maxdoc 增量 / 可见增量）**。
+### KI-21 追加证据（2026-11-02 18:36 CST，只读）— reconcile 是每小时周期任务，含一个 41,503 s 异常值
+- 全天去重后 `light.reconcile` 共 **151** 条；最近四次：
+  2026-11-02T07:33:32 **19.73 s**、08:33:52 **19.73 s**、09:34:17 **24.48 s**、10:34:38 **21.37 s**，
+  间隔约 **60–61 分钟**、均为 `root_id=6`、`bytes=0`。
+- 结论：**这不是随机卡顿，而是每小时一次的周期校准**；单次 19.7–24.5 s 属于该 root 的固定成本，
+  会周期性阻塞 light 车道约 20 秒。
+- 异常值：2026-11-02T07:33:10 记录 `micros=41503033056`（**41,503 s ≈ 11.5 小时**），
+  时间点与夜间 `source offline` 塌陷区间重合。待确认是
+  (a) 计时器跨进程休眠/挂起累计，还是 (b) 任务真实阻塞 11.5 小时；两种含义完全不同。
+- 另：2026-11-01T20:01:25–26 有 7 条 **3–6 µs** 的 reconcile 记录，疑似空跑或状态探测，
+  与小时级校准并存，说明该 phase 名称可能覆盖两类不同工作。
+- 建议（未改代码）：reconcile 日志补充触发原因、扫描条目数、耗时分解，
+  并把小时级校准与轻量探测区分成不同 phase 名。
+### KI-19 / KI-23 追加证据（2026-11-02 18:52 CST，只读）— content 增速非单调，不能外推收敛时间
+- 窗口 18:47:56→18:51:51（4.3 min）：content 107,590 → 107,746/107,760，**+156～+170**，
+  折合 **36–39/min**，比 §17.98 窗口的 7.1/min 回升约 5 倍。
+- 结论：content 净增速率在 29.1 → 18.3 → 15.5 → 13.0 → 7.1 → **36–39/min** 之间反复，
+  **不存在单调收敛**。任何「按当前速率估算剩余时间」的做法都会严重误判。
+- 同窗写放大反而改善：content maxdoc +274 / 可见 +170 ≈ **1.6:1**（上窗 5.8:1），
+  段数 21 → 15；说明增速回升**不是**重复写入放大造成，更像是尾段批量提交节奏。
+- 同窗 `heavy.photo` 均值 6.44 s、`heavy.video` 21.0 s，**尾段耗时未继续上升**，
+  KI-23 的恶化趋势在本窗暂停。
+- 建议（未改代码）：设置页与日志需要**按阶段拆分进度**并给出「最近 5 分钟净增」，
+  以便用户区分「仍在推进」与「已停滞」；单一百分比无法表达该行为。
+
+### KI-20 追加证据（2026-11-02 18:52 CST，只读）— 采样 CSV 链路失效
+- `_tmp/e2e-measure/poll-1543.csv` 最后一行时间戳 **18:47:56**，文件不再增长；
+  采样进程 48268/77808/92420 仍存活，但写 CSV 的链路已中断（与 99116/101772 退出相关）。
+- 影响：18:48 之后的资源/计数时间序列**存在缺口**，只能用人工只读读数；
+  不得用该 CSV 计算 18:48 之后的分位与峰值。
+- 按指令未重启采样器；缺口已在报告 §17.99 中显式声明。
+### KI-21 追加证据（2026-11-02 19:37 CST，只读）— 第 5 次确认，并定位阻塞范围仅为 light 车道
+- 2026-11-02T11:35:03.426618Z `light.reconcile` `micros=24487078` = **24.49 s**，
+  `object_id=0 root_id=6 bytes=0`。
+- 近五次耗时：19.73 / 19.73 / 24.48 / 21.37 / **24.49 s**；周期 60–61 min，假设成立。
+- **阻塞范围**：`light.build_docs` 完成于 11:34:40.404，下一条为 11:35:08.666，
+  间隔 **28.26 s**，期间无 light 阶段完成；同区间 `heavy.*` 仍正常完成
+  （11:34:40.591 / 11:35:03.430 / 11:35:08.998）。
+  ⇒ reconcile 占用 light 车道约 24–28 s，**不冻结 heavy 车道**，
+  因此不影响已进入重分析的对象，只延迟新文件进入 content。
+- 用户可见影响：每小时约 24–28 秒内新文件不进入 content 检索；对象级检索不受影响。
+- 建议（未改代码）：把每小时校准移到独立 `maintenance` 车道或与 light 车道错峰，
+  并在日志补充扫描条目数与耗时分解。
+
+### KI-19 追加证据（2026-11-02 19:37 CST，只读）— content 速率区间进一步确认
+- 连续四个 15 分钟窗口速率：13.4 → 13.4 → **20.7** /min（另有一次短窗 36–39/min）。
+- 结论：content 净增速率在 **7–39/min** 之间无规律波动，
+  既不单调下降也无稳定平台；**不能由单窗速率预测结束时间**。
+- 同窗写放大 2.5:1（历史区间 1.6–5.8:1），与速率无相关性，
+  说明速率波动来自调度/提交节奏而非写入量本身。
+- 另：generation 计数 object +77 / content +77 **完全同步**，提交链路无双平面错位。
+
+### KI-22 追加证据（2026-11-02 19:37 CST，只读）
+- queryd Private：119.5 → **118.9 MB**（−0.6），WS 80.2 MB。
+- 全天区间仍为 **117–119.5 MB**，未见上升趋势；维持观察项，不升级。
+### KI-24 新增（2026-11-02 20:08 CST，只读取证）— GUI 窗口消失且无法自行恢复；GUI 无任何日志
+**现象**：用户报告"突然崩溃了"。桌面上的 OmniRepere 窗口消失，但进程仍存活。
+
+**取证结论（进程未崩溃）**
+- PID 105340 存活，StartTime 仍为 2026-10-31 02:05:45，**未重启**；Handles 1466、Threads 50。
+- personal-indexd / queryd / searchd / llama-server 全部存活，StartTime 未变。
+- Application 事件日志近 60 分钟无 Error/Critical/Warning；
+  System 仅有无关的 Schannel 36871 与 SCM 7040。
+- 近 6 小时无 `.dmp` / `.wer`；`%LOCALAPPDATA%\Microsoft\Windows\WER` 为空。
+
+**取证结论（窗口被应用自己隐藏）**
+```text
+hwnd=441786592 cls=WinUIDesktopWin32WindowClass title=OmniRepere
+IsWindowVisible           = False
+DWMWA_CLOAKED             = 0      （未被 DWM 遮蔽）
+IsIconic                  = False  （未最小化）
+GetWindowRect             = (910,303)-(2030,889)  （1120×586，正常）
+GWL_STYLE                 = 0x04000000，WS_VISIBLE 位已清除
+```
+- 窗口对象完整、尺寸位置正常，**仅 WS_VISIBLE 被清除** ⇒ 应用主动 `ShowWindow(SW_HIDE)`
+  后未再显示回来，属**隐藏状态卡死**，不是渲染崩溃或进程退出。
+
+**取证结论（GUI 无日志）**
+- `data\logs\` 只有 `indexd.log`、`indexd.log.1`、`daemon.log`、`queryd.log`，
+  **完全没有 GUI 日志**；崩溃、隐藏、热键、窗口生命周期事件均无记录。
+- 因此无法定位隐藏的确切触发时刻与触发条件。
+
+**影响**
+- 用户完全无法使用 GUI，且没有任何自助恢复手段（未见可观察的托盘/热键回显）。
+- 后端索引不受影响：本窗 content 仍以 20.9/min 推进，`↻no`、`offline=no`。
+
+**待确认（不能靠猜测）**
+- 触发源是失焦自动隐藏、全局热键状态机、单实例锁，还是 WinUI 窗口生命周期错误。
+- `Process.Responding=True` 在该状态下不可用：无可见顶层窗口时该属性近乎恒为 True。
+
+**建议（未改代码）**
+1. GUI 必须有持久日志（窗口显示/隐藏、热键按下、单实例激活、未处理异常），带时间戳与调用来源。
+2. 隐藏必须有兜底：热键唤回失败时强制 `ShowWindow(SW_SHOW)` + `SetForegroundWindow`。
+3. 增加"托盘图标是否存在"的健康自检，并在窗口隐藏超过 N 秒且托盘不可见时自动恢复。
+4. 安装未处理异常钩子并把 panic/exception 写入磁盘，否则此类问题无法复现定位。
+### KI-21 追加证据（2026-11-02 20:36 CST，只读）— 第 6 次 reconcile 37.41 s，正常态首次接近翻倍
+- 2026-11-02T12:35:40.962Z `light.reconcile` `micros=37412020` = **37.41 s**，`root_id=6 bytes=0`。
+- 六次耗时：41,503.03（异常） / 22.61 / 19.73 / 24.48 / 21.37 / **37.41 s**。
+- 间隔 11:35:03 → 12:35:40 = **60 min 37 s**，小时周期稳定。
+- 本次 light 车道实际停顿 **24.0 s**（12:35:22 → 12:35:46），heavy 与 lane.vlm 全程未停
+  ⇒ **"只阻塞 light" 的结论第二次得到验证**（第 5、6 次一致）。
+- 新问题：正常态耗时从 19.7–24.5 s 跳到 37.4 s（+53%），且与 content 段数 21 → 26 → 19 的段变化同步出现。
+  两种候选解释：(a) reconcile 与 merge 并发争用 reader/writer；(b) reconcile 扫描条目数随 generations 增长。
+  **尚无代码或计数证据，仅登记观察**；下一次（预计 13:34–13:35 UTC）需同时记录 generations 与段数。
+- 正面发现：doctor 在 reconcile 期间返回 `warn heavy-pending,reconcile` 且 `↻yes`，
+  结束后自动回到单告警 + `↻no` ⇒ **reconcile 状态可被程序化观测**，设置页状态栏可直接复用该信号。
+### KI-24 更正与降级（2026-11-02 20:48 CST，用户澄清后）— 隐藏是设计行为，非缺陷
+- **用户澄清**：quick search 的 GUI 是**随需唤醒**的程序，"只有需要才会被唤起"。
+  ⇒ 窗口在空闲/失焦时 `WS_VISIBLE=False` 是**预期设计**，
+  不是"隐藏状态卡死"，也不是崩溃。**原 KI-24 的"无法自行恢复"定性作废。**
+- 因此本轮"突然崩溃"复盘的正确结论是：
+  - 进程层无崩溃（PID/StartTime 未变、无 dump、事件日志无 Error）——此项保留；
+  - 窗口层 `visible=False` 属正常——**原结论撤回**；
+  - 用户感知的"消失"= 随需唤醒窗口在不需要时处于隐藏态，
+    调用方式为热键/触发源，而非常驻可见窗口。
+- 客观印证：20:47:48 GUI WS 由 112.4 MB 升至 **149.2–156.5 MB**、CPU 251.3 → 256.5 s，
+  而窗口仍 `visible=False` ⇒ 说明**GUI 在隐藏态下被调用过一次并发生了实际工作**，
+  与"随需唤醒"模型一致（唤醒→工作→再次隐藏）。
+- **仍然成立并保留的问题（KI-24 剩余部分）**：GUI 侧**完全没有日志**。
+  由于窗口隐藏是设计行为，日志需求从"排查崩溃"变为"运行时可诊断性"：
+  至少需要记录 唤醒时刻、热键来源、查询发起、异常退出；
+  否则用户报告"唤不起来"时依旧无法定位。
+- **不再需要的建议**（作废）：强制 `ShowWindow(SW_SHOW)` 兜底、托盘 health 自检自动恢复窗口。
+  这两条基于错误前提（窗口应常驻可见），不应实施。
+- 保留建议：① GUI 持久日志；② 未处理异常钩子写盘；
+  ③ 若唤醒失败，需要有可观测的失败信号（日志或状态文件），而不是静默无响应。
+KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 light 车道"的结论
+- 更正对象：19:37 小节"阻塞范围仅为 light 车道"、20:36 小节"只阻塞 light 的结论第二次得到验证"，
+  以及 18:36 小节"会周期性阻塞 light 车道约 20 秒"。上述三处定性**全部撤回**。
+- 撤回依据：按 reconcile 自己的完成时间戳开窗，统计窗口内其它车道的完成数（同秒去重）：
+  08:33:52 / 19.73 s → photo 0、video 2；09:34:17 / 24.48 s → photo 3、video 1；
+  10:34:38 / 21.37 s → photo 1、video 1；11:35:03 / 24.49 s → photo 1、video 1；
+  12:35:40 / 37.41 s → photo 4、video 1；13:36:06 / 25.12 s → photo 3、video 1。
+  6 次中有 5 次窗口内仍有 photo 与 video 完成 ⇒ **两条流水线在 reconcile 期间继续工作**。
+- 原结论的错误来源：把 light.build_docs 的完成间隔当作 light 车道心跳。
+  而 build_docs 只在 heavy.photo 之后触发（同秒 object_id 一一对应，135=135），
+  连续处理视频时本就不会产生 build_docs ⇒ 间隔不等于停顿。该口径问题已在报告 17.109 节更正。
+- 仍然成立：
+  ① reconcile 为每小时一次的周期任务，间隔 60–61 min，root_id=6、bytes=0；
+  ② 7 次观测耗时 19.73 / 19.73 / 24.48 / 21.37 / 24.49 / 37.41 / 25.12 s，
+     其中 37.41 s 视为单次离群点，其余 19.7–25.1 s；
+  ③ 07:33:10 的 41,503 s 异常值仍未解释，保留待查；
+  ④ doctor 能正确在 reconcile 期间给出 warn 与 ↻yes。
+- 待补证据：reconcile 的真实 CPU/IO 代价尚无对齐采样。
+  下一次（预计 2026-11-02T14:35Z / 22:35 CST）将首次把 reconcile 时间窗与 resources.csv 对齐测量。
+- 建议保持不变（未改代码）：把小时级校准移到独立 maintenance 车道或错峰，
+  并在日志补充触发原因、扫描条目数与耗时分解，同时把小时级校准与轻量探测拆成不同 phase 名。
+### KI-25（新，2026-11-02 21:50 CST，只读）— 测量工具自身缺陷：resources.csv 千分位污染 + llama-server 采样中断
+- **现象一（列错位）**：_tmp/e2e-measure/resources.csv 共 5,265 行，其中 **2,737 行（52.0%）列数不为 7**。
+  示例：2026-11-02 21:49:14,71860,personal-indexd,1,911.9,609.4,79,679.3,0.10
+  说明采样器使用区域化数字格式化，把 1911.9 写成 1,911.9、79679.3 写成 79,679.3。
+  影响：任何按列索引的解析都会读到错误字段；跨 1,000 MB 阈值后该行永久失效。
+- **现象二（进程丢失）**：llama-server 行止于 2026-11-02 05:34:56（PID 71188）。
+  15:33:12 重启后的 PID 7196 **从未写入该 CSV**，说明采样器只在启动时枚举一次 PID，
+  不处理进程重启/新实例。
+- 影响范围：仅测量工具，不影响 personal-indexd / llama-server 业务行为。
+  本报告所有 llama 数据均来自独立 Get-Process 采样，未依赖该 CSV；indexd 早期读数若曾按列解析需复核。
+- 修复建议（未改代码）：
+  ① 采样器输出使用 invariant culture（CultureInfo.InvariantCulture）并禁用千分位；
+  ② 每轮按进程名重新发现 PID，而不是固定 PID 列表；
+  ③ 输出后自检列数，异常行直接报错而不是静默写入。
+- 结论：esources.csv 目前只能作辅助参考，不能作为权威资源读数来源。KI-15 / KI-21 补注（2026-11-02 22:40 CST，只读）— 内存尖峰归因更正
+- 更正对象：17.111 与 17.113 初稿中把 indexd 的 Private 尖峰称为"与 reconcile 对齐"。
+- 实测对齐结果（reconcile-8.csv，22:32:58–22:37:55 CST）：
+  最高尖峰 2,121.0 MB 出现在 22:33:34.281，早于第 8 次 reconcile 开始（约 22:36:06.3）约 2.5 min。
+  次高 2,054.8 MB 在 22:35:13.403，早于 reconcile 53 s。
+  唯一贴近 reconcile 的 2,000.1 MB 出现在完成（22:36:37.338）后 1.3 s。
+- 结论：尖峰由 Tantivy 段合并驱动，与小时级 reconcile 无因果关系。
+  合并期每约 10 s 输出一次 segment governance，object_segments 在 12–18、content_segments 在 18–26 之间震荡，
+  说明 heavy 车道产段速度接近合并消化速度。
+- 影响：KI-15 的写放大结论（content 3.35:1 常态）不依赖此归因，保持不变。
+  但任何"reconcile 造成内存尖峰"的表述不得再使用；reconcile 自身实测仅消耗 indexd 0.24 核平均、47 MB 读、11.1 MB 写（4.96 min 窗口内，含 heavy 车道）。
+- 同时第 8 次确认：该窗口内 llama-server 核数 1.70–3.97、平均 3.23，无任何 5 s 采样接近 0，
+  故 reconcile 不阻塞 heavy / VLM 车道，KI-21 的更正结论继续成立。
+---
+
+**KI-24 补充（2026-11-02 23:14 CST，用户澄清口径）**
+
+- 用户明确：Quick Search GUI 是**随需唤醒**程序，平时隐藏属设计行为，不应按"崩溃"或"缺陷"记录。
+- 由此 `IsWindowVisible=False`、`GUI CPU 恒为 259.2 s`、GUI 无采样增长，全部视为**正常空闲态**，
+  17.115 中"隐藏状态卡死"的推断不成立，予以撤回。
+- 仍然成立的子问题只有一个：**GUI 完全没有日志**。因此"何时被唤醒、由哪个热键唤醒、
+  唤醒是否失败、为何再次隐藏"依然不可诊断，也无法验证唤醒延迟。
+- 建议改为：GUI 增加轻量生命周期日志（show/hide/hotkey/query-start/exit），仅在 `_tmp` 级的环缓冲里保留最近若干条，
+  不在生产环境落盘大量日志。
+- 测量口径相应调整：E2E 计时与查询效率只统计**唤醒后的冷/热查询延迟**，GUI 空转不计入性能指标。
+
+---
+
+**KI-26（Critical，2026-11-03 00:38 CST，只读代码审查确认）— 单趟 reconcile 持 `upsert_lock` 覆盖全量文件，可冻结 heavy 车道数小时**
+
+- 现象：2026-11-01 20:02Z 起 heavy 车道停摆 11.5 h，`heavy.photo` micros=41,463 s，而内部 lane 合计约 5.8 s。
+- 代码位置：
+  - `crates/ps-engine/src/indexer.rs:2704-2716`：`apply_upserts()` 在最外层一次性 `upsert_lock.lock()`，
+    守卫覆盖整个迭代器。
+  - `crates/ps-engine/src/indexer.rs:2718` 起：`apply_upserts_locked()` 在同一守卫内逐文件 `build_file_docs()`；
+    chunk 提交只分批写 Tantivy/state，不释放锁。
+  - `crates/ps-engine/src/indexer.rs:1364`：`reconcile()` 一次传入全部 upsert plan。
+  - `crates/ps-engine/src/indexer.rs:1713-1717`、`1750-1756`：heavy 的 `force_rescan()` / `video_heavy_rescan()`
+    必须先拿同一把锁。
+- 影响：全量 reconcile 在 SMB（`Z:` → `\\192.168.2.100\storage`）上按约 2.67 s/文件推进时，
+  锁持有时间 ≈ 文件数 × 单文件耗时；15,522 文件 = 11.5 h，期间 heavy 吞吐为 0。
+- 缺失能力：per-pass 时间预算、写锁租约、pass 内进度持久化、锁内可中断点（当前只在文件边界检查 cancel，
+  但整趟仍是一个不可让出的临界区）。
+- 修复方向（未实施）：把锁粒度降到 chunk；chunk 之间释放并允许 heavy 插入；引入 pass 预算（如 60 s/次）与
+  可恢复进度；heavy 采用公平排队而不是无限期等待同一互斥量。
+- 关联：KI-27（计时口径）、KI-29（SMB 超时）。
+
+**KI-27（High，2026-11-03 00:38 CST）— phase timing 把排队等锁计入 micros，产生 41,463 s 毒值**
+
+- `apply_heavy_job()` 的 `index_timing::start("heavy.photo")` 在入口即启动（`indexer.rs:4685-4694`），
+  包含 arm heavy plane 与 `force_rescan` 等 `upsert_lock` 的时间。
+- 后果：phase micros 不能区分 wait-lock 与 compute，均值/分位数被单条 11.5 h 记录污染；
+  任何“heavy 平均耗时”“VLM 占比”结论都应剔除或单列该类记录。
+- 修复方向：拆分为 `heavy.queue_wait`、`heavy.lock_wait`、`heavy.compute` 三个 span。
+
+**KI-28（Medium，2026-11-03 00:38 CST）— CLI `🤖up` 绑定 watcher_alive，不是推理服务健康**
+
+- `apps/ps-cli/src/main.rs` 约 1035 行：`🤖{up|--}` 来自 `root.watcher_alive`。
+- `crates/ps-model/src/vlm.rs`：`VlmPlane.session()` 的 spawn 是一次性 memo；`ready()` 只查 `/health`；
+  `describe()` 失败仅 `debug!` 降级，不触发重新拉起。
+- 后果：watcher 存活但 VLM/OCR/ASR 服务已退出时，状态行仍显示 up。
+- 修复方向：状态行改为聚合真实推理端点健康（每模型一次轻量 health 探针，带缓存与退避）。
+
+**KI-29（High，待验证，2026-11-03 00:38 CST）— SMB 路径在 reconcile/heavy 车道缺读超时与降级判定**
+
+- `Z:` 实为 `\\192.168.2.100\storage`（`net use` Status OK）。
+- reconcile 单文件约 2.67 s，若 SMB 卡住单次 `stat`/`read`，当前 pass 只能靠 cancellation flag 在文件边界退出，
+  没有 per-file I/O deadline。
+- 影响：网络抖动可把单个 pass 拉长到小时级，且持锁期间 heavy 完全停摆（见 KI-26）。
+- 修复方向：为 SMB/网络卷加 per-file 读超时与离线判定；超时计入 `scan_io_failure` 并快速 defer，
+  而不是让整趟 pass 变慢。
+
+**KI-30（Medium，2026-11-03 00:38 CST）— 同一 object 在数秒内被重复 fan-out（日志实测）**
+
+- 16:38:26Z / 16:38:28Z / 16:38:31Z 三条 `lane.photo_pipeline` 与三条 `lane.picodet` 均属同一
+  object_id=17703564254993605129，同一秒内重复出现。
+- 另在停摆窗口统计到 `lane.asr` 8,851 条（同一批文件反复重试的迹象），需进一步按 object 去重确认。
+- 影响：重复 OCR/CLIP/VLM 调用直接放大 CPU 与 I/O，尤其在 SMB 上代价更高。
+- 修复方向：lane 结果按 (object_id, content_version, model_version) 幂等落盘；重试前先查终态；
+  对 `single-pass video fan-out degraded` 增加每路径次数上限与冷却。
+- 说明：此前“单路径最多 1,338 次重试”的说法不成立，实测 `max_per_path=2`（`_tmp\scripts\fanout-count.py`）。
+
+**KI-30 更正（2026-11-03 00:52 CST）— 去重后“同一 object 重复 fan-out”不成立**
+
+- 按整行去重 `indexd-history.log`（178,466 行）后：`heavy.photo` 7,618 行 / 7,618 对象，
+  `heavy.video` 4,616 / 4,616，`lane.bge` 8,895 / 8,895，`lane.ocr` 5,432 / 5,432，
+  `lane.clip` 5,432 / 5,432 —— 全部严格 1:1，无重复处理。
+- `lane.vlm` / `lane.picodet` / `lane.photo_pipeline` 的 8 次/对象是**视频关键帧逐帧推理**：
+  object 17703564254993605129 在 16:38:24–16:38:41 连续出现 7 组 picodet→vlm→photo_pipeline，
+  随后 heavy.video 17.8 s 收尾。
+- 因此 KI-30 的有效部分只剩两点：
+  1. 日志同一行被重复写入，导致未去重的统计严重失真（已由此前 fanout-count 的 max_per_path=2 佐证）；
+  2. `lane.asr` 有 115 个对象各出现 2 次，疑似失败重试，需按 (object_id, content_version) 查终态后再重跑。
+- 视频成本模型应改为：关键帧数 × 单帧 VLM（约 1.9–2.2 s）；这是当前最大单项开销。

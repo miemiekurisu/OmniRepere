@@ -20,6 +20,7 @@
 
 ## 后续追加报告（不属于 2026-10-15 签发包）
 
+- `KNOWN_ISSUES.md`：长期维护的问题日志（编号 / 严重性 / 状态 / 现场读数 / 修复方向）。当前条目 KI-2026-11-01-01 … -13；01/02 由 `reports/OmniRepere_Index_Progress_Semantics_2026-11-01.md` 详述，05/12/13 由 `reports/OmniRepere_Media_Dedup_Fix_Plan_2026-11-01.md` 详述。按用户指令暂不修改代码，**方案均为"已记录、production code 未修改"**，将来统一修改。
 - `reports/OmniRepere_Settings_Consistency_Audit_2026-10-20.md`：设置项与声明功能、用例的逐项勾稽审计（静态五段链路 + 运行时实测与阈值标定），含 P0-01…P0-04、P1-01…P1-10、P2-01…P2-14 与待裁决项 CR-21…CR-28。证据与结论以该文件为准；它不是第二设计权威，待裁决项进入权威文档后由其吸收。
 - `reports/OmniRepere_E2E_Search_Perf_Audit_2026-10-20.md`：真实语料端到端检索/语义/性能审计（前端 WinUI 3 native GUI + 后端 daemon）。含 R1–R20 逐条判定矩阵、10 条中文自然语言图像查询的**人工目视**相关性判定、`top-k` 延迟放大曲线、GUI 端到端首行延迟与唯一权威文档性能表的对照、治理器锁屏误判的 Win32 现场复算、OneDrive 隔离复验，以及发现清单 F1–F12 与待裁决项 a–h。证据全部在 `_tmp/e2e/`（含 `_tmp/e2e/sheets/q01-q10.png` 相关性联系表），复现命令见该文件 §10。本轮**未修改任何 production code**；它不是第二设计权威，待裁决项进入权威文档后由其吸收。
   - Re-verify（三条关键）：语义 `_tmp/scratch/sem_matrix.ps1` 然后 `_tmp/scratch/sheets.ps1`；后端延迟 `& _tmp\target\release\ps.exe _tmp\gui-smoke\config-live.toml benchmark maverick --rounds 10 --top-k 50`（实测 p50 ≈777 ms，而 GUI 的 `MinTopK=50`）；治理器 `_tmp/scratch/priority_probe.ps1`（锁屏时前台是 `LockApp`/`Windows.UI.Core.CoreWindow`，`borderless_fullscreen=True` 使模式判 `Eco`、`Pool::Model=Skip`，而同一时刻 `SHQueryUserNotificationState=1 ACCEPTS_NOTIFICATIONS`）。

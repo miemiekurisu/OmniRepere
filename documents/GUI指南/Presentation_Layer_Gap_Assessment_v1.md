@@ -565,6 +565,19 @@ windowHeight  = searchPill + gap + bodyHeightDp  ->  ClampHeightToWorkAreaDp
 `paintedMs`（热键→首帧），环境变量 `OMNIREPERE_GUI_DIAG=<绝对路径>` 打开；
 外部只负责 PostMessage 触发热键与轮询可见位，UI 线程零干扰。
 
+> **2026-10-22 口径修正**（本节表格里的数字仍是旧字段名下的实测，按 §44 不重写）：
+>
+> - `paintedMs` 改名 `compositionMs`。它的终点是本进程的 `CompositionTarget::Rendering`
+>   回调，也就是「交给合成器的一帧」，不是「屏幕亮了」；旧名字声称得太多。
+> - show 行新增 `inputToShownMs` / `inputToCompositionMs`。起点是 show 命令**到达本进程消息
+>   处理函数**的时刻（热键、托盘左键、托盘菜单各自取自己那条消息的到达时刻）；消息在系统
+>   队列里排了多久，这个平面观测不到，所以没有任何字段声称包含它。第二次实例转发路径
+>   （`App.cpp` 唤醒已有实例）拿不出时刻，因此固定报 -1。
+> - search 行新增 `inputQueueMs`（输入→提交）与 `inputToRenderMs`（输入→渲染完成）。起点是
+>   `OnSearchTextChanged` 入口的第一次落戳，一段被合并的连续输入共享它的首个字符；语义 refine
+>   故意等一段静止时间，不算这次输入的答案，因此它的 `inputQueueMs` 也是 -1。
+> - 以上字段在缺起点或起点晚于终点时一律写 -1，不会补一个没测过的数。
+
 | 配置 | 周期 | shownMs p50/p95/max | paintedMs p50/p95/max |
 | --- | --- | --- | --- |
 | `gui.preview_default=0` | 8 | 15.3 / 28.2 / 37.0 | 19.4 / 35.5 / 141.1 |
