@@ -2182,6 +2182,7 @@ dependencies = [
  "flate2",
  "image",
  "lopdf",
+ "proptest",
  "ps-asr",
  "ps-business",
  "ps-concepts",
@@ -2270,6 +2271,7 @@ dependencies = [
 name = "ps-log"
 version = "0.1.0"
 dependencies = [
+ "tracing",
  "tracing-subscriber",
 ]
 

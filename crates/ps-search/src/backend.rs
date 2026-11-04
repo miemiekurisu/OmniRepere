@@ -58,6 +58,11 @@ pub enum LexicalError {
     VersionMismatch(String),
     #[error("query cancelled before the channel started (doc §38.2)")]
     Cancelled,
+    /// The query expression itself is malformed (`|` with a missing operand,
+    /// a dangling `-`/`!`, a node/depth cap). Explicit, never a silent
+    /// fallback to AND: `a|b` must mean OR or fail, not "a AND b".
+    #[error("invalid query syntax: {0}")]
+    QuerySyntax(String),
     #[error("backend error: {0}")]
     Backend(String),
     #[error("ranking value {1} for {0} is outside 0..=100 or not finite")]

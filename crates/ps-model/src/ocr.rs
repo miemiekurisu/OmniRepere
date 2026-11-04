@@ -15,7 +15,7 @@ use std::path::Path;
 
 use thiserror::Error;
 
-use crate::build_session_from;
+use crate::build_ocr_session_from;
 
 /// Rec-model input height (PP-OCR family fixed glass height).
 pub const OCR_REC_INPUT_H: usize = 48;
@@ -143,7 +143,7 @@ impl PaddleOcrRec {
             ));
         }
         dict.shrink_to_fit();
-        let session = build_session_from(model_path, threads)?;
+        let session = build_ocr_session_from(model_path, threads)?;
         Ok(Self { session, dict })
     }
 
@@ -731,7 +731,7 @@ pub struct PaddleOcrDet {
 impl PaddleOcrDet {
     /// `threads` should be 1 — sessions serialize on the ModelPool.
     pub fn open(model_path: &Path, threads: usize) -> OcrResult<Self> {
-        let session = build_session_from(model_path, threads)?;
+        let session = build_ocr_session_from(model_path, threads)?;
         if session.outputs().is_empty() {
             return Err(OcrError::Corrupt("det model exposes no outputs".to_owned()));
         }
@@ -907,7 +907,7 @@ pub struct PaddleOcrCls {
 
 impl PaddleOcrCls {
     pub fn open(model_path: &Path, threads: usize) -> OcrResult<Self> {
-        let session = build_session_from(model_path, threads)?;
+        let session = build_ocr_session_from(model_path, threads)?;
         if session.outputs().is_empty() {
             return Err(OcrError::Corrupt("cls model exposes no outputs".to_owned()));
         }

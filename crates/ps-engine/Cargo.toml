@@ -31,6 +31,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [dev-dependencies]
 ps-media = { workspace = true, features = ["test-support"] }
+proptest = "1"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

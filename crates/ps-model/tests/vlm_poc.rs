@@ -18,14 +18,13 @@ struct VlmArtifacts {
 }
 
 fn artifacts() -> Option<VlmArtifacts> {
-    let exe_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/vlm-lamacpp");
+    let exe_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/models/vlm");
     #[cfg(windows)]
     let exe = exe_dir.join("bin/llama-server.exe");
     #[cfg(not(windows))]
     let exe = exe_dir.join("bin/llama-server");
-    let model = exe_dir.join("Qwen3.5-0.8B-Q8_0.gguf");
-    let mmproj = exe_dir.join("mmproj-F16.gguf");
+    let model = exe_dir.join("Qwen3.5-0.8B-Q4_K_M.gguf");
+    let mmproj = exe_dir.join("mmproj-Q8_0.gguf");
     let thumbs =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/det-bench/thumbs");
     let zebra = thumbs.join("DSC01003.thumb.jpg");

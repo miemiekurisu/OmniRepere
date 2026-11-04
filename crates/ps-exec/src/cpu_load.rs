@@ -1,12 +1,24 @@
 //! System CPU busy sampling for the OCR thread-tier throttle
-//! (ADR-MODEL-002: idle=4 threads, busy yields 2, heavy yields 1).
+//! (ADR-MODEL-002: idle=4 threads, busy yields 2, heavy yields 1) and for
+//! the ResourceGovernor (§49).
 //!
-//! Contract: `cpu_busy_percent(snapshot)` returns the busy fraction of ALL
-//! cores since the *previous call of the same snapshot variable*
-//! (caller-owned state, no global), `None` when there is no previous
-//! sample yet or the OS counters cannot be read/parsed. Per-photo sampling
-//! naturally spaces the window (~0.3-1s); a photo's OCR picks its tier at
-//! start and never re-tier mid-photo.
+//! Two contracts, both caller-owned state, no globals:
+//!
+//! - `cpu_busy_percent(snapshot)` returns the busy fraction of ALL cores
+//!   since the *previous call of the same snapshot variable*. It INCLUDES
+//!   this process: the OCR tier wants exactly that, because our own OCR
+//!   work is part of the load the next photo must yield to.
+//! - `cpu_busy_excluding_self_percent(snapshot)` returns the same fraction
+//!   with this process's own CPU time subtracted. The ResourceGovernor
+//!   wants that one: self-induced load must not make the governor throttle
+//!   itself. Measured without it, a host-wide sample flipped the governor
+//!   Balanced/Eco 591 times in one cold index and doubled the run
+//!   (15 min -> 31 min).
+//!
+//! Both return `None` when there is no previous sample yet or the OS
+//! counters cannot be read/parsed. Per-photo sampling naturally spaces the
+//! window (~0.3-1s); a photo's OCR picks its tier at start and never
+//! re-tiers mid-photo.
 
 /// Linux /proc/stat aggregating line: returns (idle_all, total_all).
 /// `idle_all = idle + iowait`; `total_all = sum of all time columns`.
@@ -27,6 +39,20 @@ pub fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
     Some((idle_all, total))
 }
 
+/// Linux `/proc/self/stat` fields 14 (utime) + 15 (stime), in the same
+/// USER_HZ tick unit as /proc/stat. The comm field is wrapped in
+/// parentheses and may itself contain spaces and parentheses, so the
+/// split happens *after its last* `)`.
+pub fn parse_proc_self_stat_cpu(text: &str) -> Option<u64> {
+    let (_, rest) = text.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    // Field 3 (state) is the first token after "pid (comm) ", so the
+    // 1-based fields 14/15 live at offsets 11/12.
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    utime.checked_add(stime)
+}
+
 /// Busy fraction from consecutive counter snapshots; `None` when the
 /// counters went backwards (reset/replug) or did not advance — a stuck
 /// window carries no information, callers keep their previous tier.
@@ -45,14 +71,80 @@ pub fn busy_from_counters(prev: (u64, u64), now: (u64, u64)) -> Option<f32> {
     Some(busy.clamp(0.0, 1.0))
 }
 
+/// One CPU counter snapshot: host-wide `(idle, total)` plus this process's
+/// own accumulated CPU time in the SAME tick unit as `total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuSample {
+    pub idle: u64,
+    pub total: u64,
+    pub self_busy: u64,
+}
+
+/// Busy fraction of the host EXCLUDING this process.
+///
+/// `self_busy` is subtracted from the busy side because our own work is
+/// the load the governor is trying to schedule, not load it must yield to.
+/// `None` for a backwards/stalled counter pair, exactly like
+/// [`busy_from_counters`]. A self delta larger than the host busy delta
+/// saturates to 0.0 (counters sampled slightly apart can race).
+pub fn busy_excluding_self(prev: CpuSample, now: CpuSample) -> Option<f32> {
+    let d_idle = now.idle.checked_sub(prev.idle)?;
+    let d_total = now.total.checked_sub(prev.total)?;
+    let d_self = now.self_busy.checked_sub(prev.self_busy)?;
+    if d_total == 0 {
+        return None;
+    }
+    let occupied = d_idle.saturating_add(d_self);
+    Some((1.0f32 - (occupied as f32 / d_total as f32)).clamp(0.0, 1.0))
+}
+
+/// Seeds the baseline on the first call and answers from the second on.
+/// Shared by every platform so the seeding contract has one implementation.
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn sample_excluding_self(
+    snapshot: &mut Option<CpuSample>,
+    read: impl FnOnce() -> Option<CpuSample>,
+) -> Option<f32> {
+    let now = read()?;
+    // Record the new sample even when no window exists yet, so the FIRST
+    // call seeds the baseline and the second can answer (regression: an
+    // early `(*snapshot)?` used to skip the write, leaving the sampler
+    // permanently None).
+    let prev = snapshot.replace(now);
+    busy_excluding_self(prev?, now)
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{busy_from_counters, parse_proc_stat_cpu};
+    use super::{
+        CpuSample, busy_from_counters, parse_proc_self_stat_cpu, parse_proc_stat_cpu,
+        sample_excluding_self,
+    };
+    use std::path::Path;
 
     /// Reads /proc/stat's aggregated cpu line; None on IO failure.
     pub fn read_counters() -> Option<(u64, u64)> {
         let text = std::fs::read_to_string("/proc/stat").ok()?;
         parse_proc_stat_cpu(&text)
+    }
+
+    /// Reads this process's utime+stime from an injected `/proc/self/stat`
+    /// path (the real reader passes the live path; tests pass fixtures).
+    pub fn read_self_busy_from(path: &Path) -> Option<u64> {
+        parse_proc_self_stat_cpu(&std::fs::read_to_string(path).ok()?)
+    }
+
+    pub fn read_sample() -> Option<CpuSample> {
+        let (idle, total) = read_counters()?;
+        // If the self counter is unreadable, degrade to the host-wide
+        // figure rather than dropping the sample: an absent signal would
+        // disable background throttling entirely.
+        let self_busy = read_self_busy_from(Path::new("/proc/self/stat")).unwrap_or(0);
+        Some(CpuSample {
+            idle,
+            total,
+            self_busy,
+        })
     }
 
     pub fn cpu_busy_percent(snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
@@ -64,11 +156,19 @@ mod imp {
         let prev = snapshot.replace(now);
         busy_from_counters(prev?, now)
     }
+
+    pub fn cpu_busy_excluding_self_percent(snapshot: &mut Option<CpuSample>) -> Option<f32> {
+        sample_excluding_self(snapshot, read_sample)
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::busy_from_counters;
+    use super::{CpuSample, busy_from_counters, sample_excluding_self};
+
+    fn filetime_ticks(f: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+        (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+    }
 
     /// GetSystemTimes reports host-wide, since-boot ticks. Kernel time
     /// *includes* idle on Windows, so the (idle, total) pair fed to
@@ -99,8 +199,62 @@ mod imp {
         if ok == 0 {
             return None;
         }
-        let ticks = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-        Some((ticks(idle), ticks(kernel).saturating_add(ticks(user))))
+        Some((
+            filetime_ticks(idle),
+            filetime_ticks(kernel).saturating_add(filetime_ticks(user)),
+        ))
+    }
+
+    /// This process's kernel+user time (idle excluded by definition), in
+    /// the same 100 ns ticks GetSystemTimes reports.
+    fn read_self_busy() -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut kernel = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut user = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        // SAFETY: GetCurrentProcess returns a pseudo-handle that is always
+        // valid and must not be closed; the four FILETIME pointers are
+        // distinct valid out-parameters. GetProcessTimes fills all of them
+        // and returns BOOL.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        filetime_ticks(kernel).checked_add(filetime_ticks(user))
+    }
+
+    pub fn read_sample() -> Option<CpuSample> {
+        let (idle, total) = read_counters()?;
+        // Unreadable self counters degrade to the host-wide figure rather
+        // than dropping the sample (see the linux reader).
+        let self_busy = read_self_busy().unwrap_or(0);
+        Some(CpuSample {
+            idle,
+            total,
+            self_busy,
+        })
     }
 
     pub fn cpu_busy_percent(snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
@@ -112,11 +266,15 @@ mod imp {
         let prev = snapshot.replace(now);
         busy_from_counters(prev?, now)
     }
+
+    pub fn cpu_busy_excluding_self_percent(snapshot: &mut Option<CpuSample>) -> Option<f32> {
+        sample_excluding_self(snapshot, read_sample)
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::busy_from_counters;
+    use super::{CpuSample, busy_from_counters, sample_excluding_self};
 
     unsafe extern "C" {
         /// The caller's send-right on the host port (mach_init.h macro
@@ -159,6 +317,21 @@ mod imp {
         Some((idle, total))
     }
 
+    /// macOS does not expose the process CPU time in the same `natural_t`
+    /// tick unit as `host_cpu_load_info`; converting getrusage microseconds
+    /// would silently mix units. `self_busy = 0` therefore degrades to the
+    /// host-wide figure (safe direction: it can only throttle more, never
+    /// less). The self-exclusion matters for CPU-saturating batch work,
+    /// which is the Windows/Linux indexers' hot path.
+    pub fn read_sample() -> Option<CpuSample> {
+        let (idle, total) = read_counters()?;
+        Some(CpuSample {
+            idle,
+            total,
+            self_busy: 0,
+        })
+    }
+
     pub fn cpu_busy_percent(snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
         let now = read_counters()?;
         // Record the new sample even when no window exists yet, so the
@@ -167,6 +340,10 @@ mod imp {
         // leaving the sampler permanently None).
         let prev = snapshot.replace(now);
         busy_from_counters(prev?, now)
+    }
+
+    pub fn cpu_busy_excluding_self_percent(snapshot: &mut Option<CpuSample>) -> Option<f32> {
+        sample_excluding_self(snapshot, read_sample)
     }
 }
 
@@ -177,8 +354,15 @@ mod imp {
     pub fn cpu_busy_percent(_snapshot: &mut Option<(u64, u64)>) -> Option<f32> {
         None
     }
+
+    pub fn cpu_busy_excluding_self_percent(
+        _snapshot: &mut Option<super::CpuSample>,
+    ) -> Option<f32> {
+        None
+    }
 }
 
+pub use imp::cpu_busy_excluding_self_percent;
 pub use imp::cpu_busy_percent;
 
 #[cfg(test)]
@@ -224,6 +408,191 @@ mod tests {
         assert!(busy_from_counters((100, 400), (100, 200)).is_none());
         // no wall-clock advance → unknown
         assert!(busy_from_counters((100, 400), (100, 400)).is_none());
+    }
+
+    #[test]
+    fn parse_proc_self_stat_survives_comm_with_spaces_and_parens() {
+        // comm = "a b (c)" → the parser must split after the LAST ')'.
+        // Fields 3.. with utime=120 (field 14) and stime=80 (field 15).
+        let stat = "1234 (a b (c)) S 1 2 3 4 5 6 7 8 9 10 120 80 0 0";
+        assert_eq!(parse_proc_self_stat_cpu(stat), Some(200));
+        // 1 tick each: boundary minimum
+        let minimal = "1 (x) R 0 0 0 0 0 0 0 0 0 0 1 1";
+        assert_eq!(parse_proc_self_stat_cpu(minimal), Some(2));
+    }
+
+    #[test]
+    fn parse_proc_self_stat_rejects_garbage() {
+        assert!(parse_proc_self_stat_cpu("").is_none());
+        assert!(parse_proc_self_stat_cpu("no-comm-here").is_none());
+        assert!(
+            parse_proc_self_stat_cpu("1 (x) R 0").is_none(),
+            "too few fields"
+        );
+        assert!(
+            parse_proc_self_stat_cpu("1 (x) R 0 0 0 0 0 0 0 0 0 0 nope 80").is_none(),
+            "non-numeric utime"
+        );
+        // u64 overflow in the sum is rejected instead of wrapping
+        assert!(
+            parse_proc_self_stat_cpu("1 (x) R 0 0 0 0 0 0 0 0 0 0 18446744073709551615 1")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn busy_excluding_self_removes_only_our_own_cpu() {
+        // `busy_excluding_self` is delta-based, so the baseline is the origin
+        // and the window below carries the counters: 8 cores x 100 ticks =
+        // 800 total, 100 idle → 700 host busy. Our process burned 0 → 7/8.
+        let base = CpuSample {
+            idle: 0,
+            total: 0,
+            self_busy: 0,
+        };
+        let idle_window = CpuSample {
+            idle: 100,
+            total: 800,
+            self_busy: 0,
+        };
+        let busy = busy_excluding_self(base, idle_window).expect("window");
+        assert!((busy - 0.875).abs() < 1e-6, "host busy: {busy}");
+
+        // The same window where our own process burned 700 ticks is an
+        // idle machine: nothing else was running.
+        let own_only = CpuSample {
+            idle: 100,
+            total: 800,
+            self_busy: 700,
+        };
+        assert_eq!(busy_excluding_self(base, own_only).unwrap(), 0.0);
+
+        // Fully idle machine also reports 0.
+        let all_idle = CpuSample {
+            idle: 800,
+            total: 800,
+            self_busy: 0,
+        };
+        assert_eq!(busy_excluding_self(base, all_idle).unwrap(), 0.0);
+
+        // Fully busy machine with no self work reports 1.0.
+        let all_busy = CpuSample {
+            idle: 0,
+            total: 800,
+            self_busy: 0,
+        };
+        assert_eq!(busy_excluding_self(base, all_busy).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn busy_excluding_self_saturates_and_rejects_bad_counters() {
+        // Origin baseline: the window's counters below ARE the deltas.
+        let base = CpuSample {
+            idle: 0,
+            total: 0,
+            self_busy: 0,
+        };
+        // Self delta exceeds the host busy delta (sampled slightly apart).
+        let racy = CpuSample {
+            idle: 90,
+            total: 100,
+            self_busy: 50,
+        };
+        assert_eq!(busy_excluding_self(base, racy).unwrap(), 0.0);
+        // Backwards host counters → unknown.
+        assert!(
+            busy_excluding_self(
+                CpuSample {
+                    idle: 100,
+                    total: 200,
+                    self_busy: 0
+                },
+                CpuSample {
+                    idle: 50,
+                    total: 100,
+                    self_busy: 0
+                }
+            )
+            .is_none()
+        );
+        // Backwards self counter (process restart / counter reset) → unknown.
+        assert!(
+            busy_excluding_self(
+                CpuSample {
+                    idle: 0,
+                    total: 100,
+                    self_busy: 500
+                },
+                CpuSample {
+                    idle: 0,
+                    total: 200,
+                    self_busy: 300
+                }
+            )
+            .is_none()
+        );
+        // Stalled window → unknown.
+        assert!(busy_excluding_self(base, base).is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn sample_excluding_self_seeds_the_first_window() {
+        let mut snapshot = None;
+        assert!(
+            sample_excluding_self(&mut snapshot, || Some(CpuSample {
+                idle: 0,
+                total: 100,
+                self_busy: 0
+            }))
+            .is_none(),
+            "first call only seeds"
+        );
+        assert!(snapshot.is_some());
+        assert_eq!(
+            sample_excluding_self(&mut snapshot, || Some(CpuSample {
+                idle: 100,
+                total: 200,
+                self_busy: 0
+            })),
+            Some(0.0),
+            "second call answers from the seeded baseline"
+        );
+        assert!(
+            sample_excluding_self(&mut snapshot, || None).is_none(),
+            "unreadable counters keep the old baseline and answer unknown"
+        );
+        assert!(
+            snapshot.is_some(),
+            "a failed read must not clear the baseline"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_self_stat_readers_are_robust() {
+        use std::path::Path;
+        // Real /proc/self/stat on this machine.
+        let self_busy = super::imp::read_self_busy_from(Path::new("/proc/self/stat"));
+        assert!(self_busy.is_some(), "live /proc/self/stat must parse");
+        // Missing file is a structured None, never a panic.
+        assert!(super::imp::read_self_busy_from(Path::new("/nonexistent-ps-self-stat")).is_none());
+    }
+
+    /// Real counters on this machine: first call seeds, second answers with
+    /// a fraction inside [0, 1] (AGENTS §5.3 — never mocked).
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn real_excluding_self_counters_answer_after_a_window() {
+        let mut snapshot = None;
+        assert!(
+            cpu_busy_excluding_self_percent(&mut snapshot).is_none(),
+            "first call has no prior sample"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let busy = cpu_busy_excluding_self_percent(&mut snapshot)
+            .expect("second call reads real counters");
+        assert!((0.0..=1.0).contains(&busy), "busy fraction: {busy}");
     }
 
     /// macos: the real host_statistics funnel (AGENTS §5.3 — exercised on

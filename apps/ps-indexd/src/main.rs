@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 
 use ps_engine::indexer::IndexerConfig;
 use ps_engine::service::IndexServiceConfig;
@@ -41,7 +40,7 @@ where
 }
 
 fn init_tracing(config: &ps_config::Config) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = ps_log::env_filter_from_env();
     let writer =
         RollingLogWriter::open(ps_log::log_file_path(&config.data.data_dir, "indexd"), true);
     tracing_subscriber::fmt()
@@ -71,6 +70,7 @@ fn index_service_config(index: &IndexConfig) -> IndexServiceConfig {
         tick: std::time::Duration::from_millis(index.tick_ms),
         watch,
         queue_cap: index.queue_cap,
+        root_workers: index.root_workers,
         indexer: IndexerConfig {
             debounce_quiet: std::time::Duration::from_millis(index.debounce_quiet_ms),
             debounce_max: std::time::Duration::from_millis(index.debounce_max_ms),
@@ -93,7 +93,11 @@ fn l2_enabled(config_flag: bool) -> bool {
 }
 
 fn l2_enabled_with(config_flag: bool, env: Option<String>) -> bool {
-    config_flag || env.as_deref() == Some("1")
+    match env.as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => config_flag,
+    }
 }
 
 /// L2-CLIP lever (ADR-MODEL-005 §1a elected M-CLIP): config flag OR the
@@ -104,7 +108,11 @@ fn l2_clip_enabled(config_flag: bool) -> bool {
 }
 
 fn l2_clip_enabled_with(config_flag: bool, env: Option<String>) -> bool {
-    config_flag || env.as_deref() == Some("1")
+    match env.as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => config_flag,
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -188,6 +196,7 @@ mod tests {
             watch: WatchPolicy::Poll,
             poll_interval_secs: 7,
             queue_cap: 1234,
+            root_workers: 3,
             tick_ms: 90,
             debounce_quiet_ms: 40,
             debounce_max_ms: 300,
@@ -201,6 +210,7 @@ mod tests {
         };
 
         let mapped = index_service_config(&config);
+        assert_eq!(mapped.root_workers, 3);
         assert_eq!(
             mapped.watch,
             WatchMode::PollWith(std::time::Duration::from_secs(7))
@@ -267,11 +277,18 @@ mod tests {
         assert!(!l2_enabled_with(false, None));
         assert!(!l2_enabled_with(false, Some("0".into())));
         assert!(!l2_enabled_with(false, Some("true".into())));
+        // A config opt-in must never defeat an explicit operator kill; the
+        // env lever used to be OR-only, so PS_L2=0 could not fail closed.
+        assert!(!l2_enabled_with(true, Some("0".into())));
+        assert!(l2_enabled_with(true, Some("1".into())));
+        assert!(l2_enabled_with(true, Some("true".into())));
 
         assert!(l2_clip_enabled_with(true, None));
         assert!(l2_clip_enabled_with(false, Some("1".into())));
         assert!(!l2_clip_enabled_with(false, None));
         assert!(!l2_clip_enabled_with(false, Some("0".into())));
+        assert!(!l2_clip_enabled_with(true, Some("0".into())));
+        assert!(l2_clip_enabled_with(true, Some("1".into())));
     }
 
     fn tmp_dir(name: &str) -> std::path::PathBuf {

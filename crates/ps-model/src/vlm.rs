@@ -1,5 +1,5 @@
 //! ps-model::vlm — DeepVision lane face: engine-swappable VLM captions
-//! (ADR-MODEL-005 §6 runtime bake-off, §6c elected weights).
+//! (ADR-MODEL-005 §6 runtime bake-off, §6g elected weights).
 //!
 //! Decoupling contract: callers depend only on the [`VlmDescriber`] trait;
 //! concrete engines join through [`VlmEngineKind`] (llama.cpp
@@ -7,6 +7,7 @@
 //! without any caller change). Everything here is bounded: image bytes,
 //! prompt, response size, spawn retries, startup and request deadlines.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -87,7 +88,14 @@ impl Default for LlamaServerConfig {
             exe: PathBuf::from("llama-server"),
             model: PathBuf::new(),
             mmproj: PathBuf::new(),
-            threads: 2,
+            // Elected 2026-10-27, ratified in ADR-MODEL-005 section 6g: 4 threads is the
+            // CPU budget the background DeepVision lane may hold while the GUI,
+            // OCR and the CLIP lanes share an 8-16 GB / 11th-gen-Intel machine.
+            // 8 threads measured ~1.8x the wall rate at flat RSS on the 8c/16t
+            // bench host (`_tmp/bench-results/vlm-arms-knee2-20261027`), but it
+            // starved the interactive lanes. An operator may raise it through
+            // `PS_VLM_THREADS` up to MAX_SERVER_THREADS after measuring.
+            threads: 4,
             ctx_tokens: 8192,
             max_new_tokens: 48,
             startup_deadline_secs: STARTUP_DEADLINE_SECS,
@@ -184,6 +192,79 @@ fn llama_chat_body(max_new_tokens: u32, image_b64: &str, prompt: &str) -> serde_
     })
 }
 
+/// Mandatory memory-bound switches for the pinned llama.cpp build.
+///
+/// Measured on the vendored `llama-server` 0.7.0-dev (build 11819,
+/// commit 0693dbfb9) with 512px photo previews: `--cache-ram` defaults to
+/// an 8 GiB RAM prompt cache and every distinct image is a distinct
+/// prompt, so RSS grew ~40 MB per photo and reached ~6 GB inside one E2E
+/// run. `--ctx-checkpoints` defaults to 32 copies per slot and added
+/// another ~19 MB per photo. With these flags RSS stays flat (~1.22 GB)
+/// across 12 distinct photos (`_tmp/bench-results/diag-vlm/*`), which is
+/// the bounded behaviour the lane contract requires. These flags bound
+/// memory, not speed; dropping them reintroduces the growth.
+const SERVER_MEMORY_BOUND_ARGS: &[&str] = &[
+    "-np",
+    "1",
+    "--threads-http",
+    "1",
+    "--ctx-checkpoints",
+    "0",
+    "--cache-ram",
+    "0",
+];
+
+/// Builds the child argv as `OsString` so the model and mmproj paths reach
+/// the OS byte-for-byte. `Path::display()` would be lossy on Windows paths
+/// outside UTF-8 (AGENTS §34), and the previous direct `cmd.arg(&path)`
+/// form did preserve them.
+fn server_args(cfg: &LlamaServerConfig, port: u16) -> Vec<OsString> {
+    // 15 literal/value pairs below plus the fixed memory-bound flags;
+    // sizing this exactly keeps the audit's "bounded allocation" honest.
+    let mut args = Vec::with_capacity(15 + SERVER_MEMORY_BOUND_ARGS.len());
+    args.push(OsString::from("-m"));
+    args.push(cfg.model.as_os_str().to_owned());
+    args.push(OsString::from("--mmproj"));
+    args.push(cfg.mmproj.as_os_str().to_owned());
+    args.push(OsString::from("--port"));
+    args.push(OsString::from(port.to_string()));
+    args.push(OsString::from("--host"));
+    args.push(OsString::from("127.0.0.1"));
+    args.push(OsString::from("-t"));
+    args.push(OsString::from(cfg.threads.to_string()));
+    // Prompt/prefill threads default to `-t`, but state it explicitly: a
+    // future llama.cpp default change must not silently widen the budget.
+    args.push(OsString::from("--threads-batch"));
+    args.push(OsString::from(cfg.threads.to_string()));
+    args.push(OsString::from("-c"));
+    args.push(OsString::from(cfg.ctx_tokens.to_string()));
+    args.push(OsString::from("--no-webui"));
+    args.extend(
+        SERVER_MEMORY_BOUND_ARGS
+            .iter()
+            .map(|flag| OsString::from(*flag)),
+    );
+    args
+}
+
+/// Builds the child Command for one server attempt: pinned args, the OpenMP
+/// thread-pool bound, and piped stderr for the failure tail. Separated from
+/// `spawn` so the audit can assert the exact child environment.
+fn server_command(cfg: &LlamaServerConfig, port: u16) -> Command {
+    let mut cmd = Command::new(&cfg.exe);
+    for arg in server_args(cfg, port) {
+        cmd.arg(arg);
+    }
+    // The Windows llama.cpp build links libomp (`libomp.dll`). Without this,
+    // the OpenMP runtime sizes its own pool to the logical CPU count, which is
+    // how a `-t 4` run still reached ~12 cores in the 2026-10-27 E2E.
+    cmd.env("OMP_NUM_THREADS", cfg.threads.to_string());
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 impl LlamaServerDescriber {
     fn spawn(cfg: LlamaServerConfig) -> ModelResult<Self> {
         let stderr_tail = Arc::new(Mutex::new(Vec::new()));
@@ -193,24 +274,7 @@ impl LlamaServerDescriber {
                 last_err = "no free TCP port".to_owned();
                 continue;
             };
-            let mut cmd = Command::new(&cfg.exe);
-            cmd.arg("-m")
-                .arg(&cfg.model)
-                .arg("--mmproj")
-                .arg(&cfg.mmproj)
-                .arg("--port")
-                .arg(port.to_string())
-                .arg("--host")
-                .arg("127.0.0.1")
-                .arg("-t")
-                .arg(cfg.threads.to_string())
-                .arg("-c")
-                .arg(cfg.ctx_tokens.to_string())
-                .arg("--no-webui")
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            let mut cmd = server_command(&cfg, port);
             match cmd.spawn() {
                 Ok(mut child) => {
                     drain_pipe(child.stderr.take(), Arc::clone(&stderr_tail));
@@ -798,6 +862,107 @@ mod tests {
             body["messages"][0]["content"][0]["image_url"]["url"],
             serde_json::json!("data:image/jpeg;base64,f00d")
         );
+    }
+
+    // --- server argv (memory bounds are part of the lane contract) ---
+
+    #[test]
+    fn default_threads_stay_inside_the_background_cpu_budget() {
+        // ADR-MODEL-005 section 6d: the deep-vision lane is a background lane.
+        // Its elected default must stay inside 2..=4 threads so a photo backlog
+        // can never monopolise a machine the user is typing on.
+        let cfg = LlamaServerConfig::default();
+        assert!(
+            (2..=4).contains(&cfg.threads),
+            "default threads {} outside the 2..=4 background budget",
+            cfg.threads
+        );
+    }
+
+    #[test]
+    fn server_args_pin_config_and_memory_bounds() {
+        let cfg = LlamaServerConfig {
+            model: PathBuf::from("model.gguf"),
+            mmproj: PathBuf::from("mmproj.gguf"),
+            ..Default::default()
+        };
+        let args = server_args(&cfg, 1234);
+        let joined = args
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("-m model.gguf"));
+        assert!(joined.contains("--mmproj mmproj.gguf"));
+        assert!(joined.contains("--port 1234"));
+        assert!(joined.contains("--host 127.0.0.1"));
+        assert!(joined.contains("-t 4"));
+        assert!(
+            joined.contains("--threads-batch 4"),
+            "prefill must not outgrow the pinned decode budget"
+        );
+        assert!(joined.contains("-c 8192"));
+        assert!(joined.contains("--no-webui"));
+        assert!(joined.contains("-np 1"), "one slot bounds KV memory");
+        assert!(joined.contains("--threads-http 1"));
+        assert!(
+            joined.contains("--ctx-checkpoints 0"),
+            "context checkpoints retain one KV copy per distinct photo"
+        );
+        assert!(
+            joined.contains("--cache-ram 0"),
+            "the 8 GiB default prompt cache grows per distinct photo"
+        );
+        assert_eq!(args.iter().filter(|a| *a == "-np").count(), 1);
+    }
+
+    #[test]
+    fn server_command_bounds_the_openmp_pool_to_the_pinned_threads() {
+        let cfg = LlamaServerConfig {
+            model: PathBuf::from("model.gguf"),
+            mmproj: PathBuf::from("mmproj.gguf"),
+            threads: 3,
+            ..Default::default()
+        };
+        let cmd = server_command(&cfg, 7777);
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs,
+            vec![("OMP_NUM_THREADS".to_owned(), Some("3".to_owned()))],
+            "the child environment sets exactly the OpenMP bound"
+        );
+        let joined = server_args(&cfg, 7777)
+            .iter()
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("-t 3"));
+        assert!(joined.contains("--threads-batch 3"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn server_args_preserve_non_utf8_model_path() {
+        use std::os::windows::ffi::OsStringExt;
+
+        // An unpaired surrogate is legal in a Windows path but cannot be
+        // represented in UTF-8; `Path::display()` would replace it.
+        let model = OsString::from_wide(&[0x006d, 0xD800, 0x002e]);
+        let cfg = LlamaServerConfig {
+            model: PathBuf::from(model.clone()),
+            mmproj: PathBuf::from("mmproj.gguf"),
+            ..Default::default()
+        };
+        let args = server_args(&cfg, 1);
+        assert_eq!(args[1], model, "model path reaches the child unmodified");
     }
 
     // --- config validation ---

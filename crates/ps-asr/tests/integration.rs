@@ -126,6 +126,40 @@ fn transcribes_reference_chinese_wav_with_timestamps() {
     );
 }
 
+/// TEMP calibration probe (removed after the threshold is fixed): prints
+/// mean CTC log-probability for every `_tmp/dolphin-test/*.wav` slice.
+#[test]
+fn probe_confidence_corpus() {
+    let Some(dol) = dolphin_dir() else {
+        eprintln!("skip: PS_ASR_DOLPHIN_DIR not set");
+        return;
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/dolphin-test");
+    if !dir.is_dir() {
+        eprintln!("skip: no probe corpus");
+        return;
+    }
+    let backend = DolphinBackend::new(make_cfg(&dol)).expect("backend opens");
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+        .collect();
+    names.sort();
+    for path in names {
+        let wave = ps_asr::wav::read_pcm16_mono(&path).expect("read wav");
+        let out = backend.transcribe(&wave, 16_000).expect("transcribe");
+        let text: String = out.text.chars().take(40).collect();
+        eprintln!(
+            "PROBE {} secs={} conf={:?} tokens={} text={text:?}",
+            path.file_name().unwrap().to_string_lossy(),
+            wave.len() / 16_000,
+            out.confidence,
+            out.tokens.len()
+        );
+    }
+}
+
 #[test]
 fn transcribes_real_song_slice_60s() {
     let Some(dol) = dolphin_dir() else {

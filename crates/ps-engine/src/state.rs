@@ -22,6 +22,14 @@ use ps_fs::usn_journal::CURSOR_LEN as JOURNAL_CURSOR_LEN;
 /// remain disjoint from the numeric root/file/object state key layouts.
 pub const INCLUDE_HIDDEN_KEY: &[u8] = b"policy/include_hidden";
 pub const INDEX_MODE_KEY: &[u8] = b"policy/index_mode";
+/// Durable analysis-lane policy (ADR-MODEL-005 §70A). Each lane has its own
+/// key so a partial write can never flip unrelated lanes, and a missing key
+/// keeps the historical default instead of failing startup.
+pub const ANALYSIS_L2_KEY: &[u8] = b"policy/analysis_l2";
+pub const ANALYSIS_L2_CLIP_KEY: &[u8] = b"policy/analysis_l2_clip";
+pub const ANALYSIS_VIDEO_FRAMES_KEY: &[u8] = b"policy/analysis_video_frames";
+pub const ANALYSIS_VIDEO_ASR_SECONDS_KEY: &[u8] = b"policy/analysis_video_asr_seconds";
+pub const ANALYSIS_CONCEPTS_KEY: &[u8] = b"policy/analysis_concepts";
 
 /// Cursor-row prefix: `b'c' + u64_be(root_id)` -> 32-byte journal cursor.
 pub const JOURNAL_CURSOR_PREFIX: u8 = b'c';
@@ -113,6 +121,46 @@ pub fn enum_policy_put(
         return Err(StateError::Corrupt(format!("{name} policy tag")));
     }
     store.put_batch(&[(key.to_vec(), vec![tag])])
+}
+
+/// Reads a fixed-width big-endian `u64` policy value bounded by `max`.
+/// A wrong width or an out-of-range value is surfaced as corruption rather
+/// than silently selecting a different lane policy on restart.
+pub fn u64_policy_get(
+    store: &dyn EngineStateStore,
+    key: &[u8],
+    name: &'static str,
+    max: u64,
+) -> StateResult<Option<u64>> {
+    match store.get(key)? {
+        None => Ok(None),
+        Some(bytes) if bytes.len() == 8 => {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&bytes);
+            let value = u64::from_be_bytes(raw);
+            if value > max {
+                return Err(StateError::Corrupt(format!("{name} policy value")));
+            }
+            Ok(Some(value))
+        }
+        Some(_) => Err(StateError::Corrupt(format!("{name} policy value"))),
+    }
+}
+
+/// Durably writes a fixed-width big-endian `u64` policy value. Callers pass
+/// an already clamped value; an out-of-range write is rejected so the
+/// persisted row can never decode as corruption on the next startup.
+pub fn u64_policy_put(
+    store: &dyn EngineStateStore,
+    key: &[u8],
+    value: u64,
+    name: &'static str,
+    max: u64,
+) -> StateResult<()> {
+    if value > max {
+        return Err(StateError::Corrupt(format!("{name} policy value")));
+    }
+    store.put_batch(&[(key.to_vec(), value.to_be_bytes().to_vec())])
 }
 
 /// Bump when FileRecord layout meaning changes; old records then re-process
@@ -856,6 +904,50 @@ mod tests {
             store.put_batch(&[(key.to_vec(), bad.clone())]).unwrap();
             assert!(matches!(
                 enum_policy_get(store.as_ref(), key, "index mode", 2),
+                Err(StateError::Corrupt(_))
+            ));
+        }
+    });
+
+    timed_test!(u64_policy_codec_covers_width_and_range, 30, {
+        let store = open_state_store(StateBackend::Redb, &tmp_dir("u64-policy")).unwrap();
+        let key = ANALYSIS_VIDEO_ASR_SECONDS_KEY;
+        const MAX: u64 = 3_600;
+
+        assert_eq!(
+            u64_policy_get(store.as_ref(), key, "video asr seconds", MAX).unwrap(),
+            None
+        );
+
+        for value in [0u64, 1, 3_599, 3_600] {
+            u64_policy_put(store.as_ref(), key, value, "video asr seconds", MAX).unwrap();
+            assert_eq!(
+                u64_policy_get(store.as_ref(), key, "video asr seconds", MAX).unwrap(),
+                Some(value)
+            );
+        }
+
+        assert!(matches!(
+            u64_policy_put(store.as_ref(), key, 3_601, "video asr seconds", MAX),
+            Err(StateError::Corrupt(_))
+        ));
+
+        let mut out_of_range = 3_601u64.to_be_bytes().to_vec();
+        out_of_range[0] = 0xff;
+        for bad in [
+            vec![],
+            vec![0; 7],
+            vec![0; 9],
+            vec![0xff; 8],
+            out_of_range,
+            // Boundary + 1 in its real big-endian encoding. The previous
+            // literal decoded to 257, which is a legal ASR value, so the
+            // assertion below was checking a valid row as corruption.
+            3_601u64.to_be_bytes().to_vec(),
+        ] {
+            store.put_batch(&[(key.to_vec(), bad.clone())]).unwrap();
+            assert!(matches!(
+                u64_policy_get(store.as_ref(), key, "video asr seconds", MAX),
                 Err(StateError::Corrupt(_))
             ));
         }

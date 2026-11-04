@@ -155,11 +155,12 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         Request::Capabilities => ps_ipc::Response::CapabilitiesList {
             capabilities: vec![String::from("bench")],
         },
-        Request::Search { .. } | Request::SearchPage { .. } | Request::CancelSearch { .. } => {
-            ps_ipc::Response::Error {
-                message: String::from("unsupported for bench"),
-            }
-        }
+        Request::Search { .. }
+        | Request::SearchPage { .. }
+        | Request::SearchPageOptions { .. }
+        | Request::CancelSearch { .. } => ps_ipc::Response::Error {
+            message: String::from("unsupported for bench"),
+        },
         Request::ScanRoot { .. }
         | Request::PutNote { .. }
         | Request::UpdateNote { .. }
@@ -1083,6 +1084,7 @@ fn run_ingest(
                 ps_fs::WatchMode::PollWith(std::time::Duration::from_secs(poll_interval_secs))
             },
             queue_cap: 65_536,
+            root_workers: ps_engine::service::ROOT_WORKERS_DEFAULT,
             indexer: ps_engine::indexer::IndexerConfig::default(),
         },
     );

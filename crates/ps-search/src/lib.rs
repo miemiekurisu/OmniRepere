@@ -11,6 +11,7 @@ pub mod deadline;
 pub mod generation;
 pub mod memory_backend;
 pub mod merge_meter;
+pub mod query_expr;
 pub mod tantivy_backend;
 pub mod textstore;
 pub mod textstore_file;
@@ -23,6 +24,7 @@ pub use backend::{
 };
 pub use coordinator::{QueryCoordinator, QueryGovernor};
 pub use generation::{GenerationKind, GenerationLayout};
+pub use query_expr::{MAX_QUERY_NODES, ParsedQuery, QueryExpr, parse_query};
 pub use tantivy_backend::TantivyBackend;
 pub use textstore::{InMemoryTextStore, TextStore};
 pub use textstore_file::FileTextStore;

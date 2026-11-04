@@ -60,6 +60,12 @@ pub struct ScannedFile {
 pub struct ScanLimits {
     pub max_files: u64,
     pub max_depth: u32,
+    /// Hard ceiling on directories the walk may **enqueue** (already visited
+    /// plus still pending). Directories never consume `max_files`, so without
+    /// this cap a wide tree grows the explicit walk stack without bound
+    /// (AGENTS 1/37: bounded queues). The stack therefore never holds more
+    /// than `max_dirs` path tuples.
+    pub max_dirs: u64,
     /// Index dot-prefixed (POSIX) and Windows-hidden files/directories.
     pub include_hidden: bool,
     /// Backend-owned excluded roots, constructed once per policy change.
@@ -71,23 +77,44 @@ impl Default for ScanLimits {
         Self {
             max_files: 1_000_000,
             max_depth: 64,
+            max_dirs: 1_000_000,
             include_hidden: false,
             exclusions: Arc::new(Exclusions::default()),
         }
     }
 }
 
+/// True when enqueueing one more directory would break the walk bound
+/// `dirs_visited + pending <= max_dirs`. One place owns the arithmetic so the
+/// POSIX and Windows walkers cannot drift apart.
+#[must_use]
+pub(crate) fn dir_budget_exhausted(dirs_visited: u64, pending: usize, max_dirs: u64) -> bool {
+    let pending = u64::try_from(pending).unwrap_or(u64::MAX);
+    dirs_visited.saturating_add(pending) >= max_dirs
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanSummary {
     pub files_visited: u64,
     pub dirs_visited: u64,
-    /// True when max_files stopped the scan early.
+    /// True when the scan is **incomplete**: the `max_files` cap stopped
+    /// feeding the visitor, a `max_depth` or `max_dirs` cap pruned a subtree,
+    /// the visitor aborted, or an I/O failure made a subtree unreachable.
+    /// Callers must never treat a truncated scan as full truth.
     pub truncated: bool,
     /// Directories or entries skipped because the OS refused access
     /// (Linux `EACCES`/`EPERM`, Windows `ERROR_ACCESS_DENIED`). The scan
     /// keeps going; callers surface this count to the user instead of
     /// silently dropping a subtree (DevNotes: PermissionDenied UX).
     pub permission_denied: u64,
+    /// Entries skipped by policy rather than by an OS error: hidden / `dot`
+    /// names, symlinks and reparse points (never followed), exclusion rules,
+    /// and entries whose metadata raced away mid-scan. Counted per entry for
+    /// files and directories alike; entries *inside* a skipped directory are
+    /// never enumerated, so this remains a lower bound on resident entries.
+    /// Callers use `files_visited + files_skipped` as the honest scan
+    /// denominator (Settings "共 N 个文件" total).
+    pub files_skipped: u64,
 }
 
 /// True when `err` is an OS-level access denial (not sharing violations /
@@ -224,6 +251,7 @@ fn scan_walk_read_dir(
         dirs_visited: 0,
         truncated: false,
         permission_denied: 0,
+        files_skipped: 0,
     };
     if limits.exclusions.is_excluded(root) {
         return Ok(summary);
@@ -240,16 +268,28 @@ fn scan_walk_read_dir(
                 summary.permission_denied += 1;
                 continue;
             }
-            Err(err) => return Err(err.into()),
+            // Non-denial open failure (transient I/O, sharing violation):
+            // the subtree is unreachable but the walk keeps going; flag the
+            // scan incomplete so callers never treat it as a full scan.
+            Err(_) => {
+                summary.files_skipped += 1;
+                summary.truncated = true;
+                continue;
+            }
         };
         for entry in entries {
-            let Ok(entry) = entry else { continue };
+            let Ok(entry) = entry else {
+                summary.files_skipped += 1;
+                continue;
+            };
             let Ok(file_type) = entry.file_type() else {
+                summary.files_skipped += 1;
                 continue;
             };
             let path = entry.path();
             if file_type.is_symlink() {
-                continue; // junctions/symlinks: never follow (cycle safety)
+                summary.files_skipped += 1; // junctions/symlinks: never followed
+                continue;
             }
             let file_name = file_name_lossy(&path);
             // Hidden dirs AND files are skipped wholesale (privacy default);
@@ -257,9 +297,11 @@ fn scan_walk_read_dir(
             let hidden =
                 file_name.starts_with('.') || (!limits.include_hidden && hidden_attribute(&path));
             if hidden {
+                summary.files_skipped += 1;
                 continue;
             }
             if limits.exclusions.is_excluded(&entry.path) {
+                summary.files_skipped += 1;
                 continue;
             }
             if file_type.is_dir() {
@@ -267,10 +309,18 @@ fn scan_walk_read_dir(
                     summary.truncated = true;
                     continue;
                 }
+                // Directory budget: a subtree is pruned rather than allowed
+                // to grow the stack past max_dirs (root is always visited,
+                // only pushes are gated -- same shape as the depth cap).
+                if dir_budget_exhausted(summary.dirs_visited, stack.len(), limits.max_dirs) {
+                    summary.truncated = true;
+                    continue;
+                }
                 stack.push((path, depth + 1));
                 continue;
             }
             if !file_type.is_file() {
+                summary.files_skipped += 1;
                 continue;
             }
             let file_meta = match entry.metadata() {
@@ -281,7 +331,10 @@ fn scan_walk_read_dir(
                     summary.permission_denied += 1;
                     continue;
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    summary.files_skipped += 1;
+                    continue;
+                }
             };
             if summary.files_visited == limits.max_files {
                 // cap reached: stop feeding the visitor; report truncation
@@ -597,6 +650,64 @@ mod tests {
         let limits = ScanLimits::default();
         assert_eq!(limits.max_files, 1_000_000);
         assert_eq!(limits.max_depth, 64);
+        assert_eq!(limits.max_dirs, 1_000_000);
+    }
+
+    #[test]
+    fn dir_budget_exhausted_covers_boundaries() {
+        // Boundary-1 / boundary / boundary+1 on the enqueue budget.
+        assert!(!dir_budget_exhausted(0, 0, 1));
+        assert!(dir_budget_exhausted(1, 0, 1));
+        assert!(dir_budget_exhausted(2, 0, 1));
+        // Pending stack entries count: 1 visited + 1 pending == cap 2.
+        assert!(!dir_budget_exhausted(1, 0, 2));
+        assert!(!dir_budget_exhausted(0, 1, 2));
+        assert!(dir_budget_exhausted(1, 1, 2));
+        // Zero cap refuses every push (root itself is never a push).
+        assert!(dir_budget_exhausted(0, 0, 0));
+        // Saturating: a huge pending count must never wrap into "allowed".
+        assert!(dir_budget_exhausted(u64::MAX, 16, u64::MAX));
+        assert!(dir_budget_exhausted(u64::MAX - 1, usize::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn dir_cap_bounds_the_walk_at_boundary() {
+        // root(+root.txt) with three subdirectories, one file each. The root
+        // always consumes one budget unit; only child pushes are gated, so the
+        // explicit stack can never exceed max_dirs pending paths.
+        let root = tmp_root("dir-cap");
+        for name in ["one", "two", "three"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("leaf.txt"), b"x").unwrap();
+        }
+        fs::write(root.join("root.txt"), b"x").unwrap();
+        for (max_dirs, dirs, truncated) in [(1, 1, true), (2, 2, true), (3, 3, true), (4, 4, false)]
+        {
+            let mut visitor = Collector {
+                files: Vec::new(),
+                stop_after: None,
+                seen: 0,
+            };
+            let summary = scan_tree(
+                &root,
+                &ScanLimits {
+                    max_files: 10,
+                    max_depth: 8,
+                    max_dirs,
+                    include_hidden: false,
+                    ..ScanLimits::default()
+                },
+                &mut visitor,
+            )
+            .unwrap();
+            assert_eq!(
+                (summary.dirs_visited, summary.truncated),
+                (dirs, truncated),
+                "max_dirs={max_dirs}"
+            );
+            // Every pruned subtree is reported as incomplete, never as truth.
+            assert_eq!(summary.files_visited, dirs, "max_dirs={max_dirs}");
+        }
     }
 
     #[test]

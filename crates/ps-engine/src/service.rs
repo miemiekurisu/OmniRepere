@@ -7,9 +7,9 @@
 //! engine registry, then ticks every live indexer via `process_pending`
 //! (which routes through `reconcile` whenever a reconcile source is set).
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -209,6 +209,10 @@ pub struct IndexServiceConfig {
     /// Per-root indexer policy (debounce windows, reconcile cadence,
     /// scan/content budgets).
     pub indexer: crate::indexer::IndexerConfig,
+    /// Fixed root-maintenance worker count. Values below 1 normalize to 1
+    /// and values above [`ROOT_WORKERS_MAX`] clamp to the hard cap, so the
+    /// service never creates an unbounded thread set.
+    pub root_workers: usize,
 }
 
 impl Default for IndexServiceConfig {
@@ -218,7 +222,120 @@ impl Default for IndexServiceConfig {
             watch: WatchMode::Native,
             queue_cap: 8_192,
             indexer: crate::indexer::IndexerConfig::default(),
+            root_workers: ROOT_WORKERS_DEFAULT,
         }
+    }
+}
+
+/// Default root-worker count: one root may spend minutes on a cold scan while
+/// the second worker keeps every other root moving.
+pub const ROOT_WORKERS_DEFAULT: usize = 2;
+/// Hard cap on root-maintenance workers (AGENTS.md §1: bounded threads).
+pub const ROOT_WORKERS_MAX: usize = 4;
+/// Hard cap on queued root ids. Enqueue is deduped per root, so this only
+/// bounds the number of distinct roots awaiting a pass.
+const ROOT_TASK_QUEUE_CAP: usize = 4_096;
+
+#[must_use]
+fn normalize_root_workers(count: usize) -> usize {
+    count.clamp(1, ROOT_WORKERS_MAX)
+}
+
+/// Bounded, deduplicating handoff between the maintenance loop and the fixed
+/// root workers. `scheduled` stays set while a root is queued OR running, so
+/// a long pass receives exactly one outstanding task.
+#[derive(Debug, Default)]
+struct RootTaskState {
+    queue: VecDeque<u64>,
+    scheduled: HashSet<u64>,
+    closed: bool,
+}
+
+#[derive(Debug)]
+struct RootTaskQueue {
+    state: Mutex<RootTaskState>,
+    signal: Condvar,
+    cap: usize,
+}
+
+/// Outcome of one scheduling attempt. The distinct variants matter to the
+/// maintenance loop: only `Full`/`Closed` stop the whole tick, whereas
+/// `AlreadyScheduled` is per-root and must not starve higher root ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnqueueOutcome {
+    Enqueued,
+    AlreadyScheduled,
+    Full,
+    Closed,
+}
+
+impl RootTaskQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: Mutex::new(RootTaskState::default()),
+            signal: Condvar::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    /// Queues one pass for `root_id`. A root that is already queued/running is
+    /// reported separately from a full or closed queue, so one busy root
+    /// cannot stop the caller from scheduling its siblings.
+    fn try_enqueue(&self, root_id: u64) -> EnqueueOutcome {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.closed {
+            return EnqueueOutcome::Closed;
+        }
+        if state.scheduled.contains(&root_id) {
+            return EnqueueOutcome::AlreadyScheduled;
+        }
+        if state.queue.len() >= self.cap {
+            return EnqueueOutcome::Full;
+        }
+        state.queue.push_back(root_id);
+        state.scheduled.insert(root_id);
+        self.signal.notify_one();
+        EnqueueOutcome::Enqueued
+    }
+
+    fn pop(&self, stop: &AtomicBool) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loop {
+            if state.closed || stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            if let Some(root_id) = state.queue.pop_front() {
+                return Some(root_id);
+            }
+            state = self
+                .signal
+                .wait_timeout(state, Duration::from_millis(200))
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0;
+        }
+    }
+
+    fn finish(&self, root_id: u64) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .scheduled
+            .remove(&root_id);
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.closed = true;
+        self.signal.notify_all();
     }
 }
 
@@ -226,6 +343,9 @@ impl Default for IndexServiceConfig {
 pub struct IndexService {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    queue: Arc<RootTaskQueue>,
+    workers: Vec<JoinHandle<()>>,
+    engine: Arc<Engine>,
 }
 
 impl IndexService {
@@ -236,23 +356,58 @@ impl IndexService {
 
     pub fn start_with(engine: Arc<Engine>, config: IndexServiceConfig) -> Self {
         // Config -> engine lane policy handoff. `register_root` overrides the
-        // per-root lanes with the engine's live policy, so the mapped
-        // `[index]` flags must reach the engine here or they are discarded
-        // (that is what kept L2/L2-CLIP off in every real daemon).
-        engine.set_analysis_lanes(
-            config.indexer.l2,
-            config.indexer.l2_clip,
-            config.indexer.video_frames,
-            config.indexer.video_asr_seconds,
-            config.indexer.concepts,
-        );
+        // per-root lanes with the engine's live policy, so missing durable
+        // keys must be seeded here or the mapped `[index]` flags are
+        // discarded. This never overwrites a value the settings UI saved.
+        let lanes = crate::AnalysisLanes {
+            l2: config.indexer.l2,
+            l2_clip: config.indexer.l2_clip,
+            video_frames: config.indexer.video_frames,
+            video_asr_seconds: config.indexer.video_asr_seconds,
+            concepts: config.indexer.concepts,
+        };
+        if let Err(e) = engine.seed_analysis_lanes_from_config(lanes) {
+            tracing::error!(
+                error = %e,
+                "analysis lane config seed failed; keeping the persisted policy"
+            );
+        }
+        // A stop/start cycle on the same Engine resumes roots that an earlier
+        // stop cancelled. Unregister replaces the indexer instead of resuming.
+        if let Ok(snapshot) = engine.runtime_snapshot() {
+            for (_, indexer) in snapshot {
+                indexer.resume_maintenance();
+            }
+        }
+        let worker_count = normalize_root_workers(config.root_workers);
         let stop = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(RootTaskQueue::new(ROOT_TASK_QUEUE_CAP));
+        let mut workers = Vec::with_capacity(worker_count);
+        for worker_index in 0..worker_count {
+            let engine = Arc::clone(&engine);
+            let queue = Arc::clone(&queue);
+            let stop = Arc::clone(&stop);
+            match std::thread::Builder::new()
+                .name(format!("ps-index-root-{worker_index}"))
+                .spawn(move || root_worker_loop(engine, queue, stop))
+            {
+                Ok(handle) => workers.push(handle),
+                Err(e) => tracing::error!(
+                    worker = worker_index,
+                    error = %e,
+                    "root maintenance worker spawn failed"
+                ),
+            }
+        }
+        let queue_for_loop = Arc::clone(&queue);
+        let engine_for_loop = Arc::clone(&engine);
         let thread = {
             let stop = Arc::clone(&stop);
             match std::thread::Builder::new()
                 .name("ps-index-service".into())
-                .spawn(move || maintenance_loop(engine, config, stop))
-            {
+                .spawn(move || {
+                    maintenance_loop(engine_for_loop, config, stop, queue_for_loop);
+                }) {
                 Ok(handle) => Some(handle),
                 // engine stays functional without the loop: callers handle
                 // a None thread same as a stopped service
@@ -262,16 +417,92 @@ impl IndexService {
                 }
             }
         };
-        Self { stop, thread }
+        Self {
+            stop,
+            thread,
+            queue,
+            workers,
+            engine,
+        }
     }
 
     /// Stops the loop thread. Does NOT unregister roots: shutdown paths call
     /// `Engine::shutdown_indexers` explicitly after the loop is joined.
+    /// In-flight maintenance is cancelled first so every join is bounded by
+    /// one file-level cancellation check rather than a whole cold scan.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        cancel_all_maintenance(&self.engine);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        self.queue.close();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Signals every registered indexer to abort its current maintenance pass.
+fn cancel_all_maintenance(engine: &Engine) {
+    match engine.runtime_snapshot() {
+        Ok(snapshot) => {
+            for (_, indexer) in snapshot {
+                indexer.cancel_maintenance();
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "indexer snapshot failed during shutdown"),
+    }
+}
+
+/// Fixed worker body: one bounded maintenance pass per dequeued root.
+///
+/// `scheduled` is cleared by an RAII guard rather than a trailing call: a
+/// panicking pass (e.g. an indexer invariant) must not pin its root as
+/// permanently scheduled, which would silently starve that root forever.
+struct RootTaskCompletion<'a> {
+    queue: &'a RootTaskQueue,
+    root_id: u64,
+}
+
+impl Drop for RootTaskCompletion<'_> {
+    fn drop(&mut self) {
+        self.queue.finish(self.root_id);
+    }
+}
+
+fn root_worker_loop(engine: Arc<Engine>, queue: Arc<RootTaskQueue>, stop: Arc<AtomicBool>) {
+    while let Some(root_id) = queue.pop(&stop) {
+        let _completion = RootTaskCompletion {
+            queue: &queue,
+            root_id,
+        };
+        // Resolve through the live registry (never a stale enqueue-time Arc):
+        // an unregistered root must not be resurrected by a queued task.
+        let Some(indexer) = engine.runtime_indexer(root_id) else {
+            continue;
+        };
+        if stop.load(Ordering::SeqCst) || indexer.maintenance_cancelled() {
+            continue;
+        }
+        // One pass per root: a second worker that dequeues the same root
+        // while the first is still scanning simply retries on a later tick.
+        let Some(_gate) = indexer.try_maintenance_gate() else {
+            continue;
+        };
+        if stop.load(Ordering::SeqCst) || indexer.maintenance_cancelled() {
+            continue;
+        }
+        // A failed pass may have skipped batches; re-arm the full reconcile so
+        // the next pass heals it (doc §24). Cancellation is not a failure and
+        // must not re-arm anything.
+        if let Err(e) = indexer.process_pending()
+            && !indexer.maintenance_cancelled()
+        {
+            indexer.mark_needs_reconcile();
+            tracing::warn!(root = root_id, error = %e, "indexer pass failed; reconcile re-armed");
+        }
+        drop(_gate);
     }
 }
 
@@ -286,7 +517,12 @@ const DUP_PUBLISH_INTERVAL: Duration = Duration::from_secs(10);
 /// competes with a rewrite storm.
 const COMPACT_INTERVAL: Duration = Duration::from_secs(10);
 
-fn maintenance_loop(engine: Arc<crate::Engine>, config: IndexServiceConfig, stop: Arc<AtomicBool>) {
+fn maintenance_loop(
+    engine: Arc<crate::Engine>,
+    config: IndexServiceConfig,
+    stop: Arc<AtomicBool>,
+    queue: Arc<RootTaskQueue>,
+) {
     let mut dup_clock: Option<std::time::Instant> = None;
     let mut compact_clock: Option<std::time::Instant> = None;
     // Watcher-attach retries are clocked relative to the loop start so the
@@ -302,7 +538,7 @@ fn maintenance_loop(engine: Arc<crate::Engine>, config: IndexServiceConfig, stop
             if let Err(e) = registry_step(&engine, &config, &mut attach_clock, now_ms) {
                 tracing::warn!(error = %e, "registry reconciliation failed; retrying next tick");
             }
-            tick_step(&engine);
+            tick_step(&engine, &queue);
             dup_plane_step(&engine, &mut dup_clock);
             compact_step(&engine, &mut compact_clock);
         }
@@ -466,10 +702,11 @@ fn registry_step(
     Ok(())
 }
 
-/// One bounded pass over every live indexer. `process_pending` routes into
-/// a full reconcile whenever any reconcile source (overflow, watcher loss,
-/// persisted flag) is set, so this single call is enough per root.
-fn tick_step(engine: &Arc<crate::Engine>) {
+/// Schedules one bounded maintenance pass per live root. The maintenance
+/// loop never executes a pass itself: a cold reconcile can run for minutes,
+/// and doing it inline would stall registry reconciliation, duplicate-plane
+/// publication and every other root behind it.
+fn tick_step(engine: &Arc<crate::Engine>, queue: &RootTaskQueue) {
     // §49: refresh the governor's signal snapshot (cheap cached reads) at
     // the tick cadence; decisions below come from this snapshot.
     engine.policy.refresh();
@@ -483,20 +720,28 @@ fn tick_step(engine: &Arc<crate::Engine>) {
     if engine.policy.decide(ps_exec::governor::Pool::Parser) != ps_exec::governor::Decision::Run {
         return;
     }
-    for (root_id, indexer) in match engine.runtime_snapshot() {
+    let mut snapshot = match engine.runtime_snapshot() {
         Ok(fetched) => fetched,
         Err(e) => {
             tracing::warn!(error = %e, "indexer snapshot failed");
             return;
         }
-    } {
-        if let Err(e) = indexer.process_pending() {
-            // A failed pass may have skipped batches (commit races, io
-            // errors). Marking reconcile turns the NEXT tick into a full
-            // rescan so a skipped modify can never leave the index stale
-            // until the cadence timer fires (doc §24 recovery).
-            indexer.mark_needs_reconcile();
-            tracing::warn!(root = root_id, error = %e, "indexer pass failed; reconcile re-armed");
+    };
+    // Deterministic order keeps the head of the bounded queue stable across
+    // ticks; `scheduled` dedupes roots that are already queued or running.
+    snapshot.sort_unstable_by_key(|(root_id, _)| *root_id);
+    for (root_id, indexer) in snapshot {
+        if indexer.maintenance_cancelled() {
+            continue;
+        }
+        match queue.try_enqueue(root_id) {
+            EnqueueOutcome::Enqueued => {}
+            // This root already has an outstanding pass. Keep walking the
+            // snapshot: lower root ids must not starve higher ones.
+            EnqueueOutcome::AlreadyScheduled => continue,
+            // Queue full or service stopping: leave the remaining roots for
+            // the next tick rather than growing an unbounded backlog.
+            EnqueueOutcome::Full | EnqueueOutcome::Closed => break,
         }
     }
 }
@@ -527,6 +772,7 @@ mod tests {
                 reconcile_cadence: Duration::from_secs(65),
                 ..crate::indexer::IndexerConfig::default()
             },
+            root_workers: ROOT_WORKERS_DEFAULT,
         }
     }
 
@@ -1144,5 +1390,152 @@ mod tests {
             matches!(response, Response::ScanDone { files: 1, .. }),
             "{response:?}"
         );
+    });
+
+    #[test]
+    fn root_worker_count_is_clamped_to_the_bounded_range() {
+        assert_eq!(normalize_root_workers(0), 1);
+        assert_eq!(normalize_root_workers(1), 1);
+        assert_eq!(normalize_root_workers(ROOT_WORKERS_MAX), ROOT_WORKERS_MAX);
+        assert_eq!(
+            normalize_root_workers(ROOT_WORKERS_MAX + 1),
+            ROOT_WORKERS_MAX
+        );
+        assert_eq!(normalize_root_workers(usize::MAX), ROOT_WORKERS_MAX);
+    }
+
+    #[test]
+    fn root_task_queue_dedupes_scheduled_roots_and_enforces_the_cap() {
+        let queue = RootTaskQueue::new(2);
+        assert_eq!(queue.try_enqueue(1), EnqueueOutcome::Enqueued);
+        assert_eq!(
+            queue.try_enqueue(1),
+            EnqueueOutcome::AlreadyScheduled,
+            "a queued root must not get a second outstanding task"
+        );
+        assert_eq!(queue.try_enqueue(2), EnqueueOutcome::Enqueued);
+        assert_eq!(
+            queue.try_enqueue(3),
+            EnqueueOutcome::Full,
+            "queue full: the backlog must not grow past the cap"
+        );
+
+        let stop = AtomicBool::new(false);
+        assert_eq!(queue.pop(&stop), Some(1));
+        assert_eq!(
+            queue.try_enqueue(1),
+            EnqueueOutcome::AlreadyScheduled,
+            "a running root stays scheduled until finish"
+        );
+        queue.finish(1);
+        assert_eq!(
+            queue.try_enqueue(1),
+            EnqueueOutcome::Enqueued,
+            "finished root is schedulable again"
+        );
+    }
+
+    #[test]
+    fn root_task_queue_busy_root_does_not_mask_queue_capacity() {
+        let queue = RootTaskQueue::new(2);
+        assert_eq!(queue.try_enqueue(1), EnqueueOutcome::Enqueued);
+        // A sibling must be schedulable while root 1 is outstanding. The
+        // maintenance loop treats AlreadyScheduled as `continue`, so this is
+        // the regression guard against multi-root starvation.
+        assert_eq!(queue.try_enqueue(2), EnqueueOutcome::Enqueued);
+        assert_eq!(
+            queue.try_enqueue(1),
+            EnqueueOutcome::AlreadyScheduled,
+            "dedupe is per root, not a global stop"
+        );
+        assert_eq!(queue.try_enqueue(3), EnqueueOutcome::Full);
+    }
+
+    #[test]
+    fn root_task_queue_close_unblocks_pop_and_rejects_enqueue() {
+        let queue = Arc::new(RootTaskQueue::new(4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let queue = Arc::clone(&queue);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || tx.send(queue.pop(&stop)).ok())
+        };
+        // Let the worker reach the idle wait, then close: pop returns None
+        // immediately instead of parking until the next timed wakeup.
+        std::thread::sleep(Duration::from_millis(30));
+        queue.close();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(None));
+        assert_eq!(
+            queue.try_enqueue(9),
+            EnqueueOutcome::Closed,
+            "closed queue accepts no new work"
+        );
+        worker.join().expect("pop worker joins");
+    }
+
+    #[test]
+    fn tick_step_keeps_scheduling_after_an_already_scheduled_root() {
+        let engine = make_engine("service-root-fairness");
+        let corpus_a = tmp_dir("ps-engine", "service-root-fairness-a");
+        let corpus_b = tmp_dir("ps-engine", "service-root-fairness-b");
+        std::fs::write(corpus_a.join("a.txt"), "alpha").unwrap();
+        std::fs::write(corpus_b.join("b.txt"), "beta").unwrap();
+        let root_a = u64::try_from(add_root(&engine, &corpus_a, "a")).unwrap();
+        let root_b = u64::try_from(add_root(&engine, &corpus_b, "b")).unwrap();
+        assert!(root_a < root_b, "root ids must follow insertion order");
+
+        let cfg = make_config(WatchMode::PollWith(Duration::from_millis(60)));
+        let mut clock = HashMap::new();
+        registry_step(&engine, &cfg, &mut clock, 0).expect("registry step");
+
+        let queue = RootTaskQueue::new(4);
+        assert_eq!(queue.try_enqueue(root_a), EnqueueOutcome::Enqueued);
+        tick_step(&engine, &queue);
+
+        let state = queue
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            state.queue.contains(&root_b),
+            "root {root_b} must be scheduled even though lower root {root_a} is busy: {:?}",
+            state.queue
+        );
+    }
+
+    #[test]
+    fn root_task_queue_stop_flag_unblocks_pop() {
+        let queue = RootTaskQueue::new(4);
+        let stop = AtomicBool::new(true);
+        assert_eq!(queue.pop(&stop), None);
+    }
+
+    timed_test!(service_stop_then_start_resumes_root_maintenance, 60, {
+        let engine = make_engine("service-restart");
+        let corpus = tmp_dir("ps-engine", "service-restart-corpus");
+        std::fs::write(corpus.join("first.txt"), "first body").unwrap();
+        let root_id = add_root(&engine, &corpus, "restart");
+
+        let mut service = IndexService::start_with(
+            Arc::clone(&engine),
+            make_config(WatchMode::PollWith(Duration::from_millis(60))),
+        );
+        wait_status("first file indexed", &engine, root_id, 30, |status| {
+            status.indexed_files == 1
+        });
+        service.stop();
+
+        // A stop/start cycle must resume the same indexer (unregister would
+        // replace it). New work has to flow without re-adding the root.
+        std::fs::write(corpus.join("second.txt"), "second body").unwrap();
+        let mut service = IndexService::start_with(
+            Arc::clone(&engine),
+            make_config(WatchMode::PollWith(Duration::from_millis(60))),
+        );
+        wait_status("second file indexed", &engine, root_id, 30, |status| {
+            status.indexed_files == 2
+        });
+        service.stop();
     });
 }

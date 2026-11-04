@@ -191,7 +191,26 @@ fn parse_result(raw: &*const ffi::RecognizerResult) -> AsrResult<AsrText> {
             });
         }
     }
-    Ok(AsrText { text, lang, tokens })
+    // CTC confidence: sherpa exports one log-probability per emitted token
+    // in `ys_log_probs` (parallel to `timestamps`/`tokens_arr`). The array
+    // is only read when the runtime reports a positive token count and a
+    // non-null pointer; no confidence signal stays `None` rather than a
+    // fabricated value.
+    let confidence = if raw.count > 0 && !raw.ys_log_probs.is_null() {
+        // SAFETY: c-api 1486-1492 documents `ys_log_probs` as a
+        // `count`-entry f32 array when non-null, parallel to the token
+        // arrays already read above.
+        let probs = unsafe { std::slice::from_raw_parts(raw.ys_log_probs, raw.count as usize) };
+        crate::mean_logprob(probs)
+    } else {
+        None
+    };
+    Ok(AsrText {
+        text,
+        lang,
+        tokens,
+        confidence,
+    })
 }
 
 fn read_cstr(ptr: *const std::os::raw::c_char) -> AsrResult<String> {

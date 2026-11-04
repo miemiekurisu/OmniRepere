@@ -281,6 +281,49 @@ fn and_terms_phrase_boost_is_configurable<B: SearchBackend>(
     );
 }
 
+/// A.5.3 must not drop the launcher substring flank when it switches to AND.
+/// `IMG_2016` tokenizes to `img` + `2016`; the second needle never appears as
+/// a word token in `IMG_20160918_171609842.jpg`, so the clause has to keep the
+/// word-OR-ngram shape. Widening each clause must not widen the conjunction:
+/// a sibling name without the `2016` needle stays out.
+fn and_terms_keeps_name_substring_flank<B: SearchBackend>(
+    open: fn(&Path) -> Result<B, LexicalError>,
+) {
+    let backend = open(&unique_test_dir("s-andterms-substr")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                1,
+                &[(LexicalField::Name, "IMG_20160918_171609842.jpg".into())],
+            )),
+            IndexOp::Upsert(doc(
+                2,
+                &[(
+                    LexicalField::Name,
+                    "IMG_20160918_171609842_edited.jpg".into(),
+                )],
+            )),
+            // decoy: shares `img` and the timestamp shape but no `2016`
+            IndexOp::Upsert(doc(
+                3,
+                &[(LexicalField::Name, "IMG_20170918_171609842.jpg".into())],
+            )),
+        ])
+        .unwrap();
+    let mut req = request("IMG_2016", 10);
+    req.and_terms = true;
+    let hits = backend.search(&req).unwrap().hits;
+    let ids: Vec<u64> = hits.iter().map(|h| h.object_id.0).collect();
+    assert!(
+        ids.contains(&1) && ids.contains(&2),
+        "split needle must hit through the name substring flank, got {ids:?}"
+    );
+    assert!(
+        !ids.contains(&3),
+        "AND must still reject a doc missing one token, got {ids:?}"
+    );
+}
+
 /// A.5.4 is configurable rather than a frozen magic constant. The required
 /// unigram phrase still fixes recall; a matching query bigram can move the
 /// matching doc above one whose bigram evidence is smaller.
@@ -968,6 +1011,11 @@ macro_rules! contract_suite {
             #[test]
             fn and_terms_phrase_boost_is_configurable() {
                 super::and_terms_phrase_boost_is_configurable::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn and_terms_keeps_name_substring_flank() {
+                super::and_terms_keeps_name_substring_flank::<$backend>(<$backend>::open);
             }
 
             #[test]

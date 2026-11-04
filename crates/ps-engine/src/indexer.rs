@@ -64,6 +64,17 @@ pub const DEFAULT_EXTRACT_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 /// Upsert plans before an apply_upserts pass counts as mass indexing for
 /// the OCR tier hint (see OcrBatchGuard).
 const OCR_BATCH_MIN: usize = 32;
+/// Minimum upsert/remove count for the adaptive commit cadence (bug #21).
+/// Below this a pass is a watcher trickle and keeps the configured
+/// thresholds (one commit per pass); at or above it the per-chunk commit
+/// thresholds scale down to `count / 8` (min 4) so a mass single-root pass
+/// commits periodically instead of buffering the whole root and flushing
+/// once at the end. See `apply_upserts_locked` / `apply_removes`.
+const ADAPTIVE_MIN_PASS: usize = 32;
+/// Marker returned by maintenance passes that aborted because their root was
+/// cancelled (unregister/shutdown). Callers must never parse this string for
+/// control flow; [`Indexer::maintenance_cancelled`] is the signal.
+const CANCELLED_PASS: &str = "maintenance cancelled";
 /// Lazy batch-size probe: the first OCR_BATCH_MIN plans of an upsert pass
 /// raise the OCR idle-band hint (mass ingest = use the 4-thread session);
 /// the drop path always clears it, including error returns, so the band
@@ -144,6 +155,19 @@ fn photo_lane_segments(ocr: &[String], concept: &[String], caption: &[String]) -
     segments
 }
 
+/// Text-semantic (BGE) slice for one photo: OCR text first, then the VLM
+/// caption sentences. Concept aliases (`person 人 0.87`) stay out — they are
+/// calibrated for the lexical/concept plane and only dilute an embedding.
+/// The VLM caption lane post-dates the vector feed, so captions must be
+/// added here explicitly or the strongest visual text never becomes
+/// semantically searchable.
+fn photo_vector_slice(ocr: &[String], caption: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(ocr.len() + caption.len());
+    out.extend_from_slice(ocr);
+    out.extend_from_slice(caption);
+    out
+}
+
 pub const MAX_SEGMENTS_PER_FILE: usize = 4_096;
 /// B6 visual-block base: the heavy `VideoAnalyze` updater writes keyframe
 /// visual segments into their own dedicated identity block
@@ -157,12 +181,20 @@ pub const VIDEO_VISUAL_SEG_OFFSET: usize = MAX_SEGMENTS_PER_FILE;
 /// this bound. The updater rewrites the whole block every run, so stale
 /// visual docs can never accumulate beyond `SEGS_MAX` per video.
 pub const VIDEO_VISUAL_SEGS_MAX: usize = 64;
-/// L2 caption input bound (ADR-MODEL-005 §5 VLM bench geometry): long-edge
-/// 512 keeps each describe near the warm E2E curve; the frame is encoded
-/// once per photo, decoded exactly once upstream.
-const L2_JPEG_MAX_SIDE: u32 = 512;
+/// L2 caption input bound (ADR-MODEL-005 §6g elected geometry): long-edge
+/// 384 is the elected default. Same-batch single-variable A/B (114 neutral
+/// queries / 24 photos / i7-11800H / 4 threads) measured 384 vs 336 at 48
+/// output tokens as +8.77 pp R@20 (Wilson CI +2.63..+14.91, McNemar p=0.0129).
+/// The cost is +0.94 core-s/photo (~9%) over the 336/48 arm but still below
+/// the 336/32 arm (11.73 vs 12.13) that 384/48 dominates on both recall and
+/// wall time. Document and scan pages still degrade at this size, and OCR owns
+/// their text anyway. The frame is encoded once per photo and decoded exactly
+/// once upstream. Runtime override PS_VLM_IMAGE_SIDE
+/// (VlmPlane::caption_input_side) keeps the resolution A/B possible without a
+/// rebuild, including the 336px arm.
+pub(crate) const L2_JPEG_MAX_SIDE: u32 = 384;
 /// JPEG quality for the caption input (85 ≈ visually lossless for the
-/// 512px thumb; visual quality steering stays here, not at call sites).
+/// 384px caption frame; visual quality steering stays here, not at call sites).
 const L2_JPEG_QUALITY: u8 = 85;
 /// Caption admission cap: VLMs must not win an unbounded segment; 720
 /// bytes ≈ 240 CJK chars at the engine-wide UTF-8 truncation point.
@@ -484,6 +516,26 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     pending: Mutex<Pending>,
     reconcile_requested: AtomicBool,
     indexed_files: AtomicU64,
+    /// Honest scan denominator for this root: `files_visited + files_skipped`
+    /// from the most recent complete census. Zero when the census was
+    /// truncated, denied, or deferred, so the UI falls back to
+    /// `indexed_files + pending`. Session-scoped like `indexed_files`.
+    expected_files: AtomicU64,
+    /// Policy-skipped entries counted by the most recent complete census
+    /// (hidden/dot names, symlinks/reparse points, exclusion rules, mid-scan
+    /// races). Display-only; unrelated to `permission_denied` OS denials.
+    skipped_files: AtomicU64,
+    /// True only while a complete-census `reconcile` owns the progress series.
+    /// Watcher/incremental upserts maintain their own counter delta and must
+    /// never advance this series, or the Settings line double-counts files.
+    progress_tracking: AtomicBool,
+    /// Set before a root is unregistered or the daemon shuts down. Long
+    /// maintenance passes check it at every file / chunk boundary, abort
+    /// before applying a partial census, and re-arm the reconcile flag. A
+    /// cancelled indexer is never reused by a new root registration (that
+    /// builds a fresh instance); an explicit resume exists for a service
+    /// restart against an unchanged registry.
+    maintenance_cancel: AtomicBool,
     extract_errors: AtomicU64,
     /// Batch 2F CPU-hours accounting: how many upserts reused the stored
     /// BLAKE3 digest (physical identity hold) vs recomputed one.
@@ -504,13 +556,24 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// ADR-HEAVY-001: the heavy worker injects the FULL session plane here
     /// around a forced rescan; the light pass never sees it. `None` =
     /// analysis falls back to `models` (the light/legacy plane).
-    heavy_plane: Mutex<Option<Arc<crate::ModelPlane>>>,
+    /// Scoped by the arming thread, because `force_rescan` arms the plane and
+    /// THEN waits on `upsert_lock`: with a process-wide slot, every light
+    /// reconcile blocked behind that wait saw a live plane and answered by
+    /// running the whole heavy fan-out inline (2026-10-26 plane-leak audit).
+    heavy_plane: Mutex<Option<(std::thread::ThreadId, Arc<crate::ModelPlane>)>>,
     /// Serializes upsert passes on this root: the maintenance tick and the
     /// heavy worker both drive `apply_upserts`, and the per-file seg/text
     /// bookkeeping must not interleave.
     upsert_lock: Mutex<()>,
+    /// Serializes whole maintenance passes on this root. Root workers
+    /// try-acquire it (one pass per root at a time); unregister acquires it
+    /// after setting `maintenance_cancel` to wait out the in-flight pass.
+    maintenance_gate: Mutex<()>,
     /// B6 one-pass pipeline output consumed by the next injected rescan.
-    pipeline_bundle: Mutex<Option<(u64, ps_media::pipeline::VideoBundle)>>,
+    /// Keyframes handed from the light pass to the deferred `VideoAnalyze`
+    /// worker, so one ffmpeg fan-out feeds both the light ASR/subtitle lanes
+    /// and the worker's keyframe lane. Bounded: `VIDEO_FRAMES_MAX` JPEGs.
+    video_keyframes: Mutex<Option<(u64, Vec<ps_media::frames::FrameJpeg>)>>,
     /// B6 per-object marker for the window between one-pass extraction and
     /// the worker's forced rescan; prevents a concurrent light upsert from
     /// consuming the bundle and re-enqueueing the same video job.
@@ -522,6 +585,11 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3D OCR fault counter: session/decode failures degrade a photo to
     /// metadata-only, this counts them (bounded visibility for status).
     ocr_errors: AtomicU64,
+    /// Photos whose shared plane decode was declined by the ps-media
+    /// candidate caps (axis/pixels). These are legitimate header-only
+    /// degradations, kept apart from `ocr_errors` so lane-fault counts
+    /// stay truthful when a very large image is skipped.
+    photo_decode_refused: AtomicU64,
     /// §52 hard-budgeted decoded-metadata cache: stat-identical re-upserts
     /// (heavy-worker forced rescans) skip the audio probe / video ffprobe /
     /// photo decode entirely.
@@ -663,6 +731,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
             indexed_files: AtomicU64::new(0),
+            expected_files: AtomicU64::new(0),
+            skipped_files: AtomicU64::new(0),
+            progress_tracking: AtomicBool::new(false),
+            maintenance_cancel: AtomicBool::new(false),
             extract_errors: AtomicU64::new(0),
             hash_reuses: AtomicU64::new(0),
             hash_computes: AtomicU64::new(0),
@@ -684,7 +756,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             models,
             heavy_plane: Mutex::new(None),
             upsert_lock: Mutex::new(()),
-            pipeline_bundle: Mutex::new(None),
+            maintenance_gate: Mutex::new(()),
+            video_keyframes: Mutex::new(None),
             video_heavy_running: Mutex::new(None),
             heavy_failures: Mutex::new(HashMap::new()),
             speech,
@@ -695,6 +768,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             include_hidden: AtomicBool::new(config.include_hidden),
             exclusions: config.exclusions.clone(),
             ocr_errors: AtomicU64::new(0),
+            photo_decode_refused: AtomicU64::new(0),
             meta_cache: crate::decoded_meta::DecodedMetaCache::new(),
             l1_errors: AtomicU64::new(0),
             clip_errors: AtomicU64::new(0),
@@ -736,6 +810,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
 
     pub fn indexed_files(&self) -> u64 {
         self.indexed_files.load(Ordering::Relaxed)
+    }
+
+    /// Honest census total for this root (`files_visited + files_skipped`),
+    /// 0 until a complete scan publishes one. The Settings progress line uses
+    /// it as the denominator so "共 N" reflects the real tree, not just the
+    /// sampled subset older builds reported.
+    pub fn expected_files(&self) -> u64 {
+        self.expected_files.load(Ordering::Relaxed)
+    }
+
+    /// Policy-skipped entries from the last complete census (0 until one
+    /// lands). Portable-walker only: the USN fast path reports 0.
+    pub fn skipped_files(&self) -> u64 {
+        self.skipped_files.load(Ordering::Relaxed)
     }
 
     /// Sets hidden-file indexing and reports whether policy changed. The
@@ -788,6 +876,37 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// process start. Successful-but-zero-line reads are not errors.
     pub fn ocr_errors(&self) -> u64 {
         self.ocr_errors.load(Ordering::Relaxed)
+    }
+
+    /// Photos declined by the decode policy caps (axis/pixels) since
+    /// process start. Not faults: the photo keeps header-grade facts.
+    pub fn photo_decode_refused(&self) -> u64 {
+        self.photo_decode_refused.load(Ordering::Relaxed)
+    }
+
+    /// Classifies one shared-decode failure: policy refusals get their own
+    /// counter and an info line (they are invisible otherwise - the photo
+    /// keeps only header facts); real faults count against the OCR lane
+    /// only when that lane actually needed the plane.
+    fn note_photo_decode_failure(
+        &self,
+        path: &std::path::Path,
+        err: &ps_media::photo::PhotoError,
+        lanes_live: bool,
+    ) {
+        if photo_decode_is_policy_refusal(err) {
+            self.photo_decode_refused.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(
+                path = %path.display(),
+                error = %err,
+                "photo decode declined by policy; pixel lanes and metrics skipped"
+            );
+            return;
+        }
+        if lanes_live {
+            self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+        }
+        tracing::debug!(path = %path.display(), error = %err, "photo decode failed");
     }
 
     /// 3F: photos whose L1 concept lane failed (decode is shared with
@@ -851,6 +970,57 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         self.reconcile_requested.store(true, Ordering::SeqCst);
     }
 
+    /// Announces that this root is going away. Any in-flight maintenance pass
+    /// aborts at its next cancellation check without tombstoning rows from a
+    /// partial census; queued passes for a stale indexer return immediately.
+    pub fn cancel_maintenance(&self) {
+        self.maintenance_cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// True once the root lifecycle cancelled maintenance and it was not
+    /// explicitly resumed.
+    pub fn maintenance_cancelled(&self) -> bool {
+        self.maintenance_cancel.load(Ordering::SeqCst)
+    }
+
+    /// Re-arms an indexer whose root stayed registered across an
+    /// `IndexService` stop/start cycle. Root unregister never resumes: it
+    /// replaces the indexer instead.
+    pub fn resume_maintenance(&self) {
+        self.maintenance_cancel.store(false, Ordering::SeqCst);
+    }
+
+    /// Try to become the single maintenance owner of this root. `None` means
+    /// another pass is already running; the caller retries on a later tick.
+    /// A poisoned gate (a pass panicked) is recovered: the index is a
+    /// rebuildable projection and the next pass re-derives the same plan.
+    pub(crate) fn try_maintenance_gate(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.maintenance_gate.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Waits for the in-flight pass (if any) to exit. The caller must set
+    /// `maintenance_cancel` first so the wait is bounded by one cancellation
+    /// check rather than a whole scan.
+    pub(crate) fn wait_for_maintenance(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.maintenance_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Waits for an in-flight heavy/upsert write on this root to finish.
+    /// Call after `cancel_maintenance`: a rooted heavy job re-checks the
+    /// cancellation flag immediately after taking `upsert_lock`, so the wait
+    /// is bounded by one file-level check rather than a model inference.
+    pub(crate) fn wait_for_upsert(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.upsert_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
     /// True when the next pass must reconcile first: pending-map overflow,
     /// an explicit request, the persisted root flag (overflow may persist
     /// across restarts, doc §12.3), or the periodic convergence sweep
@@ -893,9 +1063,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             });
         }
         let purged = u64::try_from(removes.len()).unwrap_or(u64::MAX);
-        self.apply_removes(&removes)
+        // Root removal is an explicit destructive flow: cancellation guards
+        // the stale maintenance jobs, not the purge that follows it.
+        self.apply_removes(&removes, false)
             .map_err(|e| format!("purge removes failed: {e}"))?;
         self.indexed_files.store(0, Ordering::Relaxed);
+        self.expected_files.store(0, Ordering::Relaxed);
+        self.skipped_files.store(0, Ordering::Relaxed);
+        self.progress_tracking.store(false, Ordering::Relaxed);
         if let Err(e) = state_set_root(
             self.state.as_ref(),
             self.root_id,
@@ -991,7 +1166,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// scan; otherwise an oversized root or locked directory could delete
     /// live index rows merely because part of the tree was unreadable.
     pub fn reconcile(&self) -> Result<ReconcileReport, String> {
+        let _phase = crate::index_timing::start("light.reconcile").root(self.root_id);
+        if self.maintenance_cancelled() {
+            return Err(CANCELLED_PASS.to_string());
+        }
         self.reconcile_requested.store(false, Ordering::SeqCst);
+        // A prior failed pass must never leave the incremental progress series
+        // armed for a watcher upsert.
+        self.progress_tracking.store(false, Ordering::Relaxed);
         if let Ok(mut pending) = self.pending.lock() {
             pending.overflow = false;
         }
@@ -1019,13 +1201,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut rows: Vec<(ScanRow, PathBuf)> = Vec::new();
         let mut truncated = false;
         let mut permission_denied = 0u64;
+        // Census denominator for a complete pass; stays 0 when the scan was
+        // truncated, denied, or never reached the root.
+        let mut expected_files: u64 = 0;
+        let mut skipped_files: u64 = 0;
         let mut scan_io_failure = false;
         // True only when the root directory itself was reached and
         // enumerated (a real empty scan). A NotFound root (genuinely gone)
         // is NOT an "empty scan" — it tombstones immediately as before.
         let mut scan_ok = false;
         {
-            let mut visitor = RowVisitor { rows: &mut rows };
+            let mut visitor = RowVisitor {
+                rows: &mut rows,
+                cancel: &self.maintenance_cancel,
+            };
             let exclusions = self
                 .exclusions
                 .read()
@@ -1041,6 +1230,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     scan_ok = true;
                     truncated = summary.truncated;
                     permission_denied = summary.permission_denied;
+                    expected_files = summary.files_visited.saturating_add(summary.files_skipped);
+                    skipped_files = summary.files_skipped;
                     if permission_denied > 0 {
                         self.permission_denied
                             .fetch_add(permission_denied, Ordering::Relaxed);
@@ -1072,8 +1263,35 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         .map_err(|e| format!("engine state: {e}"))?;
                     scan_io_failure = true;
                 }
+                // §53: the root's own I/O failure (e.g. an ACL denial on
+                // the root directory itself) must not abort the whole
+                // reconcile. Apply the same transient-error discipline:
+                // mark the source offline, defer every removal, and flag
+                // the scan incomplete so no negative proof is available.
+                Err(ps_fs::FsError::Io(e)) => {
+                    tracing::warn!(
+                        root = self.root_id,
+                        path = %self.root_path.display(),
+                        error = %e,
+                        "root scan failed with an I/O error; marking source offline"
+                    );
+                    self.source_mark_offline(crate::state::OfflineClass::Io)?;
+                    crate::state::state_mark_needs_reconcile(self.state.as_ref(), self.root_id)
+                        .map_err(|e| format!("engine state: {e}"))?;
+                    scan_io_failure = true;
+                }
+                // A journal invalidation or watcher failure still needs the
+                // caller's full-rescan path: never mask it as a partial scan.
                 Err(e) => return Err(format!("reconcile scan failed: {e}")),
             }
+        }
+        // A cancelled scan has no census authority. Abort BEFORE the diff so
+        // a partial row set can never tombstone state rows; re-arm so the
+        // next owner (resumed service or re-registered root) retries.
+        if self.maintenance_cancelled() {
+            self.progress_tracking.store(false, Ordering::Relaxed);
+            self.reconcile_requested.store(true, Ordering::SeqCst);
+            return Err(CANCELLED_PASS.to_string());
         }
         // An empty, uncapped, unimpeded scan establishes the full root
         // frontier. Anything else may omit arbitrary state rows, so negative
@@ -1084,6 +1302,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let (mut diff, mut deleted) = self
             .diff_against_state(&rows, scan_complete)
             .map_err(|e| format!("engine state diff failed: {e}"))?;
+        if self.maintenance_cancelled() {
+            self.progress_tracking.store(false, Ordering::Relaxed);
+            self.reconcile_requested.store(true, Ordering::SeqCst);
+            return Err(CANCELLED_PASS.to_string());
+        }
 
         // §53 empty-scan confirmation: a COMPLETE scan that found nothing
         // while the engine still tracks files is NOT proof of deletion — a
@@ -1122,21 +1345,43 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 .count(),
         )
         .unwrap_or(u64::MAX);
-        self.apply_removes(&diff.removes)
+        self.apply_removes(&diff.removes, true)
             .map_err(|e| format!("apply removes failed: {e}"))?;
-        let upserted = self
-            .apply_upserts(diff.upserts.into_iter())
-            .map_err(|e| format!("apply upserts failed: {e}"))?;
+        let upsert_total = diff.upserts.len();
+        if scan_complete {
+            // Publish the census denominator BEFORE the extraction pass. The
+            // Settings line must show "M / N" for the whole pass instead of
+            // "scanning" until every media probe finishes. Already-matching
+            // files are done; the remaining plans advance in
+            // apply_upserts_locked after each committed flush.
+            let already_done =
+                u64::try_from(rows.len().saturating_sub(upsert_total)).unwrap_or(u64::MAX);
+            self.expected_files.store(expected_files, Ordering::Relaxed);
+            self.skipped_files.store(skipped_files, Ordering::Relaxed);
+            self.indexed_files.store(already_done, Ordering::Relaxed);
+            self.progress_tracking.store(true, Ordering::Relaxed);
+        }
+        let applied = self.apply_upserts(diff.upserts.into_iter(), upsert_total);
+        self.progress_tracking.store(false, Ordering::Relaxed);
+        let upserted = applied.map_err(|e| format!("apply upserts failed: {e}"))?;
 
         if scan_complete {
             self.indexed_files.store(
                 u64::try_from(rows.len()).unwrap_or(u64::MAX),
                 Ordering::Relaxed,
             );
+            // A complete census is the only honest denominator: publish it
+            // exactly. Incomplete passes leave the previous value and only
+            // bump by newly proven files, mirroring indexed_files.
+            self.expected_files.store(expected_files, Ordering::Relaxed);
+            self.skipped_files.store(skipped_files, Ordering::Relaxed);
         } else {
             let previous = self.indexed_files.load(Ordering::Relaxed);
             self.indexed_files
                 .store(previous.saturating_add(new_files), Ordering::Relaxed);
+            let prev_expected = self.expected_files.load(Ordering::Relaxed);
+            self.expected_files
+                .store(prev_expected.saturating_add(new_files), Ordering::Relaxed);
             tracing::warn!(
                 root = self.root_id,
                 path = %self.root_path.display(),
@@ -1197,6 +1442,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// the whole pass through `reconcile` instead (doc §12.3): pending
     /// hints fold into it because it re-stats everything under the root.
     pub fn process_pending(&self) -> Result<u64, String> {
+        if self.maintenance_cancelled() {
+            return Err(CANCELLED_PASS.to_string());
+        }
         if self.needs_reconcile() {
             let report = self.reconcile()?;
             return Ok(report.upserted + report.deleted);
@@ -1238,9 +1486,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let new_files = u64::try_from(upserts.iter().filter(|plan| plan.old.is_none()).count())
             .unwrap_or(u64::MAX);
         let remove_count = u64::try_from(removes.len()).unwrap_or(u64::MAX);
-        self.apply_removes(&removes)
+        self.apply_removes(&removes, true)
             .map_err(|e| format!("apply removes failed: {e}"))?;
-        self.apply_upserts(upserts.into_iter())
+        let upsert_total = upserts.len();
+        self.apply_upserts(upserts.into_iter(), upsert_total)
             .map_err(|e| format!("apply upserts failed: {e}"))?;
         let current = self.indexed_files.load(Ordering::Relaxed);
         self.indexed_files.store(
@@ -1249,6 +1498,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 .saturating_sub(remove_count),
             Ordering::Relaxed,
         );
+        // Keep the census denominator at least as large as the tracked set so
+        // an incremental pass never renders "已索引 > 共" before the next
+        // reconcile republishes the exact census. Never shrink it here: only a
+        // fresh complete scan may lower the denominator.
+        let expected_now = self.expected_files.load(Ordering::Relaxed);
+        let indexed_new = current
+            .saturating_add(new_files)
+            .saturating_sub(remove_count);
+        if expected_now < indexed_new {
+            self.expected_files.store(indexed_new, Ordering::Relaxed);
+        }
         Ok(upsert_count + remove_count)
     }
 
@@ -1303,11 +1563,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// injection wins; async light passes see `None` (metadata-only);
     /// synchronous configurations (tests) fall back to `self.models`.
     fn analysis_plane_snapshot(&self) -> Option<Arc<crate::ModelPlane>> {
-        let injected = self
-            .heavy_plane
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let injected = self.injected_heavy_plane();
         if self.config.photo_heavy_async {
             injected
         } else {
@@ -1315,30 +1571,67 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
     }
 
-    /// Set/clear the heavy worker's session injection (worker thread only;
-    /// light passes only ever read it).
+    /// True when this pass is the async LIGHT pass for photos: the object was
+    /// handed to the heavy queue (durable pending row) and the worker's rescan
+    /// will decode it with a live plane. The light pass must stay
+    /// metadata-only, otherwise the same image is decoded twice.
+    fn photo_light_defers_heavy(&self) -> bool {
+        self.config.photo_heavy_async
+            && self.config.heavy.is_some()
+            && self.analysis_plane_snapshot().is_none()
+    }
+
+    /// Read the injected plane ONLY from the thread that armed it. Thread
+    /// identity is the cheapest scope that holds: every lane downstream
+    /// (`photo_frame_pipeline`, `l2_caption`, `embed_photo_clip`,
+    /// `video_keyframe_sample`) runs synchronously on the caller's thread, and
+    /// the only helper threads in ps-model/ps-media (llama-server health poll,
+    /// ffmpeg subtitle reader) never read a plane. If a lane ever fans out to
+    /// worker threads it must be handed the plane explicitly, the way
+    /// `set_video_keyframes` hands over the video keyframe sample.
+    fn injected_heavy_plane(&self) -> Option<Arc<crate::ModelPlane>> {
+        let current = std::thread::current().id();
+        let slot = self
+            .heavy_plane
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        slot.as_ref()
+            .filter(|(owner, _)| *owner == current)
+            .map(|(_, plane)| Arc::clone(plane))
+    }
+
+    /// Arm the heavy worker's plane injection for the CURRENT thread and get
+    /// back a guard that unarms it on every exit path. `None` arms nothing,
+    /// costs no scope, and still leaves any pre-existing injection alone.
+    pub(crate) fn arm_heavy_plane(
+        &self,
+        plane: Option<Arc<crate::ModelPlane>>,
+    ) -> HeavyPlaneGuard<'_> {
+        let armed = plane.is_some();
+        if armed {
+            let owner = std::thread::current().id();
+            *self
+                .heavy_plane
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = plane.map(|plane| (owner, plane));
+        }
+        HeavyPlaneGuard {
+            slot: &self.heavy_plane,
+            armed,
+        }
+    }
+
     /// B6 mirrors the photo rule: when the video heavy lane is live, the
     /// worker's injection wins and a deferred light pass sees `None` (so
     /// the expensive visual models never run on the light path); the legacy
     /// synchronous configuration (tests) falls back to `self.models`.
     fn video_analysis_plane_snapshot(&self) -> Option<Arc<crate::ModelPlane>> {
-        let injected = self
-            .heavy_plane
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone();
+        let injected = self.injected_heavy_plane();
         if self.config.video_heavy_async {
             injected
         } else {
             injected.or_else(|| self.models.clone())
         }
-    }
-
-    pub(crate) fn set_heavy_plane(&self, plane: Option<Arc<crate::ModelPlane>>) {
-        *self
-            .heavy_plane
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = plane;
     }
 
     pub(crate) fn set_preview_cache(&self, cache: Arc<crate::PreviewCache>) {
@@ -1355,6 +1648,64 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .clone()
     }
 
+    /// Drops a thumbnail whose source bytes changed underneath a path-derived
+    /// object id. The async light pass deliberately does not decode photos any
+    /// more (the heavy worker owns the single decode), so it cannot regenerate
+    /// the entry itself; deleting it keeps the GUI from showing the previous
+    /// picture until the heavy lane rewrites it. Stat-identical re-upserts
+    /// keep their entry, which is also the condition the digest-reuse gate
+    /// trusts.
+    fn invalidate_stale_photo_preview(&self, plan: &PlanUpsert) {
+        let changed = plan
+            .old
+            .as_ref()
+            .is_none_or(|old| old.size != plan.size || old.mtime_ms != plan.mtime_ms);
+        if !changed {
+            return;
+        }
+        let Some(cache) = self.preview_snapshot() else {
+            return;
+        };
+        if let Err(e) = cache.remove(plan.object_id) {
+            tracing::debug!(
+                path = %plan.path.display(),
+                error = %e,
+                "stale photo preview not removed"
+            );
+        }
+    }
+
+    /// Video cover (4B-2 extension): the first bounded keyframe of a video
+    /// becomes the object's cached preview entry, so the existing photo
+    /// preview IPC serves videos without a protocol or cache-format change.
+    /// The frame is already in memory from the single ffmpeg fan-out; this
+    /// adds one bounded decode of one frame and one small JPEG write.
+    /// Degrades silently: a cover is presentation sugar, never index
+    /// correctness.
+    fn store_video_cover(&self, object_id: u64, frames: &[ps_media::frames::FrameJpeg]) {
+        let Some(first) = frames.first() else {
+            return;
+        };
+        let decoded = match ps_media::frames::decode_rgb_frame(
+            &first.jpeg,
+            ps_media::photo::PHOTO_DECODE_MAX_PIXELS,
+            ps_media::photo::PHOTO_DECODE_MAX_AXIS,
+        ) {
+            Ok(frame) => frame,
+            Err(e) => {
+                self.frame_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error = %e, "video cover decode degraded");
+                return;
+            }
+        };
+        let Some(cache) = self.preview_snapshot() else {
+            return;
+        };
+        if let Err(e) = cache.insert_frame(object_id, &decoded) {
+            tracing::debug!(error = %e, "video cover not stored");
+        }
+    }
+
     /// ADR-HEAVY-001: the heavy worker's rescan path — bypasses the
     /// fresh-state short circuit and drives the FULL existing upsert
     /// (decode → OCR/L1/L2 fan-out → segments/textstore/ledger) with the
@@ -1364,6 +1715,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .upsert_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if self.maintenance_cancelled() {
+            return Ok(());
+        }
         let Some(FileStat::File { size, mtime_ms }) = stat_file(path) else {
             self.mark_needs_reconcile();
             return Ok(()); // vanished between enqueue and drain: defer to truth
@@ -1372,13 +1726,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let old = self
             .state_record(object_id)
             .map_err(|e| format!("engine state: {e}"))?;
-        self.apply_upserts_locked(std::iter::once(PlanUpsert {
-            path: path.to_path_buf(),
-            object_id,
-            size,
-            mtime_ms,
-            old,
-        }))?;
+        self.apply_upserts_locked(
+            std::iter::once(PlanUpsert {
+                path: path.to_path_buf(),
+                object_id,
+                size,
+                mtime_ms,
+                old,
+            }),
+            1,
+        )?;
         Ok(())
     }
 
@@ -1397,6 +1754,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .upsert_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        if self.maintenance_cancelled() {
+            return Ok(());
+        }
         let Some(FileStat::File { .. }) = stat_file(path) else {
             self.mark_needs_reconcile();
             return Ok(()); // vanished between enqueue and drain: defer to truth
@@ -1408,28 +1768,61 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // (e.g. .mp4 → .srt): the keyframe lane no longer applies.
             return Ok(());
         }
-        let keyframes = self.video_keyframe_sample(&ext, path);
-        let frame_segs = keyframes.as_ref().and_then(|frames| {
-            self.frame_text_segments(frames, self.video_analysis_plane_snapshot().as_ref())
-        });
-        let phashes = Self::phashes_of(keyframes);
+        // Handoff first: the deferred light pass already sampled these
+        // keyframes from its single ffmpeg bundle, so the worker must not
+        // spawn a second extraction. Only a legacy/absent handoff falls back
+        // to its own bounded sample.
+        let keyframes = self
+            .take_video_keyframes(object_id)
+            .or_else(|| self.video_keyframe_sample(&ext, path));
+        if let Some(frames) = keyframes.as_ref() {
+            self.store_video_cover(object_id, frames);
+        }
+        let plane = self.video_analysis_plane_snapshot();
+        let (frame_segs, phashes) = match keyframes.as_ref() {
+            Some(frames) => {
+                let (segs, phashes) = self.video_frame_lanes(frames, plane.as_ref(), object_id);
+                (segs, Some(phashes))
+            }
+            None => (None, None),
+        };
+        let caption_texts = frame_segs.unwrap_or_default();
 
-        // Rebuild the object-doc projection so visual segment docs carry the
-        // same name/path/ext fields the light pass writes (filter parity).
+        // Merge into the light pass projection instead of rebuilding it:
+        // Name/Path/Extension AND the SourceOcr/SourceAsr tags the light
+        // pass committed must survive this visual-only pass untouched.
         let display_path: String = path.to_string_lossy().into_owned();
         let name = path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let mut object_fields = HashMap::with_capacity(4);
-        object_fields.insert(LexicalField::Name, name.clone());
-        object_fields.insert(LexicalField::Path, display_path.clone());
+        let mut object_fields = self
+            .object_backend
+            .get(ObjectId(object_id))
+            .map_err(|e| format!("object projection read: {e}"))?
+            .map(|doc| doc.fields)
+            .unwrap_or_else(HashMap::new);
+        object_fields.insert(LexicalField::Name, name);
+        object_fields.insert(LexicalField::Path, display_path);
         object_fields.insert(LexicalField::Extension, ext.clone());
-        object_fields.insert(
-            LexicalField::Body,
+        object_fields.entry(LexicalField::Body).or_insert_with(|| {
             path.file_name().map_or_else(String::new, |os| {
                 crate::name_codec::name_text_variants(os.as_encoded_bytes()).join(" ")
-            }),
-        );
+            })
+        });
+
+        // Segment docs carry filter parity (name/path/ext) plus their own
+        // text only. Inheriting SourceOcr/SourceAsr would tag a VLM caption
+        // as an OCR/ASR hit and skew `source:` filters.
+        let mut parity: HashMap<LexicalField, String> = HashMap::with_capacity(3);
+        for field in [
+            LexicalField::Name,
+            LexicalField::Path,
+            LexicalField::Extension,
+        ] {
+            if let Some(value) = object_fields.get(&field) {
+                parity.insert(field, value.clone());
+            }
+        }
 
         // Rewrite the whole bounded visual block: stale deletes then fresh
         // upserts. `VIDEO_VISUAL_SEGS_MAX` hard-bounds the op count (§9.1).
@@ -1440,25 +1833,24 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 u64::try_from(VIDEO_VISUAL_SEG_OFFSET + i).unwrap_or(u64::MAX),
             ))));
         }
-        if let Some(frame_segs) = frame_segs {
-            let take = frame_segs.len().min(VIDEO_VISUAL_SEGS_MAX);
-            if take > 0 {
-                object_fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
-            }
-            for (i, text) in frame_segs.iter().take(take).enumerate() {
-                let mut fields = HashMap::with_capacity(5);
-                fields.extend(object_fields.clone());
-                fields.insert(LexicalField::Body, text.clone());
-                fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
-                ops.push(IndexOp::Upsert(SearchDoc {
-                    object_id: ObjectId(seg_doc_id(
-                        object_id,
-                        u64::try_from(VIDEO_VISUAL_SEG_OFFSET + i).unwrap_or(u64::MAX),
-                    )),
-                    parent_object_id: Some(ObjectId(object_id)),
-                    fields,
-                }));
-            }
+        let take = caption_texts.len().min(VIDEO_VISUAL_SEGS_MAX);
+        if take > 0 {
+            object_fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
+        } else {
+            object_fields.remove(&LexicalField::SourceImageSemantic);
+        }
+        for (i, text) in caption_texts.iter().take(take).enumerate() {
+            let mut fields = parity.clone();
+            fields.insert(LexicalField::Body, text.clone());
+            fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
+            ops.push(IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(seg_doc_id(
+                    object_id,
+                    u64::try_from(VIDEO_VISUAL_SEG_OFFSET + i).unwrap_or(u64::MAX),
+                )),
+                parent_object_id: Some(ObjectId(object_id)),
+                fields,
+            }));
         }
         apply_bounded(self.content_backend.as_ref(), &ops, "video visual block")?;
         apply_bounded(
@@ -1470,6 +1862,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             })],
             "video object projection",
         )?;
+
+        // Caption vectors: same rule as the synchronous light pass
+        // (`segment_docs_tail`'s vector_text slice) — object-level BGE row
+        // over the visual block, nothing else.
+        if take > 0
+            && let Some(plane) = plane.as_deref()
+        {
+            let joined = caption_texts[..take].join("\n");
+            self.embed_file_body(object_id, plane, joined.as_bytes());
+        }
 
         // pHash identity tail: merge phashes into the existing probe record.
         // No probe record → no tail — parity with the synchronous lane
@@ -1500,23 +1902,23 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Ok(())
     }
 
-    fn set_pipeline_bundle(&self, object_id: u64, bundle: ps_media::pipeline::VideoBundle) {
+    fn set_video_keyframes(&self, object_id: u64, frames: Vec<ps_media::frames::FrameJpeg>) {
         *self
-            .pipeline_bundle
+            .video_keyframes
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some((object_id, bundle));
+            .unwrap_or_else(|poison| poison.into_inner()) = Some((object_id, frames));
     }
 
-    fn take_pipeline_bundle(&self, object_id: u64) -> Option<ps_media::pipeline::VideoBundle> {
+    fn take_video_keyframes(&self, object_id: u64) -> Option<Vec<ps_media::frames::FrameJpeg>> {
         let mut slot = self
-            .pipeline_bundle
+            .video_keyframes
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         if slot
             .as_ref()
             .is_some_and(|(pending_id, _)| *pending_id == object_id)
         {
-            slot.take().map(|(_, bundle)| bundle)
+            slot.take().map(|(_, frames)| frames)
         } else {
             None
         }
@@ -1664,15 +2066,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
 
     fn speech_segments_from_bundle(
         &self,
+        object_id: u64,
         ext: &str,
         path: &Path,
         bundle: &ps_media::pipeline::VideoBundle,
     ) -> Option<Vec<(String, Option<u32>)>> {
         if !bundle.audio_engaged {
-            return self.speech_segments(ext, path);
+            return self.speech_segments(object_id, ext, path);
         }
-        let plane = self.speech.as_ref()?;
+        let mut _phase = crate::index_timing::start("lane.asr").object(object_id);
+        let Some(plane) = self.speech.as_ref() else {
+            tracing::debug!(path = %path.display(), at = "plane", "speech lane skipped");
+            return None;
+        };
         if !self.config.speech_index {
+            tracing::debug!(path = %path.display(), at = "config", "speech lane skipped");
             return None;
         }
         let empty: Vec<f32> = Vec::new();
@@ -1683,6 +2091,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if samples.is_empty() {
             return Some(Vec::new());
         }
+        _phase.set_audio_samples(samples.len());
         let fail = |at: &str, err: String| {
             self.speech_errors.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), at, error = %err, "speech lane skipped");
@@ -1696,7 +2105,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
             };
             match vad.scan(samples) {
-                Ok(segs) if segs.is_empty() => vec![(0, samples.len())],
+                // No VAD segments means no speech evidence in this window.
+                // Transcribing the whole head anyway produced hallucinated
+                // lyrics on instrumental tracks, so the lane stays
+                // metadata-only instead.
+                Ok(segs) if segs.is_empty() => Vec::new(),
                 Ok(segs) => segs
                     .iter()
                     .map(|segment| (segment.start, segment.end))
@@ -1710,16 +2123,28 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let windows = Self::speech_windows_for(&ranges, SPEECH_WINDOW_SAMPLES_CAP);
         let mut segments: Vec<(String, Option<u32>)> = Vec::with_capacity(windows.len());
         for (start, end) in windows {
+            let Some((start, end)) = Self::clamp_window(start, end, samples.len()) else {
+                continue;
+            };
             match plane
                 .asr
                 .transcribe(&samples[start..end], ps_model::vad::VAD_SAMPLE_RATE as i32)
             {
-                Ok(text) if !text.text.trim().is_empty() => {
+                Ok(text) if text.text.trim().is_empty() => {}
+                Ok(text) => {
+                    if let Err(reason) = Self::admit_speech_window(&text, end - start) {
+                        tracing::debug!(
+                            path = %path.display(),
+                            at = "asr-admission",
+                            ?reason,
+                            "speech window refused"
+                        );
+                        continue;
+                    }
                     let start_s = u32::try_from(start / ps_model::vad::VAD_SAMPLE_RATE as usize)
                         .unwrap_or(u32::MAX);
                     segments.push((text.text.trim().to_owned(), Some(start_s)));
                 }
-                Ok(_) => {}
                 Err(e) => {
                     fail("asr", e.to_string());
                 }
@@ -1907,7 +2332,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         body: Option<&[u8]>,
         photo_frame: Option<ps_media::photo::PhotoFrame>,
         video_phashes: Option<&[u64]>,
+        photo_metrics_allowed: bool,
     ) -> (Vec<u8>, Vec<u8>) {
+        let _phase = crate::index_timing::start("light.identity").object(plan.object_id);
         let cap = crate::identity::hash_cap_clamped(self.config.hash_max_file_bytes);
         let path_bytes = plan.path.as_os_str().as_encoded_bytes().to_vec();
         let mut record = crate::identity::IdentityRecord {
@@ -1998,7 +2425,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // produced (no extra read); lossy never panics for non-UTF8.
             record.sim_hash = crate::text_fp::simhash(&String::from_utf8_lossy(body)).0;
         }
-        if self.config.photo_metrics {
+        if self.config.photo_metrics && photo_metrics_allowed {
             let ext = path_extension(&plan.path);
             if ps_media::photo::is_photo_ext(&ext) {
                 // §52 cache first: a stat-identical re-upsert (heavy-worker
@@ -2271,21 +2698,44 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Applies upsert plans in bounded batches: object ops → content ops →
     /// textstore writes → state rows. State follows the index; the index
     /// applies the same deterministic plan on rerun after any crash.
-    fn apply_upserts<I: Iterator<Item = PlanUpsert>>(&self, upserts: I) -> Result<u64, String> {
+    ///
+    /// `total_hint` is the pass size (number of plans about to be applied); the
+    /// locked body uses it to scale the commit cadence for mass passes.
+    fn apply_upserts<I: Iterator<Item = PlanUpsert>>(
+        &self,
+        upserts: I,
+        total_hint: usize,
+    ) -> Result<u64, String> {
         // Serializes against the heavy worker's forced rescans on the same
         // root: seg/text bookkeeping must not interleave (ADR-HEAVY-001).
         let _upsert_guard = self
             .upsert_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        self.apply_upserts_locked(upserts)
+        self.apply_upserts_locked(upserts, total_hint)
     }
 
     fn apply_upserts_locked<I: Iterator<Item = PlanUpsert>>(
         &self,
         upserts: I,
+        total_hint: usize,
     ) -> Result<u64, String> {
         let _ocr_batch_end = OcrBatchGuard;
+        // bug #21: a mass pass with more plans than the configured thresholds
+        // used to buffer the entire root and commit only once at the very end,
+        // which froze that root for the whole pass. Scale the commit cadence to
+        // the pass size, but only for genuine mass passes: watcher trickles
+        // (fewer than ADAPTIVE_MIN_PASS plans) keep their exact old semantics,
+        // including the single end-of-pass commit that the lane tests assert.
+        let (chunk_object_ops, chunk_ingest_ops) = if total_hint >= ADAPTIVE_MIN_PASS {
+            let scaled = (total_hint / 8).max(4);
+            (
+                self.config.object_chunk_ops.min(scaled),
+                self.config.ingest_chunk_ops.min(scaled),
+            )
+        } else {
+            (self.config.object_chunk_ops, self.config.ingest_chunk_ops)
+        };
         let mut seen = 0usize;
         let mut obj_ops: Vec<IndexOp> = Vec::new();
         let mut content_ops: Vec<IndexOp> = Vec::new();
@@ -2302,7 +2752,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut group_deltas: Vec<crate::content_group::GroupDelta> = Vec::new();
         let mut in_flight_bytes: u64 = 0;
         let mut applied = 0u64;
+        let mut progress_batch = 0u64;
         for plan in upserts {
+            // Cancellation is checked per FILE, before any decode/probe work:
+            // unregister must not wait for a whole media pass to finish.
+            if self.maintenance_cancelled() {
+                self.reconcile_requested.store(true, Ordering::SeqCst);
+                return Err(CANCELLED_PASS.to_string());
+            }
             seen += 1;
             if seen == OCR_BATCH_MIN {
                 crate::OCR_BATCH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2318,6 +2775,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 concept_hits,
             ) = self.build_file_docs(&plan, &mut heavy_state_rows, &mut timeline_ops);
             applied += 1;
+            progress_batch = progress_batch.saturating_add(1);
             obj_ops.push(IndexOp::Upsert(object_doc));
             content_ops.extend(file_ops);
             if !heavy_state_rows.is_empty() {
@@ -2350,6 +2808,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 body.as_deref(),
                 photo_frame,
                 video_phashes.as_deref(),
+                !self.photo_light_defers_heavy(),
             );
             let new_hash = crate::identity::IdentityRecord::decode(&id_record)
                 .ok()
@@ -2384,10 +2843,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // object index: state/text/groups stay with the content flush,
             // which remains the commit point (a crash mid-pass leaves the
             // state stale → the next pass re-plans, idempotent repair).
-            if obj_ops.len() >= self.config.object_chunk_ops {
+            if obj_ops.len() >= chunk_object_ops {
                 self.flush_object(&mut obj_ops)?;
             }
-            if content_ops.len() >= self.config.ingest_chunk_ops
+            if content_ops.len() >= chunk_ingest_ops
                 || in_flight_bytes >= self.config.extract_budget_bytes
             {
                 self.flush(
@@ -2399,6 +2858,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &mut concept_rows,
                     &mut group_deltas,
                 )?;
+                if self.progress_tracking.load(Ordering::Relaxed) {
+                    self.indexed_files
+                        .fetch_add(progress_batch, Ordering::Relaxed);
+                }
+                progress_batch = 0;
             }
         }
         self.flush(
@@ -2410,6 +2874,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut concept_rows,
             &mut group_deltas,
         )?;
+        if self.progress_tracking.load(Ordering::Relaxed) {
+            self.indexed_files
+                .fetch_add(progress_batch, Ordering::Relaxed);
+        }
         Ok(applied)
     }
 
@@ -2449,6 +2917,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // for every other kind and every degraded lane).
         Vec<ps_concepts::ConceptHit>,
     ) {
+        let _phase = crate::index_timing::start("light.build_docs").object(plan.object_id);
         let display_path: String = plan.path.to_string_lossy().into_owned();
         let file_name_os = plan.path.file_name();
         let file_name =
@@ -2546,6 +3015,31 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         "photo heavy job enqueued"
                     );
                 }
+                // ADR-HEAVY-001: the durable pending row is already written,
+                // so the worker's rescan will decode this image exactly once
+                // with a live plane. Decoding it here as well would repeat the
+                // full shell for every photo in the first pass. Land metadata
+                // plus the stale segment deletes and stop; the preview entry
+                // for changed bytes is dropped so the GUI cannot serve the old
+                // thumbnail, and the heavy lane rewrites it on its decode.
+                if self.photo_light_defers_heavy() {
+                    self.invalidate_stale_photo_preview(plan);
+                    let text = if old_seg_count > 0 {
+                        TextOutcome::Remove
+                    } else {
+                        TextOutcome::Nothing
+                    };
+                    return (
+                        object_doc,
+                        content_ops,
+                        text,
+                        metadata_record(0),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                    );
+                }
                 let rgb_frame = match ps_media::photo::PhotoFrame::decode(&plan.path) {
                     Ok(frame) => Some(frame),
                     Err(e) => {
@@ -2553,14 +3047,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             (self.config.ocr && m.ocr.is_some())
                                 || (self.config.l1 && m.det.is_some())
                         });
-                        if lanes_live {
-                            self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                        }
-                        tracing::debug!(
-                            path = %plan.path.display(),
-                            error = %e,
-                            "photo decode failed"
-                        );
+                        self.note_photo_decode_failure(&plan.path, &e, lanes_live);
                         None
                     }
                 };
@@ -2577,11 +3064,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     // Structured concept rows ride the full pipeline call
                     // (photo ledger scope, 70A §5.1); segments mirror it
                     // lexically as before.
-                    let (ocr_segs, concept_segs, caption_segs, concept_rows) =
-                        self.photo_segments_rowed(&ext, frame, analysis_plane.as_ref());
+                    let (ocr_segs, concept_segs, caption_segs, concept_rows) = self
+                        .photo_segments_rowed(&ext, frame, analysis_plane.as_ref(), plan.object_id);
                     if !(ocr_segs.is_empty() && concept_segs.is_empty() && caption_segs.is_empty())
                     {
                         let segments = photo_lane_segments(&ocr_segs, &concept_segs, &caption_segs);
+                        let vector_segs = photo_vector_slice(&ocr_segs, &caption_segs);
                         let out = self.segment_docs_tail(
                             plan,
                             &mut object_doc,
@@ -2589,7 +3077,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             &metadata_record,
                             old_seg_count,
                             &segments,
-                            Some(&ocr_segs),
+                            Some(&vector_segs),
                         );
                         return (
                             out.0,
@@ -2643,7 +3131,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // yet — audio vectors ride the same economics review as
             // full-file text vectors.
             if ps_media::audio::is_audio_ext(&ext) {
-                if let Some(segments) = self.speech_segments(&ext, &plan.path) {
+                if let Some(segments) = self.speech_segments(plan.object_id, &ext, &plan.path) {
                     let lane: Vec<LaneSeg> = segments
                         .iter()
                         .map(|(text, start_s)| LaneSeg {
@@ -2700,7 +3188,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // semantics; the binary arm runs only when every lane stayed
             // disengaged.
             if ps_media::video::is_video_ext(&ext) {
-                let mut bundle = self.take_pipeline_bundle(plan.object_id);
                 // B6 (ADR-HEAVY-001 extension): the keyframe visual lane is
                 // the expensive part of a video upsert (extract + RGB decode
                 // + L1/L2 model inference + per-frame pHash). When the heavy
@@ -2719,6 +3206,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 let injected = keyframe_plane.is_some() || heavy_running;
                 let deferred =
                     self.config.video_heavy_async && !injected && self.config.heavy.is_some();
+                // ONE ffmpeg fan-out per video: keyframes + embedded subtitles
+                // + bounded audio head come from a single decode. An injected
+                // plane means the heavy worker already owns this object's
+                // read, so re-extracting here would duplicate it.
+                let mut bundle = if injected {
+                    None
+                } else {
+                    self.pipeline_bundle_for_job(&plan.path)
+                };
                 if deferred {
                     let (pending, dropped) = self
                         .config
@@ -2750,17 +3246,38 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
                 // 4B-3: ONE bounded keyframe sample feeds BOTH the visual
                 // text lane (L1/L2 concepts — engaged only with those
-                // models live) and the identity pHash tail. Deferred light
-                // passes sample nothing; the worker samples once for both.
+                // models live) and the identity pHash tail. A deferred light
+                // pass hands the sample to the worker instead of decoding
+                // again; only a bundle-less pass falls back to a second
+                // ffmpeg invocation.
                 let keyframes = if deferred {
+                    if let Some(frames) = bundle.as_mut().and_then(|bundle| bundle.keyframes.take())
+                    {
+                        if frames.is_empty() {
+                            self.invalidate_stale_photo_preview(plan);
+                        } else {
+                            self.store_video_cover(plan.object_id, &frames);
+                        }
+                        self.set_video_keyframes(plan.object_id, frames);
+                    } else {
+                        // No fresh frame to store: a cover left from the
+                        // previous version of these bytes must not survive.
+                        self.invalidate_stale_photo_preview(plan);
+                    }
                     None
-                } else if bundle
-                    .as_mut()
-                    .is_some_and(|bundle| bundle.keyframes.is_some())
-                {
-                    bundle.as_mut().and_then(|bundle| bundle.keyframes.take())
                 } else {
-                    self.video_keyframe_sample(&ext, &plan.path)
+                    let frames = bundle
+                        .as_mut()
+                        .and_then(|bundle| bundle.keyframes.take())
+                        .or_else(|| self.video_keyframe_sample(&ext, &plan.path));
+                    match frames.as_ref() {
+                        Some(frames) if !frames.is_empty() => {
+                            self.store_video_cover(plan.object_id, frames);
+                        }
+                        None => self.invalidate_stale_photo_preview(plan),
+                        Some(_) => self.invalidate_stale_photo_preview(plan),
+                    }
+                    frames
                 };
                 // 4C: subtitle cues group into SCENES (Movie → Scene);
                 // frame segments stay flat scenes-wise (keyframe sampling
@@ -2784,11 +3301,30 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         }));
                     }
                 }
-                if !deferred
-                    && let Some(frame_segs) = keyframes.as_ref().and_then(|frames| {
-                        self.frame_text_segments(frames, keyframe_plane.as_ref())
-                    })
-                {
+                // Keyframe captions feed the text-semantic plane under the
+                // same rule as the photo lane: model-generated visual text
+                // is embedded; long subtitle/ASR transcripts still are not
+                // (those ride the pending full-file economics review).
+                // ONE bounded decode per keyframe feeds BOTH lanes: the DCT
+                // pHash identity tail and, when the visual models are live,
+                // the L1/L2 concept + caption segments.
+                let (frame_segs, video_phashes) = if deferred {
+                    (None, None)
+                } else {
+                    match keyframes.as_ref() {
+                        Some(frames) => {
+                            let (segs, phashes) = self.video_frame_lanes(
+                                frames,
+                                keyframe_plane.as_ref(),
+                                plan.object_id,
+                            );
+                            (segs, Some(phashes))
+                        }
+                        None => (None, None),
+                    }
+                };
+                let mut visual_captions: Option<Vec<String>> = None;
+                if let Some(frame_segs) = frame_segs {
                     engaged = true;
                     segments.extend(frame_segs.iter().map(|text| LaneSeg {
                         section: String::new(),
@@ -2796,11 +3332,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         start_s: None,
                         origin: SegmentOrigin::Semantic,
                     }));
+                    visual_captions = Some(frame_segs);
                 }
                 if !subtitle_won
                     && let Some(speech) = match bundle.as_ref() {
-                        Some(bundle) => self.speech_segments_from_bundle(&ext, &plan.path, bundle),
-                        None => self.speech_segments(&ext, &plan.path),
+                        Some(bundle) => self.speech_segments_from_bundle(
+                            plan.object_id,
+                            &ext,
+                            &plan.path,
+                            bundle,
+                        ),
+                        None => self.speech_segments(plan.object_id, &ext, &plan.path),
                     }
                 {
                     engaged = true;
@@ -2811,11 +3353,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         origin: SegmentOrigin::Asr,
                     }));
                 }
-                let video_phashes = if deferred {
-                    None
-                } else {
-                    Self::phashes_of(keyframes)
-                };
                 if engaged {
                     let out = self.segment_docs_tail(
                         plan,
@@ -2824,7 +3361,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         &metadata_record,
                         old_seg_count,
                         &segments,
-                        None,
+                        visual_captions.as_deref(),
                     );
                     timeline_ops.push((
                         ContentId(plan.object_id),
@@ -3023,10 +3560,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     }
 
     /// Shared tail for both extraction lanes: caps segments, writes seg
-    /// docs + the TextStore body, and feeds the vector projection. Only
-    /// the photo lane passes `Some(ocr_slice)` — the vectors-embedded
-    /// slice — so concept aliases stay out of the calibrated vector
-    /// plane; extract/speech lanes pass `None` (no vector row, history).
+    /// docs + the TextStore body, and feeds the vector projection. The
+    /// photo lane passes `Some(ocr ++ captions)` and the video lane
+    /// `Some(captions)` — model-generated visual text only, so concept
+    /// aliases stay out of the calibrated vector plane; the document-extract
+    /// and audio-only lanes pass `None` (no vector row: full-file/long-
+    /// transcript embedding economics is still an open ADR-MODEL-001 gate).
     /// `fields[...]` indexing is safe by invariant: this function's
     /// caller just built `object_doc` with all four fields.
     #[allow(clippy::too_many_arguments)]
@@ -3131,25 +3670,29 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             _ if old_seg_count > 0 => TextOutcome::Remove,
             _ => TextOutcome::Nothing,
         };
-        // Vector projection rides the same upsert, photo lane only: the
-        // user-scoped slice is OCR'd photo text (file-text vectors are a
-        // separate decision — full-file indexing economics differ).
+        // Vector projection rides the same upsert. Visual lanes only: the
+        // slice is OCR text + VLM captions (file-text vectors are a separate
+        // decision — full-file indexing economics differ).
         if let Some(vt) = vector_text
             && !vt.is_empty()
             && let (Some(plane), TextOutcome::Put(_)) = (&self.models, &text)
         {
-            // Cap parity: the embedded photo-text slice must stay what the
-            // TextStore body carried before — the first `capped` segments,
-            // of which the OCR slice is the leading part.
+            // Bounded slice: `vt` is the vector-eligible text (OCR then
+            // captions) and never a prefix of the body, because concept
+            // aliases sit between them in the body and only the lexical and
+            // concept planes carry those. The cap below is the segment cap,
+            // so a pathological lane split still cannot grow the embed input
+            // past MAX_SEGMENTS_PER_FILE segments.
             let keep = vt.len().min(capped);
             let joined = vt[..keep].join("\n");
             if !joined.is_empty() {
                 self.embed_file_body(plan.object_id, plane, joined.as_bytes());
             }
         }
-        // Some(empty) = photo lane without OCR text (concept-only or
-        // degraded) → deliberately no vector row; None = non-photo lane →
-        // no vector row (extract/speech economics decision unchanged).
+        // Some(empty) = visual lane with neither OCR nor caption text
+        // (concept-only or degraded) → deliberately no vector row;
+        // None = non-visual lane → no vector row (extract/speech
+        // economics decision unchanged).
         let timeline = (!timeline_rows.is_empty()).then(|| crate::timeline::encode(&timeline_rows));
         (
             object_doc.clone(),
@@ -3193,7 +3736,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // rows belong to the upsert path, not this display projection.
         let plane = self.analysis_plane_snapshot();
         let (ocr, concepts, captions, _rows) =
-            self.photo_frame_pipeline(frame, true, plane.as_ref());
+            self.photo_frame_pipeline(frame, true, plane.as_ref(), 0);
         (ocr, concepts, captions)
     }
 
@@ -3204,6 +3747,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         ext: &str,
         frame: &ps_media::photo::PhotoFrame,
         plane_arg: Option<&Arc<crate::ModelPlane>>,
+        object_id: u64,
     ) -> (
         Vec<String>,
         Vec<String>,
@@ -3213,7 +3757,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if !ps_media::photo::is_photo_ext(ext) {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
-        self.photo_frame_pipeline(frame, true, plane_arg)
+        self.photo_frame_pipeline(frame, true, plane_arg, object_id)
     }
 
     /// Model pipeline shared by photos and video keyframes (4B-2): the
@@ -3235,12 +3779,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         frame: &ps_media::photo::PhotoFrame,
         with_ocr: bool,
         plane_arg: Option<&Arc<crate::ModelPlane>>,
+        object_id: u64,
     ) -> (
         Vec<String>,
         Vec<String>,
         Vec<String>,
         Vec<ps_concepts::ConceptHit>,
     ) {
+        let _phase = crate::index_timing::start("lane.photo_pipeline").object(object_id);
         let Some(models) = plane_arg else {
             return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         };
@@ -3252,24 +3798,25 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
         let (w, h, rgb) = (frame.width(), frame.height(), frame.rgb());
         let ocr_segs = if ocr_live {
+            let _phase = crate::index_timing::start("lane.ocr").object(object_id);
             // Tier pick samples CPU at this instant (4/2/1 bands, ADR). A
             // Dead tier falls back to the validated seed inside pick; a
             // poisoned guard counts as an ocr error and degrades this
             // photo's text lane only.
-            let lines = match models.ocr.as_ref().and_then(|ocr| ocr.pick()) {
-                Some(mut session) => {
-                    match session.recognize(
+            let lines = match models.ocr.as_ref().and_then(|ocr| {
+                ocr.with_session(|session| {
+                    session.recognize(
                         usize::try_from(h).unwrap_or(0),
                         usize::try_from(w).unwrap_or(0),
                         rgb,
-                    ) {
-                        Ok(lines) => Some(lines),
-                        Err(e) => {
-                            self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                            tracing::debug!(error = %e, "ocr recognize failed");
-                            None
-                        }
-                    }
+                    )
+                })
+            }) {
+                Some(Ok(lines)) => Some(lines),
+                Some(Err(e)) => {
+                    self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(error = %e, "ocr recognize failed");
+                    None
                 }
                 None => {
                     self.ocr_errors.fetch_add(1, Ordering::Relaxed);
@@ -3285,12 +3832,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             Vec::new()
         };
         let (concept_segs, concept_rows) = if l1_live {
-            self.l1_concepts(w, h, rgb, models)
+            self.l1_concepts(w, h, rgb, models, object_id)
         } else {
             (Vec::new(), Vec::new())
         };
         let caption_segs = if l2_live {
-            self.l2_caption(frame, models)
+            self.l2_caption(frame, models, object_id)
         } else {
             Vec::new()
         };
@@ -3355,18 +3902,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 self.ocr_errors.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let lines = match plane.ocr.as_ref().and_then(|ocr| ocr.pick()) {
-                Some(mut session) => match session.recognize(
-                    usize::try_from(h).unwrap_or(0),
-                    usize::try_from(w).unwrap_or(0),
-                    rgb.as_raw(),
-                ) {
-                    Ok(lines) => lines,
-                    Err(_) => {
-                        self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                },
+            let lines = match plane.ocr.as_ref().and_then(|ocr| {
+                ocr.with_session(|session| {
+                    session.recognize(
+                        usize::try_from(h).unwrap_or(0),
+                        usize::try_from(w).unwrap_or(0),
+                        rgb.as_raw(),
+                    )
+                })
+            }) {
+                Some(Ok(lines)) => lines,
+                Some(Err(_)) => {
+                    self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 None => {
                     self.ocr_errors.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -3391,13 +3940,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// of the already-decoded frame (no second file decode) into the lazy
     /// VLM session; the trimmed answer becomes ONE searchable segment.
     /// Degrades per-photo on any failure (never panics the daemon); the
-    /// caption does NOT join the calibrated OCR-text vector feed. The
+    /// caption joins the photo vector slice alongside OCR
+    /// (`photo_vector_slice`), so a caption is semantically searchable. The
     /// photo-vs-frame gate belongs to the caller.
     fn l2_caption(
         &self,
         frame: &ps_media::photo::PhotoFrame,
         models: &crate::ModelPlane,
+        object_id: u64,
     ) -> Vec<String> {
+        let _phase = crate::index_timing::start("lane.vlm").object(object_id);
         let Some(plane) = models.vlm.as_ref() else {
             return Vec::new();
         };
@@ -3406,15 +3958,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // state — no per-photo retry storm.
             return Vec::new();
         };
-        let jpeg =
-            match ps_media::photo::frame_jpeg_bounded(frame, L2_JPEG_MAX_SIDE, L2_JPEG_QUALITY) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    self.l2_errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(error = %e, "l2 jpeg encode failed");
-                    return Vec::new();
-                }
-            };
+        let jpeg = match ps_media::photo::frame_jpeg_bounded(
+            frame,
+            plane.caption_input_side(),
+            L2_JPEG_QUALITY,
+        ) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.l2_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error = %e, "l2 jpeg encode failed");
+                return Vec::new();
+            }
+        };
         let mut describer = match session.lock() {
             Ok(describer) => describer,
             Err(poisoned) => {
@@ -3453,7 +4008,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         h: u32,
         rgb: &[u8],
         models: &crate::ModelPlane,
+        object_id: u64,
     ) -> (Vec<String>, Vec<ps_concepts::ConceptHit>) {
+        let _phase = crate::index_timing::start("lane.picodet").object(object_id);
         let Some(det) = models.det.as_ref() else {
             return (Vec::new(), Vec::new());
         };
@@ -3503,6 +4060,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// (2026-09-10): they stay metadata-only (empty vec = no segments, no
     /// vector row; not an ocr error). Sampled evidence landed the floor in
     /// the empty band (≤7 chars = trace noise, ≥19 = real short captions).
+    ///
+    /// 2026-10-29 exception: a short image that still carries an
+    /// identifier-shaped ASCII run ([`Self::has_high_value_ascii_id`]) is
+    /// admitted whole. Asset tags (`QZP8842`), room/device codes and serial
+    /// labels are exactly what users search for, and a character-count gate
+    /// lost them from the index entirely; the lock-screen noise ruling is
+    /// unaffected because pure digits, pure letters and punctuation-split
+    /// date/clock fragments never qualify.
     pub(crate) fn ocr_body_admitted(
         lines: &[(ps_model::ocr::TextBox, ps_model::ocr::OcrLine)],
         floor: f32,
@@ -3515,11 +4080,45 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .filter(|text| !text.is_empty())
             .collect();
         let total: usize = text_lines.iter().map(|t| t.chars().count()).sum();
-        if total < min_chars {
+        if total < min_chars && !Self::has_high_value_ascii_id(&text_lines) {
             Vec::new()
         } else {
             text_lines
         }
+    }
+
+    /// True when a conf-floored line contains a contiguous ASCII run of at
+    /// least four alphanumerics that mixes letters and digits (`QZP8842`,
+    /// `A1B2`, `R2D2`). Pure-digit runs (`2026`, `163804026`), pure-letter
+    /// runs, and runs split by punctuation (`2026-10-29`, `10:29`) stay
+    /// below the bar, so timestamp/UI-trace photos keep the 2026-09-10
+    /// metadata-only ruling. Full-width glyphs are not normalized and do not
+    /// qualify: the gate reads the OCR bytes as they are.
+    pub(crate) fn has_high_value_ascii_id(lines: &[String]) -> bool {
+        const MIN_ID_RUN: usize = 4;
+        for text in lines {
+            let mut run_len = 0usize;
+            let mut has_letter = false;
+            let mut has_digit = false;
+            for ch in text.chars().chain(std::iter::once('\u{0}')) {
+                if ch.is_ascii_alphanumeric() {
+                    run_len += 1;
+                    if ch.is_ascii_alphabetic() {
+                        has_letter = true;
+                    } else {
+                        has_digit = true;
+                    }
+                } else {
+                    if run_len >= MIN_ID_RUN && has_letter && has_digit {
+                        return true;
+                    }
+                    run_len = 0;
+                    has_letter = false;
+                    has_digit = false;
+                }
+            }
+        }
+        false
     }
 
     /// Batch 3E speech lane: decode (bounded 60s @16 kHz mono audio files;
@@ -3532,9 +4131,19 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// (text, start_s): the transcribed window text plus its start second
     /// inside the decoded head (VAD sample offset / rate — the head is the
     /// real timeline prefix, so the seconds are timeline-accurate).
-    fn speech_segments(&self, ext: &str, path: &Path) -> Option<Vec<(String, Option<u32>)>> {
-        let plane = self.speech.as_ref()?;
+    fn speech_segments(
+        &self,
+        object_id: u64,
+        ext: &str,
+        path: &Path,
+    ) -> Option<Vec<(String, Option<u32>)>> {
+        let mut _phase = crate::index_timing::start("lane.asr").object(object_id);
+        let Some(plane) = self.speech.as_ref() else {
+            tracing::debug!(path = %path.display(), at = "plane", "speech lane skipped");
+            return None;
+        };
         if !self.config.speech_index {
+            tracing::debug!(path = %path.display(), at = "config", "speech lane skipped");
             return None;
         }
         let fail = |at: &str, err: String| {
@@ -3572,6 +4181,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if samples.is_empty() {
             return Some(Vec::new());
         }
+        _phase.set_audio_samples(samples.len());
         let ranges: Vec<(usize, usize)> = {
             let mut vad = match plane.vad.lock() {
                 Ok(guard) => guard,
@@ -3581,12 +4191,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
             };
             match vad.scan(&samples) {
-                Ok(segs) if segs.is_empty() => {
-                    // VAD silent (pure-music head without clear speech
-                    // activity): still transcribe the decoded head so
-                    // sung lyrics stay reachable.
-                    vec![(0, samples.len())]
-                }
+                // No VAD segments means no speech evidence in this head.
+                // Transcribing the decoded head anyway made instrumental
+                // tracks emit hallucinated lyrics, so stay metadata-only.
+                Ok(segs) if segs.is_empty() => Vec::new(),
                 Ok(segs) => segs.iter().map(|s| (s.start, s.end)).collect(),
                 Err(e) => {
                     fail("vad-scan", e);
@@ -3597,16 +4205,28 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let windows = Self::speech_windows_for(&ranges, SPEECH_WINDOW_SAMPLES_CAP);
         let mut segments: Vec<(String, Option<u32>)> = Vec::with_capacity(windows.len());
         for (start, end) in windows {
+            let Some((start, end)) = Self::clamp_window(start, end, samples.len()) else {
+                continue;
+            };
             match plane
                 .asr
                 .transcribe(&samples[start..end], ps_model::vad::VAD_SAMPLE_RATE as i32)
             {
-                Ok(text) if !text.text.trim().is_empty() => {
+                Ok(text) if text.text.trim().is_empty() => {}
+                Ok(text) => {
+                    if let Err(reason) = Self::admit_speech_window(&text, end - start) {
+                        tracing::debug!(
+                            path = %path.display(),
+                            at = "asr-admission",
+                            ?reason,
+                            "speech window refused"
+                        );
+                        continue;
+                    }
                     let start_s = u32::try_from(start / ps_model::vad::VAD_SAMPLE_RATE as usize)
                         .unwrap_or(u32::MAX);
                     segments.push((text.text.trim().to_owned(), Some(start_s)));
                 }
-                Ok(_) => {}
                 Err(e) => {
                     fail("asr", e.to_string());
                     // keep whatever earlier windows produced
@@ -3640,29 +4260,29 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
     }
 
-    /// Visual text lane over a pre-extracted keyframe sample (4B-3
-    /// refactor: extraction is shared with the identity pHash tail — ONE
-    /// ffmpeg pass per video). User ruling 2026-09-13: NO frame OCR —
-    /// on-screen text belongs to the embedded-subtitle lane (4B-1) or the
-    /// audio ASR lane (4B-4); hard subtitles defeat low-res keyframe OCR
-    /// anyway. `None` = no live visual models (caller falls through);
-    /// engaged runs answer `Some(segments)`, decode problems degrade
-    /// per-frame, never panic.
-    fn frame_text_segments(
+    /// 4B-3 ONE decode per keyframe feeds BOTH lanes: the visual text
+    /// segments (concept aliases + VLM captions, when the L1/L2 models are
+    /// live) and the DCT pHash identity tail. Extraction itself is shared
+    /// with the bundle — ONE ffmpeg pass per video. User ruling 2026-09-13:
+    /// NO frame OCR — on-screen text belongs to the embedded-subtitle lane
+    /// (4B-1) or the audio ASR lane (4B-4); hard subtitles defeat low-res
+    /// keyframe OCR anyway. `None` segments = no live visual models (caller
+    /// falls through); decode problems degrade per-frame, never panic.
+    fn video_frame_lanes(
         &self,
         frames: &[ps_media::frames::FrameJpeg],
         plane_arg: Option<&Arc<crate::ModelPlane>>,
-    ) -> Option<Vec<String>> {
+        object_id: u64,
+    ) -> (Option<Vec<String>>, Vec<u64>) {
         // Frames engage only for the visual lanes — OCR lives in the
         // subtitle/ASR/text lanes.
         let models_live = plane_arg.is_some_and(|models| {
             (self.config.l1 && models.det.is_some())
                 || (self.l2.load(Ordering::SeqCst) && models.vlm.is_some())
         });
-        if !models_live {
-            return None;
-        }
         let mut segments: Vec<String> = Vec::new();
+        let mut phashes: Vec<u64> =
+            Vec::with_capacity(frames.len().min(crate::identity::VIDEO_PHASHES_MAX));
         for frame in frames {
             // bounded decode: the caps mirror the photo header guards
             let decoded = match ps_media::frames::decode_rgb_frame(
@@ -3677,10 +4297,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     continue;
                 }
             };
+            // Identity evidence first, on the SAME decode the model lane
+            // below consumes: no second JPEG decode and no PDQ/sharpness/
+            // exposure work (that is the photo metrics path, not pHash).
+            if phashes.len() < crate::identity::VIDEO_PHASHES_MAX {
+                let phash = decoded.phash();
+                if phash != 0 {
+                    phashes.push(phash);
+                }
+            }
+            if !models_live {
+                continue;
+            }
             // Ledger scope stays photos (70A §5.1): keyframe concept rows
             // are deliberate noise for a per-visual-entity ledger.
             let (ocr_segs, concept_segs, caption_segs, _concept_rows) =
-                self.photo_frame_pipeline(&decoded, false, plane_arg);
+                self.photo_frame_pipeline(&decoded, false, plane_arg, object_id);
             debug_assert!(ocr_segs.is_empty());
             segments.extend(concept_segs);
             segments.extend(caption_segs);
@@ -3691,29 +4323,36 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 break;
             }
         }
-        Some(segments)
+        (models_live.then_some(segments), phashes)
     }
 
-    /// 4B-3: pHash per decoded keyframe; decode-refused frames (oversize,
-    /// corrupt) yield no entry and stay silent — identity evidence is
-    /// best-effort and never blocks the upsert.
-    fn phashes_of(frames: Option<Vec<ps_media::frames::FrameJpeg>>) -> Option<Vec<u64>> {
-        frames.map(|frames| {
-            frames
-                .iter()
-                .filter_map(|frame| {
-                    ps_media::frames::decode_rgb_frame(
-                        &frame.jpeg,
-                        ps_media::photo::PHOTO_DECODE_MAX_PIXELS,
-                        ps_media::photo::PHOTO_DECODE_MAX_AXIS,
-                    )
-                    .ok()
-                    .and_then(|decoded| decoded.into_metrics())
-                    .and_then(|metrics| metrics.phash)
-                    .filter(|phash| *phash != 0)
-                })
-                .collect()
+    /// Speech admission gate for one ASR window: a pure wrapper over
+    /// `ps_asr::speech_admission` that supplies the window duration.
+    /// Rejection is normal noise (music, breath, script salad) and never
+    /// counts into `speech_errors`.
+    pub(crate) fn admit_speech_window(
+        text: &ps_asr::AsrText,
+        window_samples: usize,
+    ) -> Result<(), ps_asr::SpeechRejection> {
+        let window_seconds = window_samples as f32 / ps_model::vad::VAD_SAMPLE_RATE as f32;
+        ps_asr::speech_admission(&ps_asr::SpeechEvidence {
+            text: &text.text,
+            tokens: &text.tokens,
+            confidence: text.confidence,
+            window_seconds,
         })
+    }
+
+    /// Clamps one ASR window to the decoded sample buffer. VAD output is
+    /// in range today (its segment ends are frame-quantised against the
+    /// same buffer), but a future backend or a corrupt model must degrade
+    /// to a skipped window, never a slice panic on user media.
+    pub(crate) fn clamp_window(start: usize, end: usize, len: usize) -> Option<(usize, usize)> {
+        if end <= start {
+            return None;
+        }
+        let end = end.min(len);
+        (end > start).then_some((start, end))
     }
 
     /// Pure window planner (testable without models): VAD sample ranges in
@@ -3725,6 +4364,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         ranges: &[(usize, usize)],
         max_window: usize,
     ) -> Vec<(usize, usize)> {
+        // A zero budget cannot advance the cursor; refusing it up front keeps
+        // this planner bounded instead of spinning on a zero-length window.
+        if max_window == 0 {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for (start, end) in ranges.iter().copied() {
             if end <= start {
@@ -3762,6 +4406,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         frame: &ps_media::photo::PhotoFrame,
         plane_arg: Option<&Arc<crate::ModelPlane>>,
     ) {
+        let _phase = crate::index_timing::start("lane.clip").object(object_id);
         let Some(models) = plane_arg else {
             return;
         };
@@ -3789,6 +4434,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     }
 
     fn embed_file_body(&self, object_id: u64, plane: &crate::ModelPlane, body: &[u8]) {
+        let _phase = crate::index_timing::start("lane.bge")
+            .object(object_id)
+            .bytes(u64::try_from(body.len()).unwrap_or(u64::MAX));
         let text = String::from_utf8_lossy(body);
         let text = truncate_utf8(text.as_ref(), ps_model::MAX_EMBED_TEXT_BYTES);
         let emb = (|| -> Result<Vec<f32>, String> {
@@ -3905,9 +4553,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
 
     /// Applies removals in bounded batches: object Delete → content segment
     /// Deletes → textstore Delete → state remove.
-    fn apply_removes(&self, removes: &[PlanRemove]) -> Result<(), String> {
-        let chunk = self.config.ingest_chunk_ops.max(4);
+    fn apply_removes(&self, removes: &[PlanRemove], honor_cancel: bool) -> Result<(), String> {
+        // bug #21: match the upsert lane — a mass remove pass must commit in
+        // bounded chunks instead of buffering the whole root for one commit.
+        let chunk = if removes.len() >= ADAPTIVE_MIN_PASS {
+            (removes.len() / 8)
+                .max(4)
+                .min(self.config.ingest_chunk_ops.max(4))
+        } else {
+            self.config.ingest_chunk_ops.max(4)
+        };
         for block in removes.chunks(chunk) {
+            if honor_cancel && self.maintenance_cancelled() {
+                self.reconcile_requested.store(true, Ordering::SeqCst);
+                return Err(CANCELLED_PASS.to_string());
+            }
             let mut obj_ops: Vec<IndexOp> = Vec::with_capacity(block.len());
             let mut content_ops: Vec<IndexOp> = Vec::new();
             let mut state_keys: Vec<Vec<u8>> = Vec::with_capacity(block.len());
@@ -4027,6 +4687,16 @@ where
         job: &crate::heavy::HeavyJob,
         plane: Option<&Arc<crate::ModelPlane>>,
     ) {
+        let _phase = crate::index_timing::start(match job.kind {
+            crate::heavy::HeavyKind::PhotoAnalyze => "heavy.photo",
+            crate::heavy::HeavyKind::VideoAnalyze => "heavy.video",
+        })
+        .object(job.object_id);
+        // A root that was unregistered (or a service that is stopping) must
+        // never start a fresh heavy job after purge.
+        if self.maintenance_cancelled() {
+            return;
+        }
         match job.kind {
             // Photos need the live plane (OCR/L1/CLIP all sit behind the
             // sessions); a broken-artifact run parks in the worker.
@@ -4034,9 +4704,9 @@ where
                 let Some(plane) = plane else {
                     return;
                 };
-                self.set_heavy_plane(Some(Arc::clone(plane)));
+                let plane_guard = self.arm_heavy_plane(Some(Arc::clone(plane)));
                 let result = self.force_rescan(&job.path);
-                self.set_heavy_plane(None);
+                drop(plane_guard);
                 self.finish_heavy_job(job, result);
             }
             // B6: the video worker runs without a live plane — pHash
@@ -4044,7 +4714,7 @@ where
             // lane just stays silent. An injected plane (e.g. a nearby
             // photo pass) enables the L1/L2 visual segments.
             crate::heavy::HeavyKind::VideoAnalyze => {
-                self.set_heavy_plane(plane.cloned());
+                let plane_guard = self.arm_heavy_plane(plane.cloned());
                 self.set_video_heavy_running(Some(job.object_id));
                 // The one-pass updater rewrites the identity row wholesale and
                 // reads the previous one best-effort, so a row it cannot decode
@@ -4058,20 +4728,47 @@ where
                     job.object_id,
                 ) {
                     Err(error) => Err(format!("identity read: {error}")),
-                    Ok(_) => {
-                        if let Some(bundle) = self.pipeline_bundle_for_job(&job.path) {
-                            self.set_pipeline_bundle(job.object_id, bundle);
-                            self.force_rescan(&job.path)
-                        } else {
-                            self.video_heavy_rescan(&job.path)
-                        }
-                    }
+                    // The light pass already committed subtitle/ASR and the
+                    // FileRecord; re-running the whole upsert here would fan
+                    // the video out twice (ASR, VLM, PicoDet, doc build).
+                    Ok(_) => self.video_heavy_rescan(&job.path),
                 };
                 self.set_video_heavy_running(None);
-                let _ = self.take_pipeline_bundle(job.object_id);
-                self.set_heavy_plane(None);
+                // Clear a handoff the rescan did not consume (cancelled,
+                // vanished, or type-swapped path) so it cannot leak into a
+                // later job for the same object id.
+                let _ = self.take_video_keyframes(job.object_id);
+                drop(plane_guard);
                 self.finish_heavy_job(job, result);
             }
+        }
+    }
+}
+
+/// RAII scope for the ADR-HEAVY-001 worker-plane injection armed by
+/// [`Indexer::arm_heavy_plane`]. Clearing in `Drop` covers every exit path of
+/// a rescan (early `return`, `?`, panic unwind), so the injection can never
+/// outlive the job that armed it - the exact failure shape of the 2026-10-26
+/// plane leak. Drop is idempotent and thread-checked: it never clears a slot
+/// armed by another thread.
+pub(crate) struct HeavyPlaneGuard<'a> {
+    slot: &'a Mutex<Option<(std::thread::ThreadId, Arc<crate::ModelPlane>)>>,
+    armed: bool,
+}
+
+impl Drop for HeavyPlaneGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let current = std::thread::current().id();
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if slot.as_ref().is_some_and(|(owner, _)| *owner == current) {
+            *slot = None;
         }
     }
 }
@@ -4232,6 +4929,15 @@ fn path_extension(path: &Path) -> String {
     })
 }
 
+/// Policy refusals (axis/pixel caps, explicit skip) are not faults: the
+/// container parsed and the caps declined the plane on purpose.
+fn photo_decode_is_policy_refusal(err: &ps_media::photo::PhotoError) -> bool {
+    matches!(
+        err,
+        ps_media::photo::PhotoError::TooLarge(_) | ps_media::photo::PhotoError::Skipped
+    )
+}
+
 /// True when the video already ships a sidecar subtitle file next to it.
 /// Bounded by construction: `sidecar_paths` returns a fixed handful (3
 /// extensions, optionally language-qualified by 9 tags), so this costs at
@@ -4246,10 +4952,18 @@ fn sidecar_subtitle_exists(video: &Path) -> bool {
 /// bounded by the scan's own max_files cap (scan_tree stops feeding there).
 struct RowVisitor<'a> {
     rows: &'a mut Vec<(ScanRow, PathBuf)>,
+    /// Set while the owning root is being unregistered: stop feeding rows at
+    /// the next file so a huge tree walk cannot delay teardown.
+    cancel: &'a AtomicBool,
 }
 
 impl ps_fs::ScanVisitor for RowVisitor<'_> {
     fn visit(&mut self, file: &ps_fs::ScannedFile) -> bool {
+        if self.cancel.load(Ordering::SeqCst) {
+            // `false` makes ps-fs report `truncated`, but reconcile checks the
+            // cancel flag before diff and never treats this as negative proof.
+            return false;
+        }
         self.rows.push((
             ScanRow {
                 object_id: path_object_id(&file.path),
@@ -4267,6 +4981,7 @@ mod tests {
     use super::*;
     use crate::test_support::tmp_dir;
     use crate::timed_test;
+    use proptest::prelude::*;
     use ps_engine_state::{StateBackend, open_state_store};
     use ps_search::backend::LexicalRequest;
     use ps_search::memory_backend::MemoryBackend;
@@ -4294,6 +5009,43 @@ mod tests {
         assert_eq!(segs[3].origin, SegmentOrigin::Semantic);
         // empty lanes stay empty without panicking
         assert!(photo_lane_segments(&[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn photo_vector_slice_omits_concepts_and_orders_ocr_before_caption() {
+        let s = photo_vector_slice(
+            &["招牌：面馆".to_owned()],
+            &["一家街边小面馆".to_owned(), "夜晚的店面".to_owned()],
+        );
+        assert_eq!(
+            s,
+            vec![
+                "招牌：面馆".to_owned(),
+                "一家街边小面馆".to_owned(),
+                "夜晚的店面".to_owned()
+            ],
+            "{s:?}"
+        );
+    }
+
+    #[test]
+    fn photo_vector_slice_empty_lanes_stay_empty() {
+        assert!(photo_vector_slice(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn photo_vector_slice_caption_only_photo_still_gets_vector_text() {
+        // The regression this guards: a photo with no OCR text but a VLM
+        // caption used to reach BGE with an empty slice (no vector row).
+        let s = photo_vector_slice(&[], &["一张夜晚的街景".to_owned()]);
+        assert_eq!(s, vec!["一张夜晚的街景".to_owned()], "{s:?}");
+    }
+
+    #[test]
+    fn photo_vector_slice_single_ocr_segment_is_the_whole_slice() {
+        let s = photo_vector_slice(&["MENU".to_owned()], &[]);
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(s[0], "MENU");
     }
 
     #[test]
@@ -4595,6 +5347,51 @@ mod tests {
                 ..IndexerConfig::default()
             },
         )
+    }
+
+    #[test]
+    fn photo_decode_policy_refusal_classification_covers_every_variant() {
+        assert!(photo_decode_is_policy_refusal(
+            &ps_media::photo::PhotoError::TooLarge(42)
+        ));
+        assert!(photo_decode_is_policy_refusal(
+            &ps_media::photo::PhotoError::Skipped
+        ));
+        assert!(!photo_decode_is_policy_refusal(
+            &ps_media::photo::PhotoError::Unsupported
+        ));
+        assert!(!photo_decode_is_policy_refusal(
+            &ps_media::photo::PhotoError::Encode("encoder".to_owned())
+        ));
+        assert!(!photo_decode_is_policy_refusal(
+            &ps_media::photo::PhotoError::Io(std::io::Error::other("io"))
+        ));
+    }
+
+    #[test]
+    fn oversized_photo_counts_as_policy_skip_not_an_ocr_fault() {
+        let dir = tmp_dir("ps-engine", "photo-decode-refused");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        // IHDR-only PNG declaring 9000x9000: the header parses, the axis
+        // cap declines the plane and no pixel payload is needed.
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(&[0, 0, 0, 13]);
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&9000u32.to_be_bytes());
+        bytes.extend_from_slice(&9000u32.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
+        std::fs::write(root.join("huge.png"), &bytes).expect("fixture");
+
+        let indexer = make_indexer("photo-decode-refused", &root);
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 1, "header-grade metadata still lands");
+        assert_eq!(indexer.photo_decode_refused(), 1, "policy skip counted");
+        assert_eq!(
+            indexer.ocr_errors(),
+            0,
+            "a policy skip must not be reported as an OCR lane fault"
+        );
     }
 
     /// Lets the debounce quiet window lapse so enqueued entries are due.
@@ -4979,6 +5776,21 @@ mod tests {
             .join("../../_tmp/downloads/det-bench/coco/val2017/000000000139.jpg")
     }
 
+    /// Stages the elected COCO living-room frame at `dest`, or reports the
+    /// honest skip when this machine lacks the `_tmp` download. A missing
+    /// external download must not read as a failure, and must not be faked
+    /// with a synthetic stand-in: the assertions below depend on the real
+    /// COCO detections this specific frame carries (AGENTS 11).
+    fn copy_living_room_frame(dest: &Path) -> Option<PathBuf> {
+        let frame = living_room_frame();
+        if std::fs::metadata(&frame).is_err() {
+            eprintln!("skip: COCO living-room frame absent ({})", frame.display());
+            return None;
+        }
+        std::fs::copy(&frame, dest).expect("living frame copy");
+        Some(dest.to_path_buf())
+    }
+
     fn mux_frame_video(root: &Path, stem: &str, jpeg: &Path) -> PathBuf {
         let binary = ps_media::track::discover_binary().expect("ffmpeg present");
         let mp4 = root.join(format!("{stem}.mp4"));
@@ -5068,6 +5880,26 @@ mod tests {
         }
         total
     }
+
+    timed_test!(
+        reconcile_publishes_census_denominator_with_policy_skips,
+        10,
+        {
+            let root = tmp_dir("census-denominator", "root");
+            write_file(&root, "visible.txt", "visible text");
+            write_file(&root, ".hidden.txt", "hidden text");
+            let indexer = make_indexer("census-denominator", &root);
+
+            indexer.reconcile().expect("reconcile succeeds");
+            assert_eq!(indexer.indexed_files(), 1);
+            assert_eq!(indexer.skipped_files(), 1);
+            assert_eq!(indexer.expected_files(), 2);
+            assert_eq!(
+                indexer.indexed_files() + indexer.skipped_files(),
+                indexer.expected_files()
+            );
+        }
+    );
 
     timed_test!(hidden_indexing_policy_reconciles_both_directions, 10, {
         let root = tmp_dir("hidden-policy", "root");
@@ -6768,6 +7600,26 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     // segments, a TextStore body and one object-level vector row. All
     // artifact-gated: machines without the model cache skip.
     // ------------------------------------------------------------------
+    /// Repo root as seen from this crate (`CARGO_MANIFEST_DIR` = crates/ps-engine).
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// Resolves one model artifact, preferring the CANONICAL runtime layout the
+    /// daemon loads and `staging` ships (`_tmp/models/...`) and falling back to
+    /// the legacy bake-off dumps (`_tmp/downloads/...`). Mirrors
+    /// `clip_artifact_dir`. `None` keeps a model-path test skip-clean instead of
+    /// faking a component (AGENTS 11: real components or skip).
+    fn model_artifact(canonical: &str, legacy: &str) -> Option<PathBuf> {
+        let root = repo_root();
+        [
+            root.join("_tmp/models").join(canonical),
+            root.join("_tmp/downloads").join(legacy),
+        ]
+        .into_iter()
+        .find(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0))
+    }
+
     struct Ppocr {
         det: PathBuf,
         cls: PathBuf,
@@ -6775,16 +7627,29 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         keys: PathBuf,
     }
 
+    /// The photo the OCR lane is proven on. The model quartet alone is not
+    /// enough for a photo test (it needs decodable bytes), so the sample gate
+    /// stays part of the artifact gate.
+    fn ppocr_sample_path() -> Option<PathBuf> {
+        model_artifact("ppocr/sample1.jpg", "ppocrv4/sample1.jpg")
+    }
+
     fn ppocr_artifacts() -> Option<Ppocr> {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/ppocrv4");
-        let det = dir.join("ch_PP-OCRv4_det_infer.onnx");
-        let cls = dir.join("ch_ppocr_mobile_v2.0_cls.onnx");
-        let rec = dir.join("ch_PP-OCRv4_rec_infer.onnx");
-        let keys = dir.join("ppocr_keys_v1.txt");
-        let sample = dir.join("sample1.jpg");
-        let sample_ready = std::fs::read(&sample).is_ok_and(|bytes| !bytes.is_empty());
-        let ready = det.exists() && cls.exists() && rec.exists() && keys.exists() && sample_ready;
-        ready.then_some(Ppocr {
+        let det = model_artifact(
+            "ppocr/ch_PP-OCRv4_det_infer.onnx",
+            "ppocrv4/ch_PP-OCRv4_det_infer.onnx",
+        )?;
+        let cls = model_artifact(
+            "ppocr/ch_ppocr_mobile_v2.0_cls.onnx",
+            "ppocrv4/ch_ppocr_mobile_v2.0_cls.onnx",
+        )?;
+        let rec = model_artifact(
+            "ppocr/ch_PP-OCRv4_rec_infer.onnx",
+            "ppocrv4/ch_PP-OCRv4_rec_infer.onnx",
+        )?;
+        let keys = model_artifact("ppocr/ppocr_keys_v1.txt", "ppocrv4/ppocr_keys_v1.txt")?;
+        ppocr_sample_path()?;
+        Some(Ppocr {
             det,
             cls,
             rec,
@@ -6793,11 +7658,15 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     }
 
     fn bge_dir() -> Option<PathBuf> {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/bge-small-zh-v1.5");
-        let ready =
-            dir.join("onnx_model_quantized.onnx").exists() && dir.join("tokenizer.json").exists();
-        ready.then_some(dir)
+        let root = repo_root();
+        [
+            root.join("_tmp/models"),
+            root.join("_tmp/downloads/bge-small-zh-v1.5"),
+        ]
+        .into_iter()
+        .find(|dir| {
+            dir.join("onnx_model_quantized.onnx").exists() && dir.join("tokenizer.json").exists()
+        })
     }
 
     /// Builds an indexer wired to the full model plane and a real FlatStore
@@ -7028,8 +7897,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     }
 
     fn sample_photo(root: &Path, name: &str) -> PathBuf {
-        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
+        let sample = ppocr_sample_path().expect("ppocr sample photo present");
         let photo = root.join(name);
         // Byte-write create (NOT fs::copy): Windows CopyFileExW resolves the
         // target case-insensitively, so a PLAIN.JPG request would silently
@@ -7043,38 +7911,49 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     /// Elected L1 artifact (ADR-MODEL-005 §4c) when the bake-off dump is
     /// present; `None` keeps concept-lane tests skip-clean.
     fn picodet_artifact() -> Option<PathBuf> {
-        let onnx = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/det-bench/picodet_s_416.onnx");
-        onnx.exists().then_some(onnx)
+        model_artifact("picodet/picodet_s_416.onnx", "det-bench/picodet_s_416.onnx")
     }
 
-    /// Elected L2-CLIP artifacts (ADR-MODEL-005 §1a) when the emb-bench
-    /// dump is present; builds a REAL dual-tower plane on a fresh
-    /// image-vectors store under the test dir. `None` keeps recall tests
-    /// skip-clean (CI without the 890MB dump).
+    /// Resolves the CLIP artifact trio. Prefers the SAME dir the daemon
+    /// loads at runtime (`_tmp/models/clip`), then the emb-bench bake-off
+    /// dump. `None` keeps recall tests skip-clean on CI without the dump.
+    fn clip_artifact_dir() -> Option<PathBuf> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        [
+            root.join("_tmp/models/clip"),
+            root.join("_tmp/downloads/emb-bench/mclip"),
+        ]
+        .into_iter()
+        .find(|dir| {
+            dir.join("text_tower.onnx").exists()
+                && dir.join("vision_tower.onnx").exists()
+                && dir.join("tokenizer.json").exists()
+        })
+    }
+
+    /// Builds a REAL dual-tower plane on a fresh image-vectors store under
+    /// the test dir from the elected artifacts; `None` keeps recall tests
+    /// skip-clean when neither artifact dir is present.
     fn clip_plane() -> Option<std::sync::Arc<crate::ClipPlane>> {
-        let emb_dir =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/emb-bench");
-        let text_onnx = emb_dir.join("mclip/text_tower.onnx");
-        let vision_onnx = emb_dir.join("clip-vit-base-patch32/vision_tower.onnx");
-        let tokenizer = emb_dir.join("mclip/tokenizer.json");
-        if !(text_onnx.exists() && vision_onnx.exists() && tokenizer.exists()) {
-            return None;
-        }
+        let art = clip_artifact_dir()?;
+        let text_onnx = art.join("text_tower.onnx");
+        let vision_onnx = art.join("vision_tower.onnx");
+        let tokenizer = art.join("tokenizer.json");
         let name = "clip-plane";
         let dir = tmp_dir("emb-clip", name);
-        let text = ps_model::clip::ClipTextTower::open(&text_onnx, &tokenizer, 1).ok()?;
         let image = ps_model::clip::ClipImageTower::open(&vision_onnx, 1).ok()?;
         let image_vectors = ps_vectors::FlatStore::open(
             &dir.join("image-vectors.bin"),
             ps_model::clip::CLIP_EMBED_DIM,
         )
         .expect("image vectors store");
-        Some(std::sync::Arc::new(crate::ClipPlane {
-            text: std::sync::Mutex::new(text),
-            image: Some(std::sync::Mutex::new(image)),
-            image_vectors: std::sync::Arc::new(image_vectors),
-        }))
+        Some(std::sync::Arc::new(crate::ClipPlane::new(
+            text_onnx,
+            tokenizer,
+            1,
+            Some(std::sync::Mutex::new(image)),
+            std::sync::Arc::new(image_vectors),
+        )))
     }
 
     fn ocrl(text: &str, conf: f32) -> (ps_model::ocr::TextBox, ps_model::ocr::OcrLine) {
@@ -7150,6 +8029,142 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&[], 0.5, 0).is_empty());
     });
 
+    timed_test!(ocr_body_admission_keeps_short_high_value_ascii_ids, 5, {
+        type I = Indexer<ObjBackend, ContentBackend>;
+
+        // The 2026-10-29 E2E fixture: an asset tag plus a room name carries
+        // 9 effective chars, under the 15-char floor, yet it is the exact
+        // content the user searches for ("QZP8842", "白鹭酒店").
+        let card = [ocrl("QZP8842", 0.95), ocrl("白鹭酒店", 0.93)];
+        assert_eq!(
+            I::ocr_body_admitted(&card, 0.5, 15),
+            vec!["QZP8842".to_owned(), "白鹭酒店".to_owned()],
+            "short but identifier-shaped images are admitted whole"
+        );
+
+        // Run-length boundary: 3 chars stay out, 4 chars mix in.
+        assert!(I::ocr_body_admitted(&[ocrl("A1B", 0.9)], 0.5, 15).is_empty());
+        assert_eq!(I::ocr_body_admitted(&[ocrl("A1B2", 0.9)], 0.5, 15).len(), 1);
+        assert_eq!(
+            I::ocr_body_admitted(&[ocrl("R2D2 维修记录", 0.9)], 0.5, 15).len(),
+            1
+        );
+
+        // Timestamp / UI-trace noise must stay metadata-only (2026-09-10
+        // ruling): pure digits, pure letters, and punctuation-split dates.
+        for noise in [
+            "2026",
+            "1234",
+            "163804026",
+            "10:29",
+            "2026-10-29",
+            "10:29:07",
+            "2026/10/29",
+            "IMG",
+            "abcd",
+            "AM",
+            "8",
+        ] {
+            assert!(
+                I::ocr_body_admitted(&[ocrl(noise, 0.95)], 0.5, 15).is_empty(),
+                "{noise:?} must stay below the gate"
+            );
+        }
+
+        // Full-width glyphs are not normalized into an ASCII identifier.
+        assert!(
+            I::ocr_body_admitted(&[ocrl("ＡＢＣ１２３４", 0.95)], 0.5, 15).is_empty(),
+            "full-width runs do not qualify"
+        );
+
+        // A low-conf identifier is dropped BEFORE counting, so it cannot
+        // smuggle a noisy image past the gate.
+        assert!(
+            I::ocr_body_admitted(&[ocrl("QZP8842", 0.4)], 0.5, 15).is_empty(),
+            "conf floor applies before the identifier exception"
+        );
+
+        // NaN floor still reads nothing.
+        assert!(I::ocr_body_admitted(&card, f32::NAN, 15).is_empty());
+
+        // min_chars = 0 keeps its old meaning (conf gate only).
+        assert_eq!(I::ocr_body_admitted(&[ocrl("ab", 0.9)], 0.5, 0).len(), 1);
+
+        // Empty input never produces an admitted line.
+        assert!(I::ocr_body_admitted(&[], 0.5, 15).is_empty());
+        assert!(!I::has_high_value_ascii_id(&[]));
+        assert!(!I::has_high_value_ascii_id(&[String::new()]));
+    });
+
+    proptest! {
+        #[test]
+        fn high_value_ascii_id_accepts_any_mixed_alnum_run(
+            letters in "[A-Za-z]{1,8}",
+            digits in "[0-9]{1,8}",
+            left in "[a-z0-9]{0,6}",
+            right in "[a-z0-9]{0,6}",
+        ) {
+            // Any contiguous letter+digit run of length >= 4 qualifies.
+            let token = format!("{letters}{digits}");
+            let text = format!("{left}{token}{right}");
+            prop_assume!(token.len() >= 4);
+            prop_assert!(
+                Indexer::<ObjBackend, ContentBackend>::has_high_value_ascii_id(std::slice::from_ref(&text)),
+                "{text:?} carries a mixed run"
+            );
+            prop_assert_eq!(
+                Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&[ocrl(&text, 0.9)], 0.5, 15).len(),
+                1
+            );
+        }
+
+        #[test]
+        fn digit_or_letter_only_runs_never_qualify(
+            digits in "[0-9]{1,12}",
+            letters in "[A-Za-z]{1,12}",
+        ) {
+            prop_assert!(
+                !Indexer::<ObjBackend, ContentBackend>::has_high_value_ascii_id(std::slice::from_ref(&digits)),
+                "{digits:?} is digit-only"
+            );
+            prop_assert!(
+                !Indexer::<ObjBackend, ContentBackend>::has_high_value_ascii_id(std::slice::from_ref(&letters)),
+                "{letters:?} is letter-only"
+            );
+        }
+
+        #[test]
+        fn admission_with_floor_is_never_empty_below_min_chars(
+            text in "[一-鿿A-Za-z0-9：:，,。. -]{0,24}",
+        ) {
+            // Contract: below the character floor the only admission path is
+            // the identifier exception, and it agrees with the predicate.
+            let got = Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(
+                &[ocrl(&text, 0.9)], 0.5, 15,
+            );
+            // The gate trims each line before counting, so the property must
+            // read the trimmed form (leading/trailing blanks are not content).
+            let trimmed = text.trim();
+            let qualifies =
+                Indexer::<ObjBackend, ContentBackend>::has_high_value_ascii_id(&[trimmed.to_owned()]);
+            if trimmed.is_empty() {
+                prop_assert!(got.is_empty());
+            } else if trimmed.chars().count() >= 15 {
+                prop_assert_eq!(got.len(), 1);
+            } else {
+                prop_assert_eq!(got.len(), usize::from(qualifies));
+            }
+        }
+
+        #[test]
+        fn ascii_scan_never_panics_on_arbitrary_unicode(text in "[\\u{20}-\\u{7e}\\u{4e00}-\\u{9fff}]{0,40}") {
+            let lines = vec![text];
+            // Both entry points must stay total on arbitrary input.
+            let _ = Indexer::<ObjBackend, ContentBackend>::has_high_value_ascii_id(&lines);
+            let _ = Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&[ocrl(&lines[0], 0.9)], 0.5, 15);
+        }
+    }
+
     timed_test!(photo_ocr_text_becomes_lexical_segments_and_body, 120, {
         let root = tmp_dir("ocr-plane", "root");
         let Some((indexer, model_plane)) =
@@ -7180,13 +8195,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .ocr
             .as_ref()
             .expect("ocr session present")
-            .pick()
+            .with_session(|session| {
+                session.recognize(
+                    usize::try_from(h).unwrap_or(0),
+                    usize::try_from(w).unwrap_or(0),
+                    &rgb,
+                )
+            })
             .expect("tier session")
-            .recognize(
-                usize::try_from(h).unwrap_or(0),
-                usize::try_from(w).unwrap_or(0),
-                &rgb,
-            )
             .expect("recognize");
         lines.sort_by(|a, b| b.1.conf.total_cmp(&a.1.conf));
         let best = &lines[0].1.text;
@@ -7229,12 +8245,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
         };
-        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
-        if !sample.exists() {
+        let Some(sample) = ppocr_sample_path() else {
             eprintln!("skip: ppocr sample missing");
             return;
-        }
+        };
         let jpeg = std::fs::read(&sample).expect("sample read");
         let pdf = crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(&jpeg)]);
         let scanned = root.join("scan.pdf");
@@ -7263,12 +8277,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
         };
-        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
-        if !sample.exists() {
+        let Some(sample) = ppocr_sample_path() else {
             eprintln!("skip: ppocr sample missing");
             return;
-        }
+        };
         let jpeg = std::fs::read(&sample).expect("sample read");
         let pdf = crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(&jpeg)]);
         let scanned = root.join("scan.pdf");
@@ -7291,12 +8303,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             eprintln!("skip: ppocr/bge artifacts missing");
             return;
         };
-        let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/ppocrv4/sample1.jpg");
-        if !sample.exists() {
+        let Some(sample) = ppocr_sample_path() else {
             eprintln!("skip: ppocr sample missing");
             return;
-        }
+        };
         let jpeg = std::fs::read(&sample).expect("sample read");
         let plan = |path: PathBuf| PlanUpsert {
             path,
@@ -7339,7 +8349,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             indexer.scanned_pdf_segments(&plan(corrupt_file)).is_empty(),
             "corrupt page image degrades to empty"
         );
-        // over-pixel page image (16.79M px > 16_320_000 cap)
+        // over-pixel page image (fixture side derived just above the pixel cap)
         let big = crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(
             &crate::pdf::test_big_jpeg(),
         )]);
@@ -7391,9 +8401,9 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // high-confidence COCO objects (tv/chairs at 0.9+), so the lane
         // is guaranteed rows on this sample.
         let photo = sample_photo(&root, "ledger.jpg");
-        let frame = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/det-bench/coco/val2017/000000000139.jpg");
-        std::fs::copy(&frame, &photo).expect("living frame copy");
+        if copy_living_room_frame(&photo).is_none() {
+            return;
+        }
         let report = indexer.reconcile().expect("reconcile");
         assert_eq!(report.upserted, 1);
         assert_eq!(store.n_docs(), 1, "one photo backed the ledger");
@@ -7405,7 +8415,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let decoded = ps_media::photo::PhotoFrame::decode(&photo).expect("pipeline frame decode");
         let plane = indexer.analysis_plane_snapshot();
         let (_, concept_segs, _, lanes) =
-            indexer.photo_frame_pipeline(&decoded, true, plane.as_ref());
+            indexer.photo_frame_pipeline(&decoded, true, plane.as_ref(), 7);
         assert!(!lanes.is_empty(), "living room has detectable objects");
         for row in &lanes {
             assert!(row.score > 0.0 && row.score <= 1.0, "{row:?}");
@@ -7458,11 +8468,33 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let obj_id = path_object_id(&photo);
 
         // The store carries the object row and it is retrievable with a
-        // self-similar query: exact same body text embeds to itself.
+        // self-similar query. The doc-side slice is OCR ++ captions: concept
+        // aliases land in the lexical/concept planes and in the TextStore
+        // body, never in the vector text, so the body is NOT the embedded
+        // string whenever PicoDet admitted a class (this test used to embed
+        // the raw body and read 0.88 instead of 1.0). Rebuild the exact
+        // slice through the same production helpers the upsert uses, so a
+        // future lane-order change fails here instead of drifting silently.
         let body = indexer.textstore.get(ContentId(obj_id)).expect("body");
         assert!(!body.is_empty(), "ocr body present");
-        let query_text = String::from_utf8_lossy(&body).into_owned();
-        let query_text = truncate_utf8(query_text.as_str(), ps_model::MAX_EMBED_TEXT_BYTES);
+        let frame = ps_media::photo::PhotoFrame::decode(&photo).expect("decode sample");
+        let (ocr, concept, caption) = indexer.photo_segments("jpg", &frame);
+        assert!(!ocr.is_empty(), "ocr segments present");
+        let vector_text = photo_vector_slice(&ocr, &caption).join("\n");
+        if concept.is_empty() {
+            assert_eq!(
+                String::from_utf8_lossy(&body),
+                vector_text,
+                "without concept rows the body IS the vector text"
+            );
+        } else {
+            assert_ne!(
+                String::from_utf8_lossy(&body),
+                vector_text,
+                "concept rows stay body-only; the vector slice must omit them"
+            );
+        }
+        let query_text = truncate_utf8(vector_text.as_str(), ps_model::MAX_EMBED_TEXT_BYTES);
         let qvec = model_plane
             .bge
             .lock()
@@ -7502,9 +8534,9 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // decode fans out OCR(no live ocr)/L1/concept + the new CLIP read,
         // landing ONE aligned 512-dim row in the second store.
         let living = sample_photo(&root, "living.jpg");
-        let frame = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/det-bench/coco/val2017/000000000139.jpg");
-        std::fs::copy(&frame, &living).expect("living frame copy");
+        if copy_living_room_frame(&living).is_none() {
+            return;
+        }
         let report = indexer.reconcile().expect("reconcile embeds image");
         assert_eq!(report.upserted, 1);
         let store = &clip.image_vectors;
@@ -7531,15 +8563,12 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // Cross-modal text probe (real text tower): a Chinese query with
         // MAYBE-certain semantics only asserts the plumb (finite score),
         // never a threshold — calibration slice owns thresholds.
-        let qv = clip
-            .text
-            .lock()
-            .expect("text tower")
-            .embed(&[String::from("客厅里的电视").as_str()])
-            .expect("zh query embed")
-            .into_iter()
-            .next()
-            .expect("zh row");
+        assert!(
+            !clip.text_loaded(),
+            "text tower must stay unopened until the first query embed"
+        );
+        let qv = clip.embed_text("客厅里的电视").expect("zh query embed");
+        assert!(clip.text_loaded(), "first query embed opens the tower");
         let zh_hits = store.search(&qv, 5).expect("zh scan");
         assert!(zh_hits.iter().all(|hit| hit.similarity.is_finite()));
         // determinism: same query twice → identical top row
@@ -7551,6 +8580,18 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 "deterministic ranking broke: {top:?} vs {again:?}"
             );
         }
+
+        // Query-plane RAM bound: once the query is answered the 515MB
+        // text session must be releasable again (idle reaper path).
+        assert!(
+            clip.release_text_if_idle(std::time::Duration::ZERO),
+            "idle step must free the query-side text session"
+        );
+        assert!(!clip.text_loaded(), "released session is gone");
+        assert!(
+            !clip.release_text_if_idle(std::time::Duration::ZERO),
+            "second idle step is a no-op"
+        );
     });
 
     timed_test!(photo_lanes_off_degrade_per_plane, 120, {
@@ -7590,7 +8631,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     .is_empty(),
                 "no body"
             );
-            assert_eq!(vectors, 0, "no vector row without OCR text");
+            assert_eq!(vectors, 0, "no vector row without any text segment");
             assert_eq!(indexer.ocr_errors(), 0);
             assert_eq!(indexer.l1_errors(), 0);
             return;
@@ -7686,6 +8727,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         fail_from: usize,
         windows_seen: std::sync::Mutex<Vec<usize>>,
         delay_ms: Option<u64>,
+        confidence: Option<f32>,
+        tokens: Vec<ps_asr::AsrToken>,
     }
     impl ps_asr::AsrBackend for FakeAsr {
         fn transcribe(&self, samples: &[f32], _rate: i32) -> ps_asr::AsrResult<ps_asr::AsrText> {
@@ -7703,7 +8746,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             Ok(ps_asr::AsrText {
                 text: format!("{}窗口{}", self.text, suffix),
                 lang: "zh".into(),
-                tokens: Vec::new(),
+                tokens: self.tokens.clone(),
+                confidence: self.confidence,
             })
         }
         fn available(&self) -> bool {
@@ -7712,27 +8756,34 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     }
     impl FakeAsr {
         fn ok(text: &str) -> std::sync::Arc<Self> {
-            std::sync::Arc::new(Self {
-                text: text.to_owned(),
-                fail_from: usize::MAX,
-                windows_seen: std::sync::Mutex::new(Vec::new()),
-                delay_ms: None,
-            })
+            Self::build(text, usize::MAX, None, None, Vec::new())
         }
         fn fail_after(text: &str, n: usize) -> std::sync::Arc<Self> {
-            std::sync::Arc::new(Self {
-                text: text.to_owned(),
-                fail_from: n,
-                windows_seen: std::sync::Mutex::new(Vec::new()),
-                delay_ms: None,
-            })
+            Self::build(text, n, None, None, Vec::new())
         }
         fn sloth(text: &str, delay_ms: u64) -> std::sync::Arc<Self> {
+            Self::build(text, usize::MAX, Some(delay_ms), None, Vec::new())
+        }
+        fn with_confidence(text: &str, confidence: f32) -> std::sync::Arc<Self> {
+            Self::build(text, usize::MAX, None, Some(confidence), Vec::new())
+        }
+        fn with_tokens(text: &str, tokens: Vec<ps_asr::AsrToken>) -> std::sync::Arc<Self> {
+            Self::build(text, usize::MAX, None, None, tokens)
+        }
+        fn build(
+            text: &str,
+            fail_from: usize,
+            delay_ms: Option<u64>,
+            confidence: Option<f32>,
+            tokens: Vec<ps_asr::AsrToken>,
+        ) -> std::sync::Arc<Self> {
             std::sync::Arc::new(Self {
                 text: text.to_owned(),
-                fail_from: usize::MAX,
+                fail_from,
                 windows_seen: std::sync::Mutex::new(Vec::new()),
-                delay_ms: Some(delay_ms),
+                delay_ms,
+                confidence,
+                tokens,
             })
         }
         fn total_windows(&self) -> usize {
@@ -7821,20 +8872,139 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     }
 
-    timed_test!(speech_lane_transcribes_full_file_when_vad_silent, 10, {
-        let root = tmp_dir("speech-full", "root");
+    #[test]
+    fn speech_windows_zero_budget_yields_none() {
+        // A zero budget must not spin: the planner refuses it instead of
+        // emitting zero-length windows forever.
+        assert!(
+            Indexer::<ObjBackend, ContentBackend>::speech_windows_for(
+                &[(0, MIN_SPEECH_WINDOW_SAMPLES * 8)],
+                0
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn clamp_window_bounds_every_vad_range() {
+        let clamp = Indexer::<ObjBackend, ContentBackend>::clamp_window;
+        assert_eq!(clamp(0, 10, 10), Some((0, 10)));
+        assert_eq!(clamp(0, usize::MAX, 10), Some((0, 10)));
+        assert_eq!(clamp(4, 10, 10), Some((4, 10)));
+        assert_eq!(clamp(10, 20, 10), None);
+        assert_eq!(clamp(12, 20, 10), None);
+        assert_eq!(clamp(5, 5, 10), None);
+        assert_eq!(clamp(6, 5, 10), None);
+        assert_eq!(clamp(0, 0, 0), None);
+    }
+
+    timed_test!(speech_lane_stays_metadata_only_when_vad_silent, 10, {
+        let root = tmp_dir("speech-silent", "root");
         let asr = FakeAsr::ok("歌词");
         // 2s audio, VAD says nothing (pure music semantics)
         let samples = vec![0i16; 2 * 16_000];
         let wav = speech_wav(&root, "tone.wav", &samples);
-        let indexer = make_speech_indexer("speech-full", &root, true, Vec::new(), asr.clone());
+        let indexer = make_speech_indexer("speech-silent", &root, true, Vec::new(), asr.clone());
         indexer.reconcile().expect("reconcile");
-        let hits = content_hits(&indexer, "歌词", 10);
-        assert_eq!(hits.len(), 1, "transcript became a content segment");
-        // full-length single window (decoded == 32k samples? 2s = 32k)
-        assert_eq!(fake_vad_scale(&asr), vec![32_000]);
+        assert!(
+            content_hits(&indexer, "歌词", 10).is_empty(),
+            "silent VAD must not synthesize a transcript"
+        );
+        assert!(
+            fake_vad_scale(&asr).is_empty(),
+            "silent VAD must never call ASR"
+        );
         assert_eq!(indexer.speech_errors(), 0);
         assert!(wav.is_file());
+    });
+
+    timed_test!(speech_lane_rejects_low_confidence_window, 10, {
+        let root = tmp_dir("speech-conf", "root");
+        let asr = FakeAsr::with_confidence("低分", -2.5);
+        speech_wav(&root, "quiet.wav", &vec![7i16; 16_000]);
+        let indexer = make_speech_indexer(
+            "speech-conf",
+            &root,
+            true,
+            vec![ps_model::vad::VadSegment {
+                start: 0,
+                end: 16_000,
+            }],
+            asr.clone(),
+        );
+        indexer.reconcile().expect("reconcile");
+        assert!(content_hits(&indexer, "低分", 10).is_empty());
+        assert_eq!(fake_vad_scale(&asr), vec![16_000], "window was attempted");
+        assert_eq!(
+            indexer.speech_errors(),
+            0,
+            "admission refusal is not a fault"
+        );
+    });
+
+    timed_test!(speech_lane_rejects_sparse_timeline_window, 10, {
+        let root = tmp_dir("speech-sparse", "root");
+        let tokens = vec![
+            ps_asr::AsrToken {
+                text: "a".into(),
+                ts: 0.0,
+            },
+            ps_asr::AsrToken {
+                text: "b".into(),
+                ts: 0.2,
+            },
+        ];
+        let asr = FakeAsr::with_tokens("杂音", tokens);
+        speech_wav(&root, "music.wav", &vec![9i16; 32_000]);
+        let indexer = make_speech_indexer(
+            "speech-sparse",
+            &root,
+            true,
+            vec![ps_model::vad::VadSegment {
+                start: 0,
+                end: 32_000,
+            }],
+            asr.clone(),
+        );
+        indexer.reconcile().expect("reconcile");
+        assert!(
+            content_hits(&indexer, "杂音", 10).is_empty(),
+            "two tokens in 2s must not become a segment"
+        );
+        assert_eq!(indexer.speech_errors(), 0);
+    });
+
+    timed_test!(speech_lane_accepts_dense_timeline_window, 10, {
+        let root = tmp_dir("speech-dense", "root");
+        let tokens = vec![
+            ps_asr::AsrToken {
+                text: "有".into(),
+                ts: 0.0,
+            },
+            ps_asr::AsrToken {
+                text: "效".into(),
+                ts: 0.3,
+            },
+            ps_asr::AsrToken {
+                text: "窗".into(),
+                ts: 0.6,
+            },
+        ];
+        let asr = FakeAsr::with_tokens("有效", tokens);
+        speech_wav(&root, "speech.wav", &vec![11i16; 16_000]);
+        let indexer = make_speech_indexer(
+            "speech-dense",
+            &root,
+            true,
+            vec![ps_model::vad::VadSegment {
+                start: 0,
+                end: 16_000,
+            }],
+            asr.clone(),
+        );
+        indexer.reconcile().expect("reconcile");
+        assert_eq!(content_hits(&indexer, "有效", 10).len(), 1);
+        assert_eq!(indexer.speech_errors(), 0);
     });
 
     timed_test!(speech_lane_split_by_vad_segments, 10, {
@@ -8414,6 +9584,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     // child spawns); the assertion is the regression gate, the recorded
     // number is the working baseline.
     timed_test!(perf_video_upsert_throughput_smoke, 300, {
+        // This probe spawns 20 ffmpeg/ffprobe children and saturates the CPU
+        // for ~13s. Without the gate it runs concurrently with the
+        // quiet-sample probes below and starves them past their deadline.
+        let _gate = crate::test_support::PerfGate::acquire();
         let Some(binary) = ps_media::track::discover_binary() else {
             eprintln!("skip: ffmpeg absent");
             return;
@@ -8474,7 +9648,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // so serialize every perf probe behind one OS file lock and retry
         // rounds until a quiet sample lands (bounded by a deadline). A real
         // parse regression never fits the budget and trips the assert once
-        // the deadline elapses.
+        // the deadline elapses. The window is 45s so a sample can still land
+        // after a full model-lane fan-out drains; the watchdog stays 60s.
         let _gate = crate::test_support::PerfGate::acquire();
         let one_round = || -> f64 {
             let mut walls: Vec<f64> = Vec::with_capacity(30);
@@ -8494,7 +9669,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         };
         let best_p95 = crate::test_support::measure_best_p95_until(
             200.0,
-            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(45),
             one_round,
         );
         // Debug-build gate (tests run unoptimized; release parses ~10x
@@ -8565,7 +9740,19 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             String::from_utf8_lossy(&mux.stderr)
         );
         let asr = FakeAsr::ok("台词");
-        let indexer = make_speech_indexer("vtrack-synth", &dir, true, Vec::new(), asr.clone());
+        // A synthetic sine is not speech; VAD therefore must be given an
+        // explicit voiced range so the test exercises demux → ASR rather
+        // than the (removed) silent-VAD full-head fallback.
+        let indexer = make_speech_indexer(
+            "vtrack-synth",
+            &dir,
+            true,
+            vec![ps_model::vad::VadSegment {
+                start: 0,
+                end: 16_000,
+            }],
+            asr.clone(),
+        );
         let report = indexer.reconcile().expect("reconcile");
         assert_eq!(report.upserted, 1);
         assert_eq!(
@@ -8574,7 +9761,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "track became content"
         );
         assert_eq!(indexer.speech_errors(), 0);
-        assert_eq!(asr.windows().len(), 1);
+        assert_eq!(asr.windows(), vec![16_000]);
     });
 
     timed_test!(video_track_gate_zero_keeps_videos_quiet, 15, {
@@ -8789,12 +9976,17 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     // ---- 3E real-artifact scenario (dolphin + silero present) ----
     /// Real SpeechPlane from dev artifacts; None skips the caller.
     fn real_speech_plane() -> Option<std::sync::Arc<crate::SpeechPlane>> {
-        let silero_dir =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/downloads/silero-vad");
-        let vad_file = ["onnx_model.onnx", "onnx_model_quantized.onnx"]
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut silero_dirs = vec![repo.join("_tmp/downloads/silero-vad")];
+        if let Some(models) = std::env::var_os("PS_MODEL_DIR") {
+            silero_dirs.push(PathBuf::from(models).join("silero"));
+        }
+        silero_dirs.push(repo.join("_tmp/models/silero"));
+        const VAD_NAMES: [&str; 2] = ["onnx_model.onnx", "onnx_model_quantized.onnx"];
+        let vad_file = silero_dirs
             .iter()
-            .map(|n| silero_dir.join(n))
-            .find(|p| p.exists())?;
+            .flat_map(|dir| VAD_NAMES.iter().map(move |name| dir.join(name)))
+            .find(|path| path.exists())?;
         let dol_dir = std::env::var_os("PS_ASR_DOLPHIN_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
@@ -9286,6 +10478,11 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 ..IndexerConfig::default()
             },
         );
+        let preview = Arc::new(
+            crate::PreviewCache::open_generate(&tmp_dir("vheavy-def", "preview"))
+                .expect("preview cache"),
+        );
+        indexer.set_preview_cache(Arc::clone(&preview));
         let _mp4 = mux_synth_video(&root, "clip");
         // Cheap subtitle lane runs on the light pass unconditionally.
         std::fs::write(
@@ -9325,6 +10522,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(
             phashes.is_empty(),
             "keyframe pHash must be deferred, got {phashes:?}"
+        );
+        assert!(
+            preview.entry_path(object_id).exists(),
+            "the deferred light pass must store the first-frame cover from the bundle it already sampled"
         );
     }
 
@@ -9366,8 +10567,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         crate::heavy::HeavySink::apply(&router, &job, None);
         router.unregister(indexer.root_id);
         assert!(
-            indexer.take_pipeline_bundle(object_id).is_none(),
-            "the worker must consume or clear its one-pass scratch bundle"
+            indexer.take_video_keyframes(object_id).is_none(),
+            "the worker must consume its one-pass keyframe handoff"
         );
 
         let identity = identity_by_id(&indexer, object_id);
@@ -9461,6 +10662,19 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .unwrap()
             .seg_count;
         assert!(subtitle_segs >= 1, "light pass keeps the subtitle prefix");
+        let object_before = indexer
+            .object_backend
+            .get(ObjectId(object_id))
+            .expect("object read before")
+            .expect("object doc before");
+        let sources_before: Vec<LexicalField> = [
+            LexicalField::SourceOcr,
+            LexicalField::SourceAsr,
+            LexicalField::SourceImageSemantic,
+        ]
+        .into_iter()
+        .filter(|field| object_before.fields.contains_key(field))
+        .collect();
 
         let job = queue.pop_batch(8).pop().expect("video job");
         crate::heavy::HeavySink::apply(&router, &job, Some(&plane));
@@ -9470,9 +10684,153 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .state_record(object_id)
             .expect("record after")
             .unwrap();
+        // B6 one-pass design: the light pass keeps the subtitle prefix and
+        // its TextStore body; the worker only fills the dedicated visual
+        // block and the identity tail. `seg_count` must therefore stay
+        // exactly where the light pass left it.
         assert_eq!(
             record.seg_count, subtitle_segs,
-            "keyframe-only updater must never touch the subtitle prefix"
+            "the visual-only worker must not rewrite the subtitle prefix"
+        );
+        assert!(
+            u64::from(record.seg_count) <= u64::try_from(MAX_SEGMENTS_PER_FILE).unwrap_or(u64::MAX),
+            "the prefix stays hard-bounded: {}",
+            record.seg_count
+        );
+        // The cue this test wrote stays the authority for the expected text, so
+        // no second copy of the literal is needed here.
+        let cue_text = std::fs::read_to_string(root.join("scene.srt"))
+            .expect("srt reread")
+            .lines()
+            .last()
+            .map(str::to_owned)
+            .expect("cue line");
+        let cue = indexer
+            .content_backend
+            .get(ObjectId(seg_doc_id(object_id, 0)))
+            .expect("cue doc read")
+            .expect("subtitle cue doc survives the keyframe updater");
+        assert_eq!(cue.parent_object_id, Some(ObjectId(object_id)));
+        assert_eq!(
+            cue.fields.get(&LexicalField::Body).map(String::as_str),
+            Some(cue_text.as_str()),
+            "{:?}",
+            cue.fields
+        );
+        assert!(
+            cue.fields.contains_key(&LexicalField::Section),
+            "the hierarchical subtitle lane keeps its scene label: {:?}",
+            cue.fields
+        );
+        assert!(
+            !cue.fields.contains_key(&LexicalField::SourceImageSemantic),
+            "a cue doc must never be re-tagged as visual: {:?}",
+            cue.fields
+        );
+        // Keyframe captions live in the dedicated visual block, never in the
+        // subtitle prefix. The block is a contiguous bounded prefix: a missing
+        // row ends it, and no stale rows may survive after that gap.
+        let mut visual: Vec<(usize, SearchDoc)> = Vec::new();
+        for seg_no in 0..VIDEO_VISUAL_SEGS_MAX {
+            let doc_no = u64::try_from(VIDEO_VISUAL_SEG_OFFSET + seg_no).unwrap_or(u64::MAX);
+            match indexer
+                .content_backend
+                .get(ObjectId(seg_doc_id(object_id, doc_no)))
+                .expect("visual block probe")
+            {
+                Some(doc) => visual.push((seg_no, doc)),
+                None => break,
+            }
+        }
+        assert!(
+            !visual.is_empty(),
+            "the live-plane rescan must write keyframe captions into the visual block"
+        );
+        assert!(
+            visual.len() <= VIDEO_VISUAL_SEGS_MAX,
+            "the visual block stays hard-bounded: {}",
+            visual.len()
+        );
+        for (seg_no, caption) in &visual {
+            assert_eq!(caption.parent_object_id, Some(ObjectId(object_id)));
+            assert!(
+                caption
+                    .fields
+                    .contains_key(&LexicalField::SourceImageSemantic),
+                "visual doc {seg_no} must carry the visual origin: {:?}",
+                caption.fields
+            );
+            assert!(
+                !caption.fields.contains_key(&LexicalField::Section),
+                "visual captions carry no timeline label: {:?}",
+                caption.fields
+            );
+            assert!(
+                !caption.fields.contains_key(&LexicalField::SourceOcr)
+                    && !caption.fields.contains_key(&LexicalField::SourceAsr),
+                "visual doc {seg_no} must not inherit OCR/ASR tags: {:?}",
+                caption.fields
+            );
+            for field in [
+                LexicalField::Name,
+                LexicalField::Path,
+                LexicalField::Extension,
+            ] {
+                assert_eq!(
+                    caption.fields.get(&field),
+                    object_before.fields.get(&field),
+                    "visual doc {seg_no} keeps filter parity for {field:?}"
+                );
+            }
+        }
+        for seg_no in visual.len()..VIDEO_VISUAL_SEGS_MAX {
+            let doc_no = u64::try_from(VIDEO_VISUAL_SEG_OFFSET + seg_no).unwrap_or(u64::MAX);
+            assert!(
+                indexer
+                    .content_backend
+                    .get(ObjectId(seg_doc_id(object_id, doc_no)))
+                    .expect("visual tail probe")
+                    .is_none(),
+                "visual block row {seg_no} survived past the contiguous prefix"
+            );
+        }
+        assert_eq!(
+            String::from_utf8_lossy(
+                &indexer
+                    .textstore
+                    .get(ContentId(object_id))
+                    .expect("body read")
+            )
+            .lines()
+            .next(),
+            Some(cue_text.as_str()),
+            "the TextStore body keeps the subtitle cue first"
+        );
+        // The worker merged into the light projection: the visual origin is
+        // now present, while the SourceOcr/SourceAsr tags the light pass had
+        // committed are preserved exactly.
+        let object_after = indexer
+            .object_backend
+            .get(ObjectId(object_id))
+            .expect("object read after")
+            .expect("object doc after");
+        assert!(
+            object_after
+                .fields
+                .contains_key(&LexicalField::SourceImageSemantic),
+            "the object projection gains the visual origin: {:?}",
+            object_after.fields
+        );
+        for source in [LexicalField::SourceOcr, LexicalField::SourceAsr] {
+            assert_eq!(
+                object_after.fields.contains_key(&source),
+                sources_before.contains(&source),
+                "the visual-only pass must preserve {source:?}"
+            );
+        }
+        assert!(
+            indexer.take_video_keyframes(object_id).is_none(),
+            "the worker must consume the keyframe handoff exactly once"
         );
         let identity = identity_by_id(&indexer, object_id);
         let tail = identity.video.expect("video tail after updater");
@@ -9481,13 +10839,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "updater completes the pHash evidence: {:?}",
             tail.phashes
         );
-        // The bounded visual block (not the subtitle prefix) must now carry
-        // an L1 concept doc whose parent is the video object. We derive the
-        // expected concept from the live pipeline so the assertion does not
-        // depend on a hard-coded label.
+        // The updater must have made the L1 concept lexically reachable with
+        // the video object as its parent. The expected concept comes from the
+        // live pipeline, so the assertion does not depend on a hard-coded
+        // label.
         let decoded =
             ps_media::photo::PhotoFrame::decode(&living_room_frame()).expect("frame decode");
-        let (_, concept_segs, _, _) = indexer.photo_frame_pipeline(&decoded, false, Some(&plane));
+        let (_, concept_segs, _, _) =
+            indexer.photo_frame_pipeline(&decoded, false, Some(&plane), 7);
         assert!(
             !concept_segs.is_empty(),
             "living-room frame must yield concepts"
@@ -9872,6 +11231,271 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             );
         }
     );
+
+    /// A REAL BGE + FlatStore plane. `ModelPlane` requires both, and AGENTS
+    /// 11 forbids faking a real component, so this helper (and the tests that
+    /// use it) skips when the model cache is absent.
+    fn bge_plane(name: &str) -> Option<Arc<crate::ModelPlane>> {
+        let bge = bge_dir()?;
+        let bge = ps_model::BgeSmallZh::open(
+            bge.join("onnx_model_quantized.onnx").as_path(),
+            bge.join("tokenizer.json").as_path(),
+            1,
+        )
+        .ok()?;
+        let store = ps_vectors::FlatStore::open(
+            &tmp_dir("plane-scope-stores", name).join("vectors.bin"),
+            ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
+        )
+        .expect("flat store opens");
+        Some(Arc::new(crate::ModelPlane {
+            ocr: None,
+            bge: Arc::new(Mutex::new(bge)),
+            vectors: Arc::new(store),
+            det: None,
+            vlm: None,
+            clip: None,
+        }))
+    }
+
+    /// Indexer with an explicit plane and explicit heavy-lane mode, so the
+    /// ADR-HEAVY-001 resolution rules can be probed without any media.
+    fn make_plane_indexer(
+        name: &str,
+        root: &Path,
+        photo_heavy_async: bool,
+        video_heavy_async: bool,
+        models: Option<Arc<crate::ModelPlane>>,
+    ) -> Indexer<ObjBackend, ContentBackend> {
+        let dir = tmp_dir("plane-scope", name);
+        Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(
+                open_state_store(StateBackend::Redb, &dir.join("state"))
+                    .expect("state store opens"),
+            ),
+            Arc::new(
+                FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("textstore"),
+            ),
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024)),
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async,
+                video_heavy_async,
+                ..IndexerConfig::default()
+            },
+            models,
+            None,
+            None,
+        )
+    }
+
+    /// ADR-HEAVY-001 / 2026-10-26 plane-leak regression: the heavy worker's
+    /// injection must be visible ONLY to the thread that armed it. Before the
+    /// fix a rescan that exited without clearing left the plane live for every
+    /// lane in the process, so one 5317 s light reconcile re-ran the whole
+    /// photo fan-out (792 of 829 VLM calls landed inside that window).
+    #[test]
+    fn heavy_plane_injection_is_scoped_to_the_arming_thread() {
+        let Some(worker_plane) = bge_plane("inject-scope") else {
+            eprintln!("skip: BGE artifacts absent");
+            return;
+        };
+        let dir = tmp_dir("plane-scope-root", "inject-scope");
+        std::fs::create_dir_all(&dir).expect("scan root");
+        let indexer = Arc::new(make_plane_indexer(
+            "inject-scope",
+            &dir,
+            true,
+            true,
+            // async lanes must resolve to None with no injection, even though
+            // the engine owns a plane.
+            Some(Arc::clone(&worker_plane)),
+        ));
+        assert!(
+            indexer.analysis_plane_snapshot().is_none(),
+            "an async light pass must not see the engine plane"
+        );
+        assert!(indexer.video_analysis_plane_snapshot().is_none());
+        assert!(indexer.injected_heavy_plane().is_none());
+
+        let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_indexer = Arc::clone(&indexer);
+        let plane_for_worker = Arc::clone(&worker_plane);
+        let worker = std::thread::spawn(move || {
+            let guard = worker_indexer.arm_heavy_plane(Some(Arc::clone(&plane_for_worker)));
+            assert!(
+                Arc::ptr_eq(
+                    &worker_indexer
+                        .analysis_plane_snapshot()
+                        .expect("arming thread sees its own injection"),
+                    &plane_for_worker
+                ),
+                "the arming thread must resolve to the injected plane"
+            );
+            assert!(Arc::ptr_eq(
+                &worker_indexer
+                    .video_analysis_plane_snapshot()
+                    .expect("video lane sees it too"),
+                &plane_for_worker
+            ));
+            armed_tx.send(()).expect("main still listening");
+            release_rx
+                .recv()
+                .expect("main released before the thread panicked");
+            drop(guard);
+        });
+
+        armed_rx.recv().expect("worker armed (or panicked)");
+        // THE regression assertion: while the worker holds the injection, no
+        // other lane/thread may observe it.
+        assert!(
+            indexer.injected_heavy_plane().is_none(),
+            "injection leaked out of the arming thread"
+        );
+        assert!(indexer.analysis_plane_snapshot().is_none());
+        assert!(indexer.video_analysis_plane_snapshot().is_none());
+
+        release_tx.send(()).expect("worker still alive");
+        worker.join().expect("worker thread joins cleanly");
+        assert!(
+            indexer.injected_heavy_plane().is_none(),
+            "the guard must unarm on every exit path"
+        );
+        assert!(indexer.analysis_plane_snapshot().is_none());
+    }
+
+    #[test]
+    fn one_thread_dropping_an_older_guard_must_not_clear_another_threads_injection() {
+        let Some(plane_a) = bge_plane("guard-owner-a") else {
+            eprintln!("skip: BGE artifacts absent");
+            return;
+        };
+        let plane_b = Arc::clone(&plane_a);
+        let dir = tmp_dir("plane-scope-root", "guard-owner");
+        std::fs::create_dir_all(&dir).expect("scan root");
+        let indexer = Arc::new(make_plane_indexer("guard-owner", &dir, true, true, None));
+
+        // Thread A arms first and drops its guard only AFTER thread B has
+        // armed its own - the guard's Drop must be thread-checked so it cannot
+        // silently kill B's live injection mid-job.
+        let older_guard = indexer.arm_heavy_plane(Some(Arc::clone(&plane_a)));
+        assert!(Arc::ptr_eq(
+            &indexer.injected_heavy_plane().expect("A sees its own arm"),
+            &plane_a
+        ));
+
+        let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+        let (check_tx, check_rx) = std::sync::mpsc::channel::<()>();
+        let worker_indexer = Arc::clone(&indexer);
+        let worker = std::thread::spawn(move || {
+            let guard = worker_indexer.arm_heavy_plane(Some(plane_b));
+            armed_tx.send(()).expect("main still listening");
+            check_rx
+                .recv()
+                .expect("main dropped the older guard before this assert");
+            assert!(
+                worker_indexer.injected_heavy_plane().is_some(),
+                "another thread's guard drop cleared this thread's injection"
+            );
+            drop(guard);
+        });
+
+        armed_rx.recv().expect("worker armed (or panicked)");
+        drop(older_guard);
+        check_tx.send(()).expect("worker still alive");
+        worker.join().expect("worker thread joins cleanly");
+        assert!(indexer.injected_heavy_plane().is_none());
+    }
+
+    /// The `or_else` half of both snapshot rules: a synchronous configuration
+    /// falls back to the engine plane, an injected one still wins.
+    #[test]
+    fn synchronous_configuration_falls_back_to_the_engine_plane() {
+        let Some(light) = bge_plane("fallback-light") else {
+            eprintln!("skip: BGE artifacts absent");
+            return;
+        };
+        let injected = bge_plane("fallback-injected").expect("same artifacts");
+        let dir = tmp_dir("plane-scope-root", "fallback");
+        std::fs::create_dir_all(&dir).expect("scan root");
+        let indexer = make_plane_indexer("fallback", &dir, false, false, Some(Arc::clone(&light)));
+
+        assert!(Arc::ptr_eq(
+            &indexer
+                .analysis_plane_snapshot()
+                .expect("sync photo lane uses the engine plane"),
+            &light
+        ));
+        assert!(Arc::ptr_eq(
+            &indexer
+                .video_analysis_plane_snapshot()
+                .expect("sync video lane too"),
+            &light
+        ));
+
+        let guard = indexer.arm_heavy_plane(Some(Arc::clone(&injected)));
+        assert!(
+            Arc::ptr_eq(
+                &indexer
+                    .analysis_plane_snapshot()
+                    .expect("injection must win"),
+                &injected
+            ),
+            "an armed plane overrides the engine plane on the sync path"
+        );
+        assert!(Arc::ptr_eq(
+            &indexer
+                .video_analysis_plane_snapshot()
+                .expect("injection must win"),
+            &injected
+        ));
+        drop(guard);
+        assert!(Arc::ptr_eq(
+            &indexer
+                .analysis_plane_snapshot()
+                .expect("fallback restored"),
+            &light
+        ));
+    }
+
+    #[test]
+    fn arm_with_none_arms_nothing_and_guard_drop_is_idempotent() {
+        let Some(plane) = bge_plane("guard-none") else {
+            eprintln!("skip: BGE artifacts absent");
+            return;
+        };
+        let dir = tmp_dir("plane-scope-root", "guard-none");
+        std::fs::create_dir_all(&dir).expect("scan root");
+        let indexer = make_plane_indexer("guard-none", &dir, true, true, None);
+
+        let outer = indexer.arm_heavy_plane(Some(Arc::clone(&plane)));
+        assert!(indexer.injected_heavy_plane().is_some());
+
+        // Arming `None` must not create a scope nor clear the live injection.
+        let inner = indexer.arm_heavy_plane(None);
+        assert!(Arc::ptr_eq(
+            &indexer
+                .injected_heavy_plane()
+                .expect("None must not disarm"),
+            &plane
+        ));
+        drop(inner);
+        assert!(
+            indexer.injected_heavy_plane().is_some(),
+            "a None guard owns nothing, so dropping it changes nothing"
+        );
+
+        drop(outer);
+        assert!(indexer.injected_heavy_plane().is_none());
+        drop(indexer.arm_heavy_plane(None));
+        assert!(indexer.injected_heavy_plane().is_none());
+    }
 
     #[test]
     fn deferred_video_dropped_stale_job_marks_reconcile_and_lands_metadata_only() {
@@ -10491,4 +12115,89 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             );
         }
     );
+
+    timed_test!(
+        cancelled_pass_leaves_no_tombstones_and_resume_converges,
+        15,
+        {
+            let root = tmp_dir("cancel", "root");
+            write_file(&root, "keep.txt", "keep body");
+            let indexer = make_indexer("cancel-resume", &root);
+            indexer.mark_needs_reconcile();
+            assert_eq!(indexer.process_pending().unwrap(), 1);
+            assert_eq!(state_file_count(&indexer), 1);
+
+            // Root removal: the pass must not run at all. A skipped census must
+            // never be mistaken for an empty directory, so nothing is tombstoned.
+            indexer.cancel_maintenance();
+            indexer.mark_needs_reconcile();
+            indexer.force_reconcile_due_for_test();
+            let cancelled = indexer
+                .process_pending()
+                .expect_err("cancel surfaces as error");
+            assert!(
+                cancelled.contains("cancelled"),
+                "unexpected cancel error: {cancelled}"
+            );
+            assert_eq!(
+                state_file_count(&indexer),
+                1,
+                "cancelled scan must not tombstone rows"
+            );
+            assert!(
+                indexer.needs_reconcile(),
+                "cancelled scan re-arms reconcile for the next owner"
+            );
+
+            // A service stop/start resumes the same indexer; the full scan must
+            // pick up new work without a manual re-add.
+            indexer.resume_maintenance();
+            write_file(&root, "new.txt", "new body");
+            indexer.mark_needs_reconcile();
+            assert_eq!(indexer.process_pending().unwrap(), 1);
+            assert_eq!(state_file_count(&indexer), 2);
+        }
+    );
+
+    #[test]
+    fn maintenance_and_upsert_waits_block_until_the_holder_releases() {
+        let root = tmp_dir("cancel", "wait-gates");
+        let indexer = Arc::new(make_indexer("wait-gates", &root));
+
+        let maintenance = indexer.wait_for_maintenance();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let indexer = Arc::clone(&indexer);
+            std::thread::spawn(move || {
+                let _guard = indexer.wait_for_maintenance();
+                let _ = tx.send(());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "unregister must wait while a pass still owns the gate"
+        );
+        drop(maintenance);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+        waiter.join().expect("maintenance waiter joins");
+
+        let upsert = indexer.wait_for_upsert();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let indexer = Arc::clone(&indexer);
+            std::thread::spawn(move || {
+                let _guard = indexer.wait_for_upsert();
+                let _ = tx.send(());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "unregister must wait while a heavy write still owns the lock"
+        );
+        drop(upsert);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+        waiter.join().expect("upsert waiter joins");
+    }
 }

@@ -148,6 +148,10 @@ pub const MSG_DELETE_FILE_TAG: u16 = 93;
 pub const MSG_GET_FILE_TAGS: u16 = 94;
 /// Reply carrying the tag list for [`Request::GetFileTags`].
 pub const MSG_FILE_TAGS_REPLY: u16 = 95;
+// v22: paged search that carries the GUI's explicit search options, so a
+// client that turned semantic fusion off keeps that choice across pages.
+// The v21 `SearchPage` frame stays byte-identical for older clients.
+pub const MSG_SEARCH_PAGE_OPTIONS: u16 = 99;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -579,6 +583,19 @@ pub struct RootStatus {
     /// §53: monotonic-ms when the source went offline (0 when online).
     #[serde(default)]
     pub offline_since_ms: u64,
+    /// Honest census denominator for this root: `files_visited +
+    /// files_skipped` published by the most recent *complete* census. Zero
+    /// while unknown, truncated, denied, or deferred, so the Settings
+    /// progress line falls back to `indexed + pending`. Same additivity rule
+    /// as `offline_since_ms`: older clients ignore these trailing fields
+    /// (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub expected_files: u64,
+    /// Entries the same census skipped by policy (hidden/dot names,
+    /// symlinks/reparse points, exclusion rules, mid-scan races).
+    /// Display-only; unrelated to `permission_denied_skipped` OS denials.
+    #[serde(default)]
+    pub skipped_files: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -994,6 +1011,16 @@ pub enum Request {
     GetSetting {
         key: String,
     },
+    /// Paged search with explicit options (ADR-IPC-WIRE-006). A separate
+    /// variant keeps the v21 `SearchPage` frame shape frozen: older clients
+    /// keep sending it and the engine serves them the historical defaults.
+    SearchPageOptions {
+        query: String,
+        top_k: usize,
+        filters: Vec<SearchFilter>,
+        cursor: u64,
+        options: SearchOptions,
+    },
 }
 
 /// One directory row of [`Response::HierarchyDirList`]: the strongest child
@@ -1108,6 +1135,11 @@ pub enum Response {
         /// Additive trailing field: older clients ignore it (ADR-IPC-WIRE-003).
         #[serde(default)]
         evidence: Vec<Option<MatchEvidence>>,
+        /// Size of the full ranking this page was cut from, capped by
+        /// `MAX_TOP_K`.  A paged client shows it as the result total instead of
+        /// guessing from the page in hand (ADR-IPC-WIRE-005).
+        #[serde(default)]
+        total: u64,
     },
     /// One frame of a streaming search reply (see [`StreamPhase`]). The
     /// terminal `Fused` frame ends the stream; its hits carry the final
@@ -1688,6 +1720,13 @@ impl Request {
                 top_k,
                 filters,
                 cursor,
+            }
+            | Request::SearchPageOptions {
+                query,
+                top_k,
+                filters,
+                cursor,
+                options: _,
             } => {
                 if query.is_empty() {
                     return Err(EmptyQuery);
@@ -1905,6 +1944,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::PutSetting { .. } => MSG_PUT_SETTING,
         Request::DeleteSetting { .. } => MSG_DELETE_SETTING,
         Request::GetSetting { .. } => MSG_GET_SETTING,
+        Request::SearchPageOptions { .. } => MSG_SEARCH_PAGE_OPTIONS,
         Request::PhotoPreview { .. } => MSG_PHOTO_PREVIEW,
         Request::PhotoMetadataSearch { .. } => MSG_PHOTO_METADATA_SEARCH,
         Request::SearchFiltered { .. } => MSG_SEARCH_FILTERED,
@@ -2013,7 +2053,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
             MSG_SEARCH_REPLY
         }
         Request::TimeNeighbors { .. } => MSG_SIMILAR_LIST,
-        Request::SearchPage { .. } => MSG_SEARCH_PAGE_FOUND,
+        Request::SearchPage { .. } | Request::SearchPageOptions { .. } => MSG_SEARCH_PAGE_FOUND,
         Request::Capabilities => MSG_CAPABILITIES_LIST,
         Request::CancelSearch { .. } => MSG_ACK,
         Request::ContentGroup { .. } => MSG_CONTENT_GROUP_LIST,
@@ -2264,6 +2304,7 @@ mod tests {
             hits: vec![],
             next_cursor: Some(40),
             evidence: vec![],
+            total: 401,
         };
         assert_eq!(message_type_of_response(&resp), MSG_SEARCH_PAGE_FOUND);
         let bytes = postcard::to_allocvec(&resp).unwrap();
@@ -2730,6 +2771,8 @@ mod tests {
             hash_computes: u64::MAX,
             offline: true,
             offline_since_ms: 1_234,
+            expected_files: 4,
+            skipped_files: 1,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<RootStatus>(&bytes).unwrap(), status);
@@ -3565,6 +3608,8 @@ mod tests {
                     hash_computes: 0,
                     offline: false,
                     offline_since_ms: 0,
+                    expected_files: 0,
+                    skipped_files: 0,
                 }],
                 object_docs: 99,
                 content_docs: 300,
@@ -3605,6 +3650,8 @@ mod tests {
                 hash_computes: 0,
                 offline: false,
                 offline_since_ms: 0,
+                expected_files: 0,
+                skipped_files: 0,
             }],
             object_docs: 1,
             content_docs: 2,

@@ -13,6 +13,7 @@ use super::{
 };
 use crate::ObjectId;
 use crate::backend::{FieldFilter, FilterExpr, LexicalError, fuzzy_eligible, normalize_raw_path};
+use crate::query_expr::{ParsedQuery, QueryExpr, parse_query};
 
 pub struct MemoryBackend {
     state: RwLock<State>,
@@ -38,6 +39,12 @@ pub fn tokenize(text: &str) -> Vec<String> {
 /// (doc 附录 A.5.4: `min_gram` 1→2). A single character is too noisy to
 /// substring-match filenames, so it is no longer indexed or matched there.
 pub const MIN_NGRAM: usize = 2;
+
+/// Longest indexed substring n-gram. Mirrors the tantivy `ps_ngram`
+/// tokenizer bound (`all_ngrams(MIN_NGRAM, MAX_NGRAM)`); longer needles are
+/// only found through the exact word-term field, never through the substring
+/// flank. Both backends read this one constant so the contract cannot drift.
+pub const MAX_NGRAM: usize = 8;
 
 /// A.5.4 combined CJK bigram: overlapping character pairs across every
 /// maximal run of byte-adjacent non-ASCII characters, emitted WITH the
@@ -205,7 +212,10 @@ impl MemoryBackend {
     /// Doc matches when: (a) the filter list holds (see `field_filters_match`: OR
     /// within a field, AND across fields), and (b) some indexed field contains
     /// the query as: exact token set, prefix, or CJK substring.
-    fn matches(doc: &SearchDoc, request: &LexicalRequest) -> Option<(f64, Vec<LexicalField>)> {
+    fn matches_legacy(
+        doc: &SearchDoc,
+        request: &LexicalRequest,
+    ) -> Option<(f64, Vec<LexicalField>)> {
         if let Some(expression) = &request.filter_expr
             && !filter_expr_matches(doc, expression)
         {
@@ -247,12 +257,23 @@ impl MemoryBackend {
                 && query_tokens.len() > 1
                 && query_tokens.iter().all(|t| t.is_ascii())
             {
-                // A.5.3 AND-of-terms: every token must match as an EXACT
-                // word token (mirroring the tantivy word-field AND; the
-                // prefix/substring flank is not consulted so `reports/`
-                // cannot satisfy `report`), and the contiguous phrase adds
-                // the proximity ladder on top.
-                let all_present = query_tokens.iter().all(|q| terms.iter().any(|t| t == q));
+                // A.5.3 AND-of-terms. The conjunction itself is never
+                // widened: every token must be present. Name/Path repeat the
+                // single-token clause shape (word term OR bounded ngram
+                // substring) because the tokenizer splits `IMG_2016` into
+                // `img` + `2016` and `IMG_20160918.jpg` only satisfies
+                // `2016` through the substring flank. Content fields and the
+                // raw Extension field stay exact-token, matching tantivy.
+                // The contiguous phrase still adds the proximity ladder.
+                let substring_flank = matches!(field, LexicalField::Name | LexicalField::Path);
+                let all_present = !matches!(field, LexicalField::Extension)
+                    && query_tokens.iter().all(|q| {
+                        (substring_flank
+                            && q.chars().count() >= MIN_NGRAM
+                            && q.chars().count() <= MAX_NGRAM
+                            && text_lower.contains(q.as_str()))
+                            || terms.iter().any(|t| t == q)
+                    });
                 if all_present {
                     matched.push(field);
                     total += self_boost(request, field);
@@ -312,6 +333,301 @@ impl MemoryBackend {
         } else {
             Some((total, matched))
         }
+    }
+
+    /// AST evaluation: every top-level conjunction operand must hold in the
+    /// document, while a single operand may be satisfied by any field. That
+    /// cross-field OR inside a document-level AND is the reference definition
+    /// of `annual report` matching `annual.txt` whose body says `report`.
+    fn matches_expr(
+        doc: &SearchDoc,
+        request: &LexicalRequest,
+        expr: &QueryExpr,
+    ) -> Option<(f64, Vec<LexicalField>)> {
+        if let Some(expression) = &request.filter_expr
+            && !filter_expr_matches(doc, expression)
+        {
+            return None;
+        }
+        if !field_filters_match(doc, &request.filters) {
+            return None;
+        }
+        Self::match_node(doc, request, expr)
+    }
+
+    /// Single dispatch point shared by `search` and the unit tests: the parser
+    /// decides between the AST evaluator and the legacy whole-query matcher.
+    fn match_doc(
+        doc: &SearchDoc,
+        request: &LexicalRequest,
+        parsed: &ParsedQuery,
+    ) -> Option<(f64, Vec<LexicalField>)> {
+        match parsed.expr.as_ref() {
+            Some(expr) => Self::matches_expr(doc, request, expr),
+            None => Self::matches_legacy(doc, request),
+        }
+    }
+
+    fn match_node(
+        doc: &SearchDoc,
+        request: &LexicalRequest,
+        expr: &QueryExpr,
+    ) -> Option<(f64, Vec<LexicalField>)> {
+        match expr {
+            QueryExpr::Term(text) => Self::match_term(doc, request, text),
+            QueryExpr::Phrase(text) => Self::match_phrase(doc, request, text),
+            QueryExpr::And {
+                children,
+                proximity,
+            } => {
+                let mut total = 0.0f64;
+                let mut matched: Vec<LexicalField> = Vec::new();
+                let mut positives = 0usize;
+                for child in children {
+                    match child {
+                        QueryExpr::Not(inner) => {
+                            if Self::match_node(doc, request, inner).is_some() {
+                                return None;
+                            }
+                        }
+                        other => {
+                            let (score, fields) = Self::match_node(doc, request, other)?;
+                            positives += 1;
+                            total += score;
+                            for field in fields {
+                                if !matched.contains(&field) {
+                                    matched.push(field);
+                                }
+                            }
+                        }
+                    }
+                }
+                if positives == 0 {
+                    return None;
+                }
+                if *proximity {
+                    total += Self::proximity_bonus(doc, request, children);
+                }
+                Some((total, matched))
+            }
+            QueryExpr::Or(children) => {
+                let mut total = 0.0f64;
+                let mut matched: Vec<LexicalField> = Vec::new();
+                let mut hits = 0usize;
+                for child in children {
+                    if matches!(child, QueryExpr::Not(_)) {
+                        continue;
+                    }
+                    if let Some((score, fields)) = Self::match_node(doc, request, child) {
+                        hits += 1;
+                        total += score;
+                        for field in fields {
+                            if !matched.contains(&field) {
+                                matched.push(field);
+                            }
+                        }
+                    }
+                }
+                if hits == 0 {
+                    None
+                } else {
+                    Some((total, matched))
+                }
+            }
+            QueryExpr::Not(_) => None,
+        }
+    }
+
+    /// One whitespace-delimited term: its fragments must all hold in the same
+    /// field, and any field may satisfy it. Mirrors `compile_term` in the
+    /// tantivy backend (same match/no-match contract, same scores).
+    fn match_term(
+        doc: &SearchDoc,
+        request: &LexicalRequest,
+        text: &str,
+    ) -> Option<(f64, Vec<LexicalField>)> {
+        let query_lower = text.to_lowercase();
+        let tokens = tokenize(&query_lower);
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut total = 0.0f64;
+        let mut matched: Vec<LexicalField> = Vec::new();
+        for field in [
+            LexicalField::Name,
+            LexicalField::Path,
+            LexicalField::Extension,
+            LexicalField::Body,
+            LexicalField::Section,
+            LexicalField::Ocr,
+        ] {
+            if let Some(score) = Self::field_term_score(doc, request, field, &tokens, &query_lower)
+            {
+                total += score;
+                matched.push(field);
+            }
+        }
+        if matched.is_empty() {
+            None
+        } else {
+            Some((total, matched))
+        }
+    }
+
+    fn field_term_score(
+        doc: &SearchDoc,
+        request: &LexicalRequest,
+        field: LexicalField,
+        tokens: &[String],
+        query_lower: &str,
+    ) -> Option<f64> {
+        let text = field_terms(doc, field)?;
+        let text_lower = text.to_lowercase();
+        let terms = tokenize(&text_lower);
+        let boost = self_boost(request, field);
+        let cjk_multi = tokens.len() > 1 && has_non_ascii(tokens);
+        let hit = match field {
+            LexicalField::Extension => tokens.len() == 1 && text_lower == tokens[0],
+            // A single whitespace-delimited CJK term has no word boundaries
+            // the user can express, so it stays a contiguous phrase — the
+            // same rule `compile_term` -> `field_clause` applies in tantivy.
+            // Treating `季度报告` as a bag of four chars would match
+            // `季度总结与报告`, which is not what the user typed.
+            LexicalField::Name | LexicalField::Path if cjk_multi => {
+                let concat = tokens.concat();
+                let length = concat.chars().count();
+                ((MIN_NGRAM..=MAX_NGRAM).contains(&length) && text_lower.contains(concat.as_str()))
+                    || terms.iter().any(|term| term == &concat)
+            }
+            LexicalField::Name | LexicalField::Path => {
+                if tokens.len() == 1 && tokens[0].chars().count() < MIN_NGRAM {
+                    false
+                } else {
+                    tokens.iter().all(|token| {
+                        (token.chars().count() >= MIN_NGRAM
+                            && token.chars().count() <= MAX_NGRAM
+                            && text_lower.contains(token.as_str()))
+                            || terms.iter().any(|term| term == token)
+                    })
+                }
+            }
+            LexicalField::Body | LexicalField::Section | LexicalField::Ocr if cjk_multi => {
+                terms.windows(tokens.len()).any(|window| window == tokens)
+            }
+            LexicalField::Body | LexicalField::Section | LexicalField::Ocr => tokens
+                .iter()
+                .all(|token| terms.iter().any(|term| term == token)),
+            LexicalField::SourceOcr
+            | LexicalField::SourceAsr
+            | LexicalField::SourceImageSemantic => false,
+        };
+        if !hit {
+            return None;
+        }
+        let mut score = boost;
+        if !cjk_multi
+            && tokens.len() > 1
+            && terms.windows(tokens.len()).any(|window| window == tokens)
+        {
+            score += boost * request.and_terms_phrase_boost;
+        }
+        if cjk_multi
+            && matches!(
+                field,
+                LexicalField::Body | LexicalField::Section | LexicalField::Ocr
+            )
+        {
+            score += boost * request.cjk_bigram_bonus * Self::bigram_hits(&text_lower, query_lower);
+        }
+        Some(score)
+    }
+
+    /// Quoted phrase: contiguous token sequence on phrase-capable fields.
+    fn match_phrase(
+        doc: &SearchDoc,
+        request: &LexicalRequest,
+        text: &str,
+    ) -> Option<(f64, Vec<LexicalField>)> {
+        let tokens = tokenize(&text.to_lowercase());
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut total = 0.0f64;
+        let mut matched: Vec<LexicalField> = Vec::new();
+        // Name/path hold no per-character index; a lone hanzi sits below
+        // MIN_NGRAM by design (doc A.5.4), so the reference must not match a
+        // whole filename on one character here either.
+        let single_cjk = tokens.len() < MIN_NGRAM && tokens.iter().any(|tk| !tk.is_ascii());
+        for field in [
+            LexicalField::Name,
+            LexicalField::Path,
+            LexicalField::Body,
+            LexicalField::Section,
+            LexicalField::Ocr,
+        ] {
+            if single_cjk && matches!(field, LexicalField::Name | LexicalField::Path) {
+                continue;
+            }
+            let Some(text) = field_terms(doc, field) else {
+                continue;
+            };
+            let text_lower = text.to_lowercase();
+            let terms = tokenize(&text_lower);
+            if !terms.windows(tokens.len()).any(|window| window == tokens) {
+                continue;
+            }
+            let boost = self_boost(request, field);
+            total += boost;
+            matched.push(field);
+        }
+        if matched.is_empty() {
+            None
+        } else {
+            Some((total, matched))
+        }
+    }
+
+    /// Ranking-only contiguous bonus for a multi-term conjunction.
+    fn proximity_bonus(doc: &SearchDoc, request: &LexicalRequest, children: &[QueryExpr]) -> f64 {
+        let mut tokens: Vec<String> = Vec::new();
+        for child in children {
+            match child {
+                QueryExpr::Term(text) => tokens.extend(tokenize(&text.to_lowercase())),
+                _ => return 0.0,
+            }
+        }
+        if tokens.len() < 2 {
+            return 0.0;
+        }
+        let mut total = 0.0f64;
+        for field in [
+            LexicalField::Name,
+            LexicalField::Path,
+            LexicalField::Body,
+            LexicalField::Section,
+            LexicalField::Ocr,
+        ] {
+            let Some(text) = field_terms(doc, field) else {
+                continue;
+            };
+            let terms = tokenize(&text.to_lowercase());
+            if terms.windows(tokens.len()).any(|window| window == tokens) {
+                total += self_boost(request, field) * request.and_terms_phrase_boost;
+            }
+        }
+        total
+    }
+
+    fn bigram_hits(text_lower: &str, query_lower: &str) -> f64 {
+        let doc_bigrams: std::collections::HashSet<String> =
+            cjk_bigram_spans(&tokenize_spans(text_lower))
+                .into_iter()
+                .map(|(bigram, _, _, _)| bigram)
+                .collect();
+        query_bigrams(query_lower)
+            .into_iter()
+            .filter(|bigram| doc_bigrams.contains(bigram))
+            .count() as f64
     }
 }
 
@@ -391,6 +707,11 @@ impl SearchBackend for MemoryBackend {
             .state
             .read()
             .map_err(|_| LexicalError::Backend("backend lock poisoned".into()))?;
+        // One parser for both backends: explicit `|` / `-` / `!` / quoted
+        // phrases mean the same thing here as in tantivy, and an operator-free
+        // query with `and_terms == false` still uses the legacy whole-query
+        // path so the reference phrase semantics do not drift.
+        let parsed = parse_query(&request.query, request.and_terms)?;
 
         // Reference impl: full scan. Resource-bounded Top-K pruning
         // (BlockWAND etc.) is a production-engine responsibility.
@@ -398,7 +719,7 @@ impl SearchBackend for MemoryBackend {
             .docs
             .iter()
             .filter_map(|(id, doc_data)| {
-                let (score, matched) = Self::matches(doc_data, request)?;
+                let (score, matched) = Self::match_doc(doc_data, request, &parsed)?;
                 let (name, path) = Self::display(doc_data);
                 Some(LexicalHit {
                     object_id: *id,
@@ -438,14 +759,37 @@ impl SearchBackend for MemoryBackend {
             .state
             .read()
             .map_err(|_| LexicalError::Backend("backend lock poisoned".into()))?;
+        // Explicit syntax is exact: a bounded typo fallback must never
+        // resurrect an excluded term (`-music`) or drop an OR branch.
+        let parsed = parse_query(&request.query, request.and_terms)?;
+        if parsed.explicit {
+            return Ok(LexicalTopK {
+                generation_id: self.generation.load(Ordering::Relaxed),
+                hits: Vec::new(),
+            });
+        }
         let query_lower = request.query.to_lowercase();
         // §37.3 stays ASCII-only (§`fuzzy_eligible`): single CJK characters
         // are one edit away from every other character, so the fallback would
         // otherwise recall the whole index for any missed Chinese query.
-        let query_tokens: Vec<String> = tokenize(&query_lower)
-            .into_iter()
+        let all_tokens = tokenize(&query_lower);
+        let query_tokens: Vec<String> = all_tokens
+            .iter()
             .filter(|token| fuzzy_eligible(token))
+            .cloned()
             .collect();
+        // A.5.3 strict conjunction: CJK tokens are excluded from the fuzzy
+        // envelope, so a mixed multiword query would otherwise drop every CJK
+        // requirement and turn AND into OR. Skip the fallback instead.
+        if request.and_terms && all_tokens.len() > 1 && query_tokens.len() != all_tokens.len() {
+            return Ok(LexicalTopK {
+                generation_id: self.generation.load(Ordering::Relaxed),
+                hits: Vec::new(),
+            });
+        }
+        // A.5.3: mirror the tantivy fallback — with AND-of-terms set and
+        // more than one ASCII token, every token must match on Name or Path.
+        let conjunctive = request.and_terms && query_tokens.len() > 1;
         let mut hits: Vec<LexicalHit> = state
             .docs
             .iter()
@@ -455,20 +799,41 @@ impl SearchBackend for MemoryBackend {
                 }
                 let mut total = 0.0f64;
                 let mut matched = Vec::new();
+                let mut covered = if conjunctive {
+                    vec![false; query_tokens.len()]
+                } else {
+                    Vec::new()
+                };
                 for field in [LexicalField::Name, LexicalField::Path] {
                     let Some(text) = field_terms(doc_data, field) else {
                         continue;
                     };
                     let terms = tokenize(&text.to_lowercase());
-                    let hit = terms.iter().any(|term| {
-                        query_tokens.iter().any(|q| {
-                            edit_distance_bounded(term, q) <= usize::from(fuzzy_distance(q))
-                        })
-                    });
+                    let mut hit = false;
+                    for term in &terms {
+                        let mut term_hit = false;
+                        for (index, q) in query_tokens.iter().enumerate() {
+                            if edit_distance_bounded(term, q) <= usize::from(fuzzy_distance(q)) {
+                                term_hit = true;
+                                if conjunctive {
+                                    covered[index] = true;
+                                }
+                            }
+                        }
+                        if term_hit {
+                            hit = true;
+                            if !conjunctive || covered.iter().all(|hit| *hit) {
+                                break;
+                            }
+                        }
+                    }
                     if hit {
                         matched.push(field);
                         total += self_boost(request, field);
                     }
+                }
+                if conjunctive && covered.iter().any(|hit| !*hit) {
+                    return None;
                 }
                 if matched.is_empty() {
                     return None;
@@ -604,21 +969,17 @@ mod tests {
 
     #[test]
     fn whitespace_and_punctuation_only_query_matches_nothing() {
-        for query in [
-            " ",
-            "   ",
-            "\t\n",
-            "\u{00A0}",
-            "\u{3000}",
-            "，。！",
-            " - - ",
-        ] {
+        for query in [" ", "   ", "\t\n", "\u{00A0}", "\u{3000}", "，。！"] {
             assert!(
-                MemoryBackend::matches(&doc(LexicalField::Name, "report notes.txt"), &req(query))
-                    .is_none(),
+                try_match(&doc(LexicalField::Name, "report notes.txt"), &req(query)).is_none(),
                 "term-free query {query:?} must match nothing"
             );
         }
+        // A dangling negation is malformed syntax, not a term-free query.
+        assert!(matches!(
+            parse_query(" - - ", false),
+            Err(LexicalError::QuerySyntax(_))
+        ));
     }
 
     #[test]
@@ -628,11 +989,8 @@ mod tests {
             and_terms: true,
             ..req("")
         };
-        assert!(MemoryBackend::matches(&doc(LexicalField::Name, "report.txt"), &request).is_none());
-        assert!(
-            MemoryBackend::matches(&doc(LexicalField::Name, "report notes.txt"), &request)
-                .is_some()
-        );
+        assert!(try_match(&doc(LexicalField::Name, "report.txt"), &request).is_none());
+        assert!(try_match(&doc(LexicalField::Name, "report notes.txt"), &request).is_some());
     }
 
     #[test]
@@ -642,12 +1000,10 @@ mod tests {
             and_terms: true,
             ..req("")
         };
-        let phrase =
-            MemoryBackend::matches(&doc(LexicalField::Name, "report notes draft.txt"), &request)
-                .expect("contiguous terms must hit");
-        let scattered =
-            MemoryBackend::matches(&doc(LexicalField::Name, "report of notes.txt"), &request)
-                .expect("scattered terms must hit");
+        let phrase = try_match(&doc(LexicalField::Name, "report notes draft.txt"), &request)
+            .expect("contiguous terms must hit");
+        let scattered = try_match(&doc(LexicalField::Name, "report of notes.txt"), &request)
+            .expect("scattered terms must hit");
         assert!(
             phrase.0 > scattered.0,
             "phrase {} must beat scattered {}",
@@ -672,26 +1028,25 @@ mod tests {
         SearchDoc::new(ObjectId(1), HashMap::from([(field, text.into())]))
     }
 
+    fn try_match(doc: &SearchDoc, request: &LexicalRequest) -> Option<(f64, Vec<LexicalField>)> {
+        let parsed = parse_query(&request.query, request.and_terms).expect("query parses");
+        MemoryBackend::match_doc(doc, request, &parsed)
+    }
+
     #[test]
     fn name_single_char_misses_after_min_gram_two() {
-        assert!(
-            MemoryBackend::matches(&doc(LexicalField::Name, "北京大学.txt"), &req("北")).is_none()
-        );
+        assert!(try_match(&doc(LexicalField::Name, "北京大学.txt"), &req("北")).is_none());
     }
 
     #[test]
     fn name_multichar_substring_hits() {
-        assert!(
-            MemoryBackend::matches(&doc(LexicalField::Name, "北京大学.txt"), &req("北京"))
-                .is_some()
-        );
+        assert!(try_match(&doc(LexicalField::Name, "北京大学.txt"), &req("北京")).is_some());
     }
 
     #[test]
     fn body_cjk_phrase_gets_bigram_bonus() {
-        let hit =
-            MemoryBackend::matches(&doc(LexicalField::Body, "北京大学图书馆"), &req("北京大学"))
-                .expect("phrase must hit");
+        let hit = try_match(&doc(LexicalField::Body, "北京大学图书馆"), &req("北京大学"))
+            .expect("phrase must hit");
         // base self_boost is 1.0; three query bigrams (北京/京大/大学) all
         // present → 1.0 + 3 * 0.5 = 2.5, proving the bigram bonus applied.
         assert!((hit.0 - 2.5).abs() < 1e-9, "score {0}", hit.0);

@@ -73,9 +73,14 @@ pub enum Decision {
 /// LESS background work, never toward more.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Signals {
-    /// Busy fraction of all cores (0.0-1.0) from the latest sample window;
-    /// `None` until two samples exist or the counters are unreadable.
+    /// Busy fraction of all cores EXCLUDING this process (0.0-1.0) from
+    /// the latest sample window; `None` until two samples exist or the
+    /// counters are unreadable. Only the model-lane ceiling reads this raw
+    /// value.
     pub cpu_busy: Option<f32>,
+    /// Latched verdict over consecutive `cpu_busy` samples. This is what
+    /// [`effective_mode`] reads, so one busy sample can never downgrade.
+    pub cpu_pressure: CpuPressure,
     /// `Some(true)` = on battery and discharging; `None` = desktop/no gauge.
     pub on_battery: Option<bool>,
     /// Available RAM bytes; `None` = unknown.
@@ -93,6 +98,7 @@ impl Signals {
     pub const fn idle() -> Self {
         Self {
             cpu_busy: None,
+            cpu_pressure: CpuPressure::Unknown,
             on_battery: None,
             mem_available: None,
             user_uninterruptible: None,
@@ -101,14 +107,91 @@ impl Signals {
     }
 }
 
-/// CPU busy above which the auto tier reads "machine is busy" (one
-/// sampled window in v1; sustained-window hysteresis lands with the
-/// 70A scheduler batch).
+/// CPU busy at or above which one window counts toward "machine is busy";
+/// [`CpuHysteresis`] requires a sustained run before the tier moves.
 pub const CPU_BUSY_ECO_FLOOR: f32 = 0.90;
 
 /// Model lanes in Balanced run only below this busy fraction
 /// ("semantic when idle", §49.2).
 pub const CPU_BUSY_MODEL_CEILING: f32 = 0.80;
+
+/// Consecutive sampled windows at or above [`CPU_BUSY_ECO_FLOOR`] before
+/// the auto tier latches Eco. With the policy's 2 s sample window that is
+/// ~6 s: a single busy spike must never stop the heavy lanes.
+pub const CPU_HYSTERESIS_HIGH_SAMPLES: u32 = 3;
+
+/// Consecutive sampled windows strictly below [`CPU_BUSY_MODEL_CEILING`]
+/// before Eco releases back to Balanced (~6 s at the 2 s cadence).
+pub const CPU_HYSTERESIS_LOW_SAMPLES: u32 = 3;
+
+/// Latched CPU verdict of the auto tier.
+///
+/// A raw `cpu_busy` fraction is one *sample*. Feeding it straight into the
+/// tier made the governor oscillate: measured 591 Balanced/Eco transitions
+/// in one cold index (200 ms tick, host-wide sample that included the
+/// indexer itself), which doubled the run from 15 to 31 minutes. Only a
+/// sustained run may cross a band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CpuPressure {
+    /// No sustained verdict yet, or the OS cannot answer: never downgrades.
+    #[default]
+    Unknown,
+    /// Sustained host busy: the auto tier holds Eco.
+    High,
+    /// Sustained calm: the auto tier stays Balanced.
+    Normal,
+}
+
+/// Band hysteresis over consecutive CPU samples (pure, caller-owned).
+///
+/// - `>= CPU_BUSY_ECO_FLOOR` counts as high; `CPU_HYSTERESIS_HIGH_SAMPLES`
+///   in a row latch [`CpuPressure::High`].
+/// - `< CPU_BUSY_MODEL_CEILING` counts as low; `CPU_HYSTERESIS_LOW_SAMPLES`
+///   in a row latch [`CpuPressure::Normal`].
+/// - The dead band (`MODEL_CEILING..ECO_FLOOR`) keeps the latch and breaks
+///   both runs, so a machine hovering around one threshold cannot flap.
+/// - `None` (unreadable window) keeps the latch and breaks both runs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpuHysteresis {
+    pressure: CpuPressure,
+    high_run: u32,
+    low_run: u32,
+}
+
+impl CpuHysteresis {
+    /// The latched verdict; `Unknown` until the first sustained run.
+    #[must_use]
+    pub const fn pressure(&self) -> CpuPressure {
+        self.pressure
+    }
+
+    /// Feeds one sampled window and returns the latched verdict.
+    pub fn observe(&mut self, cpu_busy: Option<f32>) -> CpuPressure {
+        let Some(cpu) = cpu_busy else {
+            self.high_run = 0;
+            self.low_run = 0;
+            return self.pressure;
+        };
+        if cpu >= CPU_BUSY_ECO_FLOOR {
+            self.high_run = self.high_run.saturating_add(1);
+            self.low_run = 0;
+        } else if cpu < CPU_BUSY_MODEL_CEILING {
+            self.low_run = self.low_run.saturating_add(1);
+            self.high_run = 0;
+        } else {
+            self.high_run = 0;
+            self.low_run = 0;
+        }
+        if self.high_run >= CPU_HYSTERESIS_HIGH_SAMPLES {
+            self.pressure = CpuPressure::High;
+            self.high_run = 0;
+        } else if self.low_run >= CPU_HYSTERESIS_LOW_SAMPLES {
+            self.pressure = CpuPressure::Normal;
+            self.low_run = 0;
+        }
+        self.pressure
+    }
+}
 
 /// Below this much available RAM the machine is under pressure → Eco.
 pub const MEM_PRESSURE_MIN_BYTES: u64 = 512 * 1024 * 1024;
@@ -116,8 +199,9 @@ pub const MEM_PRESSURE_MIN_BYTES: u64 = 512 * 1024 * 1024;
 /// Suggests the effective mode from signals. `user_override` wins over
 /// everything; `Aggressive` is only ever reachable through it. The auto
 /// tier starts at Balanced and downgrades to Eco on: a user who cannot be
-/// interrupted (busy / presentation / fullscreen), discharging battery, CPU
-/// at or over `CPU_BUSY_ECO_FLOOR`, or available memory under
+/// interrupted (busy / presentation / fullscreen), discharging battery,
+/// sustained CPU pressure (`CpuPressure::High`, latched by
+/// [`CpuHysteresis`] — never a single sample), or available memory under
 /// `MEM_PRESSURE_MIN_BYTES`. An absent user and unknown signals never
 /// downgrade.
 #[must_use]
@@ -128,9 +212,7 @@ pub fn effective_mode(user_override: Option<GovernorMode>, signals: &Signals) ->
     let mut mode = GovernorMode::Balanced;
     if signals.user_uninterruptible == Some(true)
         || signals.on_battery == Some(true)
-        || signals
-            .cpu_busy
-            .is_some_and(|cpu| cpu >= CPU_BUSY_ECO_FLOOR)
+        || signals.cpu_pressure == CpuPressure::High
         || signals
             .mem_available
             .is_some_and(|mem| mem < MEM_PRESSURE_MIN_BYTES)
@@ -880,6 +962,7 @@ mod tests {
         // real pool decision.
         let signals = Signals {
             cpu_busy: Some(0.20),
+            cpu_pressure: CpuPressure::Normal,
             on_battery: Some(false),
             mem_available: Some(16 * 1024 * 1024 * 1024),
             user_uninterruptible: uninterruptible_from_signals(Some(false), || Some(true)),
@@ -929,6 +1012,7 @@ mod tests {
         // shell reported state 1, AC power, 16 pct cpu, 22 GB free).
         let unattended = Signals {
             cpu_busy: Some(0.16),
+            cpu_pressure: CpuPressure::Normal,
             on_battery: Some(false),
             mem_available: Some(22 * 1024 * 1024 * 1024),
             user_uninterruptible: Some(false),
@@ -964,6 +1048,7 @@ mod tests {
     fn sig(cpu: Option<f32>, battery: Option<bool>, mem: Option<u64>, fg: usize) -> Signals {
         Signals {
             cpu_busy: cpu,
+            cpu_pressure: CpuPressure::Unknown,
             on_battery: battery,
             mem_available: mem,
             user_uninterruptible: None,
@@ -1015,17 +1100,25 @@ mod tests {
             effective_mode(None, &sig(None, Some(false), None, 0)),
             GovernorMode::Balanced
         );
-        // cpu at floor → Eco (boundary: exactly at is Eco)
+        // A single busy sample is no longer a downgrade: only the latched
+        // verdict moves the tier (this is what killed the 591-transition
+        // oscillation of a cold index).
         assert_eq!(
             effective_mode(None, &sig(Some(CPU_BUSY_ECO_FLOOR), None, None, 0)),
-            GovernorMode::Eco
+            GovernorMode::Balanced,
+            "one sample must not downgrade"
         );
-        // just under the floor stays Balanced
-        let under = CPU_BUSY_ECO_FLOOR - f32::EPSILON;
         assert_eq!(
-            effective_mode(None, &sig(Some(under), None, None, 0)),
-            GovernorMode::Balanced
+            effective_mode(None, &sig(Some(1.0), None, None, 0)),
+            GovernorMode::Balanced,
+            "one saturated sample must not downgrade either"
         );
+        // The latched verdict does downgrade, whatever the raw sample says.
+        let pressured = Signals {
+            cpu_pressure: CpuPressure::High,
+            ..sig(Some(0.0), None, None, 0)
+        };
+        assert_eq!(effective_mode(None, &pressured), GovernorMode::Eco);
         // mem exactly at the floor is fine; 1 byte under is pressure
         assert_eq!(
             effective_mode(None, &sig(None, None, Some(MEM_PRESSURE_MIN_BYTES), 0)),
@@ -1510,5 +1603,126 @@ mod tests {
         let first = lower_thread_priority();
         let second = lower_thread_priority();
         assert_eq!(first, second, "repeat QoS lowering agrees");
+    }
+
+    // ---- CpuHysteresis: sustained-window latch ---------------------------
+
+    #[test]
+    fn hysteresis_single_spike_never_downgrades() {
+        let mut h = CpuHysteresis::default();
+        assert_eq!(h.observe(Some(1.0)), CpuPressure::Unknown);
+        assert_eq!(h.observe(Some(0.0)), CpuPressure::Unknown);
+        assert_eq!(h.pressure(), CpuPressure::Unknown);
+    }
+
+    #[test]
+    fn hysteresis_band_boundaries_are_exact() {
+        // Low band requires strictly below the model ceiling.
+        let mut h = CpuHysteresis::default();
+        for _ in 0..CPU_HYSTERESIS_LOW_SAMPLES {
+            h.observe(Some(CPU_BUSY_MODEL_CEILING - f32::EPSILON));
+        }
+        assert_eq!(h.pressure(), CpuPressure::Normal);
+
+        // Exactly at the ceiling is the dead band, not low.
+        let mut dead = CpuHysteresis::default();
+        for _ in 0..(CPU_HYSTERESIS_LOW_SAMPLES * 4) {
+            assert_eq!(
+                dead.observe(Some(CPU_BUSY_MODEL_CEILING)),
+                CpuPressure::Unknown
+            );
+        }
+
+        // Exactly at the eco floor is high (inclusive), just under is dead.
+        let mut at_floor = CpuHysteresis::default();
+        for _ in 0..CPU_HYSTERESIS_HIGH_SAMPLES {
+            at_floor.observe(Some(CPU_BUSY_ECO_FLOOR));
+        }
+        assert_eq!(at_floor.pressure(), CpuPressure::High);
+
+        let mut under_floor = CpuHysteresis::default();
+        for _ in 0..(CPU_HYSTERESIS_HIGH_SAMPLES * 4) {
+            assert_eq!(
+                under_floor.observe(Some(CPU_BUSY_ECO_FLOOR - f32::EPSILON)),
+                CpuPressure::Unknown,
+                "0.899… is the dead band, not high"
+            );
+        }
+    }
+
+    #[test]
+    fn hysteresis_needs_the_full_run_to_enter_eco() {
+        let mut h = CpuHysteresis::default();
+        for i in 1..CPU_HYSTERESIS_HIGH_SAMPLES {
+            assert_eq!(
+                h.observe(Some(0.95)),
+                CpuPressure::Unknown,
+                "sample {i} is not enough"
+            );
+        }
+        assert_eq!(h.observe(Some(0.95)), CpuPressure::High);
+        // and it stays latched through a calm sample that is not yet a run
+        assert_eq!(h.observe(Some(0.10)), CpuPressure::High);
+    }
+
+    #[test]
+    fn hysteresis_holds_eco_through_the_dead_band() {
+        let mut h = CpuHysteresis::default();
+        for _ in 0..CPU_HYSTERESIS_HIGH_SAMPLES {
+            h.observe(Some(0.95));
+        }
+        assert_eq!(h.pressure(), CpuPressure::High);
+        // 0.85 sits between the bands: hold Eco instead of flapping.
+        for _ in 0..(CPU_HYSTERESIS_LOW_SAMPLES * 4) {
+            assert_eq!(h.observe(Some(0.85)), CpuPressure::High);
+        }
+    }
+
+    #[test]
+    fn hysteresis_releases_eco_only_after_a_full_calm_run() {
+        let mut h = CpuHysteresis::default();
+        for _ in 0..CPU_HYSTERESIS_HIGH_SAMPLES {
+            h.observe(Some(0.95));
+        }
+        for i in 1..CPU_HYSTERESIS_LOW_SAMPLES {
+            assert_eq!(
+                h.observe(Some(0.10)),
+                CpuPressure::High,
+                "calm sample {i} is not enough to release"
+            );
+        }
+        assert_eq!(h.observe(Some(0.10)), CpuPressure::Normal);
+    }
+
+    #[test]
+    fn hysteresis_alternating_load_never_latches() {
+        // The exact pathology that doubled the cold index: high/low
+        // alternation must stay Unknown (no Eco, no flapping).
+        let mut h = CpuHysteresis::default();
+        for _ in 0..200 {
+            assert_eq!(h.observe(Some(0.95)), CpuPressure::Unknown);
+            assert_eq!(h.observe(Some(0.10)), CpuPressure::Unknown);
+        }
+    }
+
+    #[test]
+    fn hysteresis_unknown_window_keeps_the_latch() {
+        let mut h = CpuHysteresis::default();
+        for _ in 0..CPU_HYSTERESIS_HIGH_SAMPLES {
+            h.observe(Some(0.95));
+        }
+        assert_eq!(h.pressure(), CpuPressure::High);
+        // Unreadable windows carry no evidence either way.
+        for _ in 0..10 {
+            assert_eq!(h.observe(None), CpuPressure::High);
+        }
+        // …and they break a partial low run, so it needs a fresh full run.
+        for _ in 0..(CPU_HYSTERESIS_LOW_SAMPLES - 1) {
+            h.observe(Some(0.10));
+        }
+        assert_eq!(h.observe(None), CpuPressure::High);
+        assert_eq!(h.observe(Some(0.10)), CpuPressure::High);
+        assert_eq!(h.observe(Some(0.10)), CpuPressure::High);
+        assert_eq!(h.observe(Some(0.10)), CpuPressure::Normal);
     }
 }

@@ -1,6 +1,6 @@
 //! Bounded LRU query-result cache (doc 附录 A.3.1).
 //!
-//! Keyed by `(query, top_k)` and validated against a plane [`Signature`]
+//! Keyed by `(query, top_k, fetch)` and validated against a plane [`Signature`]
 //! (object + content lexical generations + vector-plane epoch). A cached
 //! entry is served ONLY when its signature still matches the live index, so
 //! a hit can never be stale: any index mutation bumps at least one signature
@@ -35,7 +35,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Inner {
-    entries: HashMap<(String, usize), Entry>,
+    entries: HashMap<(String, usize, usize), Entry>,
     bytes: usize,
     seq: u64,
 }
@@ -77,13 +77,14 @@ impl QueryCache {
         &self,
         query: &str,
         top_k: usize,
+        fetch: usize,
         signature: Signature,
     ) -> Option<Vec<SearchHit>> {
         if !self.enabled {
             return None;
         }
         let mut inner = self.inner.lock().expect("query cache lock");
-        let key = (query.to_owned(), top_k);
+        let key = (query.to_owned(), top_k, fetch);
         match inner.entries.get(&key).map(|e| e.signature) {
             Some(sig) if sig == signature => {
                 inner.seq = inner.seq.wrapping_add(1);
@@ -105,7 +106,14 @@ impl QueryCache {
     /// Inserts (or replaces) an entry, evicting the least-recently-used
     /// entries to honor the hard caps. Over-long queries and single results
     /// larger than the whole budget are not cached.
-    pub(crate) fn put(&self, query: &str, top_k: usize, signature: Signature, hits: &[SearchHit]) {
+    pub(crate) fn put(
+        &self,
+        query: &str,
+        top_k: usize,
+        fetch: usize,
+        signature: Signature,
+        hits: &[SearchHit],
+    ) {
         if !self.enabled || query.len() > MAX_CACHED_QUERY_LEN {
             return;
         }
@@ -114,7 +122,7 @@ impl QueryCache {
             return;
         }
         let mut inner = self.inner.lock().expect("query cache lock");
-        let key = (query.to_owned(), top_k);
+        let key = (query.to_owned(), top_k, fetch);
         if let Some(old) = inner.entries.remove(&key) {
             inner.bytes = inner.bytes.saturating_sub(old.bytes);
         }
@@ -172,82 +180,97 @@ mod tests {
     #[test]
     fn get_on_empty_is_miss() {
         let cache = QueryCache::new();
-        assert!(cache.get("q", 10, (1, 1, 0, 0)).is_none());
+        assert!(cache.get("q", 10, 0, (1, 1, 0, 0)).is_none());
     }
 
     #[test]
     fn put_then_get_same_signature_hits() {
         let cache = QueryCache::new();
         let hits = vec![hit(1, "a"), hit(2, "b")];
-        cache.put("q", 10, (3, 4, 5, 6), &hits);
-        assert_eq!(cache.get("q", 10, (3, 4, 5, 6)), Some(hits));
+        cache.put("q", 10, 0, (3, 4, 5, 6), &hits);
+        assert_eq!(cache.get("q", 10, 0, (3, 4, 5, 6)), Some(hits));
     }
 
     #[test]
     fn different_top_k_is_a_distinct_key() {
         let cache = QueryCache::new();
-        cache.put("q", 10, (1, 1, 1, 1), &[hit(1, "a")]);
-        assert!(cache.get("q", 20, (1, 1, 1, 1)).is_none());
-        assert!(cache.get("q", 10, (1, 1, 1, 1)).is_some());
+        cache.put("q", 10, 0, (1, 1, 1, 1), &[hit(1, "a")]);
+        assert!(cache.get("q", 20, 0, (1, 1, 1, 1)).is_none());
+        assert!(cache.get("q", 10, 0, (1, 1, 1, 1)).is_some());
+    }
+
+    #[test]
+    fn different_fetch_is_a_distinct_key() {
+        // The paged walk asks for `top_k == fetch == fold_fetch_k(page)`,
+        // which aliases the `top_k` of a canonical search whose fusion window
+        // is `fold_fetch_k(top_k)` -- a deeper, differently ordered ranking.
+        // Keying on the window keeps the two apart.
+        let cache = QueryCache::new();
+        cache.put("q", 200, 800, (1, 1, 1, 1), &[hit(1, "deep")]);
+        assert!(cache.get("q", 200, 200, (1, 1, 1, 1)).is_none());
+        assert_eq!(
+            cache.get("q", 200, 800, (1, 1, 1, 1)),
+            Some(vec![hit(1, "deep")])
+        );
     }
 
     #[test]
     fn stale_signature_is_miss_and_evicted() {
         let cache = QueryCache::new();
-        cache.put("q", 10, (1, 1, 1, 1), &[hit(1, "a")]);
+        cache.put("q", 10, 0, (1, 1, 1, 1), &[hit(1, "a")]);
         // Any component change (object/content/bge/image) invalidates.
-        assert!(cache.get("q", 10, (2, 1, 1, 1)).is_none());
-        assert!(cache.get("q", 10, (1, 2, 1, 1)).is_none());
-        assert!(cache.get("q", 10, (1, 1, 2, 1)).is_none());
+        assert!(cache.get("q", 10, 0, (2, 1, 1, 1)).is_none());
+        assert!(cache.get("q", 10, 0, (1, 2, 1, 1)).is_none());
+        assert!(cache.get("q", 10, 0, (1, 1, 2, 1)).is_none());
         // The image-plane epoch alone must invalidate: the heavy lane commits
         // photo vectors after the lexical pass, so this is the component that
         // stops a cached answer from hiding a just-embedded photo.
-        assert!(cache.get("q", 10, (1, 1, 1, 2)).is_none());
+        assert!(cache.get("q", 10, 0, (1, 1, 1, 2)).is_none());
         // The stale entry was dropped, so even the original signature misses.
-        assert!(cache.get("q", 10, (1, 1, 1, 1)).is_none());
+        assert!(cache.get("q", 10, 0, (1, 1, 1, 1)).is_none());
     }
 
     #[test]
     fn put_replaces_same_key_without_leaking_bytes() {
         let cache = QueryCache::new();
-        cache.put("q", 10, (1, 1, 1, 1), &[hit(1, "aaaaaaaa")]);
-        cache.put("q", 10, (2, 1, 1, 1), &[hit(1, "b")]);
+        cache.put("q", 10, 0, (1, 1, 1, 1), &[hit(1, "aaaaaaaa")]);
+        cache.put("q", 10, 0, (2, 1, 1, 1), &[hit(1, "b")]);
         // Replaced in place: the newest signature is valid and returns the
         // new hits. A stale get also drops the entry, so check the valid
         // signature FIRST, then confirm the old signature no longer matches.
-        assert_eq!(cache.get("q", 10, (2, 1, 1, 1)), Some(vec![hit(1, "b")]));
-        assert!(cache.get("q", 10, (1, 1, 1, 1)).is_none());
+        assert_eq!(cache.get("q", 10, 0, (2, 1, 1, 1)), Some(vec![hit(1, "b")]));
+        assert!(cache.get("q", 10, 0, (1, 1, 1, 1)).is_none());
     }
 
     #[test]
     fn over_long_query_is_not_cached() {
         let cache = QueryCache::new();
         let long = "x".repeat(MAX_CACHED_QUERY_LEN + 1);
-        cache.put(&long, 10, (1, 1, 1, 1), &[hit(1, "a")]);
-        assert!(cache.get(&long, 10, (1, 1, 1, 1)).is_none());
+        cache.put(&long, 10, 0, (1, 1, 1, 1), &[hit(1, "a")]);
+        assert!(cache.get(&long, 10, 0, (1, 1, 1, 1)).is_none());
     }
 
     #[test]
     fn single_oversized_result_is_not_cached() {
         let cache = QueryCache::new();
         let huge = hit(1, &"n".repeat(MAX_BYTES + 1));
-        cache.put("q", 10, (1, 1, 1, 1), &[huge]);
-        assert!(cache.get("q", 10, (1, 1, 1, 1)).is_none());
+        cache.put("q", 10, 0, (1, 1, 1, 1), &[huge]);
+        assert!(cache.get("q", 10, 0, (1, 1, 1, 1)).is_none());
     }
 
     #[test]
     fn evicts_lru_when_entry_cap_exceeded() {
         let cache = QueryCache::new();
         for i in 0..MAX_ENTRIES {
-            cache.put(&format!("q{i}"), 10, (1, 1, 1, 1), &[hit(i as u64, "a")]);
+            cache.put(&format!("q{i}"), 10, 0, (1, 1, 1, 1), &[hit(i as u64, "a")]);
         }
         // Touch q0 so it is the most-recently-used, then overflow by one.
-        assert!(cache.get("q0", 10, (1, 1, 1, 1)).is_some());
-        cache.put("overflow", 10, (1, 1, 1, 1), &[hit(9999, "a")]);
+        assert!(cache.get("q0", 10, 0, (1, 1, 1, 1)).is_some());
+        cache.put("overflow", 10, 0, (1, 1, 1, 1), &[hit(9999, "a")]);
         // Count stays capped; the freshly-touched q0 survives, q1 (LRU) is gone.
-        assert!(cache.get("q0", 10, (1, 1, 1, 1)).is_some());
-        assert!(cache.get("q1", 10, (1, 1, 1, 1)).is_none());
-        assert!(cache.get("overflow", 10, (1, 1, 1, 1)).is_some());
+        assert!(cache.get("q0", 10, 0, (1, 1, 1, 1)).is_some());
+        assert!(cache.get("q1", 10, 0, (1, 1, 1, 1)).is_none());
+        assert!(cache.get("overflow", 10, 0, (1, 1, 1, 1)).is_some());
     }
 
     #[test]
@@ -257,17 +280,17 @@ mod tests {
         // MAX_BYTES/3 makes one entry ~2/3 of the budget: it fits alone, but
         // two together exceed it and force LRU eviction.
         let big = vec![hit(1, &"z".repeat(MAX_BYTES / 3))];
-        cache.put("a", 10, (1, 1, 1, 1), &big);
-        cache.put("b", 10, (1, 1, 1, 1), &big);
-        cache.put("c", 10, (1, 1, 1, 1), &big);
+        cache.put("a", 10, 0, (1, 1, 1, 1), &big);
+        cache.put("b", 10, 0, (1, 1, 1, 1), &big);
+        cache.put("c", 10, 0, (1, 1, 1, 1), &big);
         // Newest ("c") retained; the byte cap keeps at most two entries live.
         let live = ["a", "b", "c"]
             .into_iter()
-            .filter(|q| cache.get(q, 10, (1, 1, 1, 1)).is_some())
+            .filter(|q| cache.get(q, 10, 0, (1, 1, 1, 1)).is_some())
             .count();
         assert!(live <= 2, "byte budget must bound live entries");
-        assert!(cache.get("c", 10, (1, 1, 1, 1)).is_some());
-        assert!(cache.get("a", 10, (1, 1, 1, 1)).is_none());
+        assert!(cache.get("c", 10, 0, (1, 1, 1, 1)).is_some());
+        assert!(cache.get("a", 10, 0, (1, 1, 1, 1)).is_none());
     }
 
     #[test]
@@ -281,7 +304,7 @@ mod tests {
     fn disabled_cache_never_stores_or_serves() {
         let cache = QueryCache::disabled();
         assert!(!cache.enabled());
-        cache.put("q", 10, (1, 1, 1, 1), &[hit(1, "a")]);
-        assert!(cache.get("q", 10, (1, 1, 1, 1)).is_none());
+        cache.put("q", 10, 0, (1, 1, 1, 1), &[hit(1, "a")]);
+        assert!(cache.get("q", 10, 0, (1, 1, 1, 1)).is_none());
     }
 }

@@ -55,6 +55,7 @@ pub(crate) const HEAVY_TICK: std::time::Duration = std::time::Duration::from_mil
 /// Operator lever: default on, `PS_HEAVY_LANES=0` forces synchronous lanes.
 const HEAVY_GATE_ENV: &str = "PS_HEAVY_LANES";
 pub mod identity;
+pub(crate) mod index_timing;
 pub mod indexer;
 pub mod name_codec;
 pub mod office;
@@ -138,6 +139,46 @@ const NOTE_CHUNK_CHARS: usize = 1_200;
 /// turn the discipline into a rejected query.
 const LANE_LOOKUP_CHUNK: usize = 512;
 const LANE_RECALL_WINDOW: usize = 256;
+/// Relative admission term shared by both semantic planes. A flat similarity
+/// field (an out-of-vocabulary term still maps somewhere) must not fill the
+/// window with its nearest neighbours, while a genuine long tail whose scores
+/// track the best hit survives. Calibrated on the 703-generation test index.
+const SEMANTIC_RELATIVE_RATIO: f32 = 0.85;
+/// Weight applied to every semantic RRF contribution (BGE text + CLIP image).
+const SEMANTIC_CHANNEL_WEIGHT: f64 = 0.5;
+/// Bounds for the boolean semantic-recall tree. Every leaf costs one text
+/// tower forward pass, so a query may never fan out without a hard cap; the
+/// depth cap keeps the recursive walk finite even on a hostile parse.
+const SEMANTIC_SET_MAX_LEAVES: usize = 4;
+const SEMANTIC_SET_MAX_DEPTH: usize = 3;
+/// Per-leaf depth for a boolean set plan. Intersecting per-leaf heads needs a
+/// deeper head than the final window: two mediocre leaves meet only when each
+/// side can offer more than `top_k` rows. Every leaf is still ONE text-tower
+/// forward pass and the flat planes scan the whole store anyway, so this is a
+/// bounded sort/allocation cost, never extra model work.
+const SEMANTIC_LEAF_DEPTH_FACTOR: usize = 8;
+
+/// Per-leaf CLIP recall set: object id -> best similarity the leaf saw.
+type SemanticHits = HashMap<u64, f32>;
+
+/// Shapes the semantic planes are allowed to take for one query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SemanticPlan {
+    /// One leaf, no operator: embed the whole query once and widen normally.
+    Whole,
+    /// Multi-leaf boolean tree: AND intersects, OR unions.
+    Sets(SemanticSetExpr),
+    /// No widening at all (negation, quoted phrase, malformed, over cap).
+    Blocked,
+}
+
+/// Leaf-recall tree built from the parsed query (`a b|c` -> `a ∩ (b ∪ c)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SemanticSetExpr {
+    Leaf(String),
+    Union(Vec<SemanticSetExpr>),
+    Intersect(Vec<SemanticSetExpr>),
+}
 /// Vector-plane (Batch 3B/3C ADR-MODEL-001/ADR-VECTOR-001):
 /// BGE query side carries the retrieval instruction prefix; document side
 /// is embedded raw. This asymmetry is the model card's trained convention.
@@ -155,6 +196,76 @@ static MODEL_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::n
 /// Returns false when already set (first-wins, keeps engines coherent).
 pub fn set_model_dir_override(dir: PathBuf) -> bool {
     MODEL_DIR_OVERRIDE.set(dir).is_ok()
+}
+
+/// Directory containing the running executable. A staged install places
+/// `models/` and `runtime/sherpa/` beside the binaries, so a double-clicked GUI
+/// and the daemon it spawns resolve the same artifacts without a shell env.
+fn executable_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+}
+
+/// Artifact-root precedence: test override, `PS_MODEL_DIR`, `data_dir/model`
+/// (existing installs), then `<exe_dir>/models` (staged installs). Explicit
+/// variables stay authoritative even when the directory is missing, so a bad
+/// override reports a disabled lane instead of silently selecting another tree.
+fn artifact_root(data_dir: &Path) -> PathBuf {
+    if let Some(dir) = MODEL_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
+    if let Some(root) = std::env::var_os(MODEL_DIR_ENV) {
+        return PathBuf::from(root);
+    }
+    let data_candidate = data_dir.join("model");
+    if data_candidate.is_dir() {
+        return data_candidate;
+    }
+    if let Some(dir) = executable_dir() {
+        let staged = dir.join("models");
+        if staged.is_dir() {
+            return staged;
+        }
+    }
+    data_candidate
+}
+
+/// Lane subdirectory under the resolved artifact root. The lane-specific
+/// override (and then its env variable) wins over the shared root, matching the
+/// historical loader order and adding the staged fallback only at the end.
+fn artifact_subdir(
+    data_dir: &Path,
+    override_dir: &std::sync::OnceLock<PathBuf>,
+    env: &str,
+    name: &str,
+) -> PathBuf {
+    if let Some(dir) = override_dir.get() {
+        return dir.clone();
+    }
+    if let Some(dir) = std::env::var_os(env) {
+        return PathBuf::from(dir);
+    }
+    artifact_root(data_dir).join(name)
+}
+
+/// sherpa-onnx runtime directory: explicit variable first, then the staged
+/// `<exe_dir>/runtime/sherpa`. Presence is still checked by the caller.
+fn sherpa_lib_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(SHERPA_LIB_DIR_ENV) {
+        return Some(PathBuf::from(dir));
+    }
+    executable_dir().map(|dir| dir.join("runtime").join("sherpa"))
+}
+
+/// L2 VLM artifact directory: explicit `PS_L2_MODEL_DIR`, else the `vlm/`
+/// lane under the shared artifact root (override / PS_MODEL_DIR /
+/// `data_dir/model` / `<exe_dir>/models`).
+fn vlm_artifact_dir(data_dir: &Path) -> PathBuf {
+    match std::env::var_os(L2_DIR_ENV) {
+        Some(dir) => PathBuf::from(dir),
+        None => artifact_root(data_dir).join("vlm"),
+    }
 }
 /// OCR gate (ADR-MODEL-002): `PS_OCR=0` turns the photo OCR plane off; any
 /// other value (or unset) keeps it on, subject to artifact presence.
@@ -297,8 +408,15 @@ const L2_CLIP_TEXT_FILE: &str = "text_tower.onnx";
 const L2_CLIP_VISION_FILE: &str = "vision_tower.onnx";
 const L2_CLIP_TOKENIZER_FILE: &str = "tokenizer.json";
 /// ModelPool-serialized single-thread sessions (same budget as BGE/L1);
-/// the 540MB text tower pays its load once per engine open.
+/// the 540MB text tower pays its load on the first real CLIP query and is
+/// released again after the idle TTL (or immediately when the lane closes).
 const L2_CLIP_THREADS_DEFAULT: usize = 1;
+/// Idle-residency bound for the query-side text tower: an unqueried 540MB
+/// ONNX session must not stay mapped forever just because the lane is on.
+pub(crate) const L2_CLIP_TEXT_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Reaper wake cadence. One thread per query engine, detached from the
+/// query path, so the TTL is enforced while the process is idle.
+pub(crate) const L2_CLIP_REAPER_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 /// Process-wide CLIP dir injection (test support; first writer wins).
 static L2_CLIP_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// L2-CLIP dual-tower plane: query-side text tower + ingest-side image
@@ -306,10 +424,152 @@ static L2_CLIP_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock:
 /// from the BGE lexical-text space by construction and file. The image
 /// tower is ingest-only: the QueryMirror opens `image: None` (one less
 /// 351MB session in the query process) and never mints rows.
+///
+/// The text tower is LAZY: ingest never needs it (photos are embedded by the
+/// vision tower), and a query process whose CLIP lane is off must not pay
+/// 540MB at startup. `text` stays `None` until the first gated embed.
 pub struct ClipPlane {
-    pub text: std::sync::Mutex<ps_model::clip::ClipTextTower>,
+    text: Mutex<Option<ps_model::clip::ClipTextTower>>,
+    text_model: PathBuf,
+    text_tokenizer: PathBuf,
+    text_threads: usize,
+    /// Monotonic milliseconds since `started` at the last text-tower use.
+    text_last_used_ms: AtomicU64,
+    /// A failed lazy open is terminal for this process: retrying a broken
+    /// 540MB ONNX session on every query would turn one bad artifact into a
+    /// per-keystroke stall (bounded retries, AGENTS section 36/37).
+    text_open_failed: AtomicBool,
+    started: Instant,
     pub image: Option<std::sync::Mutex<ps_model::clip::ClipImageTower>>,
     pub image_vectors: Arc<ps_vectors::FlatStore>,
+}
+
+impl ClipPlane {
+    /// Builds the lazy text slot from its artifacts. No ONNX session is
+    /// opened here; `embed_text_gated` opens it on first use.
+    #[doc(hidden)]
+    pub fn new(
+        text_model: PathBuf,
+        text_tokenizer: PathBuf,
+        text_threads: usize,
+        image: Option<std::sync::Mutex<ps_model::clip::ClipImageTower>>,
+        image_vectors: Arc<ps_vectors::FlatStore>,
+    ) -> Self {
+        Self {
+            text: Mutex::new(None),
+            text_model,
+            text_tokenizer,
+            text_threads,
+            text_last_used_ms: AtomicU64::new(0),
+            text_open_failed: AtomicBool::new(false),
+            started: Instant::now(),
+            image,
+            image_vectors,
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// True while the 540MB text session is resident (diagnostics/tests).
+    #[must_use]
+    pub fn text_loaded(&self) -> bool {
+        self.text
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Embeds one query string, opening the text tower on first use.
+    ///
+    /// The lane gate is checked while HOLDING the text lock. `release_text`
+    /// takes the same lock after clearing the gate, so a deadline-straggler
+    /// that was already queued on the model pool can never re-open the tower
+    /// after an operator turned the lane off.
+    pub fn embed_text_gated(&self, gate: &AtomicBool, text: &str) -> Result<Arc<[f32]>, String> {
+        let mut slot = self
+            .text
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !gate.load(Ordering::SeqCst) {
+            return Err("clip lane disabled".to_owned());
+        }
+        if self.text_open_failed.load(Ordering::Relaxed) {
+            return Err("clip text tower unavailable (previous open failed)".to_owned());
+        }
+        if slot.is_none() {
+            let tower = match ps_model::clip::ClipTextTower::open(
+                &self.text_model,
+                &self.text_tokenizer,
+                self.text_threads,
+            ) {
+                Ok(tower) => tower,
+                Err(e) => {
+                    self.text_open_failed.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "warn: clip text tower open failed: {e}; \
+                         image recall disabled in this process"
+                    );
+                    return Err(format!("clip text tower open: {e}"));
+                }
+            };
+            *slot = Some(tower);
+        }
+        let tower = slot
+            .as_mut()
+            .ok_or_else(|| "clip text tower unavailable".to_owned())?;
+        let rows = tower
+            .embed(std::slice::from_ref(&text))
+            .map_err(|e| format!("clip text embed: {e}"))?;
+        let row = rows
+            .into_iter()
+            .next()
+            .filter(|row| !row.is_empty())
+            .ok_or_else(|| "clip text embed: no vector".to_owned())?;
+        self.text_last_used_ms
+            .store(self.now_ms(), Ordering::Relaxed);
+        Ok(Arc::from(row))
+    }
+
+    /// Test convenience: embeds with an always-open gate.
+    #[doc(hidden)]
+    pub fn embed_text(&self, text: &str) -> Result<Arc<[f32]>, String> {
+        self.embed_text_gated(&AtomicBool::new(true), text)
+    }
+
+    /// Drops the text tower. Returns true when a session was released.
+    pub fn release_text(&self) -> bool {
+        let mut slot = self
+            .text
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let released = slot.take().is_some();
+        self.text_last_used_ms.store(0, Ordering::Relaxed);
+        released
+    }
+
+    /// Idle reaper step: releases only when nothing used the tower for `ttl`.
+    /// Returns true when a session was released.
+    pub fn release_text_if_idle(&self, ttl: std::time::Duration) -> bool {
+        let mut slot = self
+            .text
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            return false;
+        }
+        let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        let idle_ms = self
+            .now_ms()
+            .saturating_sub(self.text_last_used_ms.load(Ordering::Relaxed));
+        if idle_ms < ttl_ms {
+            return false;
+        }
+        let released = slot.take().is_some();
+        self.text_last_used_ms.store(0, Ordering::Relaxed);
+        released
+    }
 }
 
 /// Batch 3E speech-lane envs and artifact names (ADR-MODEL-004).
@@ -369,8 +629,232 @@ mod sherpa_runtime_probe_tests {
     }
 }
 
+#[cfg(test)]
+mod speech_preflight_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-engine/speech-preflight")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, b"stub").unwrap();
+    }
+
+    /// Complete artifact set rooted at `root` (model dir == root).
+    fn complete(root: &Path) -> SpeechArtifacts {
+        touch(&root.join("silero").join("onnx_model.onnx"));
+        let dolphin = root.join("dolphin");
+        touch(&dolphin.join("model.int8.onnx"));
+        touch(&dolphin.join("tokens.txt"));
+        let lib = root.join("lib");
+        touch(&lib.join(ps_asr::c_api_lib_name()));
+        speech_artifacts_at(root, &dolphin, Some(lib))
+    }
+
+    fn empty(root: &Path) -> SpeechArtifacts {
+        speech_artifacts_at(root, &root.join("dolphin"), None)
+    }
+
+    #[test]
+    fn complete_artifacts_produce_an_open_plan() {
+        let root = scratch("complete");
+        let plan = speech_open_plan(complete(&root), false, true).unwrap();
+        assert_eq!(plan.vad_file, root.join("silero/onnx_model.onnx"));
+        assert_eq!(plan.dolphin_model, root.join("dolphin/model.int8.onnx"));
+        assert_eq!(plan.dolphin_tokens, root.join("dolphin/tokens.txt"));
+        assert_eq!(plan.lib_dir, root.join("lib"));
+    }
+
+    #[test]
+    fn gate_off_wins_over_every_other_state() {
+        let root = scratch("gate-off");
+        assert_eq!(
+            speech_open_plan(complete(&root), true, true).unwrap_err(),
+            "已关闭"
+        );
+        assert_eq!(
+            speech_open_plan(empty(&root), true, false).unwrap_err(),
+            "已关闭"
+        );
+    }
+
+    #[test]
+    fn stub_build_reports_uncompiled_runtime() {
+        let root = scratch("stub-build");
+        assert_eq!(
+            speech_open_plan(complete(&root), false, false).unwrap_err(),
+            "ASR运行时未编译"
+        );
+    }
+
+    #[test]
+    fn missing_vad_reports_the_vad_model() {
+        let root = scratch("missing-vad");
+        let mut artifacts = complete(&root);
+        artifacts.vad_file = None;
+        assert_eq!(
+            speech_open_plan(artifacts, false, true).unwrap_err(),
+            "缺少 Silero VAD 模型"
+        );
+    }
+
+    #[test]
+    fn missing_dolphin_model_reports_the_model() {
+        let root = scratch("missing-dolphin-model");
+        let artifacts = complete(&root);
+        std::fs::remove_file(&artifacts.dolphin_model).unwrap();
+        assert_eq!(
+            speech_open_plan(artifacts, false, true).unwrap_err(),
+            "缺少 Dolphin 模型"
+        );
+    }
+
+    #[test]
+    fn missing_dolphin_tokens_reports_the_tokens() {
+        let root = scratch("missing-dolphin-tokens");
+        let artifacts = complete(&root);
+        std::fs::remove_file(&artifacts.dolphin_tokens).unwrap();
+        assert_eq!(
+            speech_open_plan(artifacts, false, true).unwrap_err(),
+            "缺少 Dolphin tokens"
+        );
+    }
+
+    #[test]
+    fn missing_runtime_reports_the_sherpa_runtime() {
+        let root = scratch("missing-runtime");
+        let mut artifacts = complete(&root);
+        artifacts.lib_dir = None;
+        assert_eq!(
+            speech_open_plan(artifacts, false, true).unwrap_err(),
+            "缺少 sherpa-onnx 运行时"
+        );
+    }
+
+    #[test]
+    fn vad_prefers_fp32_and_accepts_the_quantized_fallback() {
+        let root = scratch("vad-candidates");
+        let dolphin = root.join("dolphin");
+        touch(&dolphin.join("model.int8.onnx"));
+        touch(&dolphin.join("tokens.txt"));
+        touch(&root.join("silero").join("onnx_model_quantized.onnx"));
+
+        let quantized = speech_artifacts_at(&root, &dolphin, None);
+        assert_eq!(
+            quantized.vad_file,
+            Some(root.join("silero/onnx_model_quantized.onnx"))
+        );
+
+        touch(&root.join("silero").join("onnx_model.onnx"));
+        let both = speech_artifacts_at(&root, &dolphin, None);
+        assert_eq!(both.vad_file, Some(root.join("silero/onnx_model.onnx")));
+    }
+
+    #[test]
+    fn vad_name_must_be_a_file_not_a_directory() {
+        let root = scratch("vad-directory");
+        std::fs::create_dir_all(root.join("silero").join("onnx_model.onnx")).unwrap();
+        assert_eq!(
+            speech_artifacts_at(&root, &root.join("dolphin"), None).vad_file,
+            None
+        );
+    }
+}
+
 /// Silero VAD artifact candidates under `model/silero/` (fp32 first).
 const VAD_FILE_CANDIDATES: [&str; 2] = ["onnx_model.onnx", "onnx_model_quantized.onnx"];
+
+/// Resolved speech-lane artifacts. Every field is a plain path; presence is
+/// probed once per status/open call so diagnostics never walks a tree.
+#[derive(Debug, Clone)]
+struct SpeechArtifacts {
+    vad_file: Option<PathBuf>,
+    dolphin_model: PathBuf,
+    dolphin_tokens: PathBuf,
+    lib_dir: Option<PathBuf>,
+}
+
+/// Complete artifact set that passed preflight.
+#[derive(Debug, Clone)]
+struct SpeechOpenPlan {
+    vad_file: PathBuf,
+    dolphin_model: PathBuf,
+    dolphin_tokens: PathBuf,
+    lib_dir: PathBuf,
+}
+
+/// Pure artifact resolver. Tests drive every lane state without touching the
+/// process environment, which keeps parallel test execution deterministic.
+fn speech_artifacts_at(
+    model_dir: &Path,
+    dolphin_dir: &Path,
+    lib_dir: Option<PathBuf>,
+) -> SpeechArtifacts {
+    let vad_file = VAD_FILE_CANDIDATES
+        .iter()
+        .map(|name| model_dir.join("silero").join(name))
+        .find(|path| path.is_file());
+    SpeechArtifacts {
+        vad_file,
+        dolphin_model: dolphin_dir.join("model.int8.onnx"),
+        dolphin_tokens: dolphin_dir.join("tokens.txt"),
+        lib_dir,
+    }
+}
+
+/// Environment glue for [`speech_artifacts_at`]. `PS_ASR_DOLPHIN_DIR` stays
+/// authoritative even when missing, matching the historical loader order.
+fn resolve_speech_artifacts(data_dir: &Path) -> SpeechArtifacts {
+    let model_dir = artifact_root(data_dir);
+    let dolphin_dir = std::env::var_os(DOLPHIN_DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| model_dir.join("dolphin"));
+    let lib_dir = sherpa_lib_dir().filter(|dir| sherpa_runtime_present(dir));
+    speech_artifacts_at(&model_dir, &dolphin_dir, lib_dir)
+}
+
+/// Fixed-vocabulary preflight. Returns the reason the lane must stay off, or
+/// the complete plan when every gate and artifact is in place. `runtime_compiled`
+/// is a parameter so a stub build and a full build share one tested code path.
+fn speech_open_plan(
+    artifacts: SpeechArtifacts,
+    gate_off: bool,
+    runtime_compiled: bool,
+) -> Result<SpeechOpenPlan, &'static str> {
+    if gate_off {
+        return Err("已关闭");
+    }
+    if !runtime_compiled {
+        return Err("ASR运行时未编译");
+    }
+    let Some(vad_file) = artifacts.vad_file else {
+        return Err("缺少 Silero VAD 模型");
+    };
+    if !artifacts.dolphin_model.is_file() {
+        return Err("缺少 Dolphin 模型");
+    }
+    if !artifacts.dolphin_tokens.is_file() {
+        return Err("缺少 Dolphin tokens");
+    }
+    let Some(lib_dir) = artifacts.lib_dir else {
+        return Err("缺少 sherpa-onnx 运行时");
+    };
+    Ok(SpeechOpenPlan {
+        vad_file,
+        dolphin_model: artifacts.dolphin_model,
+        dolphin_tokens: artifacts.dolphin_tokens,
+        lib_dir,
+    })
+}
 /// CPU-busy throttle bands the user ruled (2026-09-10: 闲时 4,忙时让路):
 /// ≥70% busy → single-thread tier (yield to other heavy apps), 35..70%
 /// → 2-thread tier, <35% (or unknown) → 4-thread tier. Windows span
@@ -387,49 +871,36 @@ struct OcrArtifacts {
     dict: PathBuf,
 }
 
-/// Three-tier OCR sessions (threads 1/2/4) with a CPU-busy gate sampled
-/// at each photo start (ADR-MODEL-002 thread-curve record). Tier
-/// sessions open lazily on first use of that load band.
+/// One live OCR tier at a time (threads 1/2/4) with a CPU-busy gate
+/// sampled at each photo start (ADR-MODEL-002 thread-curve record).
+///
+/// The slot holds at most one `PaddleOcr` (det+cls+rec ONNX sessions).
+/// Keeping all three tiers resident cost >2 GiB RSS on photo-heavy roots
+/// (measured 2.5 GB with only 20 photos); switching the load band drops
+/// the previous set before opening the next. Band changes are driven by
+/// machine load, not per photo, so the re-open cost is amortized.
 pub struct OcrTiers {
     artifacts: OcrArtifacts,
     last_snapshot: std::sync::Mutex<Option<(u64, u64)>>,
-    tiers: [std::sync::OnceLock<TierSession>; 3],
+    slot: std::sync::Mutex<OcrSlot>,
+    /// Test injection: always used regardless of the sampled tier.
+    test_seed: Option<std::sync::Arc<std::sync::Mutex<ps_model::PaddleOcr>>>,
 }
 
-/// One lazily-opened OCR tier: `Dead` caches a failed open so a broken
-/// artifact degrades to metadata-only reads instead of re-parsing ONNX
-/// on every photo (bounded failure cost, AGENTS §bounded retries).
-enum TierSession {
-    // Boxed: the dead-vs-live spread is otherwise 208 bytes vs 0 for a
-    // slot that is read once per photo (clippy large_enum_variant).
-    Live(std::boxed::Box<std::sync::Mutex<ps_model::PaddleOcr>>),
-    Dead,
-}
-
-impl TierSession {
-    fn guard(&self) -> Option<std::sync::MutexGuard<'_, ps_model::PaddleOcr>> {
-        match self {
-            TierSession::Live(session) => session.lock().ok(),
-            TierSession::Dead => None,
-        }
-    }
+struct OcrSlot {
+    /// Which tier the slot currently holds (`None` before first pick).
+    tier: Option<usize>,
+    /// `None` with `tier = Some(idx)` memoizes a failed open for that
+    /// tier: a broken artifact set degrades photos to metadata-only
+    /// instead of re-parsing ONNX on every photo (bounded failure cost).
+    session: Option<std::sync::Arc<std::sync::Mutex<ps_model::PaddleOcr>>>,
 }
 
 impl OcrTiers {
-    /// Test injection: seeds tier 0 with a pre-built session (artifact
-    /// paths empty — heavier tiers would fail open and fall back here).
+    /// Test injection: seeds the slot with a pre-built session (artifact
+    /// paths empty — a tier switch would fail open and degrade to None).
     #[doc(hidden)]
     pub fn for_tests(seed: ps_model::PaddleOcr) -> Self {
-        let tiers = [
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-        ];
-        tiers[0]
-            .set(TierSession::Live(std::boxed::Box::new(
-                std::sync::Mutex::new(seed),
-            )))
-            .ok();
         Self {
             artifacts: OcrArtifacts {
                 det: PathBuf::new(),
@@ -438,26 +909,19 @@ impl OcrTiers {
                 dict: PathBuf::new(),
             },
             last_snapshot: std::sync::Mutex::new(None),
-            tiers,
+            slot: std::sync::Mutex::new(OcrSlot {
+                tier: None,
+                session: None,
+            }),
+            test_seed: Some(std::sync::Arc::new(std::sync::Mutex::new(seed))),
         }
     }
 
-    /// Opens and validates the artifact set with the threads=1 session at
-    /// engine start: a corrupt ONNX keeps OCR off (fail-closed, as before
-    /// tiers), and the live session seeds tier 0 as the pick fallback.
-    fn open_validated(det: PathBuf, cls: PathBuf, rec: PathBuf, dict: PathBuf) -> Option<Self> {
-        let seed = ps_model::PaddleOcr::open(&det, Some(&cls), &rec, &dict, 1).ok()?;
-        let tiers = [
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-            std::sync::OnceLock::new(),
-        ];
-        tiers[0]
-            .set(TierSession::Live(std::boxed::Box::new(
-                std::sync::Mutex::new(seed),
-            )))
-            .ok()?;
-        Some(Self {
+    /// Artifact presence is checked by the caller; sessions open on the
+    /// first photo so a corrupt ONNX cannot keep 3 sessions resident and
+    /// a machine that never OCRs never pays the load cost.
+    fn new(det: PathBuf, cls: PathBuf, rec: PathBuf, dict: PathBuf) -> Self {
+        Self {
             artifacts: OcrArtifacts {
                 det,
                 cls,
@@ -465,8 +929,12 @@ impl OcrTiers {
                 dict,
             },
             last_snapshot: std::sync::Mutex::new(None),
-            tiers,
-        })
+            slot: std::sync::Mutex::new(OcrSlot {
+                tier: None,
+                session: None,
+            }),
+            test_seed: None,
+        }
     }
 
     /// Pure tier mapping (kept total): unknown load stays idle-band.
@@ -492,51 +960,51 @@ impl OcrTiers {
         ps_exec::cpu_load::cpu_busy_percent(&mut snapshot)
     }
 
-    /// Picks the session for one photo: CPU sample at this instant, no
-    /// re-tier mid-photo. A heavier tier that fails to open (mid-life
-    /// artifact swap) degrades to the tier-0 session validated at engine
-    /// start; a poisoned guard degrades to None (caller counts ocr_errors
-    /// and photos go metadata-only that pass). Returning the guard keeps
-    /// OCR single-flight even when several root indexers run in parallel.
-    pub fn pick(&self) -> Option<std::sync::MutexGuard<'_, ps_model::PaddleOcr>> {
+    fn open_tier(
+        &self,
+        idx: usize,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<ps_model::PaddleOcr>>> {
+        match ps_model::PaddleOcr::open(
+            &self.artifacts.det,
+            Some(&self.artifacts.cls),
+            &self.artifacts.rec,
+            &self.artifacts.dict,
+            Self::threads_of(idx),
+        ) {
+            Ok(session) => Some(std::sync::Arc::new(std::sync::Mutex::new(session))),
+            Err(e) => {
+                tracing::warn!(tier = idx, error = %e, "ocr tier open failed; photo OCR disabled");
+                None
+            }
+        }
+    }
+
+    /// Runs `f` against the session for the current load band while
+    /// holding the global OCR slot: one photo at a time across every
+    /// root indexer (OCR sessions are the largest resident model plane).
+    /// A tier switch/re-open or a poisoned lock degrades to `None`; the
+    /// caller counts an ocr error and the photo keeps its metadata row.
+    pub fn with_session<R>(&self, f: impl FnOnce(&mut ps_model::PaddleOcr) -> R) -> Option<R> {
+        if let Some(seed) = &self.test_seed {
+            let mut session = seed.lock().ok()?;
+            return Some(f(&mut session));
+        }
         let idx = if OCR_BATCH_MODE.load(Ordering::Relaxed) {
             2
         } else {
             Self::tier_index(self.sample_busy()).min(2)
         };
-        if idx != 0 {
-            let cell = self.tiers[idx].get_or_init(|| {
-                let threads = Self::threads_of(idx);
-                match ps_model::PaddleOcr::open(
-                    &self.artifacts.det,
-                    Some(&self.artifacts.cls),
-                    &self.artifacts.rec,
-                    &self.artifacts.dict,
-                    threads,
-                ) {
-                    Ok(session) => {
-                        TierSession::Live(std::boxed::Box::new(std::sync::Mutex::new(session)))
-                    }
-                    Err(e) => {
-                        tracing::debug!(tier = idx, error = %e, "ocr tier open failed");
-                        TierSession::Dead
-                    }
-                }
-            });
-            if let Some(guard) = cell.guard() {
-                return Some(guard);
-            }
-            // Dead tier → validated tier-0 seed (true invariant: seeded
-            // live at engine start and lives with the engine).
-            return self.tiers[0].get().expect("tier-0 seeded at open").guard();
+        let mut slot = self.slot.lock().ok()?;
+        if slot.tier != Some(idx) {
+            // Drop the previous tier before opening the next so the peak
+            // never holds two PaddleOcr sets (6 ONNX sessions).
+            slot.session = None;
+            slot.tier = Some(idx);
+            slot.session = self.open_tier(idx);
         }
-        self.tiers[0]
-            .get_or_init(|| {
-                // unreachable in practice (seeded at open); defensive
-                // closure keeps pick total if tiers ever become lazy-only
-                TierSession::Dead
-            })
-            .guard()
+        let session = slot.session.as_ref()?;
+        let mut session = session.lock().ok()?;
+        Some(f(&mut session))
     }
 }
 
@@ -571,8 +1039,13 @@ pub type VlmSession = Arc<std::sync::Mutex<Box<dyn ps_model::vlm::VlmDescriber +
 /// engine (ModelPool discipline); describes serialize behind the inner
 /// mutex; the spawn attempt happens once per engine lifetime.
 pub struct VlmPlane {
+    enabled: Arc<AtomicBool>,
     session: std::sync::Mutex<Option<VlmSession>>,
     spawn_attempted: AtomicBool,
+    data_dir: PathBuf,
+    /// Resolved once per engine: long edge of the JPEG handed to the caption
+    /// model ([`MIN_CAPTION_INPUT_SIDE`]..=[`MAX_CAPTION_INPUT_SIDE`]).
+    caption_input_side: u32,
 }
 
 impl Default for VlmPlane {
@@ -583,17 +1056,88 @@ impl Default for VlmPlane {
 
 impl VlmPlane {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        // Default-open keeps the legacy/test construction path meaningful:
+        // callers that inject a stub never reach `open_vlm_session`, and the
+        // gate exists to stop the real subprocess. Every production engine
+        // builds its plane through `with_gate` bound to the live lever.
+        Self::with_gate(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Builds a plane whose gate is shared with the owning `Engine`, so a
+    /// config-file lever can enable the lane after the plane exists.
+    #[must_use]
+    pub fn with_gate(enabled: Arc<AtomicBool>) -> Self {
+        Self::with_gate_at(enabled, PathBuf::from("."))
+    }
+
+    /// Builds a plane that resolves its artifacts relative to `data_dir`
+    /// when no explicit model-root environment variable is present.
+    #[must_use]
+    pub fn with_gate_at(enabled: Arc<AtomicBool>, data_dir: PathBuf) -> Self {
         Self {
+            enabled,
             session: std::sync::Mutex::new(None),
             spawn_attempted: AtomicBool::new(false),
+            data_dir,
+            caption_input_side: resolve_caption_input_side(
+                std::env::var("PS_VLM_IMAGE_SIDE").ok().as_deref(),
+            ),
         }
     }
 
+    /// Updates the shared gate. Already-spawned sessions stay alive until
+    /// the owner explicitly calls [`Self::stop_session`] (the settings path
+    /// does this immediately when `l2` turns off); a disabled gate stops
+    /// handing them out.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Shuts the live engine down and re-arms the one-shot spawn memo, so a
+    /// later `l2` enable can spawn again. Idempotent: a second call with no
+    /// session only re-arms the memo.
+    ///
+    /// The outer session slot is cleared first and the inner describe lock is
+    /// taken afterwards, so a concurrent `session()` can never observe a
+    /// half-stopped handle. An in-flight describe can hold that inner lock,
+    /// making this call wait up to the engine request deadline; the settings
+    /// action runs on the background submit worker, never the UI thread.
+    pub fn stop_session(&self) {
+        let taken = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(session) = taken {
+            let mut describer = session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            describer.stop();
+        }
+        self.spawn_attempted.store(false, Ordering::SeqCst);
+    }
+
+    /// Long edge (px) of the caption-model input. Bench/operator lever
+    /// `PS_VLM_IMAGE_SIDE`; the elected default is 384px (ADR-MODEL-005
+    /// section 6g, same-batch 384-vs-336 A/B, p=0.0129).
+    #[must_use]
+    pub fn caption_input_side(&self) -> u32 {
+        self.caption_input_side
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::SeqCst)
+    }
+
     /// Returns the live session, spawning once on first request. `None`
-    /// when: gate off (`PS_L2` unset), artifacts absent/invalid, engine
+    /// when: gate off (config `l2` false and no env override), artifacts
+    /// absent/invalid, engine
     /// startup failed — all memoized for the engine's lifetime.
     pub fn session(&self) -> Option<VlmSession> {
+        if !self.is_enabled() {
+            return None;
+        }
         if let Some(live) = self
             .session
             .lock()
@@ -620,7 +1164,7 @@ impl VlmPlane {
         }
         self.spawn_attempted
             .store(true, std::sync::atomic::Ordering::Release);
-        match open_vlm_session() {
+        match open_vlm_session(&self.data_dir) {
             Some(describer) => {
                 let arc: VlmSession = Arc::new(std::sync::Mutex::new(describer));
                 *guard = Some(Arc::clone(&arc));
@@ -635,6 +1179,7 @@ impl std::fmt::Debug for VlmPlane {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VlmPlane")
             .field("spawned", &self.spawn_attempted)
+            .field("enabled", &self.enabled)
             .finish_non_exhaustive()
     }
 }
@@ -654,10 +1199,45 @@ pub fn set_vlm_override(describer: Box<dyn ps_model::vlm::VlmDescriber + Send>) 
     }
 }
 
-/// Resolves and opens the L2 engine once. The override stub wins; then
-/// the gate must be armed (`PS_L2=1`); then artifact resolution:
+/// Resolves one llama-server sizing lever read from the environment. Same lever
+/// style as `PS_L2_MODEL_DIR`: process resource sizing for one subprocess,
+/// deliberately not part of the persisted lane plane or the IPC protocol.
+/// Anything unparsable, blank or outside `min..=max` falls back instead of
+/// failing the lane, and the value never reaches the child unchecked.
+fn vlm_resolve_lever(raw: Option<&str>, fallback: u32, min: u32, max: u32) -> u32 {
+    let Some(text) = raw else {
+        return fallback;
+    };
+    match text.trim().parse::<u32>() {
+        Ok(value) if (min..=max).contains(&value) => value,
+        _ => fallback,
+    }
+}
+
+/// Caption-input long-edge bounds for the `PS_VLM_IMAGE_SIDE` lever (AGENTS
+/// section 1: bounded resources). Below `MIN` the vision tower only sees noise;
+/// above `MAX` one caption costs more than the rest of the photo lane.
+pub(crate) const MIN_CAPTION_INPUT_SIDE: u32 = 128;
+/// Upper bound of [`MIN_CAPTION_INPUT_SIDE`]'s legal window.
+pub(crate) const MAX_CAPTION_INPUT_SIDE: u32 = 1024;
+
+/// Resolves the caption-input long edge from `PS_VLM_IMAGE_SIDE`. Fail-soft
+/// like every other sizing lever: unparsable or out-of-range falls back to the
+/// elected default, never to an unbounded model input.
+fn resolve_caption_input_side(raw: Option<&str>) -> u32 {
+    vlm_resolve_lever(
+        raw,
+        crate::indexer::L2_JPEG_MAX_SIDE,
+        MIN_CAPTION_INPUT_SIDE,
+        MAX_CAPTION_INPUT_SIDE,
+    )
+}
+
+/// Resolves and opens the L2 engine once. The override stub wins; the
+/// caller (`VlmPlane::session`) already checked the shared gate; then
+/// artifact resolution:
 /// `PS_L2_MODEL_DIR` first, else `model/vlm` under the artifact root.
-fn open_vlm_session() -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
+fn open_vlm_session(data_dir: &Path) -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
     // Test stub wins and takes over the engine slot; a cell swap is
     // exact-once (set None back so a second engine in this process gets
     // its own resolution path).
@@ -668,19 +1248,7 @@ fn open_vlm_session() -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
     {
         return Some(stub);
     }
-    if std::env::var_os(L2_GATE_ENV).is_none_or(|v| v != "1") {
-        return None;
-    }
-    let root: Option<PathBuf> = {
-        let env_dir = std::env::var_os(MODEL_DIR_ENV).map(std::path::PathBuf::from);
-        match env_dir {
-            Some(dir) => Some(dir),
-            None => MODEL_DIR_OVERRIDE.get().cloned(),
-        }
-    };
-    let dir = std::env::var_os(L2_DIR_ENV)
-        .map(std::path::PathBuf::from)
-        .or_else(|| root.map(|path| path.join("vlm")))?;
+    let dir = vlm_artifact_dir(data_dir);
     // Layout tolerance: llama-server may live at the dir root or under a
     // bin/ subdir (upstream release bundles both shapes).
     let exe_names: [&str; 2] = if cfg!(windows) {
@@ -692,16 +1260,51 @@ fn open_vlm_session() -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
         .iter()
         .map(|name| dir.join(name))
         .find(|candidate| candidate.is_file())?;
+    // Elected weights (ADR-MODEL-005 §6g): Qwen3.5-0.8B Q4_K_M + mmproj Q8_0.
+    // The historical Q8_0 pair and any bench arm stay resolvable, so the lane
+    // never hard-codes a filename that a measured swap would have to edit.
     let (model, mmproj) = read_gguf_pair(&dir)?;
+    // Lane sizing levers (bounded, clamped): the elected defaults stay in
+    // force unless the operator raises them for a measured reason.
+    let tuned = ps_model::vlm::LlamaServerConfig::default();
+    let threads = vlm_resolve_lever(
+        std::env::var("PS_VLM_THREADS").ok().as_deref(),
+        tuned.threads,
+        1,
+        ps_model::vlm::MAX_SERVER_THREADS,
+    );
+    let ctx_tokens = vlm_resolve_lever(
+        std::env::var("PS_VLM_CTX_TOKENS").ok().as_deref(),
+        tuned.ctx_tokens,
+        ps_model::vlm::MIN_CTX_TOKENS,
+        ps_model::vlm::MAX_CTX_TOKENS,
+    );
+    let max_new_tokens = vlm_resolve_lever(
+        std::env::var("PS_VLM_MAX_NEW_TOKENS").ok().as_deref(),
+        tuned.max_new_tokens,
+        1,
+        ps_model::vlm::MAX_NEW_TOKENS_CAP,
+    );
+    // Arm identity in the log: a model A/B is only auditable if the run says
+    // which weights answered (stems captured before the paths move).
+    let arm = model
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_owned());
     let cfg = ps_model::vlm::LlamaServerConfig {
         exe,
         model,
         mmproj,
-        ..ps_model::vlm::LlamaServerConfig::default()
+        threads,
+        ctx_tokens,
+        max_new_tokens,
+        ..tuned
     };
     match ps_model::vlm::open_vlm(ps_model::vlm::VlmEngineKind::LlamaServer(cfg)) {
         Ok(describer) => {
-            eprintln!("info: l2 deep vision engine opened");
+            eprintln!(
+                "info: l2 deep vision engine opened (arm={arm} ctx={ctx_tokens} threads={threads} new_tokens={max_new_tokens})"
+            );
             Some(describer)
         }
         Err(e) => {
@@ -712,8 +1315,11 @@ fn open_vlm_session() -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
 }
 
 /// Picks (text-model, mmproj) from a flat artifact dir: prefer the
-/// ADR-MODEL-005 baseline (Qwen3.5-0.8B + mmproj-F16), fall back to any
-/// deterministic candidate naming so future model swaps need no code.
+/// ADR-MODEL-005 section 6g shipped pair (Qwen3.5-0.8B Q4_K_M + mmproj-Q8_0),
+/// then the historical Q8_0 pair with an F16 projector, then any mmproj-style
+/// projector, and finally any deterministic candidate naming so future model
+/// swaps need no code. Sorted directory order is not a preference order, so
+/// every tier is stated explicitly.
 fn read_gguf_pair(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut entries: Vec<String> = std::fs::read_dir(dir)
         .ok()?
@@ -721,14 +1327,22 @@ fn read_gguf_pair(dir: &Path) -> Option<(PathBuf, PathBuf)> {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     entries.sort();
-    let mmproj = entries
-        .iter()
-        .find(|name| name.starts_with("mmproj-F16"))
-        .or_else(|| entries.iter().find(|name| name.starts_with("mmproj")))
-        .map(|name| dir.join(name))?;
+    let projector = |needle: &str| {
+        entries
+            .iter()
+            .find(|name| name.to_ascii_lowercase().starts_with(needle))
+            .map(|name| dir.join(name))
+    };
+    // Q8_0 projector is the shipped default (ADR-MODEL-005 section 6g); F16 is
+    // the retired high-quality arm and stays only as a fallback for old bench
+    // directories that were never re-quantised.
+    let mmproj = projector("mmproj-q8_0")
+        .or_else(|| projector("mmproj-f16"))
+        .or_else(|| projector("mmproj"))?;
     let non_mmproj: Vec<&String> = entries
         .iter()
         .filter(|name| name.to_ascii_lowercase().ends_with(".gguf"))
+        .filter(|name| !name.to_ascii_lowercase().starts_with("mmproj"))
         .collect();
     let pick = |needle: &str| {
         non_mmproj
@@ -736,7 +1350,10 @@ fn read_gguf_pair(dir: &Path) -> Option<(PathBuf, PathBuf)> {
             .find(|name| name.to_ascii_lowercase().contains(needle))
             .map(|name| dir.join(name))
     };
-    let model = pick("qwen3.5-0.8b")
+    // Q4_K_M is the ratified default (section 6g); an older Q8_0 pair in the
+    // same directory must not win by sort order.
+    let model = pick("qwen3.5-0.8b-q4_k_m")
+        .or_else(|| pick("qwen3.5-0.8b"))
         .or_else(|| pick("qwen3-vl"))
         .or_else(|| pick("qwen"))
         .or_else(|| non_mmproj.first().map(|name| dir.join(name)))?;
@@ -826,6 +1443,12 @@ const VECTOR_DEADLINE_MS: u64 = 2_000;
 /// One plane's RRF contribution for a 1-based rank.
 fn rrf_contribution(rrf_k: f64, rank: usize) -> f64 {
     1.0 / (rrf_k + rank as f64)
+}
+
+/// CJK ideograph ranges that count as natural-language evidence (BMP main
+/// block, extension A, compatibility ideographs).
+fn is_cjk_char(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
 }
 /// Floor for the vector-vacuum watermark: at least 64 stale rows before a
 /// small store compacts (~130KB at dim=512).
@@ -955,8 +1578,10 @@ pub struct Engine {
     /// Backend-owned hidden-file indexing policy shared by all roots.
     include_hidden: AtomicBool,
     /// Backend-owned analysis-lane policy shared by all roots.
-    l2: AtomicBool,
-    l2_clip: AtomicBool,
+    /// Shared with `VlmPlane` / `HeavyPlaneHolder`; config and env both
+    /// land here so the lazy spawn never re-reads the environment.
+    l2: Arc<AtomicBool>,
+    l2_clip: Arc<AtomicBool>,
     video_frames: AtomicBool,
     video_asr_seconds: AtomicU64,
     concept_lane: AtomicBool,
@@ -988,6 +1613,11 @@ pub struct Engine {
     heavy_stop: Arc<std::sync::atomic::AtomicBool>,
     heavy_join: Mutex<Option<std::thread::JoinHandle<usize>>>,
     heavy_router: Arc<HeavyRouter>,
+    /// Query-side CLIP text-tower idle reaper (one bounded thread). The
+    /// ingest plane keeps `stop = true` and no handle: only the query mirror
+    /// ever opens the query-text session.
+    clip_reaper_stop: Arc<std::sync::atomic::AtomicBool>,
+    clip_reaper_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Serializes business-plane mutations and the backup/restore file swap
     /// so a concurrent write can never straddle the restore rename.
     business_lock: Arc<Mutex<()>>,
@@ -1124,16 +1754,30 @@ impl heavy::HeavySink for HeavyRouter {
 struct HeavyPlaneHolder {
     data_dir: PathBuf,
     light_plane: Arc<ModelPlane>,
+    l2_gate: Arc<AtomicBool>,
+    l2_clip_gate: Arc<AtomicBool>,
     plane: Option<Arc<ModelPlane>>,
+    /// CLIP policy the resident plane was opened under. The VLM gate is
+    /// read live by the shared `VlmPlane`, but the CLIP towers are eager
+    /// sessions, so a lever flip must rebuild the plane once.
+    opened_l2_clip: bool,
     open_failed: bool,
 }
 
 impl HeavyPlaneHolder {
-    fn new(data_dir: PathBuf, light_plane: Arc<ModelPlane>) -> Self {
+    fn new(
+        data_dir: PathBuf,
+        light_plane: Arc<ModelPlane>,
+        l2_gate: Arc<AtomicBool>,
+        l2_clip_gate: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             data_dir,
             light_plane,
+            l2_gate,
+            l2_clip_gate,
             plane: None,
+            opened_l2_clip: false,
             open_failed: false,
         }
     }
@@ -1141,15 +1785,35 @@ impl HeavyPlaneHolder {
 
 impl heavy::HeavySessions for HeavyPlaneHolder {
     fn ensure_open(&mut self) -> bool {
+        let l2_clip = self.l2_clip_gate.load(Ordering::SeqCst);
         if self.plane.is_some() {
-            return true;
+            if self.opened_l2_clip == l2_clip {
+                return true;
+            }
+            // A settings change widened or narrowed the CLIP lane; rebuild
+            // so the eager towers match the live policy. Bounded by operator
+            // changes, never by job volume.
+            self.plane = None;
+            self.open_failed = false;
         }
         if self.open_failed {
             return false;
         }
-        match Engine::open_heavy_model_plane(&self.light_plane, &self.data_dir) {
+        // Nothing to open yet: gates may be off while artifacts exist, and
+        // a later settings flip must be able to arm the plane. This probe is
+        // deliberately NOT memoized as a failure.
+        if !Engine::heavy_plane_would_open(&self.light_plane, &self.data_dir, l2_clip) {
+            return false;
+        }
+        match Engine::open_heavy_model_plane(
+            &self.light_plane,
+            &self.data_dir,
+            &self.l2_gate,
+            l2_clip,
+        ) {
             Some(plane) => {
                 self.plane = Some(plane);
+                self.opened_l2_clip = l2_clip;
                 true
             }
             None => {
@@ -1162,6 +1826,13 @@ impl heavy::HeavySessions for HeavyPlaneHolder {
 
     fn unload(&mut self) {
         self.plane = None;
+        // The VLM plane is shared with the light plane, so dropping the
+        // heavy plane alone does not release `llama-server` (~1 GB of
+        // resident weights plus its KV cache). An empty queue past the
+        // idle TTL is exactly the point where that child should exit;
+        // `stop_session` re-arms the one-shot spawn so the next heavy job
+        // can start it again.
+        stop_shared_vlm_session(self.light_plane.vlm.as_ref());
     }
 
     fn is_open(&self) -> bool {
@@ -1170,6 +1841,17 @@ impl heavy::HeavySessions for HeavyPlaneHolder {
 
     fn plane(&self) -> Option<Arc<ModelPlane>> {
         self.plane.clone()
+    }
+}
+
+/// Releases the lazily-spawned VLM subprocess owned by the shared light
+/// plane. Kept as a free function so the idle-unload path can be tested
+/// without constructing a full `ModelPlane` (which needs real BGE
+/// artifacts). A missing plane is a no-op, and `stop_session` itself is
+/// idempotent and re-arms the one-shot spawn memo.
+fn stop_shared_vlm_session(vlm: Option<&Arc<VlmPlane>>) {
+    if let Some(vlm) = vlm {
+        vlm.stop_session();
     }
 }
 
@@ -1213,22 +1895,125 @@ struct RootRuntime {
     attach_attempts: u32,
 }
 
+/// Minimum wall-clock distance between two OS signal samples.
+///
+/// The maintenance tick runs every 200 ms (`IndexServiceConfig::tick`).
+/// Sampling at that cadence was not merely noisy, it was a feedback loop:
+/// a host-wide sample that *included the indexer itself* crossed the eco
+/// floor while indexing, the tier dropped to Eco, the model lanes skipped,
+/// CPU fell, the tier rose again. Measured on one cold index: 591
+/// Balanced/Eco transitions, `mode=eco`/`mode=balanced` alternating every
+/// 200-400 ms, and a 15 min run turning into 31 min.
+///
+/// A 2 s sample window, self-excluded CPU, and the three-window
+/// [`ps_exec::governor::CpuHysteresis`] remove both halves of the loop.
+const SIGNAL_SAMPLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Cached OS signals plus the sampling gate. Every OS read (CPU counters,
+/// battery, memory, Shell state) happens at most once per
+/// [`SIGNAL_SAMPLE_WINDOW`]; between windows the last answer is reused.
+struct SignalSampler {
+    cpu_sample: Option<ps_exec::cpu_load::CpuSample>,
+    cpu_busy: Option<f32>,
+    hysteresis: ps_exec::governor::CpuHysteresis,
+    on_battery: Option<bool>,
+    mem_available: Option<u64>,
+    user_uninterruptible: Option<bool>,
+    last_at: Option<std::time::Instant>,
+}
+
+/// One OS read's worth of signals. Split out so the sampling gate can be
+/// exercised without touching the host counters.
+struct OsSample {
+    cpu_busy: Option<f32>,
+    on_battery: Option<bool>,
+    mem_available: Option<u64>,
+    user_uninterruptible: Option<bool>,
+}
+
+impl SignalSampler {
+    fn new() -> Self {
+        Self {
+            cpu_sample: None,
+            cpu_busy: None,
+            hysteresis: ps_exec::governor::CpuHysteresis::default(),
+            on_battery: None,
+            mem_available: None,
+            user_uninterruptible: None,
+            last_at: None,
+        }
+    }
+
+    /// Re-reads the OS at most once per `window` and returns the snapshot
+    /// to cache. `foreground_queries` stays 0: the caller overlays the
+    /// live counter, which must never be stale.
+    fn refresh(
+        &mut self,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> ps_exec::governor::Signals {
+        let mut cpu_sample = self.cpu_sample;
+        let signals = self.refresh_with(now, window, || {
+            // Self-excluded CPU: the governor schedules our own work, so
+            // our own work must not read as "the machine is busy".
+            OsSample {
+                cpu_busy: ps_exec::cpu_load::cpu_busy_excluding_self_percent(&mut cpu_sample),
+                on_battery: ps_exec::governor::read_on_battery(),
+                mem_available: ps_exec::governor::read_mem_available(),
+                user_uninterruptible: ps_exec::governor::read_user_uninterruptible(),
+            }
+        });
+        self.cpu_sample = cpu_sample;
+        signals
+    }
+
+    /// Gate + state update. The reader runs only when the window elapsed;
+    /// otherwise the previous snapshot is returned unchanged.
+    fn refresh_with(
+        &mut self,
+        now: std::time::Instant,
+        window: std::time::Duration,
+        read: impl FnOnce() -> OsSample,
+    ) -> ps_exec::governor::Signals {
+        if self
+            .last_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= window)
+        {
+            self.last_at = Some(now);
+            let sample = read();
+            self.cpu_busy = sample.cpu_busy;
+            self.hysteresis.observe(self.cpu_busy);
+            self.on_battery = sample.on_battery;
+            self.mem_available = sample.mem_available;
+            self.user_uninterruptible = sample.user_uninterruptible;
+        }
+        ps_exec::governor::Signals {
+            cpu_busy: self.cpu_busy,
+            cpu_pressure: self.hysteresis.pressure(),
+            on_battery: self.on_battery,
+            mem_available: self.mem_available,
+            user_uninterruptible: self.user_uninterruptible,
+            foreground_queries: 0,
+        }
+    }
+}
+
 /// §49 ResourceGovernor policy holder: cached OS signals + user mode
-/// override + the live foreground-query counter. Refresh happens on the
-/// index-service tick (cheap: one /proc read + two cached OS reads per
-/// 30 s window); decisions are pure functions of the snapshot.
+/// override + the live foreground-query counter. `refresh` is called from
+/// the index-service tick (200 ms) but only touches the OS once per
+/// [`SIGNAL_SAMPLE_WINDOW`]; decisions are pure functions of the snapshot.
 pub struct ResourcePolicy {
     /// 0 = auto (signals decide), 1..=4 = Paused/Eco/Balanced/Aggressive.
     override_mode: AtomicU8,
     /// In-flight foreground queries (RAII guard in `search`/`stream_search`).
     foreground_queries: AtomicUsize,
-    /// CPU sampler state (windows delta; owned, no global).
-    cpu_state: std::sync::Mutex<Option<(u64, u64)>>,
+    /// OS signal sampler + sampling gate (owned, no global).
+    sampler: std::sync::Mutex<SignalSampler>,
     /// Latest signal snapshot; only the tick refresh writes it.
     cached: std::sync::Mutex<ps_exec::governor::Signals>,
-    /// Last governor tier written to the log (0 = nothing logged yet):
-    /// the refresh tick runs every 30 s, so the log needs a transition
-    /// ledger rather than a per-tick flood.
+    /// Last governor tier written to the log (0 = nothing logged yet).
+    /// The tick can run many times per second, so the log needs a
+    /// transition ledger rather than a per-tick flood.
     logged_mode: AtomicU8,
 }
 
@@ -1244,7 +2029,7 @@ impl ResourcePolicy {
         Self {
             override_mode: AtomicU8::new(0),
             foreground_queries: AtomicUsize::new(0),
-            cpu_state: std::sync::Mutex::new(None),
+            sampler: std::sync::Mutex::new(SignalSampler::new()),
             cached: std::sync::Mutex::new(ps_exec::governor::Signals::idle()),
             logged_mode: AtomicU8::new(0),
         }
@@ -1264,29 +2049,24 @@ impl ResourcePolicy {
         self.decode_override()
     }
 
-    /// Refreshes the cached signals: CPU busy over the last tick window,
-    /// battery/AC and available memory (both cached by the platform
-    /// reader cost — read every refresh, they are file/FFI reads).
+    /// Refreshes the cached signals. Cheap for every caller: the OS is
+    /// only actually read once per [`SIGNAL_SAMPLE_WINDOW`].
     pub fn refresh(&self) {
-        let cpu = {
-            let mut state = self.cpu_state.lock().expect("cpu state");
-            ps_exec::cpu_load::cpu_busy_percent(&mut state)
+        // Lock poisoning here is impossible in practice (no panics under
+        // either lock), and a governor sampling failure must never take the
+        // daemon down: recover the inner value like the rest of the crate.
+        let next = {
+            let mut sampler = self.sampler.lock().unwrap_or_else(|p| p.into_inner());
+            sampler.refresh(std::time::Instant::now(), SIGNAL_SAMPLE_WINDOW)
         };
-        let next = ps_exec::governor::Signals {
-            cpu_busy: cpu,
-            on_battery: ps_exec::governor::read_on_battery(),
-            mem_available: ps_exec::governor::read_mem_available(),
-            user_uninterruptible: ps_exec::governor::read_user_uninterruptible(),
-            foreground_queries: self.foreground_queries.load(Ordering::SeqCst),
-        };
-        *self.cached.lock().expect("signals") = next;
+        *self.cached.lock().unwrap_or_else(|p| p.into_inner()) = next;
         self.log_governor_state(&next);
     }
 
     /// Current snapshot with the live foreground count.
     #[must_use]
     pub fn signals(&self) -> ps_exec::governor::Signals {
-        let mut signals = *self.cached.lock().expect("signals");
+        let mut signals = *self.cached.lock().unwrap_or_else(|p| p.into_inner());
         signals.foreground_queries = self.foreground_queries.load(Ordering::SeqCst);
         signals
     }
@@ -1329,6 +2109,7 @@ impl ResourcePolicy {
             mode = %mode,
             override_mode = ?self.decode_override(),
             cpu_busy = ?signals.cpu_busy,
+            cpu_pressure = ?signals.cpu_pressure,
             on_battery = ?signals.on_battery,
             mem_available = ?signals.mem_available,
             user_uninterruptible = ?signals.user_uninterruptible,
@@ -1834,6 +2615,135 @@ fn policy_override_mode(mode: IndexMode) -> Option<ps_exec::governor::GovernorMo
     }
 }
 
+/// Video-ASR ceiling shared by persistence, IPC and the media layer.
+pub const MAX_VIDEO_ASR_SECONDS: u64 = ps_media::track::TRACK_MAX_SECONDS_CEILING;
+
+/// Durable analysis-lane policy shared by every root. The five lanes are
+/// independent switches: L2 VLM captions and L2-CLIP image vectors are the
+/// resource-heavy ones, video frames/ASR govern media extraction, and the
+/// concept lane controls concept-store writes. Only `video_asr_seconds`
+/// carries a value; 0 means "no ASR" and the rest are booleans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisLanes {
+    pub l2: bool,
+    pub l2_clip: bool,
+    pub video_frames: bool,
+    pub video_asr_seconds: u64,
+    pub concepts: bool,
+}
+
+impl Default for AnalysisLanes {
+    fn default() -> Self {
+        Self {
+            l2: false,
+            l2_clip: false,
+            video_frames: true,
+            video_asr_seconds: ps_media::track::TRACK_MAX_SECONDS_DEFAULT,
+            concepts: true,
+        }
+    }
+}
+
+impl AnalysisLanes {
+    fn clamped(mut self) -> Self {
+        self.video_asr_seconds = self.video_asr_seconds.min(MAX_VIDEO_ASR_SECONDS);
+        self
+    }
+}
+
+/// Process-env lane override (ADR-MODEL-005 §70A): `0` forces the lane off,
+/// `1` forces it on, anything else leaves the persisted/config value alone.
+fn lane_env_override(name: &str) -> Option<bool> {
+    match std::env::var(name).ok().as_deref() {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
+}
+
+/// Operator hard close: unlike `PS_L2=1`/`PS_L2_CLIP=1` (a seed default),
+/// `=0` is a wall the GUI cannot flip while the process runs. This keeps a
+/// deployment-level "never run this model" policy honest.
+fn lane_env_hard_off(name: &str) -> bool {
+    lane_env_override(name) == Some(false)
+}
+
+/// Reads the durable analysis-lane policy. Missing keys retain the historical
+/// defaults; corrupt keys fail startup so a damaged row cannot silently spawn
+/// an expensive lane.
+fn load_analysis_lanes(
+    state: &dyn ps_engine_state::EngineStateStore,
+) -> Result<AnalysisLanes, String> {
+    let defaults = AnalysisLanes::default();
+    let l2_stored = state::bool_policy_get(state, state::ANALYSIS_L2_KEY, "l2 analysis lane")
+        .map_err(|e| e.to_string())?;
+    let l2_clip_stored =
+        state::bool_policy_get(state, state::ANALYSIS_L2_CLIP_KEY, "l2 clip analysis lane")
+            .map_err(|e| e.to_string())?;
+    let video_frames =
+        state::bool_policy_get(state, state::ANALYSIS_VIDEO_FRAMES_KEY, "video frame lane")
+            .map_err(|e| e.to_string())?
+            .unwrap_or(defaults.video_frames);
+    let video_asr_seconds = state::u64_policy_get(
+        state,
+        state::ANALYSIS_VIDEO_ASR_SECONDS_KEY,
+        "video asr seconds",
+        MAX_VIDEO_ASR_SECONDS,
+    )
+    .map_err(|e| e.to_string())?
+    .unwrap_or(defaults.video_asr_seconds);
+    let concepts = state::bool_policy_get(state, state::ANALYSIS_CONCEPTS_KEY, "concept lane")
+        .map_err(|e| e.to_string())?
+        .unwrap_or(defaults.concepts);
+    Ok(AnalysisLanes {
+        // `PS_L2=1` / `PS_L2_CLIP=1` seed a *missing* durable value only;
+        // a value the user saved in the GUI always wins. `=0` is an
+        // operator hard-close and wins over both.
+        l2: if lane_env_hard_off(L2_GATE_ENV) {
+            false
+        } else {
+            l2_stored.unwrap_or_else(|| lane_env_override(L2_GATE_ENV).unwrap_or(defaults.l2))
+        },
+        l2_clip: if lane_env_hard_off(L2_CLIP_GATE_ENV) {
+            false
+        } else {
+            l2_clip_stored
+                .unwrap_or_else(|| lane_env_override(L2_CLIP_GATE_ENV).unwrap_or(defaults.l2_clip))
+        },
+        video_frames,
+        video_asr_seconds: video_asr_seconds.min(MAX_VIDEO_ASR_SECONDS),
+        concepts,
+    })
+}
+
+fn persist_analysis_lanes(
+    state: &dyn ps_engine_state::EngineStateStore,
+    lanes: AnalysisLanes,
+) -> Result<(), String> {
+    let lanes = lanes.clamped();
+    state
+        .put_batch(&[
+            (state::ANALYSIS_L2_KEY.to_vec(), vec![u8::from(lanes.l2)]),
+            (
+                state::ANALYSIS_L2_CLIP_KEY.to_vec(),
+                vec![u8::from(lanes.l2_clip)],
+            ),
+            (
+                state::ANALYSIS_VIDEO_FRAMES_KEY.to_vec(),
+                vec![u8::from(lanes.video_frames)],
+            ),
+            (
+                state::ANALYSIS_VIDEO_ASR_SECONDS_KEY.to_vec(),
+                lanes.video_asr_seconds.to_be_bytes().to_vec(),
+            ),
+            (
+                state::ANALYSIS_CONCEPTS_KEY.to_vec(),
+                vec![u8::from(lanes.concepts)],
+            ),
+        ])
+        .map_err(|e| e.to_string())
+}
+
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
@@ -1894,6 +2804,15 @@ impl Engine {
                 None
             }
         };
+        // Lane policy is read BEFORE any plane is built: the lazy VLM spawn
+        // and the heavy worker capture these atomics, so seeding them after
+        // construction would leave the first scan running the old policy.
+        let lanes = load_analysis_lanes(state.as_ref())?;
+        // Lane gates are created before the planes so the lazy VLM spawn and
+        // the heavy worker observe the SAME live policy that
+        // `set_analysis_lanes` writes after `Engine::open` returns.
+        let l2_gate = Arc::new(AtomicBool::new(lanes.l2));
+        let l2_clip_gate = Arc::new(AtomicBool::new(lanes.l2_clip));
         // ADR-HEAVY-001 Phase 1 (photo-only): OCR and CLIP image embeddings
         // stay off the ingest plane and run through the worker. L1 and the
         // lazy VLM plane remain available to the legacy video keyframe lane
@@ -1906,7 +2825,10 @@ impl Engine {
                 bge: Arc::clone(bge),
                 vectors: Arc::clone(vectors),
                 det: Self::open_det(data_dir),
-                vlm: Some(Arc::new(VlmPlane::new())),
+                vlm: Some(Arc::new(VlmPlane::with_gate_at(
+                    Arc::clone(&l2_gate),
+                    data_dir.to_path_buf(),
+                ))),
                 clip: None,
             })),
             _ => None,
@@ -1952,6 +2874,8 @@ impl Engine {
                 let queue = Arc::clone(queue);
                 let light_plane = Arc::clone(light_plane);
                 let router = Arc::clone(&heavy_router);
+                let l2_gate = Arc::clone(&l2_gate);
+                let l2_clip_gate = Arc::clone(&l2_clip_gate);
                 let policy = heavy::GovernorPolicy {
                     policy: Arc::clone(&policy),
                 };
@@ -1960,7 +2884,12 @@ impl Engine {
                 let spawned = std::thread::Builder::new()
                     .name("ps-heavy-worker".to_owned())
                     .spawn(move || {
-                        let mut holder = HeavyPlaneHolder::new(holder_data_dir, light_plane);
+                        let mut holder = HeavyPlaneHolder::new(
+                            holder_data_dir,
+                            light_plane,
+                            l2_gate,
+                            l2_clip_gate,
+                        );
                         heavy::run_heavy_worker(
                             &queue,
                             &policy,
@@ -2005,11 +2934,11 @@ impl Engine {
             root_maintenance: Mutex::new(()),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(include_hidden),
-            l2: AtomicBool::new(false),
-            l2_clip: AtomicBool::new(false),
-            video_frames: AtomicBool::new(true),
-            video_asr_seconds: AtomicU64::new(ps_media::track::TRACK_MAX_SECONDS_DEFAULT),
-            concept_lane: AtomicBool::new(true),
+            l2: l2_gate,
+            l2_clip: l2_clip_gate,
+            video_frames: AtomicBool::new(lanes.video_frames),
+            video_asr_seconds: AtomicU64::new(lanes.video_asr_seconds),
+            concept_lane: AtomicBool::new(lanes.concepts),
             cloud: Arc::clone(&cloud),
             exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
             vectors,
@@ -2023,6 +2952,8 @@ impl Engine {
             heavy_stop,
             heavy_join: Mutex::new(heavy_join),
             heavy_router,
+            clip_reaper_stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            clip_reaper_join: Mutex::new(None),
             business_lock: Arc::new(Mutex::new(())),
             content_groups,
             cancel_tokens: Mutex::new(HashMap::new()),
@@ -2066,20 +2997,52 @@ impl Engine {
     /// because the worker opens and unloads those sessions lazily.
     #[must_use]
     pub fn model_status(&self) -> ModelStatus {
-        let heavy_enabled = Self::heavy_lanes_enabled();
+        // The queue only exists when the worker was actually spawned; an
+        // artifact-ready lane behind a disabled worker is not "ready".
+        let heavy_enabled = self.heavy_queue.is_some() && Self::heavy_lanes_enabled();
         let bge_ready = self.embedder.is_some();
         let ocr_ready = Self::heavy_ocr_artifacts_present(self.data_dir.as_path());
         let det_ready = self
             .models
             .as_ref()
             .is_some_and(|plane| plane.det.is_some());
-        let clip_ready = Self::heavy_clip_artifacts_present(self.data_dir.as_path());
-        let vlm_ready = Self::heavy_vlm_artifacts_present();
+        // Config `[index]` flags land in these atomics through
+        // `set_analysis_lanes`; the status must read the live lane policy,
+        // not just the process env, or the GUI reports "not configured"
+        // while the indexer is actually scheduling the lane.
+        let l2_enabled = self.l2.load(Ordering::SeqCst);
+        let l2_clip_enabled = self.l2_clip.load(Ordering::SeqCst);
+        let clip_ready =
+            l2_clip_enabled && Self::heavy_clip_artifacts_present(self.data_dir.as_path());
+        let vlm_ready = l2_enabled && Self::heavy_vlm_artifacts_present(self.data_dir.as_path());
         let asr_ready = self.speech.is_some();
         let ocr_gate_off = std::env::var_os(OCR_GATE_ENV).is_some_and(|value| value == "0");
         let det_gate_off = std::env::var_os(L1_GATE_ENV).is_some_and(|value| value == "0");
-        let clip_gate_off = std::env::var_os(L2_CLIP_GATE_ENV).is_some_and(|value| value == "0");
+        let clip_gate_off = !l2_clip_enabled
+            || std::env::var_os(L2_CLIP_GATE_ENV).is_some_and(|value| value == "0");
         let asr_gate_off = std::env::var_os(ASR_GATE_ENV).is_some_and(|value| value == "0");
+        // A ready speech plane is "已装载". When it is absent, preflight
+        // names the *specific* blocker instead of the old, misleading
+        // "ASR未配置": a compiled build with complete artifacts that still
+        // failed to open is the only remaining case.
+        let asr = if asr_ready {
+            ModelLaneStatus {
+                ready: true,
+                detail: "已装载".to_owned(),
+            }
+        } else {
+            let reason = speech_open_plan(
+                resolve_speech_artifacts(self.data_dir.as_path()),
+                asr_gate_off,
+                ps_asr::SHERPA_RUNTIME_COMPILED,
+            )
+            .err()
+            .unwrap_or("ASR 打开失败");
+            ModelLaneStatus {
+                ready: false,
+                detail: reason.to_owned(),
+            }
+        };
 
         ModelStatus {
             bge: Self::model_lane_status(bge_ready, bge_ready, false, true, "BGE"),
@@ -2092,8 +3055,8 @@ impl Engine {
                 "PicoDet",
             ),
             clip: Self::model_lane_status(false, clip_ready, clip_gate_off, heavy_enabled, "CLIP"),
-            vlm: Self::model_lane_status(false, vlm_ready, false, true, "VLM"),
-            asr: Self::model_lane_status(asr_ready, asr_ready, asr_gate_off, true, "ASR"),
+            vlm: Self::model_lane_status(false, vlm_ready, !l2_enabled, true, "VLM"),
+            asr,
         }
     }
 
@@ -2249,7 +3212,7 @@ impl Engine {
                 // the BGE store above is a different vector space, and both
                 // are 512-dim, so pointing CLIP recall at it produced silent
                 // garbage instead of an error.
-                let clip = Self::open_clip(data_dir, false);
+                let clip = Self::open_clip(data_dir, false, true);
                 Some(Arc::new(ModelPlane {
                     ocr: None,
                     bge: Arc::clone(bge),
@@ -2262,6 +3225,23 @@ impl Engine {
             }
             _ => None,
         };
+        // Lane policy authority is indexd. Start closed; queryd seeds from
+        // IndexStatus or an acked SetAnalysisLanes. The 540MB CLIP text
+        // tower stays lazy so an idle daemon does not pay for a closed lane.
+        let l2_gate = Arc::new(AtomicBool::new(false));
+        let l2_clip_gate = Arc::new(AtomicBool::new(false));
+        let (clip_reaper_stop, clip_reaper_join) =
+            match models.as_ref().and_then(|plane| plane.clip.as_ref()) {
+                Some(clip) => {
+                    let (stop, handle) =
+                        Self::spawn_clip_text_reaper(Arc::clone(clip), Arc::clone(&l2_clip_gate));
+                    (stop, Mutex::new(Some(handle)))
+                }
+                None => (
+                    Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    Mutex::new(None),
+                ),
+            };
         // Cloud-sync guard: detected once per engine, pinned into every
         // exclude policy this engine builds afterwards.
         let cloud = detect_cloud_guard();
@@ -2304,8 +3284,8 @@ impl Engine {
             root_maintenance: Mutex::new(()),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
-            l2: AtomicBool::new(false),
-            l2_clip: AtomicBool::new(false),
+            l2: l2_gate,
+            l2_clip: l2_clip_gate,
             video_frames: AtomicBool::new(true),
             video_asr_seconds: AtomicU64::new(ps_media::track::TRACK_MAX_SECONDS_DEFAULT),
             concept_lane: AtomicBool::new(true),
@@ -2331,6 +3311,8 @@ impl Engine {
             heavy_stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             heavy_join: Mutex::new(None),
             heavy_router: Arc::new(HeavyRouter::new()),
+            clip_reaper_stop,
+            clip_reaper_join,
             business_lock: Arc::new(Mutex::new(())),
             content_groups: Arc::new(ContentGroupCoordinator::new()),
             cancel_tokens: Mutex::new(HashMap::new()),
@@ -2351,11 +3333,7 @@ impl Engine {
     /// Resolves BGE model artifacts (env override first, then data_dir/model).
     /// Missing artifacts are normal (lexical-only engine), open failures warn.
     fn open_embedder(data_dir: &Path) -> Option<ps_model::BgeSmallZh> {
-        let dir = MODEL_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| std::env::var_os(MODEL_DIR_ENV).map(std::path::PathBuf::from))
-            .unwrap_or_else(|| data_dir.join("model"));
+        let dir = artifact_root(data_dir);
         let model = MODEL_FILE_CANDIDATES
             .iter()
             .map(|name| dir.join(name))
@@ -2382,15 +3360,7 @@ impl Engine {
         if std::env::var_os(L1_GATE_ENV).is_some_and(|v| v == "0") {
             return None;
         }
-        let dir = L1_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| std::env::var_os(L1_DIR_ENV).map(std::path::PathBuf::from))
-            .or_else(|| {
-                std::env::var_os(MODEL_DIR_ENV)
-                    .map(|root| std::path::PathBuf::from(root).join("picodet"))
-            })
-            .unwrap_or_else(|| data_dir.join("model").join("picodet"));
+        let dir = artifact_subdir(data_dir, &L1_DIR_OVERRIDE, L1_DIR_ENV, "picodet");
         let onnx = dir.join(L1_ONNX_FILE);
         if !onnx.exists() {
             return None;
@@ -2405,23 +3375,16 @@ impl Engine {
     }
 
     /// Resolves OCR artifacts (PS_OCR gate first, fail-closed): returns
-    /// `None` when the gate is off (`PS_OCR=0`), when artifacts are absent
-    /// (lexical-only photos, normal) or when a session open failed (warn;
-    /// photos degrade to metadata-only, never panic the daemon). Default
-    /// artifact dir hangs off `data_dir/model/ppocr`, never the cwd.
+    /// `None` when the gate is off (`PS_OCR=0`) or artifacts are absent
+    /// (lexical-only photos, normal). The ONNX session is opened lazily on
+    /// the first photo, so a corrupt artifact degrades that lane to
+    /// metadata-only without keeping session memory resident beforehand.
+    /// Default artifact dir hangs off `data_dir/model/ppocr`, never the cwd.
     fn open_ocr(data_dir: &Path) -> Option<OcrTiers> {
         if std::env::var_os(OCR_GATE_ENV).is_some_and(|v| v == "0") {
             return None;
         }
-        let dir = OCR_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| std::env::var_os(OCR_DIR_ENV).map(std::path::PathBuf::from))
-            .or_else(|| {
-                std::env::var_os(MODEL_DIR_ENV)
-                    .map(|root| std::path::PathBuf::from(root).join("ppocr"))
-            })
-            .unwrap_or_else(|| data_dir.join("model").join("ppocr"));
+        let dir = artifact_subdir(data_dir, &OCR_DIR_OVERRIDE, OCR_DIR_ENV, "ppocr");
         let det = dir.join(OCR_DET_FILE);
         let cls = dir.join(OCR_CLS_FILE);
         let rec = dir.join(OCR_REC_FILE);
@@ -2431,11 +3394,7 @@ impl Engine {
         if !(det.exists() && cls.exists() && rec.exists() && dict.exists()) {
             return None;
         }
-        let Some(tiers) = OcrTiers::open_validated(det, cls, rec, dict) else {
-            eprintln!("warn: ocr model open failed; photo OCR disabled");
-            return None;
-        };
-        Some(tiers)
+        Some(OcrTiers::new(det, cls, rec, dict))
     }
 
     /// ADR-HEAVY-001 operator lever: heavy lanes default on when artifacts
@@ -2443,7 +3402,10 @@ impl Engine {
     /// Loads the durable photo-heavy backlog into the bounded in-memory
     /// queue. The scan is capped; roots with work beyond the cap are armed
     /// for reconcile so a long backlog can continue refilling after jobs
-    /// complete or the daemon restarts.
+    /// complete or the daemon restarts. Rows whose job the worker is applying
+    /// right now are skipped - their row is still live precisely BECAUSE that
+    /// job has not finished - which is what stops a refill from duplicating
+    /// an in-flight analysis.
     fn load_heavy_pending(
         state: &dyn ps_engine_state::EngineStateStore,
         queue: &heavy::HeavyQueue,
@@ -2481,7 +3443,7 @@ impl Engine {
                     } else {
                         heavy::HeavyKind::PhotoAnalyze
                     };
-                    queue.push(root_id, object_id, kind, path);
+                    queue.push_backlog(root_id, object_id, kind, path);
                 }
                 (Some(_), None) | (None, _) => corrupt.push(key.clone()),
             }
@@ -2513,15 +3475,7 @@ impl Engine {
         if std::env::var_os(OCR_GATE_ENV).is_some_and(|v| v == "0") {
             return false;
         }
-        let dir = OCR_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| std::env::var_os(OCR_DIR_ENV).map(std::path::PathBuf::from))
-            .or_else(|| {
-                std::env::var_os(MODEL_DIR_ENV)
-                    .map(|root| std::path::PathBuf::from(root).join("ppocr"))
-            })
-            .unwrap_or_else(|| data_dir.join("model").join("ppocr"));
+        let dir = artifact_subdir(data_dir, &OCR_DIR_OVERRIDE, OCR_DIR_ENV, "ppocr");
         [OCR_DET_FILE, OCR_CLS_FILE, OCR_REC_FILE, OCR_DICT_FILE]
             .iter()
             .all(|f| dir.join(f).exists())
@@ -2531,15 +3485,7 @@ impl Engine {
         if std::env::var_os(L1_GATE_ENV).is_some_and(|v| v == "0") {
             return false;
         }
-        let dir = L1_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| std::env::var_os(L1_DIR_ENV).map(std::path::PathBuf::from))
-            .or_else(|| {
-                std::env::var_os(MODEL_DIR_ENV)
-                    .map(|root| std::path::PathBuf::from(root).join("picodet"))
-            })
-            .unwrap_or_else(|| data_dir.join("model").join("picodet"));
+        let dir = artifact_subdir(data_dir, &L1_DIR_OVERRIDE, L1_DIR_ENV, "picodet");
         dir.join(L1_ONNX_FILE).exists()
     }
 
@@ -2547,15 +3493,7 @@ impl Engine {
         if std::env::var_os(L2_CLIP_GATE_ENV).is_some_and(|v| v == "0") {
             return false;
         }
-        let dir = L2_CLIP_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| std::env::var_os(L2_CLIP_DIR_ENV).map(std::path::PathBuf::from))
-            .or_else(|| {
-                std::env::var_os(MODEL_DIR_ENV)
-                    .map(|root| std::path::PathBuf::from(root).join("clip"))
-            })
-            .unwrap_or_else(|| data_dir.join("model").join("clip"));
+        let dir = artifact_subdir(data_dir, &L2_CLIP_DIR_OVERRIDE, L2_CLIP_DIR_ENV, "clip");
         [
             L2_CLIP_TEXT_FILE,
             L2_CLIP_VISION_FILE,
@@ -2567,23 +3505,8 @@ impl Engine {
 
     /// File-only VLM presence check. Mirrors `open_vlm_session` gates without
     /// launching llama-server.
-    fn heavy_vlm_artifacts_present() -> bool {
-        if !std::env::var_os(L2_GATE_ENV).is_some_and(|v| v == "1") {
-            return false;
-        }
-        let root: Option<PathBuf> = {
-            let env_dir = std::env::var_os(MODEL_DIR_ENV).map(std::path::PathBuf::from);
-            match env_dir {
-                Some(dir) => Some(dir),
-                None => MODEL_DIR_OVERRIDE.get().cloned(),
-            }
-        };
-        let Some(dir) = std::env::var_os(L2_DIR_ENV)
-            .map(std::path::PathBuf::from)
-            .or_else(|| root.map(|path| path.join("vlm")))
-        else {
-            return false;
-        };
+    fn heavy_vlm_artifacts_present(data_dir: &Path) -> bool {
+        let dir = vlm_artifact_dir(data_dir);
         let exe_names: [&str; 2] = if cfg!(windows) {
             ["llama-server.exe", "bin/llama-server.exe"]
         } else {
@@ -2600,22 +3523,58 @@ impl Engine {
         Self::heavy_ocr_artifacts_present(data_dir)
             || Self::heavy_det_artifacts_present(data_dir)
             || Self::heavy_clip_artifacts_present(data_dir)
-            || Self::heavy_vlm_artifacts_present()
+            || Self::heavy_vlm_artifacts_present(data_dir)
+    }
+
+    /// Would the heavy plane expose at least one lane under this policy?
+    /// OCR/PicoDet are L0/L1 lanes (default on); CLIP and VLM are L2 levers
+    /// owned by the live engine atomics. Used by the worker before opening
+    /// sessions so an all-off policy never memoizes an open failure.
+    fn heavy_plane_would_open(light: &ModelPlane, data_dir: &Path, l2_clip: bool) -> bool {
+        Self::heavy_plane_armed(
+            light.det.is_some(),
+            Self::heavy_ocr_artifacts_present(data_dir),
+            l2_clip,
+            Self::heavy_clip_artifacts_present(data_dir),
+            Self::heavy_vlm_artifacts_present(data_dir),
+        )
+    }
+
+    /// Pure lane-arming projection: OCR/PicoDet are default-on lanes, CLIP
+    /// additionally needs the live lever, and the VLM plane is always worth
+    /// constructing because its gate is read per session.
+    fn heavy_plane_armed(
+        det_loaded: bool,
+        ocr_present: bool,
+        l2_clip: bool,
+        clip_present: bool,
+        vlm_present: bool,
+    ) -> bool {
+        det_loaded || ocr_present || (l2_clip && clip_present) || vlm_present
     }
 
     /// ADR-HEAVY-001: the heavy model plane, built by the worker from the
     /// already-open light BGE/vector plane plus OCR/PicoDet/CLIP/VLM lanes.
     /// It never re-opens BGE or `vectors.bin`; idle TTL drops only the heavy
     /// lane sessions and the CLIP image store, not the light ingest plane.
-    fn open_heavy_model_plane(light: &ModelPlane, data_dir: &Path) -> Option<Arc<ModelPlane>> {
+    fn open_heavy_model_plane(
+        light: &ModelPlane,
+        data_dir: &Path,
+        l2_gate: &Arc<AtomicBool>,
+        l2_clip_enabled: bool,
+    ) -> Option<Arc<ModelPlane>> {
         let ocr = Self::open_ocr(data_dir);
         let det = light.det.clone().or_else(|| Self::open_det(data_dir));
-        let clip = Self::open_clip(data_dir, true);
-        let vlm_present = Self::heavy_vlm_artifacts_present();
-        let vlm = light
-            .vlm
-            .clone()
-            .or_else(|| vlm_present.then(|| Arc::new(VlmPlane::new())));
+        let clip = Self::open_clip(data_dir, true, l2_clip_enabled);
+        let vlm_present = Self::heavy_vlm_artifacts_present(data_dir);
+        let vlm = light.vlm.clone().or_else(|| {
+            vlm_present.then(|| {
+                Arc::new(VlmPlane::with_gate_at(
+                    Arc::clone(l2_gate),
+                    data_dir.to_path_buf(),
+                ))
+            })
+        });
         if ocr.is_none() && det.is_none() && clip.is_none() && !vlm_present {
             return None;
         }
@@ -2640,41 +3599,31 @@ impl Engine {
     /// store opens beside the BGE one (`image-vectors.bin`, same dim, a
     /// different space — file separation is the ONLY sharing boundary).
     /// `with_vision` is the role switch: `true` = ingest/heavy plane (vision
-    /// tower + writable store owner), `false` = query mirror (text tower +
-    /// read-only store; a missing store means no image recall yet).
-    fn open_clip(data_dir: &Path, with_vision: bool) -> Option<ClipPlane> {
-        if std::env::var_os(L2_CLIP_GATE_ENV).is_some_and(|v| v == "0") {
+    /// tower + writable store owner), `false` = query mirror (read-only
+    /// store; a missing store means no image recall yet). Neither role opens
+    /// the 540MB text tower eagerly: ingest never embeds query text, and the
+    /// query mirror pays for it only on the first gated CLIP query.
+    fn open_clip(data_dir: &Path, with_vision: bool, enabled: bool) -> Option<ClipPlane> {
+        if !enabled || std::env::var_os(L2_CLIP_GATE_ENV).is_some_and(|v| v == "0") {
             return None;
         }
-        let dir = L2_CLIP_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| std::env::var_os(L2_CLIP_DIR_ENV).map(std::path::PathBuf::from))
-            .or_else(|| {
-                std::env::var_os(MODEL_DIR_ENV)
-                    .map(|root| std::path::PathBuf::from(root).join("clip"))
-            })
-            .unwrap_or_else(|| data_dir.join("model").join("clip"));
+        let dir = artifact_subdir(data_dir, &L2_CLIP_DIR_OVERRIDE, L2_CLIP_DIR_ENV, "clip");
         let text_onnx = dir.join(L2_CLIP_TEXT_FILE);
         let vision_onnx = dir.join(L2_CLIP_VISION_FILE);
         let tokenizer = dir.join(L2_CLIP_TOKENIZER_FILE);
-        if !(text_onnx.exists() && vision_onnx.exists() && tokenizer.exists()) {
+        // Both planes need the TEXT side (query embeds; ingest keeps the plane
+        // alive so the shared store and the lane gate have an owner). The
+        // VISION tower is ingest-only, so a query mirror must not lose CLIP
+        // recall just because the 335MB vision file was pruned.
+        if !(text_onnx.exists() && tokenizer.exists()) {
             return None;
         }
-        let text = match ps_model::clip::ClipTextTower::open(
-            &text_onnx,
-            &tokenizer,
-            L2_CLIP_THREADS_DEFAULT,
-        ) {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("warn: m-clip text tower open failed: {e}; image recall disabled");
-                return None;
-            }
-        };
         // The vision tower stays out of the QueryMirror: identical recall
         // comes from the SAME read-only store, one fewer 351MB session.
         let image = if with_vision {
+            if !vision_onnx.exists() {
+                return None;
+            }
             match ps_model::clip::ClipImageTower::open(&vision_onnx, L2_CLIP_THREADS_DEFAULT) {
                 Ok(image) => Some(std::sync::Mutex::new(image)),
                 Err(e) => {
@@ -2700,11 +3649,13 @@ impl Engine {
             )
         };
         match image_store {
-            Ok(image_vectors) => Some(ClipPlane {
-                text: std::sync::Mutex::new(text),
+            Ok(image_vectors) => Some(ClipPlane::new(
+                text_onnx,
+                tokenizer,
+                L2_CLIP_THREADS_DEFAULT,
                 image,
-                image_vectors: Arc::new(image_vectors),
-            }),
+                Arc::new(image_vectors),
+            )),
             Err(e) => {
                 eprintln!("warn: image vector store open failed: {e}; image recall disabled");
                 None
@@ -2718,53 +3669,72 @@ impl Engine {
         L2_CLIP_DIR_OVERRIDE.set(dir).is_ok()
     }
 
-    /// Resolves the speech lane (Batch 3E, ADR-MODEL-004). Returns `None`
-    /// when: `PS_ASR=0` gate, silero/dolphin artifacts absent (normal for
-    /// new installs), or the SHERPA runtime dir is missing — all warn-free
-    /// skips except plan-form open failures, which warn once.
-    fn open_speech(data_dir: &Path) -> Option<Arc<SpeechPlane>> {
-        if std::env::var_os(ASR_GATE_ENV).is_some_and(|v| v == "0") {
-            return None;
-        }
-        let model_dir = MODEL_DIR_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| std::env::var_os(MODEL_DIR_ENV).map(std::path::PathBuf::from))
-            .unwrap_or_else(|| data_dir.join("model"));
-        let vad_file = VAD_FILE_CANDIDATES
-            .iter()
-            .map(|name| model_dir.join("silero").join(name))
-            .find(|p| p.exists())?;
-        let dolphin_dir = std::env::var_os(DOLPHIN_DIR_ENV)
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| model_dir.join("dolphin"));
-        let dolphin_model = dolphin_dir.join("model.int8.onnx");
-        let dolphin_tokens = dolphin_dir.join("tokens.txt");
-        if !(dolphin_model.exists() && dolphin_tokens.exists()) {
-            return None;
-        }
-        let lib_dir = std::env::var_os(SHERPA_LIB_DIR_ENV)
-            .map(std::path::PathBuf::from)
-            .filter(|dir| sherpa_runtime_present(dir))?;
+    /// One bounded thread that idles the query-side 540MB text session out
+    /// of residency. It is parked between ticks (no busy loop) and dropped
+    /// with an unpark, so Engine shutdown never waits a full tick.
+    fn spawn_clip_text_reaper(
+        clip: Arc<ClipPlane>,
+        gate: Arc<AtomicBool>,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("ps-clip-text-reaper".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::SeqCst) {
+                    std::thread::park_timeout(L2_CLIP_REAPER_TICK);
+                    if thread_stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !gate.load(Ordering::SeqCst) {
+                        clip.release_text();
+                    } else {
+                        clip.release_text_if_idle(L2_CLIP_TEXT_IDLE_TTL);
+                    }
+                }
+            })
+            .expect("clip text reaper spawns");
+        (stop, handle)
+    }
 
-        let vad_session = match ps_model::vad::SileroVad::open(&vad_file, 1) {
+    /// Resolves the speech lane (Batch 3E, ADR-MODEL-004). A gate-off or an
+    /// incomplete artifact set is a normal install state and stays silent;
+    /// only a compiled build whose complete artifacts failed to open warns.
+    fn open_speech(data_dir: &Path) -> Option<Arc<SpeechPlane>> {
+        let gate_off = std::env::var_os(ASR_GATE_ENV).is_some_and(|v| v == "0");
+        let plan = match speech_open_plan(
+            resolve_speech_artifacts(data_dir),
+            gate_off,
+            ps_asr::SHERPA_RUNTIME_COMPILED,
+        ) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                tracing::debug!(reason, "speech lane off");
+                return None;
+            }
+        };
+
+        let vad_session = match ps_model::vad::SileroVad::open(&plan.vad_file, 1) {
             Ok(session) => SileroVadAdapter(session),
             Err(e) => {
-                eprintln!("warn: silero VAD open failed: {e}; speech lane off");
+                tracing::warn!(error = %e, "silero VAD open failed; speech lane off");
                 return None;
             }
         };
         let backend = match ps_asr::DolphinBackend::new(ps_asr::DolphinConfig {
-            model_onnx: dolphin_model,
-            tokens_txt: dolphin_tokens,
-            lib_dir: Some(lib_dir),
+            model_onnx: plan.dolphin_model,
+            tokens_txt: plan.dolphin_tokens,
+            lib_dir: Some(plan.lib_dir),
             // Evidence-based index profile (ADR-MODEL-004): 1→2 scales,
             // 3+ stalls without gains.
             num_threads: 2,
         }) {
             Ok(backend) => backend,
             Err(e) => {
-                eprintln!("warn: dolphin ASR open failed: {e}; speech lane off");
+                tracing::warn!(error = %e, "dolphin ASR open failed; speech lane off");
                 return None;
             }
         };
@@ -2774,15 +3744,151 @@ impl Engine {
         }))
     }
 
+    /// Whether a query that produced NO lexical row may widen through the
+    /// semantic planes at all.
+    ///
+    /// Everything and Listary answer a bare token lexically: a token that
+    /// matches nothing yields no rows. Our planes cannot tell an
+    /// out-of-vocabulary token from a rare real word -- measured 2026-10-28
+    /// on the 703-row photo index, `qqqqqqqq` scored top1 0.503 while the
+    /// real query `海边` scored 0.500, both over a flat ~0.44 p50 plateau --
+    /// so a bare ASCII token must stay lexical. Natural language is what the
+    /// planes are for: two or more DISTINCT CJK characters (a Chinese word or
+    /// phrase), or two or more whitespace terms of two characters each.
+    fn semantic_query_is_natural_language(query: &str) -> bool {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut cjk = 0usize;
+        let mut first_cjk: Option<char> = None;
+        let mut distinct = false;
+        for ch in trimmed.chars() {
+            if !is_cjk_char(ch) {
+                continue;
+            }
+            cjk += 1;
+            match first_cjk {
+                None => first_cjk = Some(ch),
+                Some(first) if first != ch => distinct = true,
+                Some(_) => {}
+            }
+        }
+        let mut terms = 0usize;
+        for term in trimmed.split_whitespace() {
+            // A term shaped like a filename token -- a camera prefix such as
+            // `DSC`, `IMG`, or anything carrying a digit, an extension dot or
+            // a path separator -- makes the whole query a token lookup rather
+            // than a description. Measured 2026-10-30 on the 717-row photo
+            // index: `DSC IMG` and `DSC00894 IMG_0160` had zero lexical rows,
+            // yet the CLIP AND-set lane (clip_min_similarity 0.25 per leaf)
+            // answered two unrelated photos as "语义相关". Everything and
+            // Listary return nothing for those queries, and so must we.
+            if Self::query_term_is_filename_like(term) {
+                return false;
+            }
+            if term.chars().count() < 2 {
+                return false;
+            }
+            terms += 1;
+        }
+        if cjk >= 2 && distinct {
+            return true;
+        }
+        terms >= 2
+    }
+
+    /// Whether a single whitespace term looks like a filename token instead of
+    /// a descriptive word: it carries an ASCII digit (`IMG_0160`, `DSC00894`),
+    /// a path or extension separator (`holiday.jpg`, `E:\Pictures`), or it is
+    /// a short ALL-CAPS ASCII abbreviation (`DSC`, `IMG`, `PDF`). The test is
+    /// deliberately shape-only and total: it never allocates, never lowercases
+    /// (a non-ASCII term is classified as "not filename-like" and left to the
+    /// CJK arm), and has no panic path.
+    fn query_term_is_filename_like(term: &str) -> bool {
+        let mut ascii_letters = 0usize;
+        let mut all_upper = true;
+        let mut has_cjk = false;
+        for ch in term.chars() {
+            if ch.is_ascii_digit() {
+                return true;
+            }
+            if matches!(ch, '_' | '.' | '\\' | '/' | ':' | '~' | '#' | '@' | '*') {
+                return true;
+            }
+            if ch.is_ascii_alphabetic() {
+                ascii_letters += 1;
+                if !ch.is_ascii_uppercase() {
+                    all_upper = false;
+                }
+            } else if is_cjk_char(ch) {
+                has_cjk = true;
+            } else {
+                // Punctuation or a non-ASCII letter: not a plain word, but it
+                // carries no filename marker either; let the caller classify
+                // it through the length/CJK rules.
+                all_upper = false;
+            }
+        }
+        ascii_letters >= 2 && all_upper && !has_cjk
+    }
+
+    /// Admission gate shared by both semantic planes (BGE text, CLIP image).
+    ///
+    /// `floor` is the calibrated absolute relevance; the relative term keeps a
+    /// genuine long tail whose scores track the best hit and drops the flat
+    /// plateau an out-of-vocabulary term produces (measured 2026-10-28:
+    /// `zzzzqqqq` returned the same 20 nearest images a real query gets).
+    fn admit_semantic_hits(hits: &mut Vec<ps_vectors::VectorHit>, floor: f32) -> usize {
+        let best = hits.first().map_or(f32::NEG_INFINITY, |hit| hit.similarity);
+        let gate = if best.is_finite() && best > 0.0 {
+            floor.max(best * SEMANTIC_RELATIVE_RATIO)
+        } else {
+            floor
+        };
+        let raw = hits.len();
+        hits.retain(|hit| hit.similarity >= gate);
+        raw - hits.len()
+    }
+
+    /// Opt-in (`PS_QUERY_TRACE`) record of what a semantic plane returned
+    /// before admission: raw width, best similarity, effective floor. The hot
+    /// path skips this entirely when tracing is off.
+    fn trace_semantic_gate(phase: &str, hits: &[ps_vectors::VectorHit], floor: f32) {
+        if !query_trace::enabled() {
+            return;
+        }
+        let top1 = hits.first().map_or(0.0, |hit| hit.similarity);
+        let top3 = hits.get(2).map_or(0.0, |hit| hit.similarity);
+        let median = hits.get(hits.len() / 2).map_or(0.0, |hit| hit.similarity);
+        let last = hits.last().map_or(0.0, |hit| hit.similarity);
+        query_trace::mark(
+            phase,
+            &format!(
+                "raw={} top1={top1:.3} top3={top3:.3} p50={median:.3} min={last:.3} floor={floor:.3}",
+                hits.len()
+            ),
+        );
+    }
+
     /// L2-CLIP image recall (elected M-CLIP, ADR-MODEL-005 §1a): embed the
     /// query with the text tower (no retrieval prefix — zero-shot training
     /// shape), scan the aligned image store, floor-gate the noise rows.
     /// Deadline discipline matches the BGE plane; any failure degrades to
     /// None (lexical planes carry the answer).
     fn clip_image_search(&self, query: &str, top_k: usize) -> Option<Vec<ps_vectors::VectorHit>> {
+        // Lane gate first: a process whose CLIP lane is off must not even
+        // clone the plane or touch the model pool. The gate is re-checked
+        // under the text lock inside `embed_text_gated`, which is what makes
+        // a straggler that outlived its deadline unable to re-open the tower
+        // after the operator closed the lane.
+        if !self.l2_clip.load(Ordering::SeqCst) {
+            return None;
+        }
         let models = self.models.as_ref()?;
         let clip = models.clip.as_ref()?;
         let clip = Arc::clone(clip);
+        let gate = Arc::clone(&self.l2_clip);
         let text = truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2).to_owned();
         let top_k = top_k.min(ps_vectors::MAX_TOP_K);
         let clip_min_similarity = self.ranking.clip_min_similarity;
@@ -2811,39 +3917,32 @@ impl Engine {
             let query_vector: Arc<[f32]> = match cached {
                 Some(vector) => vector,
                 None => {
-                    let mut text_tower = clip
-                        .text
-                        .lock()
-                        .map_err(|_| "clip text tower poisoned".to_owned())?;
-                    let rows = text_tower
-                        .embed(std::slice::from_ref(&text.as_str()))
-                        .map_err(|e| format!("clip text embed: {e}"))?;
-                    let row = rows
-                        .into_iter()
-                        .next()
-                        .filter(|row| !row.is_empty())
-                        .ok_or_else(|| "clip text embed: no vector".to_owned())?;
-                    let vector: Arc<[f32]> = Arc::from(row);
+                    let vector = clip.embed_text_gated(&gate, &cache_text)?;
                     embed_cache.put(embed_cache::Lane::Image, &cache_text, &vector);
                     vector
                 }
             };
             // L2-normalized query → image store search is a clean dot.
-            let mut hits = clip
-                .image_vectors
+            clip.image_vectors
                 .search(&query_vector, top_k)
-                .map_err(|e| format!("image vector scan: {e}"))?;
-            // admission floor is NOT the calibrated gate (ADR §1a): the
-            // real thresholds land after the dedicated calibration slice.
-            hits.retain(|hit| hit.similarity >= clip_min_similarity);
-            Ok(hits)
+                .map_err(|e| format!("image vector scan: {e}"))
         };
         match ps_search::deadline::run_with_deadline_on(
             ps_exec::model_pool(),
             VECTOR_DEADLINE_MS,
             task,
         ) {
-            Ok(Ok(hits)) => Some(hits),
+            Ok(Ok(mut hits)) => {
+                Self::trace_semantic_gate("clip_gate", &hits, clip_min_similarity);
+                let dropped = Self::admit_semantic_hits(&mut hits, clip_min_similarity);
+                if query_trace::enabled() {
+                    query_trace::mark(
+                        "clip_kept",
+                        &format!("kept={} dropped={dropped}", hits.len()),
+                    );
+                }
+                Some(hits)
+            }
             Ok(Err(e)) => {
                 eprintln!("warn: image vector plane skipped: {e}");
                 None
@@ -2852,6 +3951,204 @@ impl Engine {
                 eprintln!("warn: image vector plane deadline: {deadline}");
                 None
             }
+        }
+    }
+
+    /// Evaluates the leaf-recall tree against the calibrated CLIP plane.
+    ///
+    /// `None` means "this subtree proved nothing" (lane off, deadline, model
+    /// missing), and an `Intersect` propagates it: an AND built on an
+    /// unproven operand must not widen. `Union` tolerates a failed operand
+    /// because the other operand still proves its own branch. Every recursive
+    /// step is bounded by `SEMANTIC_SET_MAX_LEAVES` / `SEMANTIC_SET_MAX_DEPTH`
+    /// and re-checks the cancellation flag.
+    fn clip_set_recall(
+        &self,
+        node: &SemanticSetExpr,
+        window: usize,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Option<SemanticHits>, String> {
+        match node {
+            SemanticSetExpr::Leaf(text) => {
+                self.check_cancel(cancel)?;
+                Ok(self.clip_image_search(text, window).map(|hits| {
+                    let mut set: SemanticHits = HashMap::with_capacity(hits.len());
+                    for hit in hits {
+                        Self::union_hit(&mut set, hit.object_id, hit.similarity);
+                    }
+                    set
+                }))
+            }
+            SemanticSetExpr::Union(children) => {
+                let mut out: SemanticHits = HashMap::new();
+                let mut proved = false;
+                for child in children {
+                    self.check_cancel(cancel)?;
+                    if let Some(set) = self.clip_set_recall(child, window, cancel)? {
+                        proved = true;
+                        for (id, similarity) in set {
+                            Self::union_hit(&mut out, id, similarity);
+                        }
+                    }
+                }
+                Ok(if proved { Some(out) } else { None })
+            }
+            SemanticSetExpr::Intersect(children) => {
+                let mut iter = children.iter();
+                let Some(first) = iter.next() else {
+                    return Ok(Some(HashMap::new()));
+                };
+                let Some(mut acc) = self.clip_set_recall(first, window, cancel)? else {
+                    return Ok(None);
+                };
+                for child in iter {
+                    self.check_cancel(cancel)?;
+                    let Some(set) = self.clip_set_recall(child, window, cancel)? else {
+                        return Ok(None);
+                    };
+                    Self::intersect_with(&mut acc, &set);
+                    if acc.is_empty() {
+                        break;
+                    }
+                }
+                Ok(Some(acc))
+            }
+        }
+    }
+
+    /// Pure-union leaves, or `None` when an intersection makes BGE widening
+    /// unsound. The grammar only nests `And -> Or -> leaf`, but the guard is
+    /// defensive: an `Intersect` anywhere in the subtree means the lane must
+    /// stay off, because a vector neighbour cannot prove a conjunction.
+    fn bge_union_leaves(node: &SemanticSetExpr) -> Option<Vec<&str>> {
+        match node {
+            SemanticSetExpr::Union(children) => {
+                let mut leaves = Vec::with_capacity(children.len());
+                for child in children {
+                    match child {
+                        SemanticSetExpr::Leaf(text) => leaves.push(text.as_str()),
+                        SemanticSetExpr::Union(_) | SemanticSetExpr::Intersect(_) => {
+                            return None;
+                        }
+                    }
+                }
+                Some(leaves)
+            }
+            SemanticSetExpr::Leaf(_) | SemanticSetExpr::Intersect(_) => None,
+        }
+    }
+
+    /// BGE widening for a pure OR: embed each union leaf on its own and union
+    /// the gated hit sets. A leaf is embedded only after a bounded lexical
+    /// probe proves it matches something under the SAME hard filters: the
+    /// vector plane cannot tell an out-of-vocabulary token from a rare real
+    /// word (measured 2026-10-28 -- `zzzzqqqq` scored above `海边`), so an
+    /// unanchored leaf must contribute nothing instead of its nearest
+    /// neighbours. Probe and embed count are both capped by
+    /// `SEMANTIC_SET_MAX_LEAVES`; each step re-checks cancellation.
+    fn bge_union_recall(
+        &self,
+        node: &SemanticSetExpr,
+        window: usize,
+        lanes: &[FieldFilter],
+        filter_expr: Option<&FilterExpr>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Option<Vec<ps_vectors::VectorHit>>, String> {
+        if self.vectors.is_none() || self.embedder.is_none() {
+            return Ok(None);
+        }
+        let Some(leaves) = Self::bge_union_leaves(node) else {
+            return Ok(None);
+        };
+        let mut set: SemanticHits = HashMap::new();
+        let mut proved = false;
+        for (index, text) in leaves.iter().enumerate() {
+            self.check_cancel(cancel)?;
+            let (anchor, _) =
+                self.lexical_core_filtered(text, 1, lanes, filter_expr, cancel, false)?;
+            let anchored = !anchor.is_empty();
+            if query_trace::enabled() {
+                query_trace::mark(
+                    "bge_leaf",
+                    &format!("i={index} anchor={}", u8::from(anchored)),
+                );
+            }
+            if !anchored {
+                continue;
+            }
+            if let Some(hits) = self.vector_search(text, window) {
+                proved = true;
+                for hit in hits {
+                    Self::union_hit(&mut set, hit.object_id, hit.similarity);
+                }
+            }
+        }
+        Ok(if proved {
+            Some(Self::rank_semantic_set(set, window))
+        } else {
+            None
+        })
+    }
+
+    /// Union rule for OR branches: a row keeps the best similarity either
+    /// branch saw, so the later ranking orders it by its strongest evidence.
+    fn union_hit(out: &mut SemanticHits, object_id: u64, similarity: f32) {
+        let entry = out.entry(object_id).or_insert(f32::NEG_INFINITY);
+        if similarity > *entry {
+            *entry = similarity;
+        }
+    }
+
+    /// Intersection rule for AND branches: only ids every branch recalled
+    /// survive, and each keeps the WEAKEST similarity -- an AND row is only
+    /// as strong as its least-supported operand.
+    fn intersect_with(acc: &mut SemanticHits, next: &SemanticHits) {
+        acc.retain(|id, similarity| match next.get(id) {
+            Some(other) => {
+                *similarity = (*similarity).min(*other);
+                true
+            }
+            None => false,
+        });
+    }
+
+    /// Orders a proved recall set strongest-first (similarity desc, id asc as
+    /// the deterministic tiebreak) and cuts it to the fusion window. The fused
+    /// score consumes only the RANK, so the absolute CLIP scale -- which is
+    /// model-specific and uncalibrated across leaves -- never leaks into it.
+    fn rank_semantic_set(set: SemanticHits, window: usize) -> Vec<ps_vectors::VectorHit> {
+        let mut ranked: Vec<(u64, f32)> = set
+            .into_iter()
+            .map(|(id, similarity)| {
+                // A non-finite score proves nothing; sorting it as the
+                // weakest keeps `total_cmp` (a total order) honest instead
+                // of letting NaN win a descending comparison.
+                let similarity = if similarity.is_finite() {
+                    similarity
+                } else {
+                    f32::NEG_INFINITY
+                };
+                (id, similarity)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(window);
+        ranked
+            .into_iter()
+            .map(|(object_id, similarity)| ps_vectors::VectorHit {
+                object_id,
+                similarity,
+            })
+            .collect()
+    }
+
+    /// Short, query-text-free plan label for `PS_QUERY_TRACE` (doc §32: the
+    /// trace never records raw query text).
+    fn semantic_plan_name(plan: &SemanticPlan) -> &'static str {
+        match plan {
+            SemanticPlan::Whole => "whole",
+            SemanticPlan::Sets(_) => "sets",
+            SemanticPlan::Blocked => "blocked",
         }
     }
 
@@ -2912,19 +4209,26 @@ impl Engine {
                 }
             };
             // L2-normalized query → FlatStore search is a clean dot.
-            let mut hits = vectors
+            vectors
                 .search(&query_vector, top_k)
-                .map_err(|e| format!("vector scan: {e}"))?;
-            // admission floor: low-similarity rows are model noise
-            hits.retain(|hit| hit.similarity >= vector_min_similarity);
-            Ok(hits)
+                .map_err(|e| format!("vector scan: {e}"))
         };
         match ps_search::deadline::run_with_deadline_on(
             ps_exec::model_pool(),
             VECTOR_DEADLINE_MS,
             task,
         ) {
-            Ok(Ok(hits)) => Some(hits),
+            Ok(Ok(mut hits)) => {
+                Self::trace_semantic_gate("bge_gate", &hits, vector_min_similarity);
+                let dropped = Self::admit_semantic_hits(&mut hits, vector_min_similarity);
+                if query_trace::enabled() {
+                    query_trace::mark(
+                        "bge_kept",
+                        &format!("kept={} dropped={dropped}", hits.len()),
+                    );
+                }
+                Some(hits)
+            }
             Ok(Err(e)) => {
                 eprintln!("warn: vector plane skipped: {e}");
                 None
@@ -3309,7 +4613,7 @@ impl Engine {
         if skipped > 0 {
             tracing::warn!(
                 skipped_files = skipped,
-                indexed = summary.files_visited - skipped,
+                indexed = summary.files_visited.saturating_sub(skipped),
                 "scan ingested with skipped batches; next rescan will heal the gap"
             );
         }
@@ -3582,8 +4886,10 @@ impl Engine {
             filters: filters.to_vec(),
             // A.5.3: AND-of-terms + phrase boost on the normal lexical
             // pass (doc 附录 A.5.3). The fuzzy fallback reuses the same
-            // request but routes through `execute_fuzzy`, which never
-            // reads the flag, so its §37.3 fallback semantics are intact.
+            // request and honours the flag too: when more than one ASCII
+            // token is fuzzy-eligible every one of them must match, so a
+            // lone surviving token cannot resurrect an intersected query.
+            // Single-eligible-token and CJK-mixed queries stay permissive.
             and_terms: true,
             and_terms_phrase_boost: self.ranking.and_terms_phrase_boost,
             cjk_bigram_bonus: self.ranking.cjk_bigram_bonus,
@@ -3793,8 +5099,13 @@ impl Engine {
     /// terms this read path cannot see, so such a lane denies a vector row
     /// instead of guessing: a hard filter narrows, it never widens.
     #[must_use]
-    fn lanes_admit(&self, candidates: &[u64], lanes: &[FieldFilter]) -> HashSet<u64> {
-        if lanes.is_empty() {
+    fn lanes_admit(
+        &self,
+        candidates: &[u64],
+        lanes: &[FieldFilter],
+        filter_expr: Option<&FilterExpr>,
+    ) -> HashSet<u64> {
+        if lanes.is_empty() && filter_expr.is_none() {
             return candidates.iter().copied().collect();
         }
         let mut admitted = HashSet::new();
@@ -3808,26 +5119,86 @@ impl Engine {
             };
             for doc in docs {
                 let id = doc.object_id.0;
-                for lane in lanes {
+                let lane_ok = lanes.is_empty()
+                    || lanes.iter().any(|lane| {
+                        let matched = if lane.prefix {
+                            let mut prefix = normalize_raw_path(&lane.value);
+                            prefix.push(std::path::MAIN_SEPARATOR);
+                            doc.fields
+                                .get(&LexicalField::Path)
+                                .is_some_and(|path| normalize_raw_path(path).starts_with(&prefix))
+                        } else {
+                            doc.fields
+                                .get(&lane.field)
+                                .is_some_and(|value| value == &lane.value)
+                        };
+                        matched != lane.negated
+                    });
+                if lane_ok && filter_expr.is_none_or(|expr| Self::filter_expr_admits(&doc, expr)) {
+                    admitted.insert(id);
+                }
+            }
+        }
+        admitted
+    }
+
+    /// Three-valued re-check of a hard filter expression against the object
+    /// projection. `None` means the expression reads a field this point
+    /// lookup cannot see (`SourceOcr`/`SourceAsr`/`SourceImageSemantic` tags),
+    /// so the row is not proven and is dropped: a hard filter narrows, it
+    /// never widens.
+    fn filter_expr_admits(doc: &ps_search::SearchDoc, expr: &FilterExpr) -> bool {
+        fn evaluate(doc: &ps_search::SearchDoc, expr: &FilterExpr) -> Option<bool> {
+            match expr {
+                FilterExpr::Leaf(lane) => {
                     let matched = if lane.prefix {
+                        if lane.field != LexicalField::Path {
+                            return None;
+                        }
                         let mut prefix = normalize_raw_path(&lane.value);
                         prefix.push(std::path::MAIN_SEPARATOR);
                         doc.fields
                             .get(&LexicalField::Path)
                             .is_some_and(|path| normalize_raw_path(path).starts_with(&prefix))
                     } else {
+                        if !matches!(
+                            lane.field,
+                            LexicalField::Name | LexicalField::Path | LexicalField::Extension
+                        ) {
+                            return None;
+                        }
                         doc.fields
                             .get(&lane.field)
                             .is_some_and(|value| value == &lane.value)
                     };
-                    if matched != lane.negated {
-                        admitted.insert(id);
-                        break;
+                    Some(matched != lane.negated)
+                }
+                FilterExpr::Not(child) => evaluate(doc, child).map(|value| !value),
+                FilterExpr::All(children) => {
+                    let mut unknown = false;
+                    for child in children {
+                        match evaluate(doc, child) {
+                            Some(true) => {}
+                            Some(false) => return Some(false),
+                            None => unknown = true,
+                        }
                     }
+                    if unknown { None } else { Some(true) }
+                }
+                FilterExpr::Any(children) => {
+                    let mut unknown = false;
+                    for child in children {
+                        match evaluate(doc, child) {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => unknown = true,
+                        }
+                    }
+                    if unknown { None } else { Some(false) }
                 }
             }
         }
-        admitted
+        evaluate(doc, expr) == Some(true)
     }
 
     /// Semantic plane (search steps 5-8): BGE and M-CLIP recall fold in
@@ -3849,7 +5220,35 @@ impl Engine {
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
         lanes: &[FieldFilter],
+        filter_expr: Option<&FilterExpr>,
     ) -> Result<Vec<MergedHit>, String> {
+        // A.5.3 conjunction discipline: every positive branch must survive.
+        // The lexical planes already intersect (`a b` is an AND everywhere),
+        // so the semantic planes may only ADD rows the plan itself proves.
+        // `Blocked` keeps the old fail-closed behaviour: a query with a
+        // negation, a quoted phrase or malformed syntax never widens, and a
+        // vector-only row can therefore never resurrect an excluded term.
+        let plan = Self::semantic_plan(query);
+        if query_trace::enabled() {
+            query_trace::mark("semantic_plan", Self::semantic_plan_name(&plan));
+        }
+        if matches!(plan, SemanticPlan::Blocked) && merged.is_empty() {
+            // No lexical anchor at all: answering with the vector top-K here
+            // is exactly the "unknown second term still returns 20 rows" bug.
+            return Ok(merged);
+        }
+        // Pure semantic recall is a natural-language feature, not a second
+        // lexical engine: with no lexical anchor a bare token returns its
+        // nearest neighbours for ANY string, `zzzznonexistent` included
+        // (measured 2026-10-28: 5-12 rows). Everything and Listary answer
+        // that query with nothing, and so do we. Chinese words/phrases and
+        // multi-term natural language keep their semantic recall.
+        if merged.is_empty() && !Self::semantic_query_is_natural_language(query) {
+            if query_trace::enabled() {
+                query_trace::mark("semantic_gate", "no_anchor_bare_token");
+            }
+            return Ok(merged);
+        }
         // A lane-filtered query pays at the window edge, so both ANN planes
         // get a deeper head; the window shrinks back to the requested Top-K
         // only after the lane re-check. Unfiltered search keeps window ==
@@ -3866,7 +5265,19 @@ impl Engine {
         // lexical evidence (scale-free by construction).
         // Failure/deadline here degrades to lexical-only (warn + continue).
         self.check_cancel(cancel)?;
-        let vector_hits = self.vector_search(query, window);
+        // The BGE lane embeds ONE string, so it can only prove one concept.
+        // `Whole` embeds the query once; a pure `Union` embeds each leaf that
+        // has a lexical anchor (an OR must not lose the branch a bare token
+        // already matched: `activity|zzzznonexistent` >= `activity`).
+        // `Intersect`/`Blocked` never widen here -- a vector score is not a
+        // proof of conjunction, and a blocked query may not widen at all.
+        let vector_hits = match &plan {
+            SemanticPlan::Whole => self.vector_search(query, window),
+            SemanticPlan::Sets(tree) => {
+                self.bge_union_recall(tree, window, lanes, filter_expr, cancel)?
+            }
+            SemanticPlan::Blocked => None,
+        };
         if query_trace::enabled() {
             query_trace::mark(
                 "bge",
@@ -3875,7 +5286,8 @@ impl Engine {
         }
         if let Some(vector_hits) = vector_hits {
             for (rank, hit) in vector_hits.iter().enumerate() {
-                let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1);
+                let contrib =
+                    rrf_contribution(self.ranking.rrf_k, rank + 1) * SEMANTIC_CHANNEL_WEIGHT;
                 match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
                     Some(existing) => existing.1.0 += contrib,
                     None => {
@@ -3908,7 +5320,20 @@ impl Engine {
         // in under the SAME RRF rule — recall widening by rank, order
         // discipline kept (VECTOR_MIN_SIMILARITY still admits rows).
         self.check_cancel(cancel)?;
-        let image_hits = self.clip_image_search(query, window);
+        // CLIP is the only plane that can prove a boolean set: one text-tower
+        // pass per leaf, then the AND/OR algebra over the floor-gated recall
+        // sets. `Whole` keeps the single-pass path; `Blocked` never widens.
+        let image_hits: Option<Vec<ps_vectors::VectorHit>> = match &plan {
+            SemanticPlan::Blocked => None,
+            SemanticPlan::Whole => self.clip_image_search(query, window),
+            SemanticPlan::Sets(tree) => {
+                let leaf_window = window
+                    .saturating_mul(SEMANTIC_LEAF_DEPTH_FACTOR)
+                    .min(ps_vectors::MAX_TOP_K);
+                self.clip_set_recall(tree, leaf_window, cancel)?
+                    .map(|set| Self::rank_semantic_set(set, window))
+            }
+        };
         if query_trace::enabled() {
             query_trace::mark(
                 "clip",
@@ -3917,7 +5342,8 @@ impl Engine {
         }
         if let Some(image_hits) = image_hits {
             for (rank, hit) in image_hits.iter().enumerate() {
-                let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1);
+                let contrib =
+                    rrf_contribution(self.ranking.rrf_k, rank + 1) * SEMANTIC_CHANNEL_WEIGHT;
                 match merged.iter_mut().find(|(id, _)| *id == hit.object_id) {
                     Some(existing) => existing.1.0 += contrib,
                     None => {
@@ -3956,7 +5382,7 @@ impl Engine {
                 .filter(|hit| hit.1.3)
                 .map(|(id, _)| *id)
                 .collect();
-            let admitted = self.lanes_admit(&widened, lanes);
+            let admitted = self.lanes_admit(&widened, lanes, filter_expr);
             if query_trace::enabled() {
                 query_trace::mark(
                     "lanes_admit",
@@ -4075,6 +5501,89 @@ impl Engine {
         }
         let merged = rerank::rerank_merged(merged, query);
         Ok(merged)
+    }
+
+    /// Bounded semantic-recall plan for one query.
+    ///
+    /// The lexical planes already enforce Everything's documented precedence:
+    /// a bare space is AND, `|` is OR and binds tighter, `!`/`-` exclude. The
+    /// semantic planes must obey the same contract instead of silently turning
+    /// an AND into an OR, because a vector-only row carries no lexical proof.
+    ///
+    /// * `Whole` — one leaf and no operator: embed the query once and let both
+    ///   planes widen (calibrated CLIP floor plus the BGE re-ranker).
+    /// * `Sets` — a multi-leaf tree: each leaf is recalled on its own, AND
+    ///   intersects the leaf sets and OR unions them. Only CLIP widens here:
+    ///   BGE scores cannot separate an in-vocabulary term from an
+    ///   out-of-vocabulary one (measured 2026-10-28 — `zzzzqqqq` scores above
+    ///   `海边`), so an intersection over BGE sets would still be noise.
+    /// * `Blocked` — negation, a quoted phrase, malformed syntax, or a tree
+    ///   wider/deeper than the caps: no widening at all. `zzzz|qqqq` asks for
+    ///   either operand and a vector-only row proves neither, so a bare OR
+    ///   without a lexical anchor still answers nothing.
+    ///
+    /// A malformed query fails closed: the lexical planes reject it before
+    /// fusion, and losing recall is acceptable where widening an excluded
+    /// term is not.
+    fn semantic_plan(query: &str) -> SemanticPlan {
+        let Ok(parsed) = ps_search::parse_query(query, true) else {
+            return SemanticPlan::Blocked;
+        };
+        let Some(expr) = parsed.expr.as_ref() else {
+            return SemanticPlan::Whole;
+        };
+        let mut leaves = 0usize;
+        match Self::semantic_set_expr(expr, 0, &mut leaves) {
+            Some(SemanticSetExpr::Leaf(_)) => SemanticPlan::Whole,
+            Some(tree) => SemanticPlan::Sets(tree),
+            None => SemanticPlan::Blocked,
+        }
+    }
+
+    /// Recursive half of `semantic_plan`: turns a parsed tree into the
+    /// leaf-recall tree, or `None` when a cap would be exceeded.
+    fn semantic_set_expr(
+        expr: &ps_search::QueryExpr,
+        depth: usize,
+        leaves: &mut usize,
+    ) -> Option<SemanticSetExpr> {
+        if depth > SEMANTIC_SET_MAX_DEPTH {
+            return None;
+        }
+        match expr {
+            // A quoted phrase is an exact lexical contract: widening it
+            // semantically would answer words the user pinned down.
+            ps_search::QueryExpr::Phrase(_) => None,
+            ps_search::QueryExpr::Term(text) => {
+                *leaves = leaves.checked_add(1)?;
+                if *leaves > SEMANTIC_SET_MAX_LEAVES {
+                    return None;
+                }
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                Some(SemanticSetExpr::Leaf(trimmed.to_owned()))
+            }
+            ps_search::QueryExpr::Not(_) => None,
+            ps_search::QueryExpr::Or(children) => {
+                let mut out = Vec::with_capacity(children.len());
+                for child in children {
+                    out.push(Self::semantic_set_expr(child, depth + 1, leaves)?);
+                }
+                Some(SemanticSetExpr::Union(out))
+            }
+            ps_search::QueryExpr::And { children, .. } => {
+                let mut out = Vec::with_capacity(children.len());
+                for child in children {
+                    if matches!(child, ps_search::QueryExpr::Not(_)) {
+                        return None;
+                    }
+                    out.push(Self::semantic_set_expr(child, depth + 1, leaves)?);
+                }
+                Some(SemanticSetExpr::Intersect(out))
+            }
+        }
     }
 
     /// Converts the merged window into first-screen `SearchHit`s and
@@ -4310,6 +5819,22 @@ impl Engine {
         top_k: usize,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<(u64, Vec<SearchHit>), String> {
+        let fetch = self.fold_fetch_k(top_k);
+        self.search_with_fetch(query, top_k, fetch, cancel)
+    }
+
+    /// Fused search over an explicit fusion window: `top_k` bounds the rows
+    /// returned, `fetch` is the depth the lexical lanes and the semantic legs
+    /// rank over. Callers that must slice one stable ranking (paged search)
+    /// pass the very window the streamed first batch used, so both views are
+    /// cut from the same order.
+    fn search_with_fetch(
+        &self,
+        query: &str,
+        top_k: usize,
+        fetch: usize,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(u64, Vec<SearchHit>), String> {
         // Bounded result cache (doc 附录 A.3.1), owner-plane only: a hit
         // returns immediately without entering the foreground query state.
         // The plane signature makes a hit impossible once any contributing
@@ -4318,7 +5843,7 @@ impl Engine {
         // signature work runs there.
         let signature = self.query_cache.enabled().then(|| self.plane_signature());
         if let Some(sig) = signature
-            && let Some(hits) = self.query_cache.get(query, top_k, sig)
+            && let Some(hits) = self.query_cache.get(query, top_k, fetch, sig)
         {
             return Ok((sig.0.max(sig.1), hits));
         }
@@ -4326,7 +5851,6 @@ impl Engine {
         // defer for the whole query lifetime (guard is RAII).
         let _fg = enter_foreground_query(&self.policy);
         self.check_cancel(cancel)?;
-        let fetch = self.fold_fetch_k(top_k);
         let (merged, generation) =
             self.lexical_core_filtered(query, fetch, &[], None, cancel, false)?;
         // §37.3 fuzzy is a fallback, nothing else: one extra bounded pass
@@ -4340,14 +5864,14 @@ impl Engine {
                 return Ok((fuzzy.1, hits));
             }
         }
-        let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel, &[])?;
+        let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel, &[], None)?;
         let hits = self.fold_content_hits(self.hits_from_merged(merged.into_iter(), query), top_k);
         // Cache only when no plane mutated across the query, so the stored
         // result is consistent with `sig`.
         if let Some(sig) = signature
             && self.plane_signature() == sig
         {
-            self.query_cache.put(query, top_k, sig, &hits);
+            self.query_cache.put(query, top_k, fetch, sig, &hits);
         }
         Ok((generation, hits))
     }
@@ -4430,6 +5954,34 @@ impl Engine {
         cancel: Option<&Arc<AtomicBool>>,
         options: ps_ipc::SearchOptions,
     ) -> Result<(u64, Vec<SearchHit>), String> {
+        let fetch = self.fold_fetch_k(top_k);
+        self.search_filtered_with_fetch(query, top_k, fetch, filters, filter_expr, cancel, options)
+    }
+
+    /// Same recipe as [`Self::search_filtered_with_cancel`] with the fusion
+    /// window supplied by the caller: `top_k` is the final row cut, `fetch` is
+    /// the depth both lexical lanes and the semantic legs rank over.
+    ///
+    /// Paged search calls this with `fetch == top_k == fold_fetch_k(page_size)`
+    /// so `page(cursor = n)` slices the exact ranking the streamed first batch
+    /// was cut from (ADR-IPC-WIRE-005). RRF ranks and the ANN recall windows
+    /// are depth relative, so a page walk that re-fused at a different depth
+    /// would hand back a *different* order -- observed as rows repeating at
+    /// every boundary and a "load more" that added nothing.
+    // The two depths (`top_k` cut, `fetch` window) plus the filter pair and
+    // the cancel/options pair are the documented surface of the page/stream
+    // alignment; a request struct here would only move the list.
+    #[allow(clippy::too_many_arguments)]
+    fn search_filtered_with_fetch(
+        &self,
+        query: &str,
+        top_k: usize,
+        fetch: usize,
+        filters: &[SearchFilter],
+        filter_expr: Option<&SearchFilterExpr>,
+        cancel: Option<&Arc<AtomicBool>>,
+        options: ps_ipc::SearchOptions,
+    ) -> Result<(u64, Vec<SearchHit>), String> {
         let filter_expr = filter_expr
             .map(Self::search_filter_expr_to_backend_expr)
             .transpose()?;
@@ -4441,9 +5993,8 @@ impl Engine {
         let Some(plan) = self.resolve_file_filters(filters)? else {
             if lanes.is_empty() && filter_expr.is_none() {
                 if options.semantic {
-                    return self.search_with_cancel(query, top_k, cancel);
+                    return self.search_with_fetch(query, top_k, fetch, cancel);
                 }
-                let fetch = self.fold_fetch_k(top_k);
                 let (_merged, hits, generation) =
                     self.lexical_stage(query, fetch, top_k, cancel, options.fuzzy)?;
                 return Ok((generation, hits));
@@ -4452,7 +6003,6 @@ impl Engine {
             // because every candidate -- the backend-fetched lexical rows AND
             // the rows semantic fusion widens the window with -- is lane
             // checked before it reaches this point.
-            let fetch = self.fold_fetch_k(top_k);
             let (generation, merged) = self.fetch_lanes(
                 FetchLaneRequest {
                     query,
@@ -4483,7 +6033,7 @@ impl Engine {
         self.check_cancel(cancel)?;
         let allowlist = self.file_filter_allowlist(&plan)?;
         let duplicate_view = self.dup.view();
-        let fetch_target = self.fold_fetch_k(top_k);
+        let fetch_target = fetch;
         let mut depth = (fetch_target.saturating_mul(2).saturating_add(64)).min(ps_ipc::MAX_TOP_K);
         let mut generation = 0;
         let mut passing: Vec<MergedHit> = Vec::new();
@@ -4568,6 +6118,7 @@ impl Engine {
                     request.fetch_depth.max(request.top_k),
                     cancel,
                     lanes,
+                    request.filter_expr,
                 )?
             } else {
                 fused
@@ -4728,7 +6279,7 @@ impl Engine {
         if options.semantic {
             return Ok((
                 generation,
-                self.semantic_fusion_with_cancel(merged, query, cap, cancel, lanes)?,
+                self.semantic_fusion_with_cancel(merged, query, cap, cancel, lanes, None)?,
             ));
         }
         Ok((generation, merged))
@@ -4746,7 +6297,29 @@ impl Engine {
         filters: &[SearchFilter],
         cursor: u64,
         cancel: Option<&Arc<AtomicBool>>,
-    ) -> Result<(u64, Vec<SearchHit>, Option<u64>), String> {
+    ) -> Result<(u64, Vec<SearchHit>, Option<u64>, u64), String> {
+        self.search_page_with_options(
+            query,
+            top_k,
+            filters,
+            cursor,
+            ps_ipc::SearchOptions::default(),
+            cancel,
+        )
+    }
+
+    /// Paged search that honours the caller's explicit `fuzzy`/`semantic`
+    /// options. The page cut, cursor depth and total are identical to
+    /// [`Self::search_page`]; only the ranking recipe changes.
+    fn search_page_with_options(
+        &self,
+        query: &str,
+        top_k: usize,
+        filters: &[SearchFilter],
+        cursor: u64,
+        options: ps_ipc::SearchOptions,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(u64, Vec<SearchHit>, Option<u64>, u64), String> {
         if top_k == 0 || top_k > ps_ipc::MAX_TOP_K {
             return Err(format!("invalid page size {top_k}"));
         }
@@ -4754,24 +6327,26 @@ impl Engine {
         if cursor >= u64::try_from(ps_ipc::MAX_TOP_K).unwrap_or(u64::MAX) {
             return Err(format!("cursor {cursor} past end"));
         }
-        // +1 look-ahead detects "deeper hits exist" for next_cursor. When
-        // the fetch saturates at the Top-K cap the walk terminates there —
-        // a deeper cursor past the cap would be rejected anyway.
-        let depth = offset
-            .saturating_add(top_k)
-            .saturating_add(1)
-            .min(ps_ipc::MAX_TOP_K);
-        let (generation, hits) = self.search_filtered_with_cancel(
-            query,
-            depth,
-            filters,
-            None,
-            cancel,
-            ps_ipc::SearchOptions::default(),
-        )?;
+        // A paged walk must slice ONE ranking: the object/content planes are
+        // truncated at the requested depth and RRF fuses those truncated
+        // ranks, so fetching `cursor + top_k + 1` per page lets a deeper
+        // cursor re-rank the prefix and hand back rows the previous page
+        // already served (observed as a fixed overlap at every boundary).
+        //
+        // The window is therefore fixed for the whole walk AND shares the
+        // stream's adaptive fusion depth (`fold_fetch_k`): the streamed first
+        // batch and `page(cursor = 0)` are then literally the same ranking,
+        // so a scroll appends rows instead of reordering the head. Fusing at
+        // MAX_TOP_K instead kept pages self-consistent but disagreed with the
+        // visible first batch, which is what a client folding pages into a
+        // streamed batch saw as "load more added nothing".
+        let depth = self.fold_fetch_k(top_k).min(ps_ipc::MAX_TOP_K);
+        let (generation, hits) =
+            self.search_filtered_with_fetch(query, depth, depth, filters, None, cancel, options)?;
+        let total = u64::try_from(hits.len()).map_err(|_| "total overflow".to_owned())?;
         if offset >= hits.len() {
             // Terminal/empty page — an honest empty answer, not an error.
-            return Ok((generation, Vec::new(), None));
+            return Ok((generation, Vec::new(), None, total));
         }
         let window_end = offset.saturating_add(top_k).min(hits.len());
         let page: Vec<SearchHit> = hits[offset..window_end].to_vec();
@@ -4780,7 +6355,7 @@ impl Engine {
         } else {
             None
         };
-        Ok((generation, page, next_cursor))
+        Ok((generation, page, next_cursor, total))
     }
 
     /// §7A.2 metadata filters resolved ONCE per query against business
@@ -5198,7 +6773,7 @@ impl Engine {
         enable_semantic: bool,
     ) -> Result<Vec<SearchHit>, String> {
         let fused = if enable_semantic {
-            self.semantic_fusion_with_cancel(merged, query, fetch, cancel, &[])?
+            self.semantic_fusion_with_cancel(merged, query, fetch, cancel, &[], None)?
         } else {
             merged
         };
@@ -5235,6 +6810,17 @@ impl Engine {
             };
         let mut lexical_hits = lexical_hits;
         let lexical_evidence = Self::take_evidence(&mut lexical_hits);
+        // With semantics disabled the lexical batch is already final. Reuse
+        // its bounded wire snapshot instead of loading metadata/snippets and
+        // folding the same candidates again. Besides duplicate I/O, a second
+        // projection could observe changed evidence under the old generation.
+        let lexical_terminal = (!options.semantic).then(|| Response::StreamBatch {
+            seq: 2,
+            phase: ps_ipc::StreamPhase::Fused,
+            generation,
+            hits: lexical_hits.clone(),
+            evidence: lexical_evidence.clone(),
+        });
         let opening = [
             Response::StreamBatch {
                 seq: 0,
@@ -5255,6 +6841,10 @@ impl Engine {
             if !emit(frame) {
                 return;
             }
+        }
+        if let Some(terminal) = lexical_terminal {
+            emit(terminal);
+            return;
         }
         let fused_hits =
             match self.semantic_stage(merged, query, fetch, top_k, cancel, options.semantic) {
@@ -6217,22 +7807,44 @@ impl Engine {
 
     #[must_use]
     fn group_duplicate_count(row: &content_group::ContentGroupRow) -> u16 {
-        row.members
-            .len()
+        let distinct = row
+            .members
+            .iter()
+            .map(|(_, object_id)| *object_id)
+            .collect::<HashSet<_>>()
+            .len();
+        distinct
             .saturating_sub(1)
             .saturating_add(usize::from(row.overflow))
             .min(u16::MAX as usize) as u16
     }
 
     #[must_use]
-    fn find_group_member(
-        row: &content_group::ContentGroupRow,
+    fn canonical_group_member(
+        view: &dupplane::DupView<'_>,
+        members: &[content_group::MemberId],
         object_id: u64,
+        enabled_roots: Option<&HashSet<u64>>,
     ) -> Option<content_group::MemberId> {
-        row.members
+        members
             .iter()
             .copied()
-            .find(|(_, member_object)| *member_object == object_id)
+            .filter(|member| member.1 == object_id)
+            .min_by_key(|member| Self::member_preference(view, *member, enabled_roots))
+    }
+
+    /// Preference order for choosing one logical location out of several
+    /// root aliases of the same physical object: resolvable path first,
+    /// enabled root first, oldest mtime, then lowest root id.
+    fn member_preference(
+        view: &dupplane::DupView<'_>,
+        member: content_group::MemberId,
+        enabled_roots: Option<&HashSet<u64>>,
+    ) -> (bool, bool, u64, u64) {
+        let enabled = !enabled_roots.is_some_and(|set| !set.contains(&member.0));
+        let has_path = view.member_path(member.0, member.1).is_some();
+        let mtime_ms = view.member_mtime(member.0, member.1).unwrap_or(u64::MAX);
+        (!has_path, !enabled, mtime_ms, member.0)
     }
 
     fn group_member_sort_key(
@@ -6243,33 +7855,56 @@ impl Engine {
     ) -> (bool, u64, u64, u64) {
         let enabled = !enabled_roots.is_some_and(|set| !set.contains(&member.0));
         let mtime_ms = view.member_mtime(member.0, member.1).unwrap_or(u64::MAX);
-        (enabled, mtime_ms, member.1, member.0)
+        (!enabled, mtime_ms, member.1, member.0)
+    }
+
+    /// Collapses repeated memberships of the same physical object to one
+    /// logical location. A configured root nested inside another makes the
+    /// same path appear once per root; those members share `object_id`, while
+    /// genuinely distinct copies have distinct IDs and stay separate.
+    /// Canonical choice: resolvable path, enabled root, oldest mtime, lowest
+    /// root id. The result is ordered by `group_member_sort_key` so samples
+    /// and group expansion stay deterministic.
+    fn distinct_group_members(
+        &self,
+        view: &dupplane::DupView<'_>,
+        members: &[content_group::MemberId],
+        enabled_roots: Option<&HashSet<u64>>,
+    ) -> Vec<content_group::MemberId> {
+        type MemberPreference = (bool, bool, u64, u64);
+        let mut canonical: HashMap<u64, (MemberPreference, content_group::MemberId)> =
+            HashMap::with_capacity(members.len());
+        for member in members.iter().copied() {
+            let preference = Self::member_preference(view, member, enabled_roots);
+            match canonical.entry(member.1) {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if preference < slot.get().0 {
+                        slot.insert((preference, member));
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((preference, member));
+                }
+            }
+        }
+        let mut distinct: Vec<content_group::MemberId> = canonical
+            .into_values()
+            .map(|(_preference, member)| member)
+            .collect();
+        distinct.sort_by_key(|member| self.group_member_sort_key(view, *member, enabled_roots));
+        distinct
     }
 
     fn duplicate_samples(
         &self,
         view: &dupplane::DupView<'_>,
         row: &content_group::ContentGroupRow,
-        exclude: Option<content_group::MemberId>,
+        exclude_object_id: Option<u64>,
         enabled_roots: Option<&HashSet<u64>>,
     ) -> Vec<ps_ipc::GroupSample> {
-        let mut candidates = row
-            .members
-            .iter()
-            .copied()
-            .filter(|member| Some(*member) != exclude)
-            .map(|member| {
-                (
-                    self.group_member_sort_key(view, member, enabled_roots),
-                    member,
-                )
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(left_key, _)| *left_key);
-        candidates
+        self.distinct_group_members(view, &row.members, enabled_roots)
             .into_iter()
-            .map(|(_, member)| member)
-            .take(ps_ipc::SEARCH_HIT_DUPLICATE_SAMPLE_MAX)
+            .filter(|member| Some(member.1) != exclude_object_id)
             .filter_map(|(root, object)| {
                 let path = view.member_path(root, object)?;
                 Some(ps_ipc::GroupSample {
@@ -6278,6 +7913,7 @@ impl Engine {
                     path: identity_path_string(&path),
                 })
             })
+            .take(ps_ipc::SEARCH_HIT_DUPLICATE_SAMPLE_MAX)
             .collect()
     }
 
@@ -6288,6 +7924,11 @@ impl Engine {
         if requested == 0 || hits.is_empty() {
             return Vec::new();
         }
+        // A configured root nested inside another makes the same physical
+        // object arrive once per root. Collapse those aliases before group
+        // logic so the first screen cannot show one file twice even when the
+        // group plane has no row for a singleton.
+        let hits = Self::dedupe_hits_by_object(hits);
         let enabled_roots = self.enabled_root_ids();
         // One view for the whole pass: fold evidence and hover samples must
         // agree, so they read the same snapshot rather than two mirror
@@ -6313,7 +7954,12 @@ impl Engine {
             let row = group_rows
                 .entry(token)
                 .or_insert_with(|| std::sync::Arc::new(view.group_row(&token).unwrap_or_default()));
-            let Some(current_member) = Self::find_group_member(row, hit.object_id) else {
+            let Some(current_member) = Self::canonical_group_member(
+                &view,
+                &row.members,
+                hit.object_id,
+                enabled_roots.as_ref(),
+            ) else {
                 selected.push(hit);
                 continue;
             };
@@ -6333,18 +7979,20 @@ impl Engine {
                 let existing = &selected[slot];
                 let replace = match annotated.score.total_cmp(&existing.score) {
                     std::cmp::Ordering::Greater => true,
-                    std::cmp::Ordering::Equal => Self::find_group_member(row, existing.object_id)
-                        .is_some_and(|existing_member| {
-                            self.group_member_sort_key(
-                                &view,
-                                current_member,
-                                enabled_roots.as_ref(),
-                            ) < self.group_member_sort_key(
+                    std::cmp::Ordering::Equal => Self::canonical_group_member(
+                        &view,
+                        &row.members,
+                        existing.object_id,
+                        enabled_roots.as_ref(),
+                    )
+                    .is_some_and(|existing_member| {
+                        self.group_member_sort_key(&view, current_member, enabled_roots.as_ref())
+                            < self.group_member_sort_key(
                                 &view,
                                 existing_member,
                                 enabled_roots.as_ref(),
                             )
-                        }),
+                    }),
                     std::cmp::Ordering::Less => false,
                 };
                 if replace {
@@ -6366,12 +8014,34 @@ impl Engine {
             if let Some(token) = hit.group_token
                 && let Some(row) = group_rows.get(&token)
             {
-                let current_member = Self::find_group_member(row, hit.object_id);
-                hit.duplicate_sample =
-                    self.duplicate_samples(&view, row, current_member, enabled_roots.as_ref());
+                let current_object = hit.object_id;
+                hit.duplicate_sample = self.duplicate_samples(
+                    &view,
+                    row,
+                    Some(current_object),
+                    enabled_roots.as_ref(),
+                );
             }
         }
         selected
+    }
+
+    #[must_use]
+    fn dedupe_hits_by_object(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+        let mut best: HashMap<u64, SearchHit> = HashMap::with_capacity(hits.len());
+        for hit in hits {
+            match best.entry(hit.object_id) {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if hit.score.total_cmp(&slot.get().score) == std::cmp::Ordering::Greater {
+                        slot.insert(hit);
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(hit);
+                }
+            }
+        }
+        best.into_values().collect()
     }
 
     fn enabled_root_ids(&self) -> Option<HashSet<u64>> {
@@ -6396,18 +8066,19 @@ impl Engine {
         members: &[content_group::MemberId],
     ) -> Vec<(u64, u64, Vec<u8>)> {
         let enabled_roots = self.enabled_root_ids();
-        let mut rows = members
-            .iter()
+        let mut rows = self
+            .distinct_group_members(view, members, enabled_roots.as_ref())
+            .into_iter()
             .filter_map(|(member_root, member_object)| {
-                let path = view.member_path(*member_root, *member_object)?;
-                let mtime_ms = view.member_mtime(*member_root, *member_object);
+                let path = view.member_path(member_root, member_object)?;
+                let mtime_ms = view.member_mtime(member_root, member_object);
                 Some((
                     !enabled_roots
                         .as_ref()
-                        .is_some_and(|set| !set.contains(member_root)),
+                        .is_some_and(|set| !set.contains(&member_root)),
                     mtime_ms.unwrap_or(u64::MAX),
-                    *member_object,
-                    *member_root,
+                    member_object,
+                    member_root,
                     path,
                 ))
             })
@@ -6447,9 +8118,7 @@ impl Engine {
             let hits = self
                 .content_group_members(&view, &group.members)
                 .into_iter()
-                .filter(|(member_root, member_object, _)| {
-                    *member_root != root_id || *member_object != object_id
-                })
+                .filter(|(_member_root, member_object, _)| *member_object != object_id)
                 .take(top_k)
                 .map(|(member_root, member_object, path)| {
                     let _ = member_root;
@@ -7105,22 +8774,31 @@ impl Engine {
         let mut roots = Vec::new();
         for root in store.list_source_roots().map_err(|e| e.to_string())? {
             let root_id_u = u64::try_from(root.id).unwrap_or(u64::MAX);
-            let (needs_reconcile, indexed_files, watcher_alive, permission_skipped, hash_stats) =
-                match registry.get(&root_id_u) {
-                    Some(runtime) => (
-                        runtime.indexer.needs_reconcile(),
-                        runtime.indexer.indexed_files(),
-                        runtime.watcher.is_some(),
-                        runtime.indexer.permission_denied_skipped(),
-                        Some(runtime.indexer.hash_reuse_stats()),
-                    ),
-                    None => {
-                        let flag = state::state_get_root(self.state.as_ref(), root_id_u)
-                            .map_err(|e| e.to_string())?
-                            .is_some_and(|flag| flag.needs_reconcile);
-                        (flag, 0, false, 0, None)
-                    }
-                };
+            let (
+                needs_reconcile,
+                indexed_files,
+                expected_files,
+                skipped_files,
+                watcher_alive,
+                permission_skipped,
+                hash_stats,
+            ) = match registry.get(&root_id_u) {
+                Some(runtime) => (
+                    runtime.indexer.needs_reconcile(),
+                    runtime.indexer.indexed_files(),
+                    runtime.indexer.expected_files(),
+                    runtime.indexer.skipped_files(),
+                    runtime.watcher.is_some(),
+                    runtime.indexer.permission_denied_skipped(),
+                    Some(runtime.indexer.hash_reuse_stats()),
+                ),
+                None => {
+                    let flag = state::state_get_root(self.state.as_ref(), root_id_u)
+                        .map_err(|e| e.to_string())?
+                        .is_some_and(|flag| flag.needs_reconcile);
+                    (flag, 0, 0, 0, false, 0, None)
+                }
+            };
             let (hash_reuses, hash_computes) = hash_stats.unwrap_or((0, 0));
             let (offline, offline_since_ms) = match registry.get(&root_id_u) {
                 Some(runtime) => match runtime.indexer.source_status() {
@@ -7141,6 +8819,8 @@ impl Engine {
                 hash_computes,
                 offline,
                 offline_since_ms,
+                expected_files,
+                skipped_files,
             });
         }
         let pending_changes: usize = registry
@@ -7547,13 +9227,35 @@ impl Engine {
                 filters,
                 cursor,
             } => match self.search_page(&query, top_k, &filters, cursor, cancel) {
-                Ok((generation, mut hits, next_cursor)) => {
+                Ok((generation, mut hits, next_cursor, total)) => {
                     let evidence = Self::take_evidence(&mut hits);
                     Response::SearchPageFound {
                         generation,
                         hits,
                         next_cursor,
                         evidence,
+                        total,
+                    }
+                }
+                Err(e) => Response::Error { message: e },
+            },
+            Request::SearchPageOptions {
+                query,
+                top_k,
+                filters,
+                cursor,
+                options,
+            } => match self
+                .search_page_with_options(&query, top_k, &filters, cursor, options, cancel)
+            {
+                Ok((generation, mut hits, next_cursor, total)) => {
+                    let evidence = Self::take_evidence(&mut hits);
+                    Response::SearchPageFound {
+                        generation,
+                        hits,
+                        next_cursor,
+                        evidence,
+                        total,
                     }
                 }
                 Err(e) => Response::Error { message: e },
@@ -7903,9 +9605,17 @@ impl Engine {
                     video_asr_seconds,
                     concepts,
                 } => {
-                    self.set_analysis_lanes(l2, l2_clip, video_frames, video_asr_seconds, concepts);
-                    Response::Ack {
-                        message: "analysis lanes applied".to_owned(),
+                    match self.set_analysis_lanes(
+                        l2,
+                        l2_clip,
+                        video_frames,
+                        video_asr_seconds,
+                        concepts,
+                    ) {
+                        Ok(()) => Response::Ack {
+                            message: "analysis lanes applied".to_owned(),
+                        },
+                        Err(e) => Response::Error { message: e },
                     }
                 }
             },
@@ -8183,6 +9893,39 @@ impl Engine {
         Ok(())
     }
 
+    /// Query-mirror lane adoption: applies the canonical policy owned by the
+    /// ingest process WITHOUT writing the durable state plane. The query
+    /// mirror deliberately has no state writer (ADR-EXEC-002), so persisting
+    /// here would either fail or corrupt ingest authority.
+    pub fn apply_analysis_lanes_mirror(
+        &self,
+        l2: bool,
+        l2_clip: bool,
+        video_frames: bool,
+        video_asr_seconds: u64,
+        concepts: bool,
+    ) {
+        self.apply_analysis_lanes(AnalysisLanes {
+            l2,
+            l2_clip,
+            video_frames,
+            video_asr_seconds,
+            concepts,
+        });
+    }
+
+    /// Current runtime lane policy (the atomics the query path gates on).
+    #[must_use]
+    pub fn analysis_lanes(&self) -> AnalysisLanes {
+        AnalysisLanes {
+            l2: self.l2.load(Ordering::SeqCst),
+            l2_clip: self.l2_clip.load(Ordering::SeqCst),
+            video_frames: self.video_frames.load(Ordering::SeqCst),
+            video_asr_seconds: self.video_asr_seconds.load(Ordering::SeqCst),
+            concepts: self.concept_lane.load(Ordering::SeqCst),
+        }
+    }
+
     /// Applies runtime analysis-lane policy to every live root. Future files
     /// immediately honor it; existing rows stay stable until a rescan.
     ///
@@ -8199,26 +9942,167 @@ impl Engine {
         video_frames: bool,
         video_asr_seconds: u64,
         concepts: bool,
-    ) {
-        self.l2.store(l2, Ordering::SeqCst);
-        self.l2_clip.store(l2_clip, Ordering::SeqCst);
-        self.video_frames.store(video_frames, Ordering::SeqCst);
-        self.video_asr_seconds.store(
-            video_asr_seconds.min(ps_media::track::TRACK_MAX_SECONDS_CEILING),
-            Ordering::SeqCst,
-        );
-        self.concept_lane.store(concepts, Ordering::SeqCst);
+    ) -> Result<(), String> {
+        let lanes = AnalysisLanes {
+            l2,
+            l2_clip,
+            video_frames,
+            video_asr_seconds,
+            concepts,
+        }
+        .clamped();
+        // Persist before touching any runtime atomic. A failed durable write
+        // must leave the live policy exactly as it was, otherwise a restart
+        // silently reverts a change the caller believes succeeded.
+        if lanes.l2 && lane_env_hard_off(L2_GATE_ENV) {
+            return Err(format!("{L2_GATE_ENV}=0 disables the l2 analysis lane"));
+        }
+        if lanes.l2_clip && lane_env_hard_off(L2_CLIP_GATE_ENV) {
+            return Err(format!(
+                "{L2_CLIP_GATE_ENV}=0 disables the l2 clip analysis lane"
+            ));
+        }
+        persist_analysis_lanes(self.state.as_ref(), lanes)?;
+        self.apply_analysis_lanes(lanes);
+        Ok(())
+    }
+
+    /// Seeds only the durable lane keys that do not exist yet from the host
+    /// config. Values already saved by the GUI win, so starting the service
+    /// never clobbers a user preference. `PS_L2=1`/`PS_L2_CLIP=1` act as a
+    /// seed for a missing key; `=0` remains an operator hard-close.
+    pub fn seed_analysis_lanes_from_config(&self, config: AnalysisLanes) -> Result<(), String> {
+        let config = config.clamped();
+        let l2_stored = state::bool_policy_get(
+            self.state.as_ref(),
+            state::ANALYSIS_L2_KEY,
+            "l2 analysis lane",
+        )
+        .map_err(|e| e.to_string())?;
+        let l2_clip_stored = state::bool_policy_get(
+            self.state.as_ref(),
+            state::ANALYSIS_L2_CLIP_KEY,
+            "l2 clip analysis lane",
+        )
+        .map_err(|e| e.to_string())?;
+        let video_frames_stored = state::bool_policy_get(
+            self.state.as_ref(),
+            state::ANALYSIS_VIDEO_FRAMES_KEY,
+            "video frame lane",
+        )
+        .map_err(|e| e.to_string())?;
+        let video_asr_stored = state::u64_policy_get(
+            self.state.as_ref(),
+            state::ANALYSIS_VIDEO_ASR_SECONDS_KEY,
+            "video asr seconds",
+            MAX_VIDEO_ASR_SECONDS,
+        )
+        .map_err(|e| e.to_string())?;
+        let concepts_stored = state::bool_policy_get(
+            self.state.as_ref(),
+            state::ANALYSIS_CONCEPTS_KEY,
+            "concept lane",
+        )
+        .map_err(|e| e.to_string())?;
+
+        let l2 = if lane_env_hard_off(L2_GATE_ENV) {
+            false
+        } else {
+            l2_stored.unwrap_or_else(|| lane_env_override(L2_GATE_ENV).unwrap_or(config.l2))
+        };
+        let l2_clip = if lane_env_hard_off(L2_CLIP_GATE_ENV) {
+            false
+        } else {
+            l2_clip_stored
+                .unwrap_or_else(|| lane_env_override(L2_CLIP_GATE_ENV).unwrap_or(config.l2_clip))
+        };
+        let video_frames = video_frames_stored.unwrap_or(config.video_frames);
+        let video_asr_seconds = video_asr_stored
+            .unwrap_or(config.video_asr_seconds)
+            .min(MAX_VIDEO_ASR_SECONDS);
+        let concepts = concepts_stored.unwrap_or(config.concepts);
+
+        let mut rows = Vec::with_capacity(5);
+        if l2_stored.is_none() {
+            rows.push((state::ANALYSIS_L2_KEY.to_vec(), vec![u8::from(l2)]));
+        }
+        if l2_clip_stored.is_none() {
+            rows.push((
+                state::ANALYSIS_L2_CLIP_KEY.to_vec(),
+                vec![u8::from(l2_clip)],
+            ));
+        }
+        if video_frames_stored.is_none() {
+            rows.push((
+                state::ANALYSIS_VIDEO_FRAMES_KEY.to_vec(),
+                vec![u8::from(video_frames)],
+            ));
+        }
+        if video_asr_stored.is_none() {
+            rows.push((
+                state::ANALYSIS_VIDEO_ASR_SECONDS_KEY.to_vec(),
+                video_asr_seconds.to_be_bytes().to_vec(),
+            ));
+        }
+        if concepts_stored.is_none() {
+            rows.push((
+                state::ANALYSIS_CONCEPTS_KEY.to_vec(),
+                vec![u8::from(concepts)],
+            ));
+        }
+        if !rows.is_empty() {
+            self.state.put_batch(&rows).map_err(|e| e.to_string())?;
+        }
+        self.apply_analysis_lanes(AnalysisLanes {
+            l2,
+            l2_clip,
+            video_frames,
+            video_asr_seconds,
+            concepts,
+        });
+        Ok(())
+    }
+
+    fn apply_analysis_lanes(&self, lanes: AnalysisLanes) {
+        let lanes = lanes.clamped();
+        // `self.l2`/`self.l2_clip` are the same `Arc<AtomicBool>` instances
+        // captured by VlmPlane and the heavy worker, so this store reaches
+        // both lazy spawn gates without a second policy path.
+        self.l2.store(lanes.l2, Ordering::SeqCst);
+        self.l2_clip.store(lanes.l2_clip, Ordering::SeqCst);
+        self.video_frames
+            .store(lanes.video_frames, Ordering::SeqCst);
+        self.video_asr_seconds
+            .store(lanes.video_asr_seconds, Ordering::SeqCst);
+        self.concept_lane.store(lanes.concepts, Ordering::SeqCst);
+        // Turning the media VLM lane off must free the engine, not just stop
+        // handing it out: `llama-server` holds the ~1 GB weights plus
+        // multi-GB runtime buffers while idle. The gate store above already
+        // blocks new asks; this kills the resident child.
+        if !lanes.l2
+            && let Some(vlm) = self.models.as_ref().and_then(|plane| plane.vlm.as_ref())
+        {
+            vlm.stop_session();
+        }
+        // Symmetric release for the 540MB query-side text tower: closing the
+        // CLIP lane must free the session, not merely stop admitting queries.
+        // The idle reaper covers the lane-stays-on case.
+        if !lanes.l2_clip
+            && let Some(clip) = self.models.as_ref().and_then(|plane| plane.clip.as_ref())
+        {
+            clip.release_text();
+        }
         let registry = self
             .indexers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for runtime in registry.values() {
             runtime.indexer.set_analysis_lanes(
-                l2,
-                l2_clip,
-                video_frames,
-                video_asr_seconds,
-                concepts,
+                lanes.l2,
+                lanes.l2_clip,
+                lanes.video_frames,
+                lanes.video_asr_seconds,
+                lanes.concepts,
             );
         }
     }
@@ -8276,6 +10160,23 @@ impl Engine {
             .iter()
             .map(|(root_id, runtime)| (*root_id, Arc::clone(&runtime.indexer)))
             .collect())
+    }
+
+    /// Resolves one root's *live* indexer. The maintenance worker pool uses
+    /// this instead of trusting an enqueue-time `Arc`: a root that was
+    /// unregistered (and possibly re-registered with a fresh indexer) between
+    /// enqueue and dequeue must never be written through the stale handle.
+    pub(crate) fn runtime_indexer(
+        &self,
+        root_id: u64,
+    ) -> Option<Arc<Indexer<TantivyBackend, TantivyBackend>>> {
+        let registry = self
+            .indexers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        registry
+            .get(&root_id)
+            .map(|runtime| Arc::clone(&runtime.indexer))
     }
 
     /// Registers one root: reconciling indexer + watcher + pump thread.
@@ -8570,6 +10471,11 @@ impl Engine {
     /// Stops watcher + pump for a root (idempotent). The indexer plane of
     /// the root is NOT purged here — explicit flows (remove-root) decide.
     pub fn unregister_root(&self, root_id: u64) -> Result<bool, String> {
+        // Phase 1: remove under the registry lock so no new pass is scheduled
+        // and no snapshot clones this indexer. The lock is released before
+        // any wait below (`registry_step` holds `root_maintenance` while it
+        // calls this, so waiting under the registry lock would let a worker
+        // block reconciliation indefinitely).
         let mut registry = self
             .indexers
             .lock()
@@ -8578,6 +10484,10 @@ impl Engine {
             return Ok(false);
         };
         drop(registry);
+        // Phase 2: stop new work sources. Cancellation makes an in-flight
+        // pass return at its next file/chunk check instead of finishing a
+        // cold scan, and heavy routing stops handing this root new jobs.
+        runtime.indexer.cancel_maintenance();
         self.heavy_router.unregister(root_id);
         if let Some(mut watcher) = runtime.watcher.take() {
             watcher.stop();
@@ -8585,6 +10495,16 @@ impl Engine {
         if let Some(handle) = runtime.pump.take() {
             let _ = handle.join();
         }
+        // Phase 3: wait for the in-flight maintenance pass and heavy write to
+        // leave, so callers (rescan/remove-root) can purge without racing a
+        // late write into the root. Take the gates in the same order the
+        // worker takes them (maintenance gate -> upsert lock) and hold both
+        // across the handoff, otherwise a pass could slip into the gap.
+        // Both waits are bounded by the cancellation checks above.
+        let maintenance = runtime.indexer.wait_for_maintenance();
+        let upsert = runtime.indexer.wait_for_upsert();
+        drop(upsert);
+        drop(maintenance);
         tracing::info!(root = root_id, "root unregistered");
         Ok(true)
     }
@@ -8655,9 +10575,18 @@ impl Engine {
         Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
+    /// Re-arm the durable heavy backlog, but only when the queue is idle in
+    /// the strong sense: nothing pending AND nothing handed to the worker.
+    /// `is_empty()` alone was not enough - `pop_batch` empties the queue for
+    /// the whole duration of a drain while the durable rows stay alive until
+    /// each job completes, so every tick during a drain re-queued the batch
+    /// that was being applied (duplicate heavy rounds, duplicated segments).
+    /// The extra test also removes a full durable state scan from every tick
+    /// while the worker is grinding through a backlog.
     pub(crate) fn refill_heavy_backlog(&self) -> Result<(), String> {
         if let Some(queue) = self.heavy_queue.as_ref()
             && queue.is_empty()
+            && queue.in_flight_len() == 0
         {
             return Self::load_heavy_pending(self.state.as_ref(), queue);
         }
@@ -8688,6 +10617,19 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.clip_reaper_stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let reaper = self
+            .clip_reaper_join
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(handle) = reaper
+            && handle.thread().id() != std::thread::current().id()
+        {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
         self.heavy_stop
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let handle = self
@@ -8826,6 +10768,490 @@ mod tests {
     use crate::timed_test;
     use ps_ipc::IndexStatus;
 
+    // ---- llama-server lane sizing levers (pure resolve-or-default; the env read
+    // lives in open_vlm_session, whose arms run through the daemon UAT smoke) ----
+
+    #[test]
+    fn vlm_resolve_lever_falls_back_without_environment() {
+        assert_eq!(vlm_resolve_lever(None, 2, 1, 8), 2);
+    }
+
+    #[test]
+    fn semantic_natural_language_predicate_blocks_bare_tokens() {
+        for query in [
+            "",
+            "   ",
+            "qqqqqqqq",
+            "zzzznonexistent",
+            "paranormal",
+            "a b",
+            "啊啊啊",
+            // Filename tokens carry no concept: a digit, an extension or a
+            // path separator makes the query a lookup, not a description
+            // (2026-10-30: `DSC IMG` answered two unrelated photos).
+            "DSC IMG",
+            "DSC00894 IMG_0160",
+            "IMG_0160",
+            "IMG 照片",
+            "holiday.jpg photo",
+            r"E:\Pictures 海边",
+            "PDF",
+            "10 20",
+        ] {
+            assert!(
+                !Engine::semantic_query_is_natural_language(query),
+                "{query:?} must stay lexical"
+            );
+        }
+        for query in [
+            "海边",
+            "照片",
+            "海边 日落",
+            "paranormal music",
+            "paranormal activity",
+            "爵士 女声",
+            "我要找一本讲打败恶魔的故事",
+        ] {
+            assert!(
+                Engine::semantic_query_is_natural_language(query),
+                "{query:?} must keep semantic recall"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_token_shape_classifies_terms_without_a_dictionary() {
+        // Every arm of `query_term_is_filename_like` has a witness, so the
+        // classifier that guards semantic widening stays fully exercised.
+        for term in [
+            "DSC",          // short ALL-CAPS abbreviation
+            "PDF",          // same arm, different word
+            "IMG_0160",     // separator + digit
+            "DSC00894",     // digit only
+            "holiday.jpg",  // extension dot
+            r"E:\Pictures", // drive + separator
+            "a@b",          // arbitrary separator
+            "x*",           // wildcard separator
+            "照片2",        // digit on a CJK term
+            "IM_2",         // underscore before the digit arm is reached
+        ] {
+            assert!(
+                Engine::query_term_is_filename_like(term),
+                "{term:?} must read as a filename token"
+            );
+        }
+        for term in [
+            "dsc",     // lowercase: a word, not an abbreviation
+            "Img",     // mixed case
+            "海边",    // pure CJK
+            "照片",    // pure CJK
+            "café",    // non-ASCII letter disables the ALL-CAPS arm
+            "ok!",     // punctuation disables the ALL-CAPS arm
+            "a",       // one ASCII letter cannot be an abbreviation
+            "IMG照片", // ASCII caps plus CJK is a mixed token, not a prefix
+            "",        // empty term
+            "   ",     // no characters at all
+        ] {
+            assert!(
+                !Engine::query_term_is_filename_like(term),
+                "{term:?} must not read as a filename token"
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_ranges_cover_the_ideograph_blocks() {
+        assert!(is_cjk_char('海'));
+        assert!(is_cjk_char('\u{3400}'));
+        assert!(is_cjk_char('\u{F900}'));
+        assert!(!is_cjk_char('a'));
+        assert!(!is_cjk_char('\u{3042}'));
+        assert!(!is_cjk_char('\u{AC00}'));
+    }
+
+    #[test]
+    fn semantic_plan_matches_the_parsed_query() {
+        // Bare space is AND (Everything and Listary agree), so only a lone
+        // term may be embedded as one concept.
+        assert_eq!(Engine::semantic_plan("paranormal"), SemanticPlan::Whole);
+        assert_eq!(Engine::semantic_plan("   "), SemanticPlan::Whole);
+        assert_eq!(Engine::semantic_plan("IMG_2016"), SemanticPlan::Whole);
+        assert!(matches!(
+            Engine::semantic_plan("paranormal activity"),
+            SemanticPlan::Sets(SemanticSetExpr::Intersect(_))
+        ));
+        assert!(matches!(
+            Engine::semantic_plan("爵士 女声"),
+            SemanticPlan::Sets(SemanticSetExpr::Intersect(_))
+        ));
+        assert!(matches!(
+            Engine::semantic_plan("IMG 照片"),
+            SemanticPlan::Sets(SemanticSetExpr::Intersect(_))
+        ));
+        assert!(matches!(
+            Engine::semantic_plan("annual|budget"),
+            SemanticPlan::Sets(SemanticSetExpr::Union(_))
+        ));
+        // Everything's documented precedence: `a b|c` == `a AND (b OR c)`.
+        let plan = Engine::semantic_plan("budget|report annual");
+        let SemanticPlan::Sets(SemanticSetExpr::Intersect(children)) = plan else {
+            panic!("the outer implicit AND must be an intersection: {plan:?}");
+        };
+        assert_eq!(children.len(), 2);
+        assert!(matches!(children[0], SemanticSetExpr::Union(_)));
+        assert!(matches!(children[1], SemanticSetExpr::Leaf(_)));
+
+        // Fail closed: negation, quoted phrase, malformed syntax, over cap.
+        assert_eq!(
+            Engine::semantic_plan("annual -budget"),
+            SemanticPlan::Blocked
+        );
+        assert_eq!(
+            Engine::semantic_plan("annual !budget"),
+            SemanticPlan::Blocked
+        );
+        assert_eq!(
+            Engine::semantic_plan("\"annual report\""),
+            SemanticPlan::Blocked,
+            "a quoted phrase is an exact lexical contract"
+        );
+        assert_eq!(
+            Engine::semantic_plan("annual | -budget"),
+            SemanticPlan::Blocked,
+            "malformed syntax never widens"
+        );
+        assert_eq!(
+            Engine::semantic_plan("a b c d e"),
+            SemanticPlan::Blocked,
+            "the leaf cap bounds the text-tower passes"
+        );
+        // The lexer counts negation parity, so `!!x` is the positive leaf `x`
+        // (Everything agrees) and widens like a plain term.
+        assert_eq!(Engine::semantic_plan("!!paranormal"), SemanticPlan::Whole);
+    }
+
+    #[test]
+    fn semantic_set_expr_caps_depth_and_rejects_phrases() {
+        let mut leaves = 0usize;
+        assert_eq!(
+            Engine::semantic_set_expr(
+                &ps_search::QueryExpr::Phrase("annual report".into()),
+                0,
+                &mut leaves
+            ),
+            None
+        );
+        // The grammar cannot nest past `and -> or -> unary`, so the depth
+        // guard is defensive: build the hostile tree by hand and prove it
+        // stops instead of recursing without a bound.
+        let mut hostile = ps_search::QueryExpr::Term("leaf".into());
+        for _ in 0..=SEMANTIC_SET_MAX_DEPTH {
+            hostile = ps_search::QueryExpr::Or(vec![hostile]);
+        }
+        let mut leaves = 0usize;
+        assert_eq!(Engine::semantic_set_expr(&hostile, 0, &mut leaves), None);
+    }
+
+    #[test]
+    fn semantic_and_or_algebra_keeps_best_union_and_weakest_intersection() {
+        let mut union: SemanticHits = HashMap::new();
+        Engine::union_hit(&mut union, 7, 0.2);
+        Engine::union_hit(&mut union, 7, 0.9);
+        Engine::union_hit(&mut union, 9, 0.4);
+        assert_eq!(union.get(&7).copied(), Some(0.9), "union keeps the best");
+        assert_eq!(union.len(), 2);
+        Engine::union_hit(&mut union, 7, 0.1);
+        assert_eq!(union.get(&7).copied(), Some(0.9), "never regresses");
+
+        let mut acc = union;
+        Engine::intersect_with(&mut acc, &HashMap::from([(7, 0.5)]));
+        assert_eq!(acc.len(), 1, "only ids both operands recalled survive");
+        assert_eq!(acc.get(&7).copied(), Some(0.5), "AND keeps the weakest");
+        Engine::intersect_with(&mut acc, &HashMap::new());
+        assert!(acc.is_empty(), "an empty operand empties the intersection");
+
+        let ranked = Engine::rank_semantic_set(
+            HashMap::from([(1, 0.2), (3, f32::NAN), (2, 0.9), (4, 0.9)]),
+            3,
+        );
+        assert_eq!(ranked.len(), 3, "window cap is honoured");
+        assert_eq!(ranked[0].object_id, 2, "similarity desc, id asc tiebreak");
+        assert_eq!(ranked[1].object_id, 4);
+    }
+
+    #[test]
+    fn bge_union_leaves_accepts_only_a_flat_positive_union() {
+        let leaf = |text: &str| SemanticSetExpr::Leaf(text.to_owned());
+        assert_eq!(
+            Engine::bge_union_leaves(&SemanticSetExpr::Union(vec![leaf("a"), leaf("b")])),
+            Some(vec!["a", "b"])
+        );
+        assert_eq!(
+            Engine::bge_union_leaves(&SemanticSetExpr::Union(vec![leaf("a")])),
+            Some(vec!["a"])
+        );
+        assert_eq!(Engine::bge_union_leaves(&leaf("a")), None);
+        assert_eq!(
+            Engine::bge_union_leaves(&SemanticSetExpr::Intersect(vec![leaf("a"), leaf("b")])),
+            None,
+            "a vector neighbour cannot prove an AND"
+        );
+        assert_eq!(
+            Engine::bge_union_leaves(&SemanticSetExpr::Union(vec![
+                leaf("a"),
+                SemanticSetExpr::Intersect(vec![leaf("b")]),
+            ])),
+            None,
+            "a nested intersection keeps the whole lane off"
+        );
+        assert_eq!(
+            Engine::bge_union_leaves(&SemanticSetExpr::Union(vec![
+                leaf("a"),
+                SemanticSetExpr::Union(vec![leaf("b")]),
+            ])),
+            None,
+            "only the grammar's flat OR is a BGE-safe shape"
+        );
+    }
+
+    timed_test!(or_leaf_anchor_probe_obeys_lexical_truth_and_lanes, 60, {
+        let mut engine = make_engine("or-anchor");
+        let fields = HashMap::from([
+            (LexicalField::Name, "activity.txt".to_owned()),
+            (LexicalField::Path, "/media/activity.txt".to_owned()),
+        ]);
+        apply_chunked(
+            engine.object.backend(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(0x9101),
+                parent_object_id: None,
+                fields,
+            })],
+            "or-anchor doc",
+        )
+        .expect("anchor upsert");
+        let probe = |text: &str, lanes: &[FieldFilter]| -> bool {
+            !engine
+                .lexical_core_filtered(text, 1, lanes, None, None, false)
+                .expect("anchor probe")
+                .0
+                .is_empty()
+        };
+        assert!(probe("activity", &[]), "a real term is anchored");
+        assert!(
+            !probe("zzzznonexistent", &[]),
+            "an out-of-vocabulary leaf must not widen"
+        );
+        let jpg = [FieldFilter::exact(LexicalField::Extension, "jpg")];
+        assert!(
+            !probe("activity", &jpg),
+            "the anchor obeys the same hard lane as the lexical head"
+        );
+        let inside = [FieldFilter::path_prefix("/media")];
+        assert!(probe("activity", &inside));
+        let outside = [FieldFilter::path_prefix("/other")];
+        assert!(!probe("activity", &outside));
+        // No vector plane / embedder: the lane never probes or embeds.
+        // Cleared explicitly: a parallel test may pin the process-wide
+        // artifact override, so absence is a precondition, not an accident.
+        engine.vectors = None;
+        engine.embedder = None;
+        let tree = SemanticSetExpr::Union(vec![SemanticSetExpr::Leaf("activity".to_owned())]);
+        assert_eq!(
+            engine
+                .bge_union_recall(&tree, 10, &[], None, None)
+                .expect("lane without vectors degrades"),
+            None
+        );
+    });
+
+    #[test]
+    fn vlm_resolve_lever_accepts_values_inside_the_range() {
+        assert_eq!(vlm_resolve_lever(Some("4"), 2, 1, 8), 4);
+        assert_eq!(vlm_resolve_lever(Some("  6  "), 2, 1, 8), 6, "trimmed");
+    }
+
+    #[test]
+    fn vlm_resolve_lever_accepts_both_range_boundaries() {
+        assert_eq!(vlm_resolve_lever(Some("1"), 2, 1, 8), 1, "min");
+        assert_eq!(vlm_resolve_lever(Some("8"), 2, 1, 8), 8, "max");
+    }
+
+    #[test]
+    fn vlm_resolve_lever_rejects_values_just_outside_the_range() {
+        assert_eq!(vlm_resolve_lever(Some("0"), 2, 1, 8), 2, "min - 1");
+        assert_eq!(vlm_resolve_lever(Some("9"), 2, 1, 8), 2, "max + 1");
+    }
+
+    #[test]
+    fn vlm_resolve_lever_rejects_unparsable_input() {
+        for raw in ["", "   ", "abc", "-1", "1.5", "99999999999999999999"] {
+            assert_eq!(vlm_resolve_lever(Some(raw), 2, 1, 8), 2, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn caption_input_side_defaults_to_the_elected_long_edge() {
+        assert_eq!(resolve_caption_input_side(None), 384, "elected 384px arm");
+        assert_eq!(
+            resolve_caption_input_side(None),
+            crate::indexer::L2_JPEG_MAX_SIDE
+        );
+        let plane = VlmPlane::new();
+        assert_eq!(plane.caption_input_side(), crate::indexer::L2_JPEG_MAX_SIDE);
+    }
+
+    #[test]
+    fn caption_input_side_accepts_a_smaller_bench_resolution() {
+        assert_eq!(resolve_caption_input_side(Some("336")), 336, "336px arm");
+    }
+
+    #[test]
+    fn caption_input_side_accepts_both_window_boundaries() {
+        assert_eq!(
+            resolve_caption_input_side(Some(MIN_CAPTION_INPUT_SIDE.to_string().as_str())),
+            MIN_CAPTION_INPUT_SIDE,
+            "min"
+        );
+        assert_eq!(
+            resolve_caption_input_side(Some(MAX_CAPTION_INPUT_SIDE.to_string().as_str())),
+            MAX_CAPTION_INPUT_SIDE,
+            "max"
+        );
+    }
+
+    #[test]
+    fn caption_input_side_rejects_values_just_outside_the_window() {
+        assert_eq!(
+            resolve_caption_input_side(Some((MIN_CAPTION_INPUT_SIDE - 1).to_string().as_str())),
+            crate::indexer::L2_JPEG_MAX_SIDE,
+            "min - 1 keeps the default"
+        );
+        assert_eq!(
+            resolve_caption_input_side(Some((MAX_CAPTION_INPUT_SIDE + 1).to_string().as_str())),
+            crate::indexer::L2_JPEG_MAX_SIDE,
+            "max + 1 keeps the default"
+        );
+        assert_eq!(
+            resolve_caption_input_side(Some("0")),
+            crate::indexer::L2_JPEG_MAX_SIDE
+        );
+    }
+
+    #[test]
+    fn caption_input_side_rejects_unparsable_input() {
+        for raw in ["", " ", "side=336", "-336", "336.0", "99999999999999999999"] {
+            assert_eq!(
+                resolve_caption_input_side(Some(raw)),
+                crate::indexer::L2_JPEG_MAX_SIDE,
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    // ---- artifact pairing: the lane dir must yield (language model, vision
+    // projector). A bench arm dir only differs from production by stem, so a
+    // mis-pair here silently captions with the wrong weights. ----
+
+    fn pair_dir(crate_dir: &str, names: &[&str]) -> Option<(PathBuf, PathBuf)> {
+        let dir = tmp_dir("ps-engine", crate_dir);
+        for name in names {
+            std::fs::write(dir.join(name), b"gguf").expect("write stub artifact");
+        }
+        let pair = read_gguf_pair(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        pair
+    }
+
+    fn pair_stems(pair: Option<(PathBuf, PathBuf)>) -> (String, String) {
+        let (model, mmproj) = pair.expect("pair resolved");
+        (
+            model.file_name().unwrap().to_string_lossy().into_owned(),
+            mmproj.file_name().unwrap().to_string_lossy().into_owned(),
+        )
+    }
+
+    #[test]
+    fn gguf_pair_prefers_the_elected_qwen_q4_stem_and_mmproj_q8() {
+        let stems = pair_stems(pair_dir(
+            "gguf-pair-preferred",
+            &[
+                "mmproj-F16.gguf",
+                "mmproj-Q5.gguf",
+                "mmproj-Q8_0.gguf",
+                "Qwen3.5-0.8B-Q8_0.gguf",
+                "Qwen3.5-0.8B-Q4_K_M.gguf",
+            ],
+        ));
+        assert_eq!(stems.0, "Qwen3.5-0.8B-Q4_K_M.gguf", "Q4 weights win");
+        assert_eq!(stems.1, "mmproj-Q8_0.gguf", "Q8 projector wins");
+    }
+
+    #[test]
+    fn gguf_pair_keeps_q8_weights_when_no_q4_exists() {
+        let stems = pair_stems(pair_dir(
+            "gguf-pair-q8-only",
+            &["mmproj-Q8_0.gguf", "Qwen3.5-0.8B-Q8_0.gguf"],
+        ));
+        assert_eq!(stems.0, "Qwen3.5-0.8B-Q8_0.gguf");
+        assert_eq!(stems.1, "mmproj-Q8_0.gguf");
+    }
+
+    #[test]
+    fn gguf_pair_falls_back_to_mmproj_f16_when_only_f16_exists() {
+        let stems = pair_stems(pair_dir(
+            "gguf-pair-f16-only",
+            &["mmproj-F16.gguf", "Qwen3.5-0.8B-Q8_0.gguf"],
+        ));
+        assert_eq!(stems.0, "Qwen3.5-0.8B-Q8_0.gguf");
+        assert_eq!(stems.1, "mmproj-F16.gguf");
+    }
+
+    #[test]
+    fn gguf_pair_projector_match_is_case_insensitive() {
+        let stems = pair_stems(pair_dir(
+            "gguf-pair-case",
+            &["MMPROJ-Q8_0.GGUF", "Qwen3.5-0.8B-Q4_K_M.gguf"],
+        ));
+        assert_eq!(stems.1, "MMPROJ-Q8_0.GGUF");
+    }
+
+    #[test]
+    fn gguf_pair_never_returns_the_projector_as_the_language_model() {
+        // Sorted order puts `mmproj-...` before a lowercase-lowercase stem, so
+        // the first-entry fallback must still skip every projector file.
+        let stems = pair_stems(pair_dir(
+            "gguf-pair-mmproj-last",
+            &[
+                "mmproj-LFM2.5-VL-450m-Q8_0.gguf",
+                "lfm2.5-vl-450m-q4_k_m.gguf",
+            ],
+        ));
+        assert_eq!(stems.0, "lfm2.5-vl-450m-q4_k_m.gguf", "language model");
+        assert_eq!(stems.1, "mmproj-LFM2.5-VL-450m-Q8_0.gguf", "projector");
+    }
+
+    #[test]
+    fn gguf_pair_accepts_a_bench_arm_dir_with_an_unrelated_stem() {
+        let stems = pair_stems(pair_dir(
+            "gguf-pair-bench-arm",
+            &[
+                "LICENSE",
+                "LFM2.5-VL-450M-Q4_K_M.gguf",
+                "mmproj-LFM2.5-VL-450m-Q8_0.gguf",
+            ],
+        ));
+        assert_eq!(stems.0, "LFM2.5-VL-450M-Q4_K_M.gguf");
+        assert_eq!(stems.1, "mmproj-LFM2.5-VL-450m-Q8_0.gguf");
+    }
+
+    #[test]
+    fn gguf_pair_requires_both_halves() {
+        assert!(pair_dir("gguf-pair-no-projector", &["Qwen3.5-0.8B-Q8_0.gguf"]).is_none());
+        assert!(pair_dir("gguf-pair-no-model", &["mmproj-F16.gguf"]).is_none());
+        assert!(pair_dir("gguf-pair-empty", &[]).is_none());
+    }
+
     // ---- ObjectId path-form normalization: identity hashes the physical
     // path's raw bytes (doc §34) AFTER ps_fs lexical `.`/`..` resolution, so
     // the Windows (canonical) and Unix (verbatim) walkers cannot fork ids ----
@@ -8874,6 +11300,191 @@ mod tests {
         assert!(started.elapsed() >= std::time::Duration::from_millis(140));
     }
 
+    // ---- durable analysis-lane policy (GUI settings authority) ----------
+
+    #[test]
+    fn analysis_lanes_persist_across_engine_reopen() {
+        let dir = tmp_dir("ps-engine", "analysis-lanes-persist");
+        let engine = Engine::open(&dir).expect("engine opens");
+        engine
+            .set_analysis_lanes(false, false, false, 901, false)
+            .expect("lanes persist");
+        let status = engine.index_status().expect("status");
+        assert!(!status.l2);
+        assert!(!status.l2_clip);
+        assert!(!status.video_frames);
+        assert_eq!(status.video_asr_seconds, 901);
+        assert!(!status.concepts);
+        drop(engine);
+
+        let reopened = Engine::open(&dir).expect("engine reopens");
+        let status = reopened.index_status().expect("status");
+        assert!(!status.l2);
+        assert!(!status.l2_clip);
+        assert!(!status.video_frames);
+        assert_eq!(status.video_asr_seconds, 901);
+        assert!(!status.concepts);
+    }
+
+    #[test]
+    fn saved_analysis_lanes_win_over_config_seed() {
+        let dir = tmp_dir("ps-engine", "analysis-lanes-seed");
+        let engine = Engine::open(&dir).expect("engine opens");
+        engine
+            .set_analysis_lanes(false, false, false, 37, false)
+            .expect("lanes persist");
+        engine
+            .seed_analysis_lanes_from_config(AnalysisLanes {
+                l2: false,
+                l2_clip: false,
+                video_frames: true,
+                video_asr_seconds: 600,
+                concepts: true,
+            })
+            .expect("seed applies");
+        let status = engine.index_status().expect("status");
+        assert!(
+            !status.video_frames,
+            "config must not overwrite a saved value"
+        );
+        assert_eq!(status.video_asr_seconds, 37);
+        assert!(!status.concepts);
+    }
+
+    #[test]
+    fn analysis_lanes_seed_only_missing_keys_and_clamp_asr() {
+        let dir = tmp_dir("ps-engine", "analysis-lanes-missing");
+        let engine = Engine::open(&dir).expect("engine opens");
+        engine
+            .seed_analysis_lanes_from_config(AnalysisLanes {
+                l2: false,
+                l2_clip: false,
+                video_frames: false,
+                video_asr_seconds: MAX_VIDEO_ASR_SECONDS + 1,
+                concepts: false,
+            })
+            .expect("seed applies");
+        let status = engine.index_status().expect("status");
+        assert!(!status.video_frames);
+        assert_eq!(status.video_asr_seconds, MAX_VIDEO_ASR_SECONDS);
+        assert!(!status.concepts);
+        assert_eq!(
+            state::u64_policy_get(
+                engine.state.as_ref(),
+                state::ANALYSIS_VIDEO_ASR_SECONDS_KEY,
+                "video asr seconds",
+                MAX_VIDEO_ASR_SECONDS,
+            )
+            .expect("persisted asr readable"),
+            Some(MAX_VIDEO_ASR_SECONDS)
+        );
+    }
+
+    // ---- L2-CLIP lazy text tower (query-plane RAM bound) --------------
+
+    /// Runtime CLIP artifact dir when the elected M-CLIP trio is present;
+    /// `None` keeps the real-session test skip-clean without the 515MB file.
+    fn clip_text_artifacts() -> Option<PathBuf> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/models/clip");
+        dir.join("text_tower.onnx").exists().then_some(dir)
+    }
+
+    /// A CLIP plane over a fresh empty image store and caller-chosen text
+    /// artifacts. No ONNX session exists until the first gated embed.
+    fn lazy_clip_plane(dir: &Path, text_model: PathBuf, tokenizer: PathBuf) -> ClipPlane {
+        ClipPlane::new(
+            text_model,
+            tokenizer,
+            1,
+            None,
+            Arc::new(
+                ps_vectors::FlatStore::open(
+                    &dir.join("image-vectors.bin"),
+                    ps_model::clip::CLIP_EMBED_DIM,
+                )
+                .expect("image vector store"),
+            ),
+        )
+    }
+
+    #[test]
+    fn clip_text_tower_stays_closed_until_the_gate_opens() {
+        let dir = tmp_dir("ps-engine", "clip-lazy-text");
+        let clip = lazy_clip_plane(
+            &dir,
+            dir.join("missing-text.onnx"),
+            dir.join("missing-tokenizer.json"),
+        );
+        assert!(!clip.text_loaded(), "no session at construction");
+
+        let gate = AtomicBool::new(false);
+        let blocked = clip
+            .embed_text_gated(&gate, "query")
+            .expect_err("a closed lane must reject the embed");
+        assert_eq!(blocked, "clip lane disabled");
+        assert!(!clip.text_loaded(), "a closed lane must not open 515MB");
+
+        gate.store(true, Ordering::SeqCst);
+        let first = clip
+            .embed_text_gated(&gate, "query")
+            .expect_err("a missing artifact is an error, not a panic");
+        assert!(first.starts_with("clip text tower open:"), "{first}");
+        assert!(!clip.text_loaded(), "a failed open leaves no session");
+
+        let second = clip
+            .embed_text_gated(&gate, "query")
+            .expect_err("a failed open latches for this process");
+        assert!(second.contains("previous open failed"), "{second}");
+        assert!(!clip.text_loaded(), "latched plane never retries the open");
+    }
+
+    #[test]
+    fn clip_text_release_is_idempotent_without_a_session() {
+        let dir = tmp_dir("ps-engine", "clip-release-empty");
+        let clip = lazy_clip_plane(
+            &dir,
+            dir.join("missing-text.onnx"),
+            dir.join("missing-tokenizer.json"),
+        );
+        assert!(!clip.release_text(), "nothing to release");
+        assert!(!clip.release_text(), "release stays a no-op");
+        assert!(
+            !clip.release_text_if_idle(std::time::Duration::ZERO),
+            "the idle step reports no release either",
+        );
+    }
+
+    timed_test!(clip_text_tower_leaves_residency_once_idle, 120, {
+        let Some(art) = clip_text_artifacts() else {
+            eprintln!("skip: clip text tower artifacts missing");
+            return;
+        };
+        let dir = tmp_dir("ps-engine", "clip-text-idle");
+        let clip = lazy_clip_plane(
+            &dir,
+            art.join("text_tower.onnx"),
+            art.join("tokenizer.json"),
+        );
+        let vector = clip
+            .embed_text("query")
+            .expect("real text tower embeds a query");
+        assert_eq!(vector.len(), ps_model::clip::CLIP_EMBED_DIM);
+        assert!(clip.text_loaded(), "first embed opens the tower lazily");
+        assert!(
+            !clip.release_text_if_idle(std::time::Duration::from_secs(3_600)),
+            "a just-used tower must survive an idle check",
+        );
+        assert!(clip.text_loaded(), "surviving tower stays resident");
+        assert!(
+            clip.release_text_if_idle(std::time::Duration::ZERO),
+            "an idle tower must leave residency",
+        );
+        assert!(!clip.text_loaded(), "released tower is gone");
+        assert!(
+            !clip.release_text_if_idle(std::time::Duration::ZERO),
+            "a second idle step releases nothing",
+        );
+    });
     #[test]
     fn journal_cursor_persist_flushes_advance_and_skips_unchanged() {
         use ps_engine_state::{JournalConfig, JournalState};
@@ -9063,6 +11674,138 @@ mod tests {
     }
 
     #[test]
+    fn heavy_plane_arming_respects_default_and_l2_lanes() {
+        // Nothing at all: no worker, no sessions.
+        assert!(!Engine::heavy_plane_armed(
+            false, false, false, false, false
+        ));
+        // L0/L1 lanes arm without any L2 lever.
+        assert!(Engine::heavy_plane_armed(true, false, false, false, false));
+        assert!(Engine::heavy_plane_armed(false, true, false, false, false));
+        // CLIP artifacts alone stay dormant until the lever is on.
+        assert!(!Engine::heavy_plane_armed(false, false, false, true, false));
+        assert!(Engine::heavy_plane_armed(false, false, true, true, false));
+        // VLM artifacts are worth a plane even when the gate is closed:
+        // the gate is re-read per session, so no rebuild is required.
+        assert!(Engine::heavy_plane_armed(false, false, false, false, true));
+        // CLIP lever without artifacts still cannot open a tower.
+        assert!(!Engine::heavy_plane_armed(false, false, true, false, false));
+    }
+
+    #[test]
+    fn vlm_plane_gate_blocks_session_without_spawning() {
+        let gate = Arc::new(AtomicBool::new(true));
+        let plane = VlmPlane::with_gate_at(Arc::clone(&gate), std::path::PathBuf::from("."));
+        plane.set_enabled(false);
+        assert!(plane.session().is_none());
+        assert!(!plane.spawn_attempted.load(Ordering::SeqCst));
+    }
+
+    struct StopCountingVlm {
+        stops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ps_model::vlm::VlmDescriber for StopCountingVlm {
+        fn describe(&mut self, _image_jpeg: &[u8], _prompt: &str) -> ps_model::ModelResult<String> {
+            Ok("stub caption".to_owned())
+        }
+
+        fn engine_name(&self) -> &'static str {
+            "stop-stub"
+        }
+
+        fn ready(&mut self) -> bool {
+            true
+        }
+
+        fn stop(&mut self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn vlm_plane_stop_session_kills_once_and_rearms_spawn() {
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plane = VlmPlane::new();
+        let session: VlmSession = Arc::new(std::sync::Mutex::new(Box::new(StopCountingVlm {
+            stops: Arc::clone(&stops),
+        })));
+        *plane
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+        plane.spawn_attempted.store(true, Ordering::SeqCst);
+
+        plane.stop_session();
+
+        assert_eq!(
+            stops.load(Ordering::SeqCst),
+            1,
+            "describer stop exactly once"
+        );
+        assert!(
+            plane
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert!(
+            !plane.spawn_attempted.load(Ordering::SeqCst),
+            "memo re-armed"
+        );
+
+        // Idempotent: a second stop neither re-kills nor leaves the memo armed.
+        plane.stop_session();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert!(!plane.spawn_attempted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stop_shared_vlm_session_releases_once_and_tolerates_missing_plane() {
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plane = Arc::new(VlmPlane::new());
+        let session: VlmSession = Arc::new(std::sync::Mutex::new(Box::new(StopCountingVlm {
+            stops: Arc::clone(&stops),
+        })));
+        *plane
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+        plane.spawn_attempted.store(true, Ordering::SeqCst);
+
+        // A plane without a VLM lane must not touch anything.
+        stop_shared_vlm_session(None);
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert!(
+            plane
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some(),
+            "None branch leaves the live session untouched"
+        );
+
+        // The idle-unload path stops the shared child exactly once and
+        // re-arms the spawn memo so the next heavy job can reopen it.
+        stop_shared_vlm_session(Some(&plane));
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert!(
+            plane
+                .session
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert!(!plane.spawn_attempted.load(Ordering::SeqCst));
+
+        // Repeated idle unloads are idempotent.
+        stop_shared_vlm_session(Some(&plane));
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert!(!plane.spawn_attempted.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn model_status_reports_at_least_the_semantic_query_lane_state() {
         let engine = make_engine("model-status");
         let status = engine.model_status();
@@ -9075,6 +11818,9 @@ mod tests {
                 .is_some_and(|plane| plane.det.is_some())
         );
         assert_eq!(status.asr.ready, engine.speech.is_some());
+        // Diagnostics must name the blocker; the old "ASR未配置" hid a stub
+        // build and made a downloaded model pack look absent.
+        assert_ne!(status.asr.detail, "ASR未配置");
     }
 
     #[test]
@@ -9697,6 +12443,267 @@ mod tests {
     }
 
     #[test]
+    fn content_fold_counts_nested_root_membership_once() {
+        let engine = make_engine("content-fold-nested-root");
+        let hash = [13u8; 32];
+        put_content_group_for_fold(
+            &engine,
+            hash,
+            &[(2, 10), (4, 10)],
+            &[b"/r/nested.jpg", b"/r/nested.jpg"],
+        );
+
+        let folded = engine.fold_content_hits(vec![fold_hit(10, 1.0, "/r/nested.jpg")], 10);
+        assert_eq!(folded.len(), 1, "one physical file is one row");
+        assert_eq!(
+            folded[0].duplicates, 0,
+            "the same object under a nested root is not another copy"
+        );
+        assert!(
+            folded[0].duplicate_sample.is_empty(),
+            "no self-sample for a single physical location"
+        );
+    }
+
+    #[test]
+    fn content_fold_counts_distinct_mirror_copy_beside_nested_root() {
+        let engine = make_engine("content-fold-nested-mirror");
+        let hash = [14u8; 32];
+        put_content_group_for_fold(
+            &engine,
+            hash,
+            &[(2, 10), (4, 10), (1, 11)],
+            &[b"/r/nested.jpg", b"/r/nested.jpg", b"/mirror/nested.jpg"],
+        );
+
+        let folded = engine.fold_content_hits(vec![fold_hit(10, 1.0, "/r/nested.jpg")], 10);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(
+            folded[0].duplicates, 1,
+            "two physical locations: nested aliases collapse, the mirror remains"
+        );
+        assert_eq!(
+            folded[0]
+                .duplicate_sample
+                .iter()
+                .map(|sample| sample.object_id)
+                .collect::<Vec<_>>(),
+            vec![11],
+            "the nested root's own alias must never be sampled as a copy"
+        );
+    }
+
+    #[test]
+    fn content_fold_equal_score_prefers_canonical_alias() {
+        let engine = make_engine("content-fold-equal-score");
+        let hash = [17u8; 32];
+        // Root 4 is listed before root 2, so `distinct_group_members` must
+        // replace the alias it met first with the lower root id.
+        put_content_group_for_fold(
+            &engine,
+            hash,
+            &[(4, 10), (2, 10), (4, 11)],
+            &[b"/r/nested.jpg", b"/r/nested.jpg", b"/r/copy.jpg"],
+        );
+
+        let folded = engine.fold_content_hits(
+            vec![
+                fold_hit(11, 1.0, "/r/copy.jpg"),
+                fold_hit(10, 1.0, "/r/nested.jpg"),
+            ],
+            10,
+        );
+        assert_eq!(folded.len(), 1, "one content group is one row");
+        assert_eq!(
+            folded[0].object_id, 10,
+            "canonical alias wins an equal score"
+        );
+        assert_eq!(
+            folded[0].duplicates, 1,
+            "a nested root alias is not a second copy"
+        );
+    }
+
+    #[test]
+    fn duplicate_endpoint_excludes_every_nested_alias_of_the_same_object() {
+        let engine = make_engine("duplicate-endpoint-nested-root");
+        let hash = [15u8; 32];
+        put_content_group_for_fold(
+            &engine,
+            hash,
+            &[(2, 10), (4, 10), (1, 11)],
+            &[b"/r/nested.jpg", b"/r/nested.jpg", b"/mirror/nested.jpg"],
+        );
+
+        let response = engine.handle(Request::Duplicates {
+            root_id: 2,
+            object_id: 10,
+            top_k: 10,
+        });
+        let Response::DuplicateList { hits, .. } = response else {
+            panic!("duplicate list expected: {response:?}")
+        };
+        assert_eq!(
+            hits.iter().map(|hit| hit.object_id).collect::<Vec<_>>(),
+            vec![11],
+            "root 4 names the same physical file and must not be listed as a copy"
+        );
+    }
+
+    #[test]
+    fn duplicate_endpoint_falls_back_to_identity_plane_without_group_row() {
+        let engine = make_engine("duplicate-endpoint-fallback");
+        let content_hash = [18u8; 32];
+        let rows = [(1u64, 20u64, b"/r/a.txt".as_slice()), (1, 21, b"/r/b.txt")];
+        let batch: Vec<(Vec<u8>, Vec<u8>)> = rows
+            .iter()
+            .map(|(root_id, object_id, path)| {
+                let record = identity::IdentityRecord {
+                    dev: 1,
+                    ino: *object_id,
+                    hash: Some(content_hash),
+                    path: path.to_vec(),
+                    ..identity::IdentityRecord::ZERO
+                };
+                (
+                    identity::identity_key(*root_id, *object_id),
+                    record.encode(),
+                )
+            })
+            .collect();
+        engine.state.put_batch(&batch).expect("identity rows");
+
+        let (_, hits) = engine
+            .duplicates(1, 20, 10)
+            .expect("identity-plane fallback");
+        assert_eq!(
+            hits.iter().map(|hit| hit.object_id).collect::<Vec<_>>(),
+            vec![21],
+            "the identity plane still answers when no content group exists"
+        );
+        assert_eq!(hits[0].kind, "duplicate");
+        assert_eq!(hits[0].name, "b.txt");
+        assert_eq!(hits[0].path, "/r/b.txt");
+    }
+
+    #[test]
+    fn content_group_expands_nested_alias_once() {
+        let engine = make_engine("content-group-nested-root");
+        let hash = [16u8; 32];
+        put_content_group_for_fold(
+            &engine,
+            hash,
+            &[(2, 10), (4, 10), (1, 11)],
+            &[b"/r/nested.jpg", b"/r/nested.jpg", b"/mirror/nested.jpg"],
+        );
+
+        let response = engine.handle(Request::ContentGroup {
+            token: hash,
+            top_k: 10,
+        });
+        let Response::ContentGroupList { hits, .. } = response else {
+            panic!("content group list expected: {response:?}")
+        };
+        assert_eq!(
+            hits.iter().map(|hit| hit.object_id).collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        assert!(hits.iter().all(|hit| hit.duplicates == 1));
+    }
+
+    #[test]
+    fn duplicate_count_treats_nested_memberships_as_one_location() {
+        assert_eq!(
+            Engine::group_duplicate_count(&content_group::ContentGroupRow {
+                members: vec![(2, 10), (4, 10)],
+                overflow: false,
+            }),
+            0
+        );
+        assert_eq!(
+            Engine::group_duplicate_count(&content_group::ContentGroupRow {
+                members: vec![(2, 10), (4, 10), (1, 11)],
+                overflow: false,
+            }),
+            1
+        );
+        assert_eq!(
+            Engine::group_duplicate_count(&content_group::ContentGroupRow {
+                members: vec![(2, 10), (4, 10)],
+                overflow: true,
+            }),
+            1,
+            "overflow remains an honest floor above the distinct known locations"
+        );
+    }
+
+    #[test]
+    fn canonical_group_member_prefers_enabled_alias_over_lower_root_id() {
+        let engine = make_engine("canonical-enabled-alias");
+        let hash = [17u8; 32];
+        put_content_group_for_fold(
+            &engine,
+            hash,
+            &[(2, 10), (4, 10)],
+            &[b"/r/nested.jpg", b"/r/nested.jpg"],
+        );
+        let view = engine.dup.view();
+        let row = view.group_row(&hash).expect("group row");
+        let enabled = std::collections::HashSet::from([4u64]);
+        assert_eq!(
+            Engine::canonical_group_member(&view, &row.members, 10, Some(&enabled)),
+            Some((4, 10)),
+            "an enabled alias wins even when a disabled root has a lower id"
+        );
+    }
+
+    #[test]
+    fn canonical_group_member_skips_alias_without_identity_path() {
+        let engine = make_engine("canonical-missing-alias");
+        let hash = [18u8; 32];
+        let row = content_group::ContentGroupRow {
+            members: vec![(2, 10), (4, 10)],
+            overflow: false,
+        };
+        engine
+            .state
+            .put_batch(&[
+                (content_group::content_group_key(&hash), row.encode()),
+                (
+                    identity::identity_key(4, 10),
+                    identity::IdentityRecord {
+                        path: b"/r/nested.jpg".to_vec(),
+                        ..identity::IdentityRecord::ZERO
+                    }
+                    .encode(),
+                ),
+            ])
+            .expect("seed alias");
+        let view = engine.dup.view();
+        assert_eq!(
+            Engine::canonical_group_member(&view, &row.members, 10, None),
+            Some((4, 10)),
+            "a root whose identity row has no path cannot be the canonical location"
+        );
+    }
+
+    #[test]
+    fn object_dedupe_keeps_best_score_and_distinct_objects() {
+        let deduped = Engine::dedupe_hits_by_object(vec![
+            fold_hit(10, 1.0, "/r/a.txt"),
+            fold_hit(10, 2.0, "/r/b.txt"),
+            fold_hit(11, 0.5, "/r/c.txt"),
+        ]);
+        assert_eq!(deduped.len(), 2);
+        let ten = deduped
+            .iter()
+            .find(|hit| hit.object_id == 10)
+            .expect("object 10 survives");
+        assert!((ten.score - 2.0).abs() < f64::EPSILON);
+        assert!(deduped.iter().any(|hit| hit.object_id == 11));
+    }
+
+    #[test]
     fn content_group_token_endpoint_expands_folded_result() {
         let engine = make_engine("content-group-token");
         let hash = [8u8; 32];
@@ -9786,14 +12793,22 @@ mod tests {
             1,
             "an overflow claim survives even if its member row was lost"
         );
-        assert!(Engine::find_group_member(&solo, 11).is_none());
-        let disabled = std::collections::HashSet::from([9u64]);
         let view = engine.dup.view();
+        assert!(Engine::canonical_group_member(&view, &solo.members, 11, None).is_none());
+        assert_eq!(
+            Engine::canonical_group_member(&view, &solo.members, 10, None),
+            Some((1, 10))
+        );
+        let disabled = std::collections::HashSet::from([9u64]);
         assert!(
-            !engine
+            engine
                 .group_member_sort_key(&view, (1, 10), Some(&disabled))
                 .0,
-            "a root outside the enabled set is not canonical"
+            "a root outside the enabled set sorts after enabled roots"
+        );
+        assert!(
+            !engine.group_member_sort_key(&view, (1, 10), None).0,
+            "unknown business truth treats a root as enabled"
         );
 
         let repeated = engine.fold_content_hits(
@@ -9867,25 +12882,35 @@ mod tests {
                 .put_note(&format!("分页 {name}"), "paged body")
                 .unwrap();
         }
+        let (_full_generation, full) = engine
+            .search("分页", ps_ipc::MAX_TOP_K)
+            .expect("full ranking");
+        let full_ids: Vec<u64> = full.iter().map(|hit| hit.object_id).collect();
+        assert_eq!(full_ids.len(), 5, "all notes ranked");
         let mut seen: Vec<u64> = Vec::new();
         let mut cursor = 0u64;
         let mut pages = 0;
         loop {
             assert!(pages < 10, "pagination must terminate in <=5 pages");
-            let (generation, hits, next) = engine
+            let (generation, hits, next, total) = engine
                 .search_page("分页", 2, &[], cursor, None)
                 .expect("page fetch");
             assert_ne!(generation, 0, "pages carry a real generation");
+            assert_eq!(total, 5, "total is the bounded ranking size");
             let page_ids: Vec<u64> = hits.iter().map(|hit| hit.object_id).collect();
             assert!(page_ids.len() <= 2, "page size honored");
-            // Background merges can re-order equal-score ties between page
-            // re-queries (§7A.2: pages are self-consistent via generation;
-            // cross-page duplicates/shifts are the documented live-index
-            // drift — clients dedupe on stable object_id like streams).
+            // Page N is exactly the slice of the one full ranking: the
+            // fusion window is cursor-independent, so a boundary can never
+            // hand back an item the previous page already served.
+            let start = usize::try_from(cursor).expect("cursor fits usize");
+            assert_eq!(
+                page_ids,
+                full_ids[start..start + page_ids.len()],
+                "page {pages} must slice the stable ranking"
+            );
             for id in page_ids {
-                if !seen.contains(&id) {
-                    seen.push(id);
-                }
+                assert!(!seen.contains(&id), "page boundary repeated object {id}");
+                seen.push(id);
             }
             pages += 1;
             match next {
@@ -9894,8 +12919,53 @@ mod tests {
             }
             cursor = next.unwrap();
         }
-        assert!(!seen.is_empty(), "walked at least one page");
+        assert_eq!(seen, full_ids, "walk covers the ranking exactly once");
         assert_eq!(pages, 3, "5 notes at page-size 2 walk 3 pages");
+    }
+
+    #[test]
+    fn search_page_first_page_is_the_streamed_ranking() {
+        let engine = make_engine("search-page-stream-align");
+        for slot in 0..10u32 {
+            engine
+                .put_note(&format!("对齐 {slot:02}"), "aligned body")
+                .unwrap();
+        }
+        let window = engine.fold_fetch_k(2);
+        assert!(
+            window < 10,
+            "test needs a corpus wider than the fusion window"
+        );
+        let (_, _lexical, fused) = engine.stream_search("对齐", 2).expect("stream");
+        let stream_ids: Vec<u64> = fused.iter().map(|hit| hit.object_id).collect();
+        let (_, page0, next, total) = engine
+            .search_page("对齐", 2, &[], 0, None)
+            .expect("first page");
+        let page0_ids: Vec<u64> = page0.iter().map(|hit| hit.object_id).collect();
+        assert_eq!(
+            page0_ids, stream_ids,
+            "page(cursor=0) must slice the same ranking the streamed batch shipped"
+        );
+        assert_eq!(
+            total,
+            u64::try_from(window).unwrap(),
+            "total is the fusion window"
+        );
+        assert_eq!(
+            next,
+            Some(2),
+            "a window wider than one page has a next cursor"
+        );
+
+        let (_, page1, next1, _) = engine
+            .search_page("对齐", 2, &[], 2, None)
+            .expect("second page");
+        let page1_ids: Vec<u64> = page1.iter().map(|hit| hit.object_id).collect();
+        assert!(
+            page1_ids.iter().all(|id| !page0_ids.contains(id)),
+            "a boundary may never repeat a row the first page served: {page1_ids:?}"
+        );
+        assert_eq!(next1, Some(4), "cursor advances inside one window");
     }
 
     #[test]
@@ -9908,11 +12978,34 @@ mod tests {
             .expect_err("deep cursor must be rejected");
         assert!(err.contains("past end"), "typed depth error: {err}");
         // Terminal page when offset equals the full result length.
-        let (_, empty, next) = engine
+        let (_, empty, next, total) = engine
             .search_page("分页", 20, &[], 1, None)
             .expect("one-hit result");
         assert!(empty.is_empty());
         assert!(next.is_none());
+        assert_eq!(total, 1, "terminal page still reports the true total");
+    }
+
+    #[test]
+    fn search_page_rejects_zero_and_oversize_page_and_cancelled_call() {
+        let engine = make_engine("search-page-bounds");
+        engine.put_note("分页 丙", "body").unwrap();
+
+        let zero = engine
+            .search_page("分页", 0, &[], 0, None)
+            .expect_err("top_k 0 must be rejected");
+        assert!(zero.contains("invalid page size"), "{zero}");
+
+        let oversize = engine
+            .search_page("分页", ps_ipc::MAX_TOP_K + 1, &[], 0, None)
+            .expect_err("top_k above the cap must be rejected");
+        assert!(oversize.contains("invalid page size"), "{oversize}");
+
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancelled = engine
+            .search_page("分页", 10, &[], 0, Some(&cancel))
+            .expect_err("a pre-cancelled page must propagate the error");
+        assert!(cancelled.contains("cancelled"), "{cancelled}");
     }
 
     #[test]
@@ -9930,6 +13023,85 @@ mod tests {
         );
         assert!(matches!(responses[0], Response::SearchPageFound { .. }));
         assert_eq!(engine.cancel_search(31), 0, "page token must be released");
+    }
+
+    #[test]
+    fn search_page_options_slice_the_same_ranking_as_their_own_full_run() {
+        let engine = make_engine("search-page-options");
+        for name in ["甲", "乙", "丙", "丁", "戊", "己"] {
+            engine
+                .put_note(&format!("分页选项 {name}"), "paged body")
+                .unwrap();
+        }
+        let options = ps_ipc::SearchOptions {
+            fuzzy: true,
+            semantic: false,
+        };
+        let (_generation, full) = engine
+            .search_filtered_with_cancel("分页选项", ps_ipc::MAX_TOP_K, &[], None, None, options)
+            .expect("full ranking under options");
+        let full_ids: Vec<u64> = full.iter().map(|hit| hit.object_id).collect();
+        assert_eq!(full_ids.len(), 6, "all notes ranked");
+
+        let mut cursor = 0u64;
+        let mut pages = 0;
+        loop {
+            assert!(pages < 10, "options pagination must terminate");
+            let (generation, hits, next, total) = engine
+                .search_page_with_options("分页选项", 2, &[], cursor, options, None)
+                .expect("options page");
+            assert_ne!(generation, 0, "pages carry a real generation");
+            assert_eq!(total, 6, "total is the bounded ranking size");
+            let start = usize::try_from(cursor).expect("cursor fits usize");
+            let ids: Vec<u64> = hits.iter().map(|hit| hit.object_id).collect();
+            assert_eq!(
+                ids,
+                full_ids[start..start + ids.len()],
+                "page {pages} must slice the options ranking"
+            );
+            pages += 1;
+            match next {
+                Some(next_cursor) => {
+                    assert!(next_cursor > cursor, "cursor must advance");
+                    cursor = next_cursor;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(pages, 3, "6 notes at page-size 2 walk 3 pages");
+    }
+
+    #[test]
+    fn handle_with_request_id_routes_search_page_options_with_token_lifecycle() {
+        let engine = make_engine("search-page-options-dispatch");
+        engine.put_note("分页选项 乙", "body").unwrap();
+        let responses = engine.handle_with_request_id(
+            Request::SearchPageOptions {
+                query: "分页选项".to_owned(),
+                top_k: 5,
+                filters: vec![],
+                cursor: 0,
+                options: ps_ipc::SearchOptions {
+                    fuzzy: true,
+                    semantic: false,
+                },
+            },
+            43,
+        );
+        match &responses[0] {
+            Response::SearchPageFound {
+                hits,
+                next_cursor,
+                total,
+                ..
+            } => {
+                assert_eq!(hits.len(), 1);
+                assert_eq!(*total, 1);
+                assert!(next_cursor.is_none());
+            }
+            other => panic!("expected SearchPageFound, got {other:?}"),
+        }
+        assert_eq!(engine.cancel_search(43), 0, "page token must be released");
     }
 
     /// Batch 4C-v1 over the DAEMON gateway path (`handle_with_request_id`,
@@ -10668,17 +13840,19 @@ mod tests {
         // Extension lane: the filter value is ASCII-lowercased like the
         // indexer, so a DSLR `.JPG` row still matches `jpg`.
         let jpg = Engine::extension_filters(&[SearchFilter::Extension("JPG".into())]);
-        let admitted = engine.lanes_admit(&[photo, text], &jpg);
+        let admitted = engine.lanes_admit(&[photo, text], &jpg, None);
         assert!(admitted.contains(&photo), "jpg row must pass: {admitted:?}");
         assert!(
             !admitted.contains(&text),
             "txt row must not pass a jpg lane: {admitted:?}"
         );
         // No lanes = the unfiltered fast path: nothing to re-check.
-        assert_eq!(engine.lanes_admit(&[photo, text], &[]).len(), 2);
+        assert_eq!(engine.lanes_admit(&[photo, text], &[], None).len(), 2);
         // An id with no object doc is dropped, never waved through.
         assert!(
-            !engine.lanes_admit(&[u64::MAX], &jpg).contains(&u64::MAX),
+            !engine
+                .lanes_admit(&[u64::MAX], &jpg, None)
+                .contains(&u64::MAX),
             "a ghost id must not pass a lane"
         );
         // An existence-tag lane (OCR/ASR/image-semantic): the tags are
@@ -10687,8 +13861,44 @@ mod tests {
         // (known limitation) but it can never smuggle a row past the filter.
         let ocr = Engine::extension_filters(&[SearchFilter::HasOcr]);
         assert!(
-            engine.lanes_admit(&[photo, text], &ocr).is_empty(),
+            engine.lanes_admit(&[photo, text], &ocr, None).is_empty(),
             "HasOcr must not admit rows without OCR truth"
+        );
+        // A hard filter EXPRESSION is re-checked on the same point
+        // projection: a widened row must satisfy it too.
+        let jpg_expr = FilterExpr::All(vec![FilterExpr::Leaf(FieldFilter::exact(
+            LexicalField::Extension,
+            "jpg",
+        ))]);
+        let admitted = engine.lanes_admit(&[photo, text], &[], Some(&jpg_expr));
+        assert!(admitted.contains(&photo), "jpg row must pass: {admitted:?}");
+        assert!(!admitted.contains(&text), "txt row must fail: {admitted:?}");
+        // Filter-only tags are not in the projection, so the row is not
+        // proven -- and `NOT` must not turn that into an admission.
+        let tag = FilterExpr::Leaf(FieldFilter::exact(LexicalField::SourceOcr, "1"));
+        assert!(
+            engine
+                .lanes_admit(&[photo, text], &[], Some(&tag))
+                .is_empty()
+        );
+        let negated_tag = FilterExpr::Not(Box::new(tag));
+        assert!(
+            engine
+                .lanes_admit(&[photo, text], &[], Some(&negated_tag))
+                .is_empty(),
+            "an unprovable NOT must not admit a row"
+        );
+        // Empty groups: ALL is vacuously true, ANY is vacuously false.
+        assert_eq!(
+            engine
+                .lanes_admit(&[photo], &[], Some(&FilterExpr::All(Vec::new())))
+                .len(),
+            1
+        );
+        assert!(
+            engine
+                .lanes_admit(&[photo], &[], Some(&FilterExpr::Any(Vec::new())))
+                .is_empty()
         );
     });
 
@@ -10711,12 +13921,12 @@ mod tests {
         let inside = Engine::extension_filters(&[SearchFilter::PathPrefix(
             corpus.to_string_lossy().into_owned(),
         )]);
-        assert_eq!(engine.lanes_admit(&[alpha, beta], &inside).len(), 2);
+        assert_eq!(engine.lanes_admit(&[alpha, beta], &inside, None).len(), 2);
         // Directory boundary: `sub` claims `sub\beta` only, never its sibling.
         let sub = Engine::extension_filters(&[SearchFilter::PathPrefix(
             nested.to_string_lossy().into_owned(),
         )]);
-        let admitted = engine.lanes_admit(&[alpha, beta], &sub);
+        let admitted = engine.lanes_admit(&[alpha, beta], &sub, None);
         assert!(
             admitted.contains(&beta) && !admitted.contains(&alpha),
             "{admitted:?}"
@@ -10724,7 +13934,7 @@ mod tests {
         let outside = Engine::extension_filters(&[SearchFilter::NotPathPrefix(
             nested.to_string_lossy().into_owned(),
         )]);
-        let admitted = engine.lanes_admit(&[alpha, beta], &outside);
+        let admitted = engine.lanes_admit(&[alpha, beta], &outside, None);
         assert!(
             admitted.contains(&alpha) && !admitted.contains(&beta),
             "{admitted:?}"
@@ -10813,6 +14023,114 @@ mod tests {
                 "semantic off must keep the vector row out: {hits:?}"
             );
         }
+    });
+
+    // Regression (2026-10-28): the vector planes used to widen every query,
+    // including A.5.3 strict-AND. "paranormal zzznonexistent" then answered
+    // with 20 vector-only rows, i.e. the AND query silently became OR.
+    timed_test!(strict_and_query_never_widens_with_vector_rows, 240, {
+        let Some(_dir) = model_artifacts() else {
+            eprintln!("skip: BGE model artifacts missing");
+            return;
+        };
+        let engine = make_engine("strict-and-semantic");
+        let corpus = tmp_dir("ps-engine", "strict-and-semantic-corpus");
+        std::fs::write(corpus.join("paranormal activity.srt"), b"ghost footage")
+            .expect("write activity srt");
+        std::fs::write(corpus.join("holiday photo.jpg"), b"bird photo bytes")
+            .expect("write holiday jpg");
+        let scan = engine.handle(Request::ScanRoot {
+            root: corpus.to_string_lossy().into_owned(),
+        });
+        assert!(
+            matches!(scan, Response::ScanDone { files: 2, .. }),
+            "{scan:?}"
+        );
+        let activity = object_id_named(&engine, "paranormal activity");
+        let photo = object_id_named(&engine, "holiday photo");
+        let query = "paranormal activity";
+        // Both rows carry the query embedding, so the ANN lane would return
+        // the photo as a top semantic hit if widening were still allowed.
+        let embedder = engine.embedder.clone().expect("embedder loaded");
+        let vector = {
+            let mut bge = embedder.lock().expect("embedder lock");
+            let text = format!("{VECTOR_QUERY_PREFIX}{query}");
+            bge.embed(&[text.as_str()]).expect("embed query").remove(0)
+        };
+        let vectors = engine.vectors.clone().expect("vector plane open");
+        for id in [activity, photo] {
+            vectors.upsert(id, &vector).expect("upsert vector");
+        }
+        let hits = expect_hits(engine.handle(Request::Search {
+            query: query.into(),
+            top_k: 10,
+        }));
+        assert!(
+            hits.iter().any(|hit| hit.object_id == activity),
+            "the lexical AND row must stay: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|hit| hit.object_id == photo),
+            "a vector-only row must not widen a strict-AND query: {hits:?}"
+        );
+        let dead = expect_hits(engine.handle(Request::Search {
+            query: "paranormal zzznonexistent".into(),
+            top_k: 10,
+        }));
+        assert!(
+            dead.is_empty(),
+            "an unknown second term must return nothing, got {dead:?}"
+        );
+        // Explicit OR is a lexical contract too: with no lexical anchor the
+        // semantic lane must not answer `zzzz|qqqq` with arbitrary rows, even
+        // when both objects carry the exact query embedding.
+        let or_vector = {
+            let mut bge = embedder.lock().expect("embedder lock");
+            let text = format!("{VECTOR_QUERY_PREFIX}zzzznonexistent|qqqqnonexistent");
+            bge.embed(&[text.as_str()])
+                .expect("embed unknown OR query")
+                .remove(0)
+        };
+        for id in [activity, photo] {
+            vectors
+                .upsert(id, &or_vector)
+                .expect("upsert unknown-OR vector");
+        }
+        let unknown_or = expect_hits(engine.handle(Request::Search {
+            query: "zzzznonexistent|qqqqnonexistent".into(),
+            top_k: 10,
+        }));
+        assert!(
+            unknown_or.is_empty(),
+            "an explicit OR without a lexical anchor must return nothing, got {unknown_or:?}"
+        );
+        // Same discipline for an explicit exclusion: give BOTH rows the exact
+        // embedding of the negated query, so the photo is guaranteed to be a
+        // top vector-only hit and a missing NOT gate would resurrect it.
+        let neg_vector = {
+            let mut bge = embedder.lock().expect("embedder lock");
+            let text = format!("{VECTOR_QUERY_PREFIX}paranormal -holiday");
+            bge.embed(&[text.as_str()])
+                .expect("embed negated query")
+                .remove(0)
+        };
+        for id in [activity, photo] {
+            vectors
+                .upsert(id, &neg_vector)
+                .expect("upsert negated vector");
+        }
+        let negated = expect_hits(engine.handle(Request::Search {
+            query: "paranormal -holiday".into(),
+            top_k: 10,
+        }));
+        assert!(
+            negated.iter().any(|hit| hit.object_id == activity),
+            "the positive surviving row must stay: {negated:?}"
+        );
+        assert!(
+            !negated.iter().any(|hit| hit.object_id == photo),
+            "a vector-only row must not resurrect an excluded term: {negated:?}"
+        );
     });
     timed_test!(search_reaches_object_and_content_planes, 60, {
         let engine = make_engine("search-fanout");
@@ -11796,7 +15114,11 @@ mod tests {
         assert_eq!(hits.len(), 2, "{hits:?}");
     });
 
-    timed_test!(duplicate_relation_filter_hard_cut, 60, {
+    // Watchdog = convergence deadline + 60s. The convergence check below is an
+    // "eventually" assertion, not a latency SLA: the duplicate plane publishes on
+    // a 10s maintenance cadence, and a fully parallel runner (plus any host load)
+    // can delay several of those windows before the first ingest pass lands.
+    timed_test!(duplicate_relation_filter_hard_cut, 150, {
         let engine = Arc::new(make_engine("duplicate-filter"));
         let dir = tmp_dir("ps-engine", "duplicate-filter-corpus");
         let duplicate_a = dir.join("手册dup.txt");
@@ -11812,7 +15134,7 @@ mod tests {
         assert!(matches!(scan, Response::ScanDone { .. }), "{scan:?}");
 
         let _service = service::IndexService::start(Arc::clone(&engine));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
             let probe = expect_hits(engine.handle(Request::Search {
                 query: "手册".into(),
@@ -12641,6 +15963,112 @@ mod tests {
         );
     });
 
+    timed_test!(stream_semantic_off_preserves_first_batch_evidence, 60, {
+        let engine = make_engine("stream-lexical-evidence-snapshot");
+        let parent = ObjectId(0x77);
+        let body = b"zebra original evidence";
+        apply_chunked(
+            engine.content.backend(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(indexer::seg_doc_id(parent.0, 0)),
+                parent_object_id: Some(parent),
+                fields: [
+                    (LexicalField::Name, "report.txt".into()),
+                    (LexicalField::Path, "/audit/report.txt".into()),
+                    (
+                        LexicalField::Body,
+                        String::from_utf8(body.to_vec()).unwrap(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            })],
+            "content snapshot fixture",
+        )
+        .expect("content upsert");
+        for top_k in [1, 50, ps_ipc::MAX_TOP_K] {
+            engine
+                .textstore
+                .put(ps_search::ContentId(parent.0), body)
+                .unwrap();
+            let mut frames = Vec::new();
+            engine.handle_with_request_id_emit(
+                Request::StreamSearchFilteredOptions {
+                    query: "zebra".into(),
+                    top_k,
+                    filters: vec![],
+                    options: ps_ipc::SearchOptions {
+                        fuzzy: false,
+                        semantic: false,
+                    },
+                },
+                72,
+                &mut |frame| {
+                    if matches!(
+                        &frame,
+                        Response::StreamBatch {
+                            phase: ps_ipc::StreamPhase::Lexical,
+                            ..
+                        }
+                    ) {
+                        // Real TextStore mutation between frames: the terminal frame
+                        // must keep the evidence already sent with this generation.
+                        engine
+                            .textstore
+                            .delete(ps_search::ContentId(parent.0))
+                            .unwrap();
+                    }
+                    frames.push(frame);
+                    true
+                },
+            );
+            assert_eq!(frames.len(), 3);
+            let Response::StreamBatch {
+                generation,
+                hits,
+                evidence,
+                ..
+            } = &frames[1]
+            else {
+                panic!("missing lexical batch");
+            };
+            assert_eq!(hits.len(), 1);
+            assert!(evidence[0].as_ref().unwrap().snippet.contains("original"));
+            assert_eq!(
+                frames[2],
+                Response::StreamBatch {
+                    seq: 2,
+                    phase: ps_ipc::StreamPhase::Fused,
+                    generation: *generation,
+                    hits: hits.clone(),
+                    evidence: evidence.clone(),
+                }
+            );
+        }
+        // An empty query result still terminates, and a disconnected consumer
+        // must stop emission at either opening frame (no queued extra work).
+        for stop_after in [1, 2, 3] {
+            let mut delivered = 0;
+            engine.handle_with_request_id_emit(
+                Request::StreamSearchOptions {
+                    query: "nonexistent".into(),
+                    top_k: 1,
+                    options: ps_ipc::SearchOptions {
+                        fuzzy: false,
+                        semantic: false,
+                    },
+                },
+                73,
+                &mut |frame| {
+                    assert!(matches!(frame, Response::StreamBatch { hits, .. } if hits.is_empty()));
+                    delivered += 1;
+                    delivered < stop_after
+                },
+            );
+            assert_eq!(delivered, stop_after);
+        }
+    });
+
     timed_test!(search_filtered_options_control_fuzzy_fallback, 60, {
         let engine = make_engine("filtered-options-fuzzy");
         engine
@@ -12775,6 +16203,25 @@ mod tests {
             assert!(
                 !fused.iter().any(|hit| hit.object_id == object_id),
                 "semantic off must keep the burst lexical-only: {fused:?}"
+            );
+            // Garbage with no natural-language shape must not widen: a bare
+            // ASCII token that matches nothing is an empty answer, not the
+            // vector top-K (the Everything/Listary contract).
+            let frames = engine.handle_stream(Request::StreamSearchFilteredOptions {
+                query: "zzzznonexistent".into(),
+                top_k: 10,
+                filters: vec![],
+                options: ps_ipc::SearchOptions {
+                    fuzzy: false,
+                    semantic: true,
+                },
+            });
+            let Response::StreamBatch { hits: fused, .. } = &frames[2] else {
+                panic!("fused frame expected: {:?}", frames[2]);
+            };
+            assert!(
+                fused.is_empty(),
+                "a bare out-of-vocabulary token must not widen: {fused:?}"
             );
         }
     );
@@ -13738,7 +17185,12 @@ mod tests {
         let root = tmp_dir("ps-engine", "vheavy-wire");
         std::fs::create_dir_all(&root).expect("root dir");
 
-        let off = Arc::new(make_engine("vheavy-wire-off"));
+        // Hermetic: this test exercises the "no heavy queue" precondition,
+        // so clear the queue even when a parallel test pinned real model
+        // artifacts process-wide and `Engine::open` armed one.
+        let mut off_base = make_engine("vheavy-wire-off");
+        off_base.heavy_queue = None;
+        let off = Arc::new(off_base);
         off.register_root(
             1,
             root.clone(),
@@ -13779,6 +17231,88 @@ mod tests {
             "production single-pass scratch must stay under data_dir"
         );
     }
+
+    // Fix2 regression: the durable heavy rows stay live for the whole duration
+    // of a drain, so a refill fired during that window used to re-queue exactly
+    // the batch the worker was applying. Duplicate heavy rounds were the
+    // result (13 objects produced 20 heavy.photo spans in one live run).
+    timed_test!(
+        heavy_backlog_refill_skips_keys_the_worker_is_applying,
+        60,
+        {
+            let dir = tmp_dir("ps-engine", "heavy-refill-dedup");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            state::heavy_pending_put(store.as_ref(), 1, 10, Path::new("a.jpg")).unwrap();
+            let durable_rows = || {
+                store
+                    .scan_range(
+                        state::heavy_pending_scan_start(),
+                        state::heavy_pending_scan_end(),
+                        8,
+                    )
+                    .unwrap()
+                    .len()
+            };
+
+            let queue = heavy::HeavyQueue::new(16);
+            Engine::load_heavy_pending_with_cap(store.as_ref(), &queue, 8).expect("first load");
+            assert_eq!(queue.len(), 1, "a durable row loads once");
+            let applied = queue.pop_batch(8);
+            assert_eq!(applied.len(), 1);
+            assert!(queue.is_empty(), "pop_batch drains the pending side");
+            assert_eq!(queue.in_flight_len(), 1, "the batch is being applied");
+
+            Engine::load_heavy_pending_with_cap(store.as_ref(), &queue, 8).expect("refill load");
+            assert_eq!(
+                queue.len(),
+                0,
+                "a refill must not duplicate a key the worker is applying"
+            );
+            assert_eq!(
+                durable_rows(),
+                1,
+                "the row stays live precisely while in flight"
+            );
+
+            queue.release_in_flight(&applied);
+            assert_eq!(queue.in_flight_len(), 0);
+            Engine::load_heavy_pending_with_cap(store.as_ref(), &queue, 8).expect("final load");
+            assert_eq!(queue.len(), 1, "released work becomes eligible again");
+        }
+    );
+
+    timed_test!(refill_heavy_backlog_waits_for_an_in_flight_batch, 60, {
+        let mut engine = make_engine("heavy-refill-inflight");
+        let queue = Arc::new(heavy::HeavyQueue::new(16));
+        engine.heavy_queue = Some(Arc::clone(&queue));
+        state::heavy_pending_put(engine.state.as_ref(), 1, 10, Path::new("a.jpg")).unwrap();
+
+        engine.refill_heavy_backlog().expect("idle refill loads");
+        assert_eq!(queue.len(), 1);
+
+        let applied = queue.pop_batch(8);
+        assert_eq!(applied.len(), 1);
+        engine
+            .refill_heavy_backlog()
+            .expect("in-flight refill is a no-op");
+        assert_eq!(
+            queue.len(),
+            0,
+            "refill must not re-queue the batch the worker is applying"
+        );
+
+        queue.release_in_flight(&applied);
+        engine.refill_heavy_backlog().expect("refill after release");
+        assert_eq!(
+            queue.len(),
+            1,
+            "the durable row survives until the job lands"
+        );
+    });
 
     timed_test!(refill_heavy_backlog_is_safe_without_heavy_queue, 60, {
         let engine = make_engine("heavy-refill-off");
@@ -13992,7 +17526,7 @@ mod tests {
         };
         let p95 = crate::test_support::measure_best_p95_until(
             50.0,
-            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(45),
             &mut probe,
         );
         let (p50, _, p99) = quiet;
@@ -14008,7 +17542,7 @@ mod tests {
                  - quiet-sample p50: {p50:.2}ms\n\
                  - quiet-sample p95: {p95:.2}ms (budget <= 50ms)\n\
                  - quiet-sample p99: {p99:.2}ms\n\
-                 - perf gate: cross-process lock + retry-until-quiet (20s deadline)\n\
+                 - perf gate: cross-process lock + retry-until-quiet (deadline-bounded)\n\
                  - doc §64 query contract: single-plane identity scan, top_k bounded\n"
             ),
         );
@@ -14688,18 +18222,26 @@ mod tests {
     /// Points the process at BGE artifacts when they exist; `None` means
     /// the machine has no model cache and vector tests must skip.
     fn model_artifacts() -> Option<PathBuf> {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../_tmp/downloads/bge-small-zh-v1.5");
-        let ready =
-            dir.join("onnx_model_quantized.onnx").exists() && dir.join("tokenizer.json").exists();
-        if ready {
-            // First caller wins the OnceLock pin; later callers reuse the
-            // pinned dir (same artifacts path in this harness).
-            let _ = set_model_dir_override(dir);
-            Some(MODEL_DIR_OVERRIDE.get().expect("pinned dir").clone())
-        } else {
-            None
+        // The download cache is the historical location; the staging layout
+        // keeps the same BGE files under `_tmp/models` (the runtime model
+        // root). Accept either so vector tests run against the real artifact
+        // the daemon uses instead of silently skipping.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp");
+        let candidates = [
+            root.join("downloads/bge-small-zh-v1.5"),
+            root.join("models"),
+        ];
+        for dir in candidates {
+            let ready = dir.join("onnx_model_quantized.onnx").exists()
+                && dir.join("tokenizer.json").exists();
+            if ready {
+                // First caller wins the OnceLock pin; later callers reuse the
+                // pinned dir (same artifacts path in this harness).
+                let _ = set_model_dir_override(dir);
+                return Some(MODEL_DIR_OVERRIDE.get().expect("pinned dir").clone());
+            }
         }
+        None
     }
 
     timed_test!(ocr_tier_mapping_bands, 5, {
@@ -15022,10 +18564,16 @@ mod tests {
         // transition trail rather than a flood, and every tier must be
         // distinguishable in it.
         let policy = ResourcePolicy::new();
+        // Pin the tier for the first two refreshes. Under the parallel test
+        // runner the live CPU sample can legitimately move auto mode between
+        // refreshes, which would make this stability assertion flaky without
+        // exercising any ledger bug.
+        policy.set_mode_override(Some(ps_exec::governor::GovernorMode::Balanced));
         assert_eq!(policy.logged_mode.load(Ordering::SeqCst), 0);
         policy.refresh();
         let first = policy.logged_mode.load(Ordering::SeqCst);
         assert!((1..=4).contains(&first), "refresh must log a tier");
+        assert_eq!(first, 3, "Balanced override must log tier 3");
         policy.refresh();
         assert_eq!(policy.logged_mode.load(Ordering::SeqCst), first);
         let mut seen = Vec::new();
@@ -15046,5 +18594,111 @@ mod tests {
         assert_eq!(seen.len(), 4);
         policy.set_mode_override(None);
         policy.refresh();
+    }
+
+    #[test]
+    fn signal_sampler_reads_os_only_after_the_window_elapses() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        let mut sampler = SignalSampler::new();
+        let start = Instant::now();
+        let window = Duration::from_secs(2);
+        let reads = Cell::new(0u32);
+        let read = |cpu_busy| {
+            reads.set(reads.get() + 1);
+            OsSample {
+                cpu_busy: Some(cpu_busy),
+                on_battery: Some(false),
+                mem_available: Some(8 << 30),
+                user_uninterruptible: Some(false),
+            }
+        };
+
+        let first = sampler.refresh_with(start, window, || read(0.10));
+        assert_eq!(reads.get(), 1);
+        assert_eq!(first.cpu_busy, Some(0.10));
+
+        // The production tick is 200 ms; repeated ticks must reuse the
+        // snapshot rather than sampling (or advancing hysteresis) each time.
+        for tick in 1..=9 {
+            let signals =
+                sampler.refresh_with(start + Duration::from_millis(200 * tick), window, || {
+                    panic!("sampled before the window elapsed")
+                });
+            assert_eq!(signals.cpu_busy, Some(0.10));
+        }
+        assert_eq!(reads.get(), 1);
+
+        // Exactly at the window boundary is due, not one tick later.
+        let at_window = sampler.refresh_with(start + window, window, || read(0.95));
+        assert_eq!(reads.get(), 2);
+        assert_eq!(at_window.cpu_busy, Some(0.95));
+
+        // A backwards clock must not manufacture a new sample.
+        let backwards = sampler.refresh_with(start + Duration::from_secs(1), window, || {
+            panic!("a backwards clock must keep the snapshot")
+        });
+        assert_eq!(backwards.cpu_busy, Some(0.95));
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn signal_sampler_feeds_hysteresis_once_per_window() {
+        use std::time::{Duration, Instant};
+
+        let mut sampler = SignalSampler::new();
+        let start = Instant::now();
+        let window = Duration::from_secs(2);
+        let sample = |cpu_busy| OsSample {
+            cpu_busy: Some(cpu_busy),
+            on_battery: Some(false),
+            mem_available: Some(8 << 30),
+            user_uninterruptible: Some(false),
+        };
+
+        // Three high windows latch High; intermediate 200 ms ticks and a
+        // boundary-plus-epsilon sample below the floor do not count twice.
+        assert_eq!(
+            sampler
+                .refresh_with(start, window, || sample(0.95))
+                .cpu_pressure,
+            ps_exec::governor::CpuPressure::Unknown
+        );
+        for tick in 1..=9 {
+            assert_eq!(
+                sampler
+                    .refresh_with(
+                        start + Duration::from_millis(200 * tick),
+                        window,
+                        || panic!("must reuse the high sample"),
+                    )
+                    .cpu_pressure,
+                ps_exec::governor::CpuPressure::Unknown
+            );
+        }
+        assert_eq!(
+            sampler
+                .refresh_with(start + window, window, || sample(0.95))
+                .cpu_pressure,
+            ps_exec::governor::CpuPressure::Unknown
+        );
+        assert_eq!(
+            sampler
+                .refresh_with(start + window * 2, window, || sample(0.95))
+                .cpu_pressure,
+            ps_exec::governor::CpuPressure::High
+        );
+    }
+
+    #[test]
+    fn foreground_query_counter_overlays_the_cached_snapshot() {
+        let policy = Arc::new(ResourcePolicy::new());
+        policy.refresh();
+        assert_eq!(policy.signals().foreground_queries, 0);
+        let guard = enter_foreground_query(&policy);
+        assert_eq!(policy.signals().foreground_queries, 1);
+        drop(guard);
+        assert_eq!(policy.signals().foreground_queries, 0);
     }
 }

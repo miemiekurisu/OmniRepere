@@ -1,5 +1,5 @@
 {
-  "schema": "MODEL_BOM v1 (ADR-MODEL-004 §7 / AGENTS.md §39)",
+  "schema": "MODEL_BOM v2 (ADR-MODEL-004 section 7 / AGENTS.md 39)",
   "entries": [
     {
       "name": "bge-small-zh-v1.5",
@@ -10,27 +10,67 @@
         "onnx_model_quantized.onnx",
         "tokenizer.json"
       ],
-      "sha256": "see _tmp/downloads/bge-small-zh-v1.5 mirrors; re-hash at 3F/Phase-3 exit",
+      "sha256": {
+        "onnx_model.onnx": "not-in-working-cache",
+        "onnx_model_quantized.onnx": "15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc",
+        "tokenizer.json": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26"
+      },
       "source": "hf-mirror.com/BAAI/bge-small-zh-v1.5",
-      "status": "working-cache only; BOM hash pending 3F exit"
+      "status": "working-cache only; BOM hash pending 3F exit",
+      "dtype": "int8 (dynamic quantisation) at runtime",
+      "quant": "int8",
+      "runtime_selection": "MODEL_FILE_CANDIDATES prefers onnx_model_quantized.onnx, falls back to onnx_model.onnx (fp32) (crates/ps-engine/src/lib.rs)",
+      "measured": "int8 ~2.3x faster than fp32 (ADR-MODEL-001)",
+      "size_mb": {
+        "onnx_model_quantized.onnx": 22.9,
+        "tokenizer.json": 0.42
+      },
+      "constraint": ""
     },
     {
       "name": "silero-vad-v5",
       "role": "voice activity detection (Batch 3E)",
       "license": "MIT",
-      "files": ["onnx_model.onnx", "onnx_model_quantized.onnx"],
-      "sha256": "pending 3F exit re-hash",
+      "files": [
+        "onnx_model.onnx",
+        "onnx_model_quantized.onnx"
+      ],
+      "sha256": {
+        "onnx_model.onnx": "a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808",
+        "onnx_model_quantized.onnx": "not-in-working-cache"
+      },
       "source": "hf-mirror.com/onnx-community/silero-vad",
-      "status": "production runtime wired (ADR-MODEL-003 §1)"
+      "status": "production runtime wired (ADR-MODEL-003 §1)",
+      "dtype": "fp32 at runtime (candidate order prefers onnx_model.onnx)",
+      "quant": "none",
+      "runtime_selection": "VAD_FILE_CANDIDATES = [onnx_model.onnx, onnx_model_quantized.onnx]",
+      "size_mb": {
+        "onnx_model.onnx": 2.14
+      },
+      "constraint": ""
     },
     {
       "name": "dolphin-base-ctc-multi-lang-int8",
       "role": "offline ASR, CTC branch (Batch 3E/4B, ADR-MODEL-004)",
       "license": "Apache-2.0 (code + weights; upstream DataoceanAI/Dolphin)",
-      "files": ["model.int8.onnx", "tokens.txt", "README.md"],
-      "sha256": "re-hash at 4B exit",
+      "files": [
+        "model.int8.onnx",
+        "tokens.txt",
+        "README.md"
+      ],
+      "sha256": {
+        "model.int8.onnx": "a3aa46c97f3f60f135ff949793cb05fabe7a0b3c484dc2e3cc699d354ee11b76",
+        "tokens.txt": "c3788261a51df1899ea4b210b552cd42139204de72c0ad60f6cebb199078872e",
+        "README.md": "not-in-working-cache"
+      },
       "source": "github.com/k2-fsa/sherpa-onnx release asr-models (2025-04-02 tarball)",
-      "constraint": "shipped-artifact contract: sha256-verified pack, user media never reaches sherpa c-api with unverified files"
+      "constraint": "shipped-artifact contract: sha256-verified pack, user media never reaches sherpa c-api with unverified files",
+      "dtype": "int8 quantised CTC model",
+      "quant": "int8",
+      "size_mb": {
+        "model.int8.onnx": 98.92,
+        "tokens.txt": 0.48
+      }
     },
     {
       "name": "sherpa-onnx 1.13.7 runtime (c-api)",
@@ -42,9 +82,553 @@
         "onnxruntime_providers_shared.dll",
         "include/sherpa-onnx/c-api/c-api.h"
       ],
-      "sha256": "re-hash at 4B exit (dll × 3 + header)",
+      "sha256": {
+        "sherpa-onnx-c-api.dll": "24342a270914e44e8e50036139ef96064f19b74724244fb10b1b9b45978f31a2",
+        "onnxruntime.dll": "4ee0ae76cbf51bde6999f36829939b2b06d340ab57867ef82b61a0b674111efa",
+        "onnxruntime_providers_shared.dll": "cd7245821ad7054d1904ac221ca3d6b913c0e8977f0b408787f3bc2c430a5403",
+        "include/sherpa-onnx/c-api/c-api.h": "not-in-working-cache"
+      },
       "source": "github.com/k2-fsa/sherpa-onnx release v1.13.7 win-x64-shared-MD-Release-no-tts",
-      "constraint": "runtime dlopen, structured error on missing/corrupt; abort-on-corrupt-onnx must stay confined to shipped-verified packs (integration test corrupt_onnx_is_confined_to_spawned_process)"
+      "constraint": "runtime dlopen, structured error on missing/corrupt; abort-on-corrupt-onnx must stay confined to shipped-verified packs (integration test corrupt_onnx_is_confined_to_spawned_process)",
+      "dtype": "n/a (native runtime)",
+      "quant": "n/a"
+    },
+    {
+      "name": "PP-OCRv4 mobile det+rec+cls (zh)",
+      "role": "OCR lane (Batch 3C, ADR-MODEL-002)",
+      "license": "Apache-2.0 (PP-OCR models / PaddleOCR repo)",
+      "files": [
+        "ch_PP-OCRv4_det_infer.onnx",
+        "ch_PP-OCRv4_rec_infer.onnx",
+        "ch_ppocr_mobile_v2.0_cls.onnx",
+        "ppocr_keys_v1.txt"
+      ],
+      "sha256": {
+        "ch_PP-OCRv4_det_infer.onnx": "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+        "ch_PP-OCRv4_rec_infer.onnx": "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b",
+        "ch_ppocr_mobile_v2.0_cls.onnx": "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c",
+        "ppocr_keys_v1.txt": "a1c84d9bdb9ab29043c58896224d32941783eb821629618416dcb08f12886492"
+      },
+      "source": "PaddleOCR release infer models (BOS), converted per ADR-MODEL-002",
+      "constraint": "det/rec/keys sha256 match ADR-MODEL-002 table; cls sha256 DIFFERS from the ADR record (70581b30...) - re-verify provenance before shipped-artifact freeze",
+      "dtype": "fp32 (mobile det/rec/cls)",
+      "quant": "none",
+      "constraint_note": "det/rec/cls stay fp32: ppocr is 15.4 MB total, quantising buys little RAM and shifts recognised text, which is dedupe- and content-index-bearing evidence",
+      "size_mb": {
+        "ch_PP-OCRv4_det_infer.onnx": 4.53,
+        "ch_PP-OCRv4_rec_infer.onnx": 10.35,
+        "ch_ppocr_mobile_v2.0_cls.onnx": 0.56
+      }
+    },
+    {
+      "name": "picodet-s-416-lcnet-postprocessed",
+      "role": "L1 detection lane (Batch 3D, ADR-MODEL-005 user verdict 2026-09-11)",
+      "license": "Apache-2.0 (PaddleDetection upstream; license card final check pending)",
+      "files": [
+        "picodet_s_416.onnx",
+        "picodet_s_416_lcnet_postprocessed.onnx"
+      ],
+      "sha256": {
+        "picodet_s_416.onnx": "4b717e3f68f170fafd922c3c7978e52b6ad2ab3615d26b407e7d9aba44eb790f",
+        "picodet_s_416_lcnet_postprocessed.onnx": "not-in-working-cache"
+      },
+      "source": "paddledet.bj.bcebos.com/deploy/third_engine/picodet_s_416_lcnet_postprocessed.onnx (4810592 B)",
+      "constraint": "recovered 2026-10-23 (working copy had gone missing); ORT I/O contract + COCO frame numeric envelope re-verified by ps-model model_artifact_contract_smoke",
+      "dtype": "fp32",
+      "quant": "none",
+      "size_mb": {
+        "picodet_s_416.onnx": 4.59
+      }
+    },
+    {
+      "name": "M-CLIP text tower (clip-ViT-B-32-multilingual-v1)",
+      "role": "L2-CLIP query embedding (Batch 3F, ADR-MODEL-005 1a elected)",
+      "license": "Apache-2.0 (sentence-transformers export; ADR-MODEL-005 section 2)",
+      "files": [
+        "text_tower.onnx",
+        "tokenizer.json"
+      ],
+      "sha256": {
+        "text_tower.onnx": "538f3ba81bd04e3d204edfa16900e5a04e48a38b12a857c223512b07a982019f",
+        "tokenizer.json": "5b4e1a8171c81dfd666ae40265b9530c6e0b3d53923fe8ac493dcc84229adf81"
+      },
+      "source": "sentence-transformers/clip-ViT-B-32-multilingual-v1 official onnx export",
+      "constraint": "export lacks Pooling+Dense; Rust runtime applies mean-pool(mask) + Dense 768-512 (2_Dense linear.weight, no bias)",
+      "dtype": "int8 (dynamic quantisation of the fp32 export)",
+      "quant": "int8",
+      "constraint_note": "Was the biggest unquantised artifact at 515.6 MiB fp32; now shipped as INT8 (131.0 MiB, -74.6%). Live A/B 2026-10-27 (114 neutral queries over a 687-object index): R@20 68 -> 67 hits (-0.88pp), MRR 0.2295 -> 0.2299, top-1 agreement 91.53%, mean top-k overlap 94.66%, paired 2W/3L/109T -> PASS. Query-side only: image vectors come from the vision tower and do NOT need a rebuild. Evidence _tmp/bench-results/clip-text-ab/20261027-160947/.",
+      "measured": "daemon p50 42.65 -> 43.52 ms, p95 58.97 -> 60.73 ms (+2% wall, within run noise); weights -74.6%",
+      "size_mb": {
+        "text_tower.onnx": 131.03,
+        "tokenizer.json": 1.87
+      }
+    },
+    {
+      "name": "CLIP ViT-B/32 vision tower",
+      "role": "L2-CLIP image embedding (Batch 3F, ADR-MODEL-005 1a elected)",
+      "license": "MIT (openai/clip-vit-b-32 via Xenova export; ADR-MODEL-005 section 2)",
+      "files": [
+        "vision_tower.onnx"
+      ],
+      "sha256": {
+        "vision_tower.onnx": "7345cf1d4580df93d06db6900e7ac4770f71bf9e4661fbb5b896505358428ffb"
+      },
+      "source": "Xenova/clip-vit-base-patch32 vision ONNX export",
+      "constraint": "preprocess = shortest-224 resize + center crop + /255 + CLIP mean/std; fp32 (unquantized) - quantizing re-anchors image-vectors.bin",
+      "dtype": "fp32",
+      "quant": "none (deliberate)",
+      "constraint_note": "quantising re-anchors image-vectors.bin (re-caption/re-embed the whole photo library)",
+      "size_mb": {
+        "vision_tower.onnx": 335.24
+      }
+    },
+    {
+      "name": "Qwen3.5-0.8B-Q4_K_M + mmproj-Q8_0",
+      "role": "L2 VLM caption lane, shipped default (ADR-MODEL-005 section 6g)",
+      "license": "Apache-2.0 (official Qwen model card; ADR-MODEL-005)",
+      "files": [
+        "Qwen3.5-0.8B-Q4_K_M.gguf",
+        "mmproj-Q8_0.gguf"
+      ],
+      "sha256": {
+        "Qwen3.5-0.8B-Q4_K_M.gguf": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+        "mmproj-Q8_0.gguf": "bc786f196ae8529b4b7285d2401bf1175d68d7cddc3634eb00cb8f4cbe1b9432"
+      },
+      "source": "unsloth gguf mirror of official Qwen3.5-0.8B (Q4_K_M quant); mmproj is the same Q8_0 projector used by the historical Q8 pair",
+      "constraint": "llama-server subprocess; Q4_K_M weights + Q8_0 multimodal projector; 384px/48tok/4 threads; idle unload",
+      "dtype": "Q4_K_M gguf weights + Q8_0 multimodal projector",
+      "quant": "q4_k_m (weights), q8_0 (mmproj)",
+      "size_mb": {
+        "Qwen3.5-0.8B-Q4_K_M.gguf": 507.8,
+        "mmproj-Q8_0.gguf": 108.3
+      }
+    },
+    {
+      "name": "Qwen3.5-0.8B-Q8_0 + mmproj-Q8_0",
+      "role": "L2 VLM caption lane, historical high-quality baseline arm (superseded as shipped default by ADR-MODEL-005 section 6g)",
+      "license": "Apache-2.0 (official Qwen model card; ADR-MODEL-005)",
+      "files": [
+        "Qwen3.5-0.8B-Q8_0.gguf",
+        "mmproj-Q8_0.gguf"
+      ],
+      "sha256": {
+        "Qwen3.5-0.8B-Q8_0.gguf": "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c",
+        "mmproj-Q8_0.gguf": "bc786f196ae8529b4b7285d2401bf1175d68d7cddc3634eb00cb8f4cbe1b9432"
+      },
+      "source": "unsloth gguf mirror of official Qwen3.5-0.8B (Q8_0 quant); the F16 mmproj was locally quantised to Q8_0 with the bundled llama-quantize.exe (2026-10-27)",
+      "constraint": "already Q8_0 quantized; spawned as llama-server subprocess, gguf pair read-side validated before use",
+      "dtype": "Q8_0 gguf weights + Q8_0 multimodal projector",
+      "quant": "q8_0 (weights), q8_0 (mmproj)",
+      "constraint_note": "user verdict 2026-09-11 (ADR-MODEL-005 section 6c): the 0.8B VLM ships Q8_0, NOT Q4. The further Q4_K_M + mmproj-Q8 lever is documented but unapplied: it costs a full re-caption pass (~2146 s VLM lane over the current 811-media corpus). AMENDED 2026-10-27 (ADR-MODEL-005 section 6d, same-host measurement, 24 real photos, threads=4, production prompt contract): this Q4_K_M lever is no longer unmeasured - 13.20 core-s/photo at 512px/48tok, 8.23 at 336px - Q8->Q4 alone is only ~17% CPU while image side 512->336 is ~41%; the re-caption cost still stands, so the quant tier stays Q8_0 until the retrieval gate in ADR-MODEL-005 section 6e is read. AMENDED AGAIN 2026-10-27 (mmproj_q8_ab below): the *projector* alone went F16 -> Q8_0 on the unchanged Q8_0 main weights. Same 24-photo batch, same prompt: 13.511 vs 13.749 core-s/photo (-1.7%, inside noise), wall 3.433 vs 3.484 s, peak RSS 1168 vs 1257 MB, files 882.5 vs 969.7 MB, 43.8 vs 43.3 caption chars, 0 empty captions in both. F16 mmproj is retired from the working cache; it remains only as bench evidence under _tmp/models-bench/qwen-q8. AMENDED 2026-10-27 (ADR-MODEL-005 section 6g, 114-query neutral panel): the shipped default is now Q4_K_M + mmproj Q8_0 at 384px/48tok, 4 threads, idle unload. It scores R@20 100/114 (87.7%) versus 95/114 (83.3%) for this Q8_0 pair and costs 11.73 versus 13.76 core-s/photo, 616.2 versus 882.5 MB. The Q8 quality advantage is not established (MRR CI spans 0, p=0.2266). 384px beats 336px by +8.77pp (p=0.0129); 336px remains available as PS_VLM_IMAGE_SIDE=336 without rebuilding. This Q8_0 entry stays as the historical high-quality baseline arm.",
+      "size_mb": {
+        "Qwen3.5-0.8B-Q8_0.gguf": 774.23,
+        "mmproj-Q8_0.gguf": 108.3
+      }
+    },
+    {
+      "name": "llama.cpp runtime (llama-server)",
+      "role": "VLM host process (Batch 3G, ADR-MODEL-005)",
+      "license": "MIT",
+      "files": [
+        "bin/llama-server.exe",
+        "ggml DLL set"
+      ],
+      "sha256": {
+        "bin/llama-server.exe": "990a8a284fc0a476935cdd06d97506e7a5e0dc1e1e8cd00c648a0e8cc6150121",
+        "ggml DLL set": "not-in-working-cache"
+      },
+      "source": "llama.cpp win-x64 release build",
+      "constraint": "process boundary only; no VLM symbols linked into indexd",
+      "dtype": "n/a (native runtime)",
+      "quant": "n/a"
     }
-  ]
+  ],
+  "conventions": {
+    "dtype": "precision actually used at runtime, not the upstream upload form",
+    "quant": "q8_0 | int8 | fp32 | n/a; 'none (open lever)' = quantisable, not yet decided",
+    "sha256": "hash of the artifact inside working_cache; absent-from-cache files record 'not-in-working-cache' (they are download-time inputs, AGENTS 40)",
+    "working_cache": "_tmp/models + _tmp/runtime/sherpa, regenerable, never committed"
+  },
+  "quant_ladder_idle_ram": {
+    "note": "Measured on the fixed Windows dev host, 2026-10-26, all lanes idle. Since ADR-MODEL-005 section 6g the shipped VLM pair is Qwen3.5-0.8B-Q4_K_M + mmproj-Q8_0; llama-server is spawned on demand and unloaded after the idle TTL, so it is absent from idle totals.",
+    "personal-indexd_mb": 348,
+    "personal-queryd_mb": 72,
+    "personal-searchd_mb": 8,
+    "omnirepere_gui_mb": 79,
+    "llama_server_mb": "0 while unserved (spawned on demand,退出后由 supervisor 回收)",
+    "idle_total_mb": 506,
+    "cold_index_peak_sum_rss_mb": 3520,
+    "biggest_lever": "clip/text_tower.onnx fp32 515.6 MB -> int8/onnx-quant (needs re-embedding; the circulated 'saves 620 MB' figure is wrong, the whole file is 515.6 MB); second (measured 2026-10-27): swap the VLM weights rather than the quant tier - see vlm_weight_arms_2026_10_27"
+  },
+  "vlm_weight_arms_2026_10_27": {
+    "note": "Same-host CPU + weight-size panel for the L2 caption lane (ADR-MODEL-005 section 6d, superseded for the default by section 6g). The shipped pair is Qwen3.5-0.8B-Q4_K_M + mmproj-Q8_0 (entry above, 384px/48tok); the Q8_0 pair here is the historical baseline arm, and the LFM arms are experimental downloads only.",
+    "method": "llama.cpp b11819 llama-server, production prompt contract (enable_thinking=false, temperature=0, JPEG q85, caption clipped to 720 bytes), 24 real photos, threads=4, ctx=8192; core-s from process cpu_times deltas, not wall clock",
+    "artifacts": [
+      "_tmp/bench-results/vlm-arms-matrix/ (summary.json, per-arm json, captions-side-by-side.txt)",
+      "_tmp/bench-results/vlm-arms-knee2-20261027/ (384px knee panel, 6 arms)",
+      "_tmp/bench-results/vlm-arms-q8mmq8-20261027/ (Q8_0 main + Q8_0 vs F16 projector, 24 photos)",
+      "_tmp/bench-results/vlm-prod-pairing-20261027/ (3-photo sanity run on the shipped working-cache files)"
+    ],
+    "arms": [
+      {
+        "arm": "qwen3.5-0.8b-q8 + mmproj-f16 (shipped)",
+        "files_mb": 969.7,
+        "image_side": 512,
+        "max_new_tokens": 48,
+        "core_s_per_photo": 15.95,
+        "wall_s_per_photo": 4.27,
+        "peak_rss_mb": 1256,
+        "truncated_pct": null
+      },
+      {
+        "arm": "qwen3.5-0.8b-q4_k_m + mmproj-f16",
+        "files_mb": 703.3,
+        "image_side": 512,
+        "max_new_tokens": 48,
+        "core_s_per_photo": 13.2,
+        "wall_s_per_photo": 3.71,
+        "peak_rss_mb": 1154,
+        "truncated_pct": 16.7
+      },
+      {
+        "arm": "qwen3.5-0.8b-q4_k_m + mmproj-f16",
+        "files_mb": 703.3,
+        "image_side": 336,
+        "max_new_tokens": 32,
+        "core_s_per_photo": 8.23,
+        "wall_s_per_photo": 2.37,
+        "peak_rss_mb": 1126,
+        "truncated_pct": 33.3
+      },
+      {
+        "arm": "lfm2.5-vl-450m-q5_k_m + vision q8_0",
+        "files_mb": 346.4,
+        "image_side": 336,
+        "max_new_tokens": 32,
+        "core_s_per_photo": 4.21,
+        "wall_s_per_photo": 1.12,
+        "peak_rss_mb": 512,
+        "truncated_pct": 12.5
+      },
+      {
+        "arm": "lfm2.5-vl-450m-q4_k_m + vision q8_0",
+        "files_mb": 316.7,
+        "image_side": 336,
+        "max_new_tokens": 48,
+        "core_s_per_photo": 3.93,
+        "wall_s_per_photo": 1.04,
+        "peak_rss_mb": 616,
+        "truncated_pct": 0.0
+      },
+      {
+        "arm": "lfm2.5-vl-450m-q4_k_m + vision q8_0",
+        "files_mb": 316.7,
+        "image_side": 512,
+        "max_new_tokens": 48,
+        "core_s_per_photo": 7.11,
+        "wall_s_per_photo": 1.92,
+        "peak_rss_mb": 638,
+        "truncated_pct": 12.5
+      },
+      {
+        "arm": "lfm2.5-vl-450m-q5_k_m + vision q8_0",
+        "files_mb": 346.4,
+        "image_side": 512,
+        "max_new_tokens": 48,
+        "core_s_per_photo": 6.17,
+        "wall_s_per_photo": 1.56,
+        "peak_rss_mb": 534,
+        "truncated_pct": null
+      },
+      {
+        "arm": "lfm2.5-vl-450m-q5_k_m + vision q8_0",
+        "files_mb": 346.4,
+        "image_side": 336,
+        "max_new_tokens": 48,
+        "core_s_per_photo": 3.61,
+        "wall_s_per_photo": 0.92,
+        "peak_rss_mb": 511,
+        "truncated_pct": null
+      }
+    ],
+    "arm_weight_files_mb": {
+      "Qwen3.5-0.8B-Q4_K_M.gguf": 507.8,
+      "LFM2.5-VL-450M-Q4_K_M.gguf": 218.7,
+      "LFM2.5-VL-450M-Q5_K_M.gguf": 248.3,
+      "mmproj-LFM2.5-VL-450m-Q8_0.gguf": 98.1
+    },
+    "findings": [
+      "Q8->Q4 on the same model is ~17% core-s, not the headline win; image side 512->336 is ~41% on its own",
+      "max_new_tokens=32 truncates 37.5% of photos, so 48 stays the production floor",
+      "LFM Q5 is slower and terser than LFM Q4 on this host, so Q5 is not a usable tier",
+      "LFM Q4 caption volume is 13.7% of the Qwen baseline, so the retrieval gate decides, not the cost",
+      "Retrieval A/B (ADR-MODEL-005 6e): recall differences are not significant at n=24 (exact McNemar p>=0.125), but every non-baseline arm has an MRR delta whose 95% bootstrap CI excludes 0. Q8->Q4 costs -0.131 MRR at recall parity; 512->336 on Q4 costs -0.298. Resolution is the more expensive quality lever, so Qwen @336 is rejected and Qwen Q4 @512 is the only parity-preserving optimisation tier.",
+      "LFM Q4 is -60% lane core-s and -67% model bytes but -0.35..-0.41 MRR and unstable per-query (6 better / 9 worse vs baseline). Not a default captioner; optional download only, and its licence gate stays."
+    ],
+    "license_gate": "LFM2.5 weights are LFM Open License v1.0: Commercial Use at or above the $10,000,000 annual-revenue Threshold is NOT licensed (LICENSE L33/L53/L55), waived only for qualified non-profit/research (L57); redistribution allowed with license copy and notices (L39-L49); no trademark grant (L61). The Apache-2.0 Qwen pair therefore stays the shipped default and LFM2.5 may only be offered as an optional experimental download, which also avoids a GPL-3.0 section 10 further-restrictions argument over bundled weights.",
+    "decision_gate": "CLOSED 2026-10-27 by ADR-MODEL-005 section 6g. Ratified default: Qwen3.5-0.8B-Q4_K_M + mmproj-Q8_0 at 384px/48tok/4 threads: R@20 100/114 (87.7%) vs 95/114 (83.3%) for the Q8 pair, 11.73 vs 13.76 core-s/photo, 616.2 vs 882.5 MB. Q8 quality advantage not established (MRR CI spans 0, p=0.2266). 384px beats 336px by +8.77pp (p=0.0129), so 336px survives only as the PS_VLM_IMAGE_SIDE=336 runtime rollback. LFM2.5 failed the gate: -21.05pp recall vs Qwen Q4 at 384/48 (p=0.0001).",
+    "retrieval_ab_2026_10_27": {
+      "note": "Same-host CPU retrieval A/B over the real index lane (ADR-MODEL-005 6e). Measurement record only. AMENDED 2026-10-27 by ADR-MODEL-005 section 6g: the default weights did change after this batch - the shipped pair is now Qwen3.5-0.8B-Q4_K_M + mmproj-Q8_0 at 384px/48tok (see entries and retrieval_ab_2026_10_27_lfm_384).",
+      "artifacts": [
+        "_tmp/bench-results/vlm-retrieval-20261027-005020/",
+        "_tmp/bench-results/vlm-retrieval-20261027-010456/"
+      ],
+      "method": "one cold index lane per weight arm on one 24-photo fixture, then CLI queries; queries derived from Qwen-Q8 captions (baseline) and LFM captions (challenger); Recall@20/MRR/rank_p95 by expected basename; threads=4 ctx=8192 tokens=48",
+      "effective_query_n": 23,
+      "effective_query_n_reason": "屏幕截图(3).png is 16.79MP > PHOTO_DECODE_MAX_PIXELS (16,320,000), so it is never captioned in any arm and its query is structurally unanswerable. AMENDED 2026-10-27 (ADR-MODEL-005 6g amendment): the cap is now 24_000_000 and this 6560x2560 = 16.79MP screenshot decodes, so the 108/114 denominator must not be reused; the text arm has been re-scored against 114/114 on 2026-10-27 (evidence _tmp/bench-results/neutral-114-deccap-20261027-1015): q4 384/48 = 101/114 (88.60%), q4 336/48 = 90/114 (78.95%), paired McNemar 13 vs 2, exact p=0.0037; the six text-class cases remain 1/6 because a Chinese description of on-screen UI does not retrieve the caption (quality gap, not a decode refusal).",
+      "arms": [
+        {
+          "arm": "qwen-q8 @512",
+          "model_mb": 969.7,
+          "wall_s": 211.6,
+          "vlm_wall_s": 108.87,
+          "ocr_wall_s": 76.08,
+          "index_core_s": 535.17,
+          "core_s_per_photo": 22.3,
+          "query_p50_ms": 49,
+          "query_p95_ms": 59,
+          "baseline": {
+            "recall_at_20": 0.9167,
+            "mrr": 0.8958,
+            "rank_p95": 1
+          },
+          "challenger": {
+            "recall_at_20": 0.75,
+            "mrr": 0.549,
+            "rank_p95": 6
+          }
+        },
+        {
+          "arm": "qwen-q4 @512",
+          "model_mb": 703.3,
+          "wall_s": 171.3,
+          "vlm_wall_s": 76.55,
+          "ocr_wall_s": 67.62,
+          "index_core_s": 411.08,
+          "core_s_per_photo": 17.13,
+          "query_p50_ms": 46,
+          "query_p95_ms": 62,
+          "baseline": {
+            "recall_at_20": 0.9167,
+            "mrr": 0.7635,
+            "rank_p95": 5
+          },
+          "challenger": {
+            "recall_at_20": 0.875,
+            "mrr": 0.5301,
+            "rank_p95": 9
+          },
+          "mrr_delta_ci95": [
+            -0.259,
+            -0.016
+          ],
+          "mcnemar_p": 1.0
+        },
+        {
+          "arm": "qwen-q4 @336",
+          "model_mb": 703.3,
+          "wall_s": 135.2,
+          "vlm_wall_s": 49.04,
+          "ocr_wall_s": 62.69,
+          "index_core_s": 313.64,
+          "core_s_per_photo": 13.07,
+          "query_p50_ms": 57,
+          "query_p95_ms": 78,
+          "baseline": {
+            "recall_at_20": 0.875,
+            "mrr": 0.5998,
+            "rank_p95": 13
+          },
+          "challenger": {
+            "recall_at_20": 0.875,
+            "mrr": 0.5987,
+            "rank_p95": 8
+          },
+          "mrr_delta_ci95": [
+            -0.464,
+            -0.143
+          ],
+          "mcnemar_p": 1.0
+        },
+        {
+          "arm": "lfm-q4 @336",
+          "model_mb": 316.7,
+          "wall_s": 102.3,
+          "vlm_wall_s": 24.19,
+          "ocr_wall_s": 55.87,
+          "index_core_s": 215.14,
+          "core_s_per_photo": 8.96,
+          "query_p50_ms": 40,
+          "query_p95_ms": 52,
+          "baseline": {
+            "recall_at_20": 0.7083,
+            "mrr": 0.4816,
+            "rank_p95": 4
+          },
+          "challenger": {
+            "recall_at_20": 0.9167,
+            "mrr": 0.8333,
+            "rank_p95": 3
+          },
+          "mrr_delta_ci95": [
+            -0.61,
+            -0.199
+          ],
+          "mcnemar_p": 0.125
+        },
+        {
+          "arm": "lfm-q4 @512",
+          "model_mb": 316.7,
+          "wall_s": 115.8,
+          "vlm_wall_s": 39.92,
+          "ocr_wall_s": 54.56,
+          "index_core_s": 273.22,
+          "core_s_per_photo": 11.38,
+          "query_p50_ms": 42,
+          "query_p95_ms": 45,
+          "baseline": {
+            "recall_at_20": 0.75,
+            "mrr": 0.5441,
+            "rank_p95": 4
+          },
+          "challenger": {
+            "recall_at_20": 0.9167,
+            "mrr": 0.7902,
+            "rank_p95": 8
+          },
+          "mrr_delta_ci95": [
+            -0.513,
+            -0.195
+          ],
+          "mcnemar_p": 0.125
+        }
+      ],
+      "reproducibility": "lfm-q4 @336 produced a bit-identical per-query rank vector in two independent cold runs (MRR 0.4816 / 0.8333); wall varied -18%, core-s +8%, OCR +25%",
+      "decision": "Shipped default stays Qwen3.5-0.8B Q8_0 @512/48. Qwen Q4_K_M @512/48 is the only recall-parity optimisation (-23.2% core-s, -0.131 MRR). Qwen @336 rejected (larger ranking loss than quantisation). LFM = optional/experimental download only. Ratification needs >=100 human-labelled neutral queries plus a 384px arm. AMENDED 2026-10-27 (ADR-MODEL-005 6g): that ratification ran on the 114-query neutral panel. Ratified default is now Qwen3.5-0.8B Q4_K_M + mmproj Q8_0 + 384px + 48 tok + 4 threads + idle unload: R@20 100/114 (87.7%) vs 95/114 (83.3%) for Q8, 11.73 vs 13.76 core-s/photo, 616.2 vs 882.5 MB. Q8 quality is not better (MRR CI spans 0, p=0.2266). 336px is dominated (+8.77pp, p=0.0129) and survives only as the PS_VLM_IMAGE_SIDE=336 runtime rollback. LFM stays an optional/experimental download (LFM Open License v1.0)."
+    },
+    "retrieval_ab_2026_10_27_lfm_q5": {
+      "note": "Q4-vs-Q5 addendum (ADR-MODEL-005 6f). Same family, same vocabulary, matched side/tokens: the cleanest pair in the panel.",
+      "artifacts": [
+        "_tmp/bench-results/vlm-retrieval-20261027-020700/",
+        "_tmp/bench-results/vlm-retrieval-20261027-021149/"
+      ],
+      "method": "same lane/cold-index + CLI query harness as retrieval_ab_2026_10_27; 24 photos; threads=4 ctx=8192",
+      "findings": [
+        "recall_at_20 is identical (0.9167) for q4 and q5 at 336/48: Q5 buys no recall at this side",
+        "MRR at 336/48 drops 0.833 -> 0.766 (both query directions), so the Q5 arm ranks worse on its own vocabulary",
+        "at 512/48 Q5 ranks better (0.883 vs 0.790 MRR) for +30 MB and +2-3% core-s",
+        "cross-vocabulary queries remain biased: qwen captions on the lfm index score 0.62 recall, so self-recall is not quality evidence"
+      ],
+      "recommendation": "within LFM: Q4 at 336, Q5 only at 512; neither changes the shippable default; ratification still needs >=100 neutral human queries"
+    },
+    "mmproj_q8_ab_2026_10_27": {
+      "note": "Single-variable projector quant test on unchanged Q8_0 main weights; this is the batch the shipped-pair claim rests on.",
+      "method": "llama.cpp b11819 llama-server, production prompt contract, 24 deterministic photos from E:\\Pictures, threads=4, ctx=8192, 512px/48tok; core-s from process cpu_times deltas",
+      "artifacts": "_tmp/bench-results/vlm-arms-q8mmq8-20261027/",
+      "arms": [
+        {
+          "arm": "qwen3.5-0.8b-q8 + mmproj-f16",
+          "files_mb": 969.7,
+          "wall_s_per_photo": 3.484,
+          "core_s_per_photo": 13.749,
+          "core_s_p95": 15.797,
+          "peak_rss_mb": 1257,
+          "caption_chars_mean": 43.3,
+          "empty_captions": 0,
+          "thinking_leaks": 0
+        },
+        {
+          "arm": "qwen3.5-0.8b-q8 + mmproj-q8_0",
+          "files_mb": 882.5,
+          "wall_s_per_photo": 3.433,
+          "core_s_per_photo": 13.511,
+          "core_s_p95": 16.172,
+          "peak_rss_mb": 1168,
+          "caption_chars_mean": 43.8,
+          "empty_captions": 0,
+          "thinking_leaks": 0
+        }
+      ],
+      "production_sanity": {
+        "artifacts": "_tmp/bench-results/vlm-prod-pairing-20261027/",
+        "photos": 3,
+        "model_mb": 882.5,
+        "core_s_per_photo": 14.51,
+        "peak_rss_mb": 1167,
+        "empty_captions": 0,
+        "thinking_leaks": 0,
+        "note": "hard links to the exact production files under _tmp/models/vlm; proves read_gguf_pair + llama-server load the shipped pair"
+      },
+      "verdict": "Projector Q8_0 is a free win: -87.2 MB weights, -89 MB peak RSS, core-s within run noise, caption volume unchanged. Promote."
+    },
+    "retrieval_ab_2026_10_27_lfm_384": {
+      "note": "Closes the last open gap in ADR-MODEL-005 6e/6f: LFM at 384px. Same batch, same 24 photos, same 114 neutral queries, threads=4 ctx=8192.",
+      "artifacts": "_tmp/bench-results/neutral-114-s384-20261027-1135/",
+      "arms": [
+        {
+          "arm": "qwen-q4 + mmproj-q8_0",
+          "side": 384,
+          "tokens": 48,
+          "file_mb": 616.2,
+          "recall_at_20": 0.8859649122807017,
+          "mrr": 0.5576,
+          "ndcg_at_10": 0.611,
+          "core_s_per_photo": 11.63,
+          "index_wall_s": 110.4,
+          "query_p50_p95_ms": "35/43"
+        },
+        {
+          "arm": "lfm-q4 + vision-q8",
+          "side": 384,
+          "tokens": 48,
+          "file_mb": 316.7,
+          "recall_at_20": 0.6754385964912281,
+          "mrr": 0.4502,
+          "ndcg_at_10": 0.4778,
+          "core_s_per_photo": 8.43,
+          "index_wall_s": 91.1,
+          "query_p50_p95_ms": "34/38"
+        },
+        {
+          "arm": "lfm-q5 + vision-q8",
+          "side": 384,
+          "tokens": 48,
+          "file_mb": 346.4,
+          "recall_at_20": 0.631578947368421,
+          "mrr": 0.4047,
+          "ndcg_at_10": 0.434,
+          "core_s_per_photo": 8.4,
+          "index_wall_s": 90.7,
+          "query_p50_p95_ms": "32/38"
+        }
+      ],
+      "paired_stats": {
+        "lfm_q4_minus_qwen_q4_recall": {
+          "point": -0.2105,
+          "paired_ci95": [
+            -0.307,
+            -0.114
+          ],
+          "mcnemar": "6 vs 30, p=0.0001"
+        },
+        "lfm_q5_minus_qwen_q4_recall": {
+          "point": -0.2544,
+          "paired_ci95": [
+            -0.3509,
+            -0.1579
+          ],
+          "mcnemar": "5 vs 34, p<0.0001"
+        },
+        "lfm_q5_minus_lfm_q4_recall": {
+          "point": -0.0439,
+          "paired_ci95": [
+            -0.1316,
+            0.0439
+          ],
+          "mcnemar": "10 vs 15, p=0.4244"
+        }
+      },
+      "verdict": "384px does not rescue LFM: the gap widens from -14.9pp at 336 to -21.1pp at 384, object 11/21 vs 19/21 and scene 25/37 vs 35/37. Q5 is not better than Q4 at either side. LFM stays an experimental Q4-only download; Qwen3.5-0.8B Q4_K_M + mmproj Q8_0 @384/48 remains the ratified default."
+    }
+  }
 }

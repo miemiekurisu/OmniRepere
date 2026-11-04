@@ -146,3 +146,126 @@ fn tantivy_backend_fuzzy_fallback_envelope() {
     let backend = TantivyBackend::open_in_memory().unwrap();
     assert_fuzzy_envelope(&backend);
 }
+
+fn and_terms_doc(id: u64, name: &str) -> IndexOp {
+    let mut fields = HashMap::new();
+    fields.insert(LexicalField::Name, name.to_string());
+    fields.insert(LexicalField::Path, format!("/media/{name}"));
+    fields.insert(LexicalField::Extension, "srt".to_string());
+    IndexOp::Upsert(SearchDoc::new(ObjectId(id), fields))
+}
+
+fn and_request(query: &str, and_terms: bool) -> LexicalRequest {
+    LexicalRequest {
+        and_terms,
+        ..request(query, 10)
+    }
+}
+
+fn sorted_ids(hits: &ps_search::backend::LexicalTopK) -> Vec<u64> {
+    let mut ids: Vec<u64> = hits.hits.iter().map(|hit| hit.object_id.0).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// A.5.3 × §37.3: the bounded fuzzy fallback must keep the AND-of-terms
+/// contract instead of degrading to OR, otherwise one surviving token
+/// resurrects a query whose other token matches nothing.
+fn assert_and_terms_fuzzy_envelope<B: SearchBackend>(backend: &B) {
+    add(
+        backend,
+        &[
+            and_terms_doc(10, "paranormal.srt"),
+            and_terms_doc(11, "paranormal activity.srt"),
+        ],
+    );
+
+    // AND + one dead token: nothing may survive.
+    let dead = backend
+        .search_fuzzy(&and_request("paranormal zzznonexistent", true))
+        .expect("and fuzzy dead token");
+    assert!(
+        dead.hits.is_empty(),
+        "AND fuzzy must not resurrect a single-token match: {:?}",
+        sorted_ids(&dead)
+    );
+
+    // AND + per-token typo: the conjunction still recalls.
+    let typo = backend
+        .search_fuzzy(&and_request("paranormal activty", true))
+        .expect("and fuzzy typo");
+    assert_eq!(
+        sorted_ids(&typo),
+        [11],
+        "AND fuzzy keeps the per-token typo envelope"
+    );
+
+    // OR (flag off) is untouched: the single surviving token recalls.
+    let union = backend
+        .search_fuzzy(&and_request("paranormal zzznonexistent", false))
+        .expect("or fuzzy");
+    assert_eq!(
+        sorted_ids(&union),
+        [10, 11],
+        "OR fuzzy keeps single-token recall"
+    );
+
+    // Explicit syntax is exact: the typo fallback must never resurrect an
+    // excluded term or invent an OR branch.
+    for query in [
+        "paranormal -activity",
+        "paranormal !activity",
+        "paranormal|zzznonexistnt",
+    ] {
+        let exact = backend
+            .search_fuzzy(&and_request(query, true))
+            .expect("explicit fuzzy");
+        assert!(
+            exact.hits.is_empty(),
+            "explicit syntax must skip fuzzy entirely for {query:?}: {:?}",
+            sorted_ids(&exact)
+        );
+    }
+    let quoted = backend
+        .search_fuzzy(&and_request("\"paranormal activty\"", false))
+        .expect("quoted fuzzy");
+    assert!(
+        quoted.hits.is_empty(),
+        "a quoted phrase must not be typo-expanded: {:?}",
+        sorted_ids(&quoted)
+    );
+
+    // Only one fuzzy-eligible token next to CJK tokens: the mixed query still
+    // carries an AND requirement the fuzzy envelope cannot express, so the
+    // fallback must stay empty rather than match the ASCII token alone.
+    let single = backend
+        .search_fuzzy(&and_request("paranormal 恐龙", true))
+        .expect("and fuzzy single eligible token");
+    assert!(
+        single.hits.is_empty(),
+        "a mixed multiword query must not drop its CJK term: {:?}",
+        sorted_ids(&single)
+    );
+
+    // Hard filters still rule the fallback under AND.
+    let filtered = LexicalRequest {
+        filters: vec![FieldFilter::exact(LexicalField::Extension, "mp3")],
+        ..and_request("paranormal activty", true)
+    };
+    let ruled = backend.search_fuzzy(&filtered).expect("filtered and fuzzy");
+    assert!(
+        ruled.hits.is_empty(),
+        "filters must bound the AND fallback: {:?}",
+        sorted_ids(&ruled)
+    );
+}
+
+#[test]
+fn memory_backend_and_terms_fuzzy_envelope() {
+    assert_and_terms_fuzzy_envelope(&MemoryBackend::open(std::path::Path::new("_tmp")).unwrap());
+}
+
+#[test]
+fn tantivy_backend_and_terms_fuzzy_envelope() {
+    assert_and_terms_fuzzy_envelope(&TantivyBackend::open_in_memory().unwrap());
+}

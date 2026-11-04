@@ -66,6 +66,7 @@ pub(crate) fn scan_walk(
         dirs_visited: 0,
         truncated: false,
         permission_denied: 0,
+        files_skipped: 0,
     };
     if limits.exclusions.is_excluded(root) {
         return Ok(summary);
@@ -81,7 +82,14 @@ pub(crate) fn scan_walk(
                 summary.permission_denied += 1;
                 continue;
             }
-            Err(err) => return Err(err.into()),
+            // Non-denial open failure (transient I/O, sharing violation):
+            // the subtree is unreachable but the walk keeps going; flag the
+            // scan incomplete so callers never treat it as a full scan.
+            Err(_) => {
+                summary.files_skipped += 1;
+                summary.truncated = true;
+                continue;
+            }
         };
         loop {
             let next = match search.next_entry() {
@@ -92,11 +100,18 @@ pub(crate) fn scan_walk(
                     summary.permission_denied += 1;
                     None
                 }
-                Err(err) => return Err(err.into()),
+                // Non-denial error mid-iteration: stop this directory, keep
+                // the rest of the scan, flag the scan incomplete.
+                Err(_) => {
+                    summary.files_skipped += 1;
+                    summary.truncated = true;
+                    None
+                }
             };
             let Some(entry) = next else { break };
             if entry.is_symlink {
-                continue; // junctions/symlinks: never follow (cycle safety)
+                summary.files_skipped += 1; // junctions/symlinks: never followed
+                continue;
             }
             let file_name = display_name(&entry.path);
             // Hidden dirs AND files are skipped wholesale (privacy default);
@@ -104,13 +119,21 @@ pub(crate) fn scan_walk(
             let hidden = entry.hidden || file_name.starts_with('.');
             let hidden = hidden && !limits.include_hidden;
             if hidden {
+                summary.files_skipped += 1;
                 continue;
             }
             if limits.exclusions.is_excluded(&entry.path) {
+                summary.files_skipped += 1;
                 continue;
             }
             if entry.is_dir {
                 if depth >= limits.max_depth {
+                    summary.truncated = true;
+                    continue;
+                }
+                // Directory budget, mirroring the POSIX walker: the stack can
+                // never exceed max_dirs pending path tuples.
+                if crate::dir_budget_exhausted(summary.dirs_visited, stack.len(), limits.max_dirs) {
                     summary.truncated = true;
                     continue;
                 }
@@ -686,6 +709,35 @@ mod tests {
                 (summary.files_visited, summary.truncated),
                 (expected, truncated),
                 "max_depth={max_depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn dir_cap_bounds_the_stack_at_boundary() {
+        // Same boundary matrix as the crate-level test, but pinned to the
+        // Windows FindFirstFile walker: 1/2/3 refuse pushes, 4 completes.
+        let root = tmp_root("dircap");
+        fs::write(root.join("root.txt"), b"x").unwrap();
+        for name in ["one", "two", "three"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("leaf.txt"), b"x").unwrap();
+        }
+        for (max_dirs, dirs, truncated) in [(1, 1, true), (2, 2, true), (3, 3, true), (4, 4, false)]
+        {
+            let limits = ScanLimits {
+                max_files: 10,
+                max_depth: 8,
+                max_dirs,
+                include_hidden: false,
+                ..ScanLimits::default()
+            };
+            let mut collector = Collector::default();
+            let summary = scan_walk(&root, &limits, &mut collector).unwrap();
+            assert_eq!(
+                (summary.dirs_visited, summary.truncated),
+                (dirs, truncated),
+                "max_dirs={max_dirs}"
             );
         }
     }

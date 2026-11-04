@@ -24,8 +24,8 @@ use tantivy::collector::TopDocs;
 use tantivy::index::{SegmentId as TantivySegmentId, SegmentMeta};
 use tantivy::indexer::{LogMergePolicy, MergeCandidate, MergePolicy, NoMergePolicy};
 use tantivy::query::{
-    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, FuzzyTermQuery, Occur, PhraseQuery, Query,
-    RangeQuery, TermQuery,
+    AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, FuzzyTermQuery, Occur,
+    PhraseQuery, Query, RangeQuery, TermQuery,
 };
 use tantivy::schema::{
     IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions,
@@ -41,8 +41,9 @@ use crate::backend::{
     LexicalHit, LexicalRequest, LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K,
     SearchBackend, SearchDoc, SearchStats, fuzzy_eligible, normalize_raw_path,
 };
-use crate::memory_backend::{MIN_NGRAM, query_bigrams, tokenize};
+use crate::memory_backend::{MAX_NGRAM, MIN_NGRAM, query_bigrams, tokenize};
 use crate::merge_meter::MergeRun;
+use crate::query_expr::{QueryExpr, parse_query};
 
 use crate::{ObjectId, SegmentId};
 
@@ -344,7 +345,7 @@ fn register_tokenizers(index: &Index) {
     // so the smallest indexed n-gram is 2. errs only when min > max; 2 <= 8.
     // LowerCaser matches the query-side tokenize() contract: mixed-case
     // names ("TV26") must be found by lowercase substring queries.
-    if let Ok(ngrams) = NgramTokenizer::all_ngrams(MIN_NGRAM, 8) {
+    if let Ok(ngrams) = NgramTokenizer::all_ngrams(MIN_NGRAM, MAX_NGRAM) {
         index.tokenizers().register(
             "ps_ngram",
             TextAnalyzer::builder(ngrams).filter(LowerCaser).build(),
@@ -748,9 +749,19 @@ fn term_query(field: tantivy::schema::Field, text: &str) -> Box<dyn Query> {
 }
 
 fn phrase_query(field: tantivy::schema::Field, tokens: &[String]) -> Box<dyn Query> {
-    Box::new(PhraseQuery::new(
-        tokens.iter().map(|tk| term_of(field, tk)).collect(),
-    ))
+    // tantivy 0.26 asserts `terms.len() > 1` inside `PhraseQuery::new`
+    // (third_party/tantivy-0.26.1/src/query/phrase_query/phrase_query.rs).
+    // Quoted single-word input such as `"activity"` therefore panicked the
+    // query worker; the caller only saw an 800 ms deadline expiry. A
+    // one-term phrase is by definition a plain term match, and a zero-term
+    // phrase must match nothing instead of matching everything.
+    match tokens.len() {
+        0 => Box::new(EmptyQuery),
+        1 => term_query(field, &tokens[0]),
+        _ => Box::new(PhraseQuery::new(
+            tokens.iter().map(|tk| term_of(field, tk)).collect(),
+        )),
+    }
 }
 
 fn has_non_ascii(tokens: &[String]) -> bool {
@@ -766,6 +777,8 @@ fn field_clause(
     request: &LexicalRequest,
     field: LexicalField,
     tokens: &[String],
+    query_lower: &str,
+    and_terms: bool,
 ) -> Option<(Occur, Box<dyn Query>)> {
     if matches!(
         field,
@@ -790,23 +803,46 @@ fn field_clause(
             | LexicalField::SourceAsr
             | LexicalField::SourceImageSemantic => return None,
         },
-        _ if request.and_terms && tokens.iter().all(|t| t.is_ascii()) => {
+        _ if and_terms && tokens.iter().all(|t| t.is_ascii()) => {
             // A.5.3 AND-of-terms (doc 附录 A.5.3): every token must match
             // in the field, with the contiguous phrase boosted on top —
             // "annual report" now also hits "annual quarterly report"
             // (recall) while the contiguous form outranks it (precision
-            // ladder). AND uses the exact word token per field: the ngram
-            // flank is deliberately NOT consulted here, otherwise path
-            // segments like `reports/` would satisfy `report` via
-            // substring and flood the AND set with near-misses. Extension
-            // is a raw single-value field: no term-AND.
+            // ladder). Extension is a raw single-value field: no term-AND.
             match field {
                 LexicalField::Extension => return None,
-                LexicalField::Name
-                | LexicalField::Path
-                | LexicalField::Body
-                | LexicalField::Section
-                | LexicalField::Ocr => {
+                LexicalField::Name | LexicalField::Path => {
+                    // File name/path keep the substring flank per token, the
+                    // same rule the single-token arm uses: typing `IMG_2016`
+                    // must still hit `IMG_20160918.jpg`, and `reports`
+                    // satisfying `report` is exactly what a launcher substring
+                    // search means. AND still spans every token, so this only
+                    // widens each clause, never the conjunction.
+                    let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+                        Vec::with_capacity(tokens.len() + 1);
+                    for token in tokens {
+                        let token_query: Box<dyn Query> = if token.chars().count() < MIN_NGRAM {
+                            term_query(word_field, token)
+                        } else {
+                            Box::new(BooleanQuery::new(vec![
+                                (Occur::Should, term_query(word_field, token)),
+                                (Occur::Should, term_query(ngram_field, token)),
+                            ]
+                                as Vec<(Occur, Box<dyn Query>)>))
+                        };
+                        clauses.push((Occur::Must, token_query));
+                    }
+                    clauses.push((
+                        Occur::Should,
+                        Box::new(BoostQuery::new(
+                            phrase_query(word_field, tokens),
+                            request.and_terms_phrase_boost as f32,
+                        )),
+                    ));
+                    Box::new(BooleanQuery::new(clauses))
+                }
+                LexicalField::Body | LexicalField::Section | LexicalField::Ocr => {
+                    // Content fields have no ngram flank: exact token AND.
                     let mut clauses: Vec<(Occur, Box<dyn Query>)> =
                         Vec::with_capacity(tokens.len() + 1);
                     for token in tokens {
@@ -835,7 +871,7 @@ fn field_clause(
             match field {
                 LexicalField::Extension => return None, // raw field, no CJK words
                 LexicalField::Body | LexicalField::Section | LexicalField::Ocr => {
-                    let bigrams = query_bigrams(&request.query.to_lowercase());
+                    let bigrams = query_bigrams(query_lower);
                     if bigrams.is_empty() {
                         phrase_query(word_field, tokens)
                     } else {
@@ -887,27 +923,40 @@ fn field_clause(
     ))
 }
 
-/// (main OR-clause) AND (filters)
-fn root_query(
-    schema: &SchemaHolder,
-    request: &LexicalRequest,
-    tokens: &[String],
-) -> LexicalResult<Option<Box<dyn Query>>> {
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    let mut fields: Vec<LexicalField> = vec![
+/// The contract fields a lexical query may match, in boost-evaluation order.
+/// Pre-OCR indexes lack the dedicated OCR field (OCR text lives in `body`
+/// there), so adding an `ocr` clause would double-match terms.
+fn search_fields(schema: &SchemaHolder) -> Vec<LexicalField> {
+    let mut fields = vec![
         LexicalField::Name,
         LexicalField::Path,
         LexicalField::Extension,
         LexicalField::Body,
         LexicalField::Section,
     ];
-    // Pre-OCR indexes lack the dedicated field: OCR text lives in
-    // `body` there, so adding an `ocr` clause would double-match terms.
     if schema.ocr.is_some() {
         fields.push(LexicalField::Ocr);
     }
-    for field in fields {
-        if let Some(clause) = field_clause(schema, request, field, tokens) {
+    fields
+}
+
+/// (main OR-clause) AND (filters)
+fn root_query(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    tokens: &[String],
+) -> LexicalResult<Option<Box<dyn Query>>> {
+    let query_lower = request.query.to_lowercase();
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for field in search_fields(schema) {
+        if let Some(clause) = field_clause(
+            schema,
+            request,
+            field,
+            tokens,
+            &query_lower,
+            request.and_terms,
+        ) {
             clauses.push(clause);
         }
     }
@@ -915,12 +964,220 @@ fn root_query(
         return Ok(None);
     }
     let main = BooleanQuery::new(clauses);
-    let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(main))];
+    Ok(Some(finish_root(schema, request, Box::new(main))?))
+}
+
+/// Wraps a compiled main query with the hard filters (flat list + expression).
+fn finish_root(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    main: Box<dyn Query>,
+) -> LexicalResult<Box<dyn Query>> {
+    let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, main)];
     append_filter_clauses(schema, &mut root, &request.filters)?;
     if let Some(expression) = &request.filter_expr {
         root.push((Occur::Must, filter_expr_query(schema, expression)?));
     }
-    Ok(Some(Box::new(BooleanQuery::new(root))))
+    Ok(Box::new(BooleanQuery::new(root)))
+}
+
+/// Global-AND root for the explicit AST: every top-level conjunction term must
+/// hold somewhere in the document, and each single term may satisfy any field
+/// (name, path, extension, body, section, OCR). That cross-field rule is what
+/// makes `annual report` hit a file named `annual.txt` whose body says
+/// `report`.
+fn root_query_expr(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    expr: &QueryExpr,
+) -> LexicalResult<Option<Box<dyn Query>>> {
+    let Some(main) = compile_expr(schema, request, expr)? else {
+        return Ok(None);
+    };
+    Ok(Some(finish_root(schema, request, main)?))
+}
+
+fn bool_with_min_one(mut clauses: Vec<(Occur, Box<dyn Query>)>) -> Option<Box<dyn Query>> {
+    if clauses.is_empty() {
+        return None;
+    }
+    let mut query = BooleanQuery::new(std::mem::take(&mut clauses));
+    query.set_minimum_number_should_match(1);
+    Some(Box::new(query))
+}
+
+/// Compiles one AST node. `None` means "this node cannot match anything in
+/// this schema" (for example a multi-token term against the raw `extension`
+/// field); callers treat that as a missing conjunct rather than as success.
+fn compile_expr(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    expr: &QueryExpr,
+) -> LexicalResult<Option<Box<dyn Query>>> {
+    match expr {
+        QueryExpr::Term(text) => Ok(compile_term(schema, request, text)),
+        QueryExpr::Phrase(text) => Ok(compile_phrase(schema, request, text)),
+        QueryExpr::And {
+            children,
+            proximity,
+        } => {
+            let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(children.len() + 1);
+            let mut positive = 0usize;
+            for child in children {
+                match child {
+                    QueryExpr::Not(inner) => {
+                        if let Some(query) = compile_expr(schema, request, inner)? {
+                            clauses.push((Occur::MustNot, query));
+                        }
+                    }
+                    other => {
+                        if let Some(query) = compile_expr(schema, request, other)? {
+                            clauses.push((Occur::Must, query));
+                            positive += 1;
+                        }
+                    }
+                }
+            }
+            if positive == 0 {
+                return Ok(None);
+            }
+            if *proximity && let Some(clause) = proximity_clause(schema, request, children) {
+                clauses.push(clause);
+            }
+            Ok(Some(Box::new(BooleanQuery::new(clauses))))
+        }
+        QueryExpr::Or(children) => {
+            let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(children.len());
+            for child in children {
+                // The parser rejects negation inside an OR, so this arm is
+                // defensive only.
+                if matches!(child, QueryExpr::Not(_)) {
+                    continue;
+                }
+                if let Some(query) = compile_expr(schema, request, child)? {
+                    clauses.push((Occur::Should, query));
+                }
+            }
+            Ok(bool_with_min_one(clauses))
+        }
+        QueryExpr::Not(_) => Ok(None),
+    }
+}
+
+/// One whitespace-delimited term. Inside the term every tokenized fragment
+/// must hold in the SAME field (a literal `IMG_2016` means `img` AND `2016`),
+/// and the term itself may be satisfied by ANY field -- that outer OR is what
+/// keeps name+body matches alive across a document-level conjunction.
+fn compile_term(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    text: &str,
+) -> Option<Box<dyn Query>> {
+    let lower = text.to_lowercase();
+    let tokens = tokenize(&lower);
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for field in search_fields(schema) {
+        if let Some((occur, query)) = field_clause(schema, request, field, &tokens, &lower, true) {
+            clauses.push((occur, query));
+        }
+    }
+    bool_with_min_one(clauses)
+}
+
+/// Quoted phrase: contiguous token sequence on phrase-capable fields only.
+/// The raw `extension` field has no positions, so it never participates.
+fn compile_phrase(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    text: &str,
+) -> Option<Box<dyn Query>> {
+    let tokens = tokenize(&text.to_lowercase());
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    // A CJK run is a single word token in the name/path word field
+    // (`ps_simple`), so a per-character phrase can never match there and
+    // `"季度报告"` would silently return nothing. Contiguity is expressed by
+    // the substring n-gram field with the exact concatenated query instead —
+    // the same rule the unquoted CJK path uses (ADR-SEARCH-001), including
+    // the `MIN_NGRAM` floor that keeps one hanzi from matching every name.
+    let cjk_concat = tokens
+        .iter()
+        .any(|tk| !tk.is_ascii())
+        .then(|| tokens.concat());
+    for field in search_fields(schema) {
+        let (word_field, ngram_field) = schema.pair(field);
+        let boost = request.boosts.get(&field).copied().unwrap_or(1.0) as f32;
+        let inner: Box<dyn Query> = match field {
+            LexicalField::Extension
+            | LexicalField::SourceOcr
+            | LexicalField::SourceAsr
+            | LexicalField::SourceImageSemantic => continue,
+            LexicalField::Name | LexicalField::Path => match &cjk_concat {
+                Some(concat) => {
+                    if concat.chars().count() < MIN_NGRAM {
+                        continue;
+                    }
+                    term_query(ngram_field, concat)
+                }
+                None => phrase_query(word_field, &tokens),
+            },
+            LexicalField::Body | LexicalField::Section | LexicalField::Ocr => {
+                phrase_query(word_field, &tokens)
+            }
+        };
+        clauses.push((Occur::Should, Box::new(BoostQuery::new(inner, boost))));
+    }
+    bool_with_min_one(clauses)
+}
+
+/// Contiguous-phrase bonus for `a b` (all operands are plain terms). It is a
+/// `Should` clause under a `Must`-only boolean, so it moves ranking and can
+/// never widen the match set.
+fn proximity_clause(
+    schema: &SchemaHolder,
+    request: &LexicalRequest,
+    children: &[QueryExpr],
+) -> Option<(Occur, Box<dyn Query>)> {
+    let mut tokens: Vec<String> = Vec::new();
+    for child in children {
+        match child {
+            QueryExpr::Term(text) => tokens.extend(tokenize(&text.to_lowercase())),
+            _ => return None,
+        }
+    }
+    if tokens.len() < 2 {
+        return None;
+    }
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for field in search_fields(schema) {
+        let (word_field, _) = schema.pair(field);
+        match field {
+            LexicalField::Extension
+            | LexicalField::SourceOcr
+            | LexicalField::SourceAsr
+            | LexicalField::SourceImageSemantic => continue,
+            LexicalField::Name
+            | LexicalField::Path
+            | LexicalField::Body
+            | LexicalField::Section
+            | LexicalField::Ocr => {
+                let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
+                clauses.push((
+                    Occur::Should,
+                    Box::new(BoostQuery::new(
+                        phrase_query(word_field, &tokens),
+                        (boost * request.and_terms_phrase_boost) as f32,
+                    )),
+                ));
+            }
+        }
+    }
+    bool_with_min_one(clauses).map(|query| (Occur::Should, query))
 }
 
 /// Hard edit-distance ceiling (§37.3). Long tokens may stretch to 2; short
@@ -946,24 +1203,47 @@ fn root_query_fuzzy(
     request: &LexicalRequest,
     tokens: &[String],
 ) -> LexicalResult<Option<Box<dyn Query>>> {
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    for field in [LexicalField::Name, LexicalField::Path] {
-        let (field_id, _) = schema.pair(field);
-        let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
-        for token in tokens {
-            if !fuzzy_eligible(token) {
-                continue;
-            }
+    let eligible: Vec<&str> = tokens
+        .iter()
+        .map(|token| token.as_str())
+        .filter(|token| fuzzy_eligible(token))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(None);
+    }
+    // A.5.3 strict conjunction: CJK tokens are deliberately excluded from the
+    // fuzzy envelope (`fuzzy_eligible`), so a mixed multiword query would let
+    // the typo pass drop every CJK requirement. That is an implicit OR and
+    // must not happen; skip the fallback instead.
+    if request.and_terms && tokens.len() > 1 && eligible.len() != tokens.len() {
+        return Ok(None);
+    }
+    // A.5.3: the fallback honours the same AND-of-terms rule as the normal
+    // pass, so a single surviving token cannot resurrect a multi-token query
+    // the user asked to intersect. Each token keeps its Name-OR-Path clause.
+    let conjunctive = request.and_terms && eligible.len() > 1;
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(eligible.len());
+    for token in eligible.iter().copied() {
+        let mut per_token: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(2);
+        for field in [LexicalField::Name, LexicalField::Path] {
+            let (field_id, _) = schema.pair(field);
+            let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
             let term = Term::from_field_text(field_id, token);
             let fuzzy = FuzzyTermQuery::new(term, fuzzy_distance(token), false);
-            clauses.push((
+            per_token.push((
                 Occur::Should,
                 Box::new(BoostQuery::new(Box::new(fuzzy), boost as f32)) as Box<dyn Query>,
             ));
         }
-    }
-    if clauses.is_empty() {
-        return Ok(None);
+        let occurrence = if conjunctive {
+            Occur::Must
+        } else {
+            Occur::Should
+        };
+        clauses.push((
+            occurrence,
+            Box::new(BooleanQuery::new(per_token)) as Box<dyn Query>,
+        ));
     }
     let main = BooleanQuery::new(clauses);
     let mut root: Vec<(Occur, Box<dyn Query>)> = vec![(Occur::Must, Box::new(main))];
@@ -1707,22 +1987,37 @@ impl SearchBackend for TantivyBackend {
                 hits: empty,
             });
         }
-        let tokens = tokenize(&request.query);
-        if tokens.is_empty() {
-            return Ok(LexicalTopK {
-                generation_id: self.generation.load(Ordering::Relaxed),
-                hits: empty,
-            });
-        }
+        let parsed = parse_query(&request.query, request.and_terms)?;
+        let (root, evidence_tokens) = match parsed.expr.as_ref() {
+            Some(expr) => {
+                let Some(root) = root_query_expr(&self.schema, request, expr)? else {
+                    return Ok(LexicalTopK {
+                        generation_id: self.generation.load(Ordering::Relaxed),
+                        hits: empty,
+                    });
+                };
+                (root, expr.positive_tokens())
+            }
+            None => {
+                let tokens = tokenize(&request.query);
+                if tokens.is_empty() {
+                    return Ok(LexicalTopK {
+                        generation_id: self.generation.load(Ordering::Relaxed),
+                        hits: empty,
+                    });
+                }
+                let Some(root) = root_query(&self.schema, request, &tokens)? else {
+                    return Ok(LexicalTopK {
+                        generation_id: self.generation.load(Ordering::Relaxed),
+                        hits: empty,
+                    });
+                };
+                (root, tokens)
+            }
+        };
         self.reload_reader()?;
         let searcher = self.reader.searcher();
-        let Some(root) = root_query(&self.schema, request, &tokens)? else {
-            return Ok(LexicalTopK {
-                generation_id: self.generation.load(Ordering::Relaxed),
-                hits: empty,
-            });
-        };
-        let hits = self.collect_hits(&searcher, &root, request.top_k, &tokens)?;
+        let hits = self.collect_hits(&searcher, &root, request.top_k, &evidence_tokens)?;
         Ok(LexicalTopK {
             generation_id: self.generation.load(Ordering::Relaxed),
             hits,
@@ -1741,6 +2036,13 @@ impl SearchBackend for TantivyBackend {
             hits: Vec::new(),
         };
         if request.top_k == 0 || request.top_k > MAX_TOP_K {
+            return Ok(empty(self));
+        }
+        // Explicit syntax (`|`, `-`, `!`, quoted phrase) is exact: a typo
+        // fallback must never resurrect an excluded term or drop an OR branch,
+        // so those queries get no fuzzy pass at all.
+        let parsed = parse_query(&request.query, request.and_terms)?;
+        if parsed.explicit {
             return Ok(empty(self));
         }
         let tokens = tokenize(&request.query);

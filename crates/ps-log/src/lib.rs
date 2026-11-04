@@ -5,7 +5,53 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
+
+/// Default `EnvFilter` directive for long-lived services.
+///
+/// Tantivy logs one INFO line per segment file it deletes while merging and
+/// collecting garbage, plus a fixed four-line ceremony on every commit. On a
+/// bulk index pass those two sources produced roughly 70% of `indexd.log` and
+/// rotated genuine observability (index phase timings) out of the ring buffer
+/// within minutes. Only those two chatter sources are demoted; merge records
+/// and every other INFO record are kept. `RUST_LOG` overrides this default
+/// verbatim, so an operator can re-enable the chatter at any time.
+///
+/// The demoted targets are set to `warn`, not `debug`. An `EnvFilter`
+/// directive level is a *floor*, not a ceiling: `target=debug` still admits
+/// every INFO record from that target, so the chatter would survive while
+/// looking filtered. `warn` is the lowest floor that keeps WARN and ERROR
+/// (a real Tantivy failure must never be silent); `off` would drop those too.
+pub const DEFAULT_LOG_FILTER: &str = "info,\
+tantivy::directory::managed_directory=warn,\
+tantivy::indexer::index_writer=warn,\
+tantivy::indexer::prepared_commit=warn";
+
+/// Build the tracing filter for a service process.
+///
+/// `rust_log` is the raw `RUST_LOG` value. A well-formed value wins
+/// verbatim; a malformed one keeps whichever directives did parse instead of
+/// discarding the operator intent wholesale. Neither path can panic.
+///
+/// A blank value (empty or whitespace only) is treated as absent and yields
+/// the default filter. This matters because `parse_lossy("")` produces a
+/// filter with *no* directives, which `EnvFilter` evaluates as
+/// `LevelFilter::OFF`; an accidental `RUST_LOG=` would otherwise mute every
+/// service silently.
+pub fn env_filter(rust_log: Option<&str>) -> EnvFilter {
+    let builder = EnvFilter::builder();
+    match rust_log.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => builder.parse_lossy(raw),
+        None => builder.parse_lossy(DEFAULT_LOG_FILTER),
+    }
+}
+
+/// [`env_filter`] applied to the process environment.
+pub fn env_filter_from_env() -> EnvFilter {
+    let raw = std::env::var("RUST_LOG").ok();
+    env_filter(raw.as_deref())
+}
 
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_MAX_WRITE_BYTES: usize = 64 * 1024;
@@ -291,6 +337,165 @@ mod tests {
         assert_eq!(
             log_file_path(Path::new("D:/idx"), "queryd"),
             PathBuf::from("D:/idx/logs/queryd.log")
+        );
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for BufferWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            match self.0.lock() {
+                Ok(mut sink) => {
+                    sink.extend_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                Err(_) => Err(io::Error::other("sink mutex poisoned")),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'writer> MakeWriter<'writer> for BufferWriter {
+        type Writer = Self;
+
+        fn make_writer(&'writer self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn capture(filter: EnvFilter, emit: impl FnOnce()) -> String {
+        let sink = BufferWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(sink.clone())
+            .without_time()
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        match sink.0.lock() {
+            Ok(sink) => String::from_utf8_lossy(&sink).into_owned(),
+            Err(_) => String::new(),
+        }
+    }
+
+    fn emit_probe_events() {
+        tracing::info!(target: "ps_index_timing", "index phase timing phase=\"probe\"");
+        tracing::info!(target: "tantivy::directory::managed_directory", "Deleted \"probe.pos\"");
+    }
+
+    #[test]
+    fn default_filter_drops_delete_chatter_and_keeps_index_timing() {
+        let out = capture(env_filter(None), || {
+            emit_probe_events();
+            tracing::info!(target: "tantivy::indexer::index_writer", "Preparing commit");
+            tracing::info!(target: "tantivy::indexer::prepared_commit", "committing 1");
+            tracing::info!(target: "tantivy::indexer::segment_updater", "End merge");
+            tracing::warn!(target: "ps_engine::indexer", "kept warning");
+        });
+        assert!(
+            !out.contains("Deleted"),
+            "delete chatter must be filtered: {out}"
+        );
+        assert!(
+            !out.contains("Preparing commit"),
+            "commit ceremony must be filtered"
+        );
+        assert!(
+            !out.contains("committing 1"),
+            "commit ceremony must be filtered"
+        );
+        assert!(out.contains("End merge"), "merge records carry real signal");
+        assert!(
+            out.contains("index phase timing"),
+            "timings are the reason the ring buffer exists"
+        );
+        assert!(
+            out.contains("kept warning"),
+            "warnings must never be dropped"
+        );
+    }
+
+    #[test]
+    fn demoted_targets_still_surface_warnings_and_errors() {
+        let out = capture(env_filter(None), || {
+            tracing::warn!(target: "tantivy::directory::managed_directory", "delete failed");
+            tracing::error!(target: "tantivy::indexer::prepared_commit", "commit failed");
+        });
+        assert!(
+            out.contains("delete failed"),
+            "a real Tantivy warning must survive the demotion: {out}"
+        );
+        assert!(
+            out.contains("commit failed"),
+            "a commit failure must never be silent: {out}"
+        );
+    }
+
+    #[test]
+    fn blank_rust_log_falls_back_to_the_default_filter() {
+        for raw in ["", "   ", "\t\n"] {
+            let out = capture(env_filter(Some(raw)), emit_probe_events);
+            assert!(
+                out.contains("index phase timing"),
+                "blank RUST_LOG {raw:?} must not mute the service"
+            );
+            assert!(
+                !out.contains("Deleted"),
+                "blank RUST_LOG {raw:?} must still use the demoted default"
+            );
+        }
+    }
+
+    #[test]
+    fn surrounding_whitespace_in_a_valid_value_is_trimmed() {
+        let out = capture(
+            env_filter(Some("  ps_index_timing=info  ")),
+            emit_probe_events,
+        );
+        assert!(out.contains("index phase timing"));
+    }
+
+    #[test]
+    fn explicit_rust_log_re_enables_chatter() {
+        let out = capture(env_filter(Some("tantivy=debug")), emit_probe_events);
+        assert!(
+            out.contains("Deleted"),
+            "operator override must win verbatim: {out}"
+        );
+    }
+
+    #[test]
+    fn malformed_rust_log_keeps_the_directives_that_parsed() {
+        let out = capture(
+            env_filter(Some("info,ps_index_timing=info,not-a-directive-###")),
+            || {
+                emit_probe_events();
+                tracing::info!(target: "ps_engine", "engine record");
+            },
+        );
+        assert!(out.contains("index phase timing"));
+        assert!(out.contains("engine record"));
+        assert!(
+            out.contains("Deleted"),
+            "base info remains in force with an explicit RUST_LOG"
+        );
+    }
+
+    #[test]
+    fn env_filter_from_env_passes_the_process_value_through() {
+        let raw = std::env::var("RUST_LOG").ok();
+        assert_eq!(
+            capture(env_filter(raw.as_deref()), emit_probe_events),
+            capture(env_filter_from_env(), emit_probe_events)
         );
     }
 }

@@ -23,7 +23,7 @@
 //! job and flags the root for reconcile — a file storm can never grow
 //! the queue unbounded.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -68,6 +68,11 @@ pub struct HeavyJob {
 struct Slot {
     jobs: VecDeque<HeavyJob>,
     index: HashMap<(u64, u64, HeavyKind), ()>,
+    /// Keys handed to a worker drain by `pop_batch` and not finished yet.
+    /// The durable `b'h'` row survives until the job COMPLETES, so this set -
+    /// not the pending index - is what tells a refill "that job is being
+    /// applied right now". Bounded by `HEAVY_BATCH` per live drain.
+    in_flight: HashSet<(u64, u64, HeavyKind)>,
     dropped_oldest: u64,
     generation: u64,
 }
@@ -88,6 +93,7 @@ impl HeavyQueue {
             inner: Mutex::new(Slot {
                 jobs: VecDeque::new(),
                 index: HashMap::new(),
+                in_flight: HashSet::new(),
                 dropped_oldest: 0,
                 generation: 0,
             }),
@@ -113,11 +119,52 @@ impl HeavyQueue {
         kind: HeavyKind,
         path: PathBuf,
     ) -> (usize, Option<HeavyJob>) {
+        self.push_inner(root_id, object_id, kind, path, false)
+            .unwrap_or((0, None))
+    }
+
+    /// Re-queue work recovered from the DURABLE backlog (refill tick, restart
+    /// recovery) and report whether it was accepted.
+    ///
+    /// A `b'h'` pending row is deleted only when the job COMPLETES, so a
+    /// refill that fires while a popped batch is in flight used to re-queue
+    /// exactly the jobs the worker was applying at that moment (measured cost
+    /// per cold index: +14 VLM, +14 OCR, +21 full-image pipelines, +8
+    /// keyframe VLM, plus duplicate segment rebuilds). Backlog recovery is
+    /// idempotent-by-key, so the safe move is to skip and retry on the next
+    /// tick. Real change events keep using [`HeavyQueue::push`], which MUST
+    /// still queue a file that changed while its previous analysis runs.
+    pub fn push_backlog(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        kind: HeavyKind,
+        path: PathBuf,
+    ) -> bool {
+        self.push_inner(root_id, object_id, kind, path, true)
+            .is_some()
+    }
+
+    /// `skip_in_flight` is checked under the SAME lock that mutates the
+    /// pending set, so a concurrent `pop_batch` can never slip a key into
+    /// `in_flight` between the check and the insert. `None` = rejected
+    /// because the key is being applied right now.
+    fn push_inner(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        kind: HeavyKind,
+        path: PathBuf,
+        skip_in_flight: bool,
+    ) -> Option<(usize, Option<HeavyJob>)> {
         let mut slot = self
             .inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let key = (root_id, object_id, kind);
+        if skip_in_flight && slot.in_flight.contains(&key) {
+            return None;
+        }
         let mut dropped = None;
         if slot.index.contains_key(&key) {
             // coalesce in place: bump the existing entry's gen by replacing
@@ -153,7 +200,7 @@ impl HeavyQueue {
             slot.index.insert(key, ());
             self.signal.notify_one();
         }
-        (slot.jobs.len(), dropped)
+        Some((slot.jobs.len(), dropped))
     }
 
     /// Pop up to `max` jobs (FIFO). Non-blocking.
@@ -177,6 +224,10 @@ impl HeavyQueue {
         true
     }
 
+    /// Pop up to `max` jobs (FIFO) and mark them in-flight until
+    /// [`HeavyQueue::release_in_flight`] runs for the batch. Marking happens
+    /// in the same critical section as the removal so there is no window
+    /// where a job is neither queued nor tracked.
     pub fn pop_batch(&self, max: usize) -> Vec<HeavyJob> {
         let mut slot = self
             .inner
@@ -185,9 +236,37 @@ impl HeavyQueue {
         let take = max.min(slot.jobs.len());
         let jobs: Vec<HeavyJob> = slot.jobs.drain(..take).collect();
         for job in &jobs {
-            slot.index.remove(&(job.root_id, job.object_id, job.kind));
+            let key = (job.root_id, job.object_id, job.kind);
+            slot.index.remove(&key);
+            slot.in_flight.insert(key);
         }
         jobs
+    }
+
+    /// Clear the in-flight markers for a drained batch. Every exit path of a
+    /// drain must reach this (the worker does it through `InFlightGuard`),
+    /// otherwise an abandoned batch's durable rows could never be re-queued
+    /// again inside the same process.
+    pub fn release_in_flight(&self, jobs: &[HeavyJob]) {
+        if jobs.is_empty() {
+            return;
+        }
+        let mut slot = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for job in jobs {
+            slot.in_flight
+                .remove(&(job.root_id, job.object_id, job.kind));
+        }
+    }
+
+    pub fn in_flight_len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .in_flight
+            .len()
     }
 
     /// Blocks up to `timeout` until at least one job is pending.
@@ -338,10 +417,14 @@ pub fn run_heavy_worker(
         }
         match policy.decide() {
             Decision::Run => {}
-            // Defer/Skip: work stays queued; sessions drop on the TTL too
-            // (paused or pressured daemons should not hold residency).
+            // Defer/Skip: work stays queued, and the sessions still drop on the
+            // TTL. Gating the TTL on an empty queue pinned the whole heavy
+            // plane (CLIP towers plus the `llama-server` child, ~2 GiB) behind a
+            // backlog the daemon had deliberately stopped draining; the durable
+            // `b'h'` rows keep that work alive, so releasing here costs a re-open
+            // (measured < 0.5 s per artifact set) and never a job.
             Decision::Defer | Decision::Skip => {
-                if sessions.is_open() && queue.is_empty() {
+                if sessions.is_open() {
                     idle_since.get_or_insert_with(Instant::now);
                     if idle_since.is_some_and(|since| since.elapsed() >= options.idle_ttl) {
                         sessions.unload();
@@ -378,17 +461,43 @@ pub fn run_heavy_worker(
             continue;
         }
         idle_since = None;
-        let jobs = queue.pop_batch(options.batch);
+        let jobs = InFlightGuard::new(queue, queue.pop_batch(options.batch));
         let plane = sessions.plane();
-        for job in &jobs {
+        for job in jobs.jobs() {
             // Cancellation is checked between jobs. A popped-but-unapplied
             // job is not lost: its durable `b'h'` row remains for refill,
-            // reconcile, or restart recovery.
+            // reconcile, or restart recovery - and leaving the scope here is
+            // what releases the in-flight marker that makes that refill
+            // possible again inside this same process.
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
                 return queue.len();
             }
             sink.apply(job, plane.as_ref());
         }
+    }
+}
+
+/// Releases a drain's in-flight markers when the drain scope exits (normal
+/// end, stop, or unwind). This is what keeps the marker set bounded to one
+/// batch and keeps an abandoned batch recoverable from its durable rows.
+struct InFlightGuard<'a> {
+    queue: &'a HeavyQueue,
+    jobs: Vec<HeavyJob>,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn new(queue: &'a HeavyQueue, jobs: Vec<HeavyJob>) -> Self {
+        Self { queue, jobs }
+    }
+
+    fn jobs(&self) -> &[HeavyJob] {
+        &self.jobs
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.queue.release_in_flight(&self.jobs);
     }
 }
 

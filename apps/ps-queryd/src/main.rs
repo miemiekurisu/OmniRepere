@@ -2,13 +2,12 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 
 use ps_engine::{Engine, indexd_endpoint};
-use ps_ipc::{Handler, IpcError, Request, Response, ServerShutdown, serve_until};
+use ps_ipc::{Handler, IndexAction, IpcError, Request, Response, ServerShutdown, serve_until};
 
 fn init_tracing(config: &ps_config::Config) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = ps_log::env_filter_from_env();
     let writer = ps_log::RollingLogWriter::open(
         ps_log::log_file_path(&config.data.data_dir, "queryd"),
         true,
@@ -73,6 +72,24 @@ fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("open query plane: {e}"))
         .context("open query plane")?,
     );
+    // Lane policy authority is indexd. Seed the mirror immediately from the
+    // config so gated work is closed/open consistently even when indexd is
+    // absent, then adopt the canonical `IndexStatus` once ingest answers.
+    let lanes = config_lanes(&config);
+    engine.apply_analysis_lanes_mirror(
+        lanes.l2,
+        lanes.l2_clip,
+        lanes.video_frames,
+        lanes.video_asr_seconds,
+        lanes.concepts,
+    );
+    let lane_epoch = Arc::new(std::sync::Mutex::new(0u64));
+    spawn_lane_seed(
+        Arc::clone(&engine),
+        indexd_endpoint(),
+        lanes,
+        Arc::clone(&lane_epoch),
+    );
     info!(
         version = Engine::version(),
         endpoint = %config.ipc.endpoint_name,
@@ -85,6 +102,7 @@ fn main() -> anyhow::Result<()> {
         engine: Arc::clone(&engine),
         shutdown: Arc::clone(&shutdown),
         ingest_endpoint: indexd_endpoint(),
+        lane_epoch,
     };
     let result = serve_until(&config.ipc.endpoint_name, handler, &shutdown);
     match result {
@@ -110,6 +128,10 @@ struct QueryPlaneHandler {
     /// Ingest plane endpoint. A field rather than a direct `indexd_endpoint()`
     /// call so the forwarding arms stay testable against an absent plane.
     ingest_endpoint: String,
+    /// Bumped whenever an acked `SetAnalysisLanes` is mirrored locally. The
+    /// startup seed adopts `IndexStatus` only while this stays zero, so a
+    /// late status reply can never clobber a newer operator lane change.
+    lane_epoch: Arc<std::sync::Mutex<u64>>,
 }
 
 impl Handler for QueryPlaneHandler {
@@ -119,6 +141,40 @@ impl Handler for QueryPlaneHandler {
         request_id: u64,
         emit: &mut dyn FnMut(Response) -> Result<(), IpcError>,
     ) -> Result<(), IpcError> {
+        // Lane policy is canonical in indexd. Forward first and mirror the
+        // values only after the ack: a failed hop must leave the local gates
+        // exactly as they were (indexd is still authoritative).
+        let lane_change = match &request {
+            Request::IndexControl {
+                action:
+                    IndexAction::SetAnalysisLanes {
+                        l2,
+                        l2_clip,
+                        video_frames,
+                        video_asr_seconds,
+                        concepts,
+                    },
+            } => Some((*l2, *l2_clip, *video_frames, *video_asr_seconds, *concepts)),
+            _ => None,
+        };
+        if let Some((l2, l2_clip, video_frames, video_asr_seconds, concepts)) = lane_change {
+            let response = forward_to(&self.ingest_endpoint, request);
+            if matches!(response, Response::Ack { .. }) {
+                let mut epoch = self
+                    .lane_epoch
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                *epoch = epoch.wrapping_add(1);
+                self.engine.apply_analysis_lanes_mirror(
+                    l2,
+                    l2_clip,
+                    video_frames,
+                    video_asr_seconds,
+                    concepts,
+                );
+            }
+            return emit(response);
+        }
         if should_serve_locally(&request) {
             // Local mirror. A streaming family reaches `emit` as the phase
             // that produced each frame finishes; the first write failure stops
@@ -157,6 +213,84 @@ impl Handler for QueryPlaneHandler {
     }
 }
 
+fn config_lanes(config: &ps_config::Config) -> ps_engine::AnalysisLanes {
+    ps_engine::AnalysisLanes {
+        l2: config.index.l2,
+        l2_clip: config.index.l2_clip,
+        video_frames: config.index.video_frames,
+        video_asr_seconds: config.index.video_asr_seconds,
+        concepts: config.index.concepts,
+    }
+}
+
+/// Bounded startup probe: poll indexd for its canonical lane policy for a few
+/// seconds without delaying queryd startup. One named thread, a fixed retry
+/// budget, and no unbounded queue.
+fn spawn_lane_seed(
+    engine: Arc<Engine>,
+    endpoint: String,
+    fallback: ps_engine::AnalysisLanes,
+    epoch: Arc<std::sync::Mutex<u64>>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("ps-query-lane-seed".to_owned())
+        .spawn(move || {
+            const ATTEMPTS: u32 = 60;
+            for attempt in 1..=ATTEMPTS {
+                if attempt > 1 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                let Ok(mut conn) = ps_ipc::Connection::connect(&endpoint) else {
+                    continue;
+                };
+                match conn.request(Request::IndexStatus) {
+                    Ok(Response::IndexInfo { status }) => {
+                        let guard = epoch.lock().unwrap_or_else(|p| p.into_inner());
+                        if *guard == 0 {
+                            engine.apply_analysis_lanes_mirror(
+                                status.l2,
+                                status.l2_clip,
+                                status.video_frames,
+                                status.video_asr_seconds,
+                                status.concepts,
+                            );
+                            info!(
+                                l2 = status.l2,
+                                l2_clip = status.l2_clip,
+                                video_frames = status.video_frames,
+                                video_asr_seconds = status.video_asr_seconds,
+                                concepts = status.concepts,
+                                "analysis lanes adopted from indexd"
+                            );
+                        } else {
+                            info!("analysis lanes already changed locally; startup status ignored");
+                        }
+                        return;
+                    }
+                    Ok(other) => {
+                        warn!(
+                            response = ?other,
+                            "indexd answered IndexStatus with an unexpected frame; \
+                             keeping configured lanes"
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::debug!(error = %e, "lane seed request failed; retrying");
+                    }
+                }
+            }
+            info!(
+                l2 = fallback.l2,
+                l2_clip = fallback.l2_clip,
+                "indexd unavailable during startup; keeping configured analysis lanes"
+            );
+        });
+    if let Err(e) = spawned {
+        warn!(error = %e, "lane seed thread could not start; keeping configured lanes");
+    }
+}
+
 /// Query-plane routing table: does the local mirror answer this request?
 ///
 /// Deliberately EXHAUSTIVE, with no wildcard fallback. A defaulted answer
@@ -181,6 +315,7 @@ fn should_serve_locally(request: &Request) -> bool {
         | Request::SearchFilteredOptions { .. }
         | Request::SearchFilteredExpr { .. }
         | Request::SearchPage { .. }
+        | Request::SearchPageOptions { .. }
         | Request::CancelSearch { .. }
         | Request::StreamSearch { .. }
         | Request::StreamSearchOptions { .. }
@@ -287,10 +422,10 @@ fn forward_to(endpoint: &str, request: Request) -> Response {
 #[cfg(test)]
 mod tests {
     use super::{
-        QueryPlaneHandler, forward_to, load_config_from, should_serve_locally,
-        trust_forward_then_stop_to,
+        Engine, QueryPlaneHandler, config_lanes, forward_to, load_config_from,
+        should_serve_locally, trust_forward_then_stop_to,
     };
-    use ps_ipc::{IndexAction, Request, Response};
+    use ps_ipc::{IndexAction, Request, Response, serve_until};
 
     fn tmp_dir(name: &str) -> std::path::PathBuf {
         let run = format!(
@@ -378,6 +513,13 @@ mod tests {
                 top_k: 1,
                 filters: Vec::new(),
                 cursor: 0,
+            },
+            Request::SearchPageOptions {
+                query: "query".into(),
+                top_k: 1,
+                filters: Vec::new(),
+                cursor: 0,
+                options: ps_ipc::SearchOptions::default(),
             },
             Request::CancelSearch { request_id: 1 },
             Request::StreamSearch {
@@ -696,6 +838,7 @@ mod tests {
                 "personal-search-queryd-handler-tests-unused",
             )),
             ingest_endpoint: missing_endpoint("handler-ingest"),
+            lane_epoch: Arc::new(std::sync::Mutex::new(0)),
         })
     }
 
@@ -853,5 +996,172 @@ mod tests {
             ),
             other => panic!("forwarded failure must be typed as Error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn config_lanes_mirror_the_index_flags() {
+        let mut config = ps_config::Config::default();
+        config.index.l2 = true;
+        config.index.l2_clip = true;
+        config.index.video_frames = false;
+        config.index.video_asr_seconds = 30;
+        config.index.concepts = false;
+        assert_eq!(
+            config_lanes(&config),
+            ps_engine::AnalysisLanes {
+                l2: true,
+                l2_clip: true,
+                video_frames: false,
+                video_asr_seconds: 30,
+                concepts: false,
+            }
+        );
+    }
+
+    #[test]
+    fn failed_lane_ack_leaves_mirror_gates_unchanged() {
+        let engine = Arc::new(
+            Engine::open_query_plane_with_wait(&tmp_dir("lane-forward"), std::time::Duration::ZERO)
+                .expect("open cold query plane"),
+        );
+        let before = ps_engine::AnalysisLanes {
+            l2: false,
+            l2_clip: false,
+            video_frames: true,
+            video_asr_seconds: 600,
+            concepts: true,
+        };
+        engine.apply_analysis_lanes_mirror(
+            before.l2,
+            before.l2_clip,
+            before.video_frames,
+            before.video_asr_seconds,
+            before.concepts,
+        );
+        let handler = QueryPlaneHandler {
+            engine: Arc::clone(&engine),
+            shutdown: Arc::new(ServerShutdown::for_endpoint(
+                "personal-search-queryd-lane-forward-unused",
+            )),
+            ingest_endpoint: missing_endpoint("lane-forward-ingest"),
+            lane_epoch: Arc::new(std::sync::Mutex::new(0)),
+        };
+        let mut frames = Vec::new();
+        handler
+            .handle(
+                Request::IndexControl {
+                    action: IndexAction::SetAnalysisLanes {
+                        l2: true,
+                        l2_clip: true,
+                        video_frames: false,
+                        video_asr_seconds: 30,
+                        concepts: false,
+                    },
+                },
+                4247,
+                &mut |response| {
+                    frames.push(response);
+                    Ok(())
+                },
+            )
+            .expect("forward failure still replies");
+        assert!(
+            matches!(frames.as_slice(), [Response::Error { .. }]),
+            "an absent indexd is a typed error: {frames:?}"
+        );
+        assert_eq!(
+            engine.analysis_lanes(),
+            before,
+            "a failed forward must not move the query-side gates"
+        );
+        assert_eq!(
+            *handler.lane_epoch.lock().expect("epoch lock"),
+            0,
+            "no ack means no epoch bump, so the startup seed stays eligible"
+        );
+    }
+
+    #[test]
+    fn acked_lane_change_updates_the_mirror_gates() {
+        let endpoint = missing_endpoint("lane-ack-ingest");
+        let shutdown = Arc::new(ServerShutdown::for_endpoint(&endpoint));
+        let server_shutdown = Arc::clone(&shutdown);
+        let server_endpoint = endpoint.clone();
+        let server = std::thread::spawn(move || {
+            serve_until(
+                &server_endpoint,
+                |_request: Request, _request_id: u64| {
+                    vec![Response::Ack {
+                        message: "lanes set".to_owned(),
+                    }]
+                },
+                &server_shutdown,
+            )
+        });
+        // Bind is asynchronous: poll with a fixed deadline instead of sleeping.
+        let mut ready = false;
+        for _ in 0..40 {
+            if ps_ipc::Connection::connect(&endpoint).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ready, "fake indexd bound its endpoint");
+
+        let engine = Arc::new(
+            Engine::open_query_plane_with_wait(&tmp_dir("lane-ack"), std::time::Duration::ZERO)
+                .expect("open cold query plane"),
+        );
+        engine.apply_analysis_lanes_mirror(false, false, true, 600, true);
+        let handler = QueryPlaneHandler {
+            engine: Arc::clone(&engine),
+            shutdown: Arc::new(ServerShutdown::for_endpoint(
+                "personal-search-queryd-lane-ack-unused",
+            )),
+            ingest_endpoint: endpoint.clone(),
+            lane_epoch: Arc::new(std::sync::Mutex::new(0)),
+        };
+        let mut frames = Vec::new();
+        handler
+            .handle(
+                Request::IndexControl {
+                    action: IndexAction::SetAnalysisLanes {
+                        l2: true,
+                        l2_clip: true,
+                        video_frames: false,
+                        video_asr_seconds: 30,
+                        concepts: false,
+                    },
+                },
+                4248,
+                &mut |response| {
+                    frames.push(response);
+                    Ok(())
+                },
+            )
+            .expect("acked lane change replies");
+        assert!(
+            matches!(frames.as_slice(), [Response::Ack { .. }]),
+            "indexd ack is relayed: {frames:?}"
+        );
+        assert_eq!(
+            engine.analysis_lanes(),
+            ps_engine::AnalysisLanes {
+                l2: true,
+                l2_clip: true,
+                video_frames: false,
+                video_asr_seconds: 30,
+                concepts: false,
+            },
+            "ack mirrors the canonical values into the query plane"
+        );
+        assert_eq!(
+            *handler.lane_epoch.lock().expect("epoch lock"),
+            1,
+            "an ack bumps the epoch so a stale startup status is ignored"
+        );
+        shutdown.stop();
+        let _ = server.join().expect("fake indexd joins");
     }
 }

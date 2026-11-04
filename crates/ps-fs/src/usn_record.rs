@@ -214,6 +214,7 @@ pub(crate) fn emit_under_root(
         dirs_visited: 0,
         truncated: false,
         permission_denied: 0,
+        files_skipped: 0,
     };
     // The root itself is always visited first in the portable walk.
     summary.dirs_visited = 1;
@@ -230,6 +231,7 @@ pub(crate) fn emit_under_root(
             & (UsnRecord::FILE_ATTRIBUTE_REPARSE_POINT | crate::ONLINE_ONLY_ATTRIBUTES)
             != 0
         {
+            summary.files_skipped += 1; // reparse point / cloud placeholder
             continue;
         }
         if record.attributes & UsnRecord::FILE_ATTRIBUTE_DIRECTORY != 0 {
@@ -238,6 +240,7 @@ pub(crate) fn emit_under_root(
         let hidden = record.name.starts_with('.')
             || record.attributes & UsnRecord::FILE_ATTRIBUTE_HIDDEN != 0;
         if hidden && !limits.include_hidden {
+            summary.files_skipped += 1;
             continue;
         }
         let Some((names, parent_depth)) = chain_below_root(
@@ -246,10 +249,12 @@ pub(crate) fn emit_under_root(
             root_frn,
             limits.include_hidden,
         ) else {
+            summary.files_skipped += 1; // parent chain outside the root/hidden
             continue;
         };
         if parent_depth > limits.max_depth {
             summary.truncated = true;
+            summary.files_skipped += 1;
             continue;
         }
         if summary.files_visited == limits.max_files {
@@ -258,6 +263,7 @@ pub(crate) fn emit_under_root(
         }
         let path = build_path(root, &names, &record.name);
         if limits.exclusions.is_excluded(&path) {
+            summary.files_skipped += 1;
             continue;
         }
         let meta = match fetch_meta(&path) {
@@ -266,7 +272,10 @@ pub(crate) fn emit_under_root(
                 summary.permission_denied += 1;
                 continue;
             }
-            Err(_) => continue, // raced away mid-scan: transient, skip
+            Err(_) => {
+                summary.files_skipped += 1; // raced away mid-scan: transient
+                continue;
+            }
         };
         let extension = path
             .extension()
@@ -293,11 +302,23 @@ pub(crate) fn emit_under_root(
 /// — pass 2 streams them separately. Pure so the Win32 FFI in `usn.rs` and
 /// the tests share one implementation (AGENTS §11).
 #[cfg(any(windows, test))]
-pub(crate) fn build_dir_map(records: impl Iterator<Item = UsnRecord>) -> HashMap<u64, DirNode> {
+/// Build the FRN -> directory map used by the MFT fast path.
+///
+/// `max_dirs` is a hard allocation guard (AGENTS 1/37): the map holds one node
+/// per directory on the *whole volume*, so an unbounded map would let a large
+/// volume size the daemon's memory. On overflow the function returns `None`
+/// and the caller falls back to the bounded portable walk.
+pub(crate) fn build_dir_map(
+    records: impl Iterator<Item = UsnRecord>,
+    max_dirs: usize,
+) -> Option<HashMap<u64, DirNode>> {
     let mut dirs: HashMap<u64, DirNode> = HashMap::new();
     for record in records {
         if !record.is_directory() {
             continue;
+        }
+        if dirs.len() >= max_dirs {
+            return None;
         }
         let hidden = record.attributes & UsnRecord::FILE_ATTRIBUTE_HIDDEN != 0
             || record.name.starts_with('.');
@@ -310,7 +331,7 @@ pub(crate) fn build_dir_map(records: impl Iterator<Item = UsnRecord>) -> HashMap
             },
         );
     }
-    dirs
+    Some(dirs)
 }
 
 /// Under-report guard for the MFT fast path (doc §12.1). A whole-volume
@@ -576,6 +597,7 @@ mod tests {
         ScanLimits {
             max_files,
             max_depth,
+            max_dirs: 1_000_000,
             include_hidden: false,
             exclusions: Arc::default(),
         }
@@ -1068,7 +1090,7 @@ mod tests {
     #[test]
     fn build_dir_map_keeps_directories_and_drops_files() {
         let recs = vec![dir_rec(200, ROOT, 0, "sub"), file_rec(1, ROOT, "file.txt")];
-        let dirs = build_dir_map(recs.into_iter());
+        let dirs = build_dir_map(recs.into_iter(), usize::MAX).expect("under cap");
         assert_eq!(dirs.len(), 1);
         let node = dirs.get(&200).expect("dir kept");
         assert_eq!(node.parent, ROOT);
@@ -1078,7 +1100,7 @@ mod tests {
 
     #[test]
     fn build_dir_map_empty_iterator_is_empty_map() {
-        let dirs = build_dir_map(std::iter::empty());
+        let dirs = build_dir_map(std::iter::empty(), usize::MAX).expect("under cap");
         assert!(dirs.is_empty());
     }
 
@@ -1086,13 +1108,16 @@ mod tests {
     fn build_dir_map_flags_attribute_hidden_directory() {
         let dirs = build_dir_map(
             vec![dir_rec(200, ROOT, UsnRecord::FILE_ATTRIBUTE_HIDDEN, "h")].into_iter(),
-        );
+            usize::MAX,
+        )
+        .expect("under cap");
         assert!(dirs.get(&200).unwrap().hidden);
     }
 
     #[test]
     fn build_dir_map_flags_dot_prefixed_directory() {
-        let dirs = build_dir_map(vec![dir_rec(200, ROOT, 0, ".git")].into_iter());
+        let dirs = build_dir_map(vec![dir_rec(200, ROOT, 0, ".git")].into_iter(), usize::MAX)
+            .expect("under cap");
         assert!(dirs.get(&200).unwrap().hidden);
     }
 
@@ -1101,9 +1126,35 @@ mod tests {
         // High 16 bits are the MFT sequence number; both sides must be
         // masked to the stable 48-bit identity before use.
         let seq = 0x1234_0000_0000_0000u64;
-        let dirs = build_dir_map(vec![dir_rec(seq | 200, seq | ROOT, 0, "sub")].into_iter());
+        let dirs = build_dir_map(
+            vec![dir_rec(seq | 200, seq | ROOT, 0, "sub")].into_iter(),
+            usize::MAX,
+        )
+        .expect("under cap");
         let node = dirs.get(&200).expect("masked key");
         assert_eq!(node.parent, ROOT);
+    }
+
+    #[test]
+    fn build_dir_map_directory_cap_covers_boundaries() {
+        // Boundary-1 / boundary / boundary+1 against a cap of three.
+        let dirs =
+            |n: u64| -> Vec<UsnRecord> { (0..n).map(|i| dir_rec(200 + i, ROOT, 0, "d")).collect() };
+        assert_eq!(
+            build_dir_map(dirs(2).into_iter(), 3)
+                .expect("below cap")
+                .len(),
+            2
+        );
+        assert_eq!(
+            build_dir_map(dirs(3).into_iter(), 3).expect("at cap").len(),
+            3
+        );
+        assert!(build_dir_map(dirs(4).into_iter(), 3).is_none());
+        // Degenerate cap refuses the very first directory.
+        assert!(build_dir_map(dirs(1).into_iter(), 0).is_none());
+        // Files never consume the directory budget.
+        assert!(build_dir_map(vec![file_rec(1, ROOT, "a.txt")].into_iter(), 0).is_some());
     }
 
     // ---- enumeration_is_plausible (under-report guard) ----
@@ -1165,7 +1216,7 @@ mod tests {
             dir_rec(15, 5, 0, "System Volume Information"),
             file_rec(16, 15, "tracking.log"),
         ];
-        let dirs = build_dir_map(records.into_iter());
+        let dirs = build_dir_map(records.into_iter(), usize::MAX).expect("under cap");
         let scanned_root_frn = 987_654u64; // a real user dir, absent above
         assert!(!enumeration_is_plausible(
             &dirs,

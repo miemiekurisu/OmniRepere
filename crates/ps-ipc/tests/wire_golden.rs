@@ -381,6 +381,10 @@ const ROOT_LABEL: &str = "\u{5DE5}\u{4F5C}";
 const SETTING_KEY: &str = "omnirepere.ui.theme";
 const SETTING_VALUE: &str = "azure";
 const COLLECTION_TITLE: &str = "\u{6536}\u{85CF}";
+/// The `client_version` the settings-window lifecycle probe sends.  A fixed literal
+/// rather than a parameter keeps the golden frame byte-exact; the C++ driver re-reads
+/// `wire::PingClientVersion` and refuses a row whose arg disagrees with it.
+const PING_CLIENT_VERSION: &str = "omnirepere-gui";
 
 const EXCLUDE_FIRST: &str = "D:\\Windows";
 const EXCLUDE_SECOND: &str = "D:\\\u{6D4B}\u{8BD5}\\Cache";
@@ -456,6 +460,22 @@ fn fixtures() -> Vec<Fixture> {
     }
     let plain_args = arg(&plain_pairs);
     vec![
+        Fixture {
+            name: "ping",
+            variant: "Ping",
+            message_type: MSG_PING,
+            args: arg(&[("client_version", PING_CLIENT_VERSION)]),
+            request: Request::Ping {
+                client_version: PING_CLIENT_VERSION.to_string(),
+            },
+        },
+        Fixture {
+            name: "shutdown",
+            variant: "Shutdown",
+            message_type: MSG_SHUTDOWN,
+            args: String::new(),
+            request: Request::Shutdown,
+        },
         Fixture {
             name: "list_roots",
             variant: "ListRoots",
@@ -608,6 +628,28 @@ fn fixtures() -> Vec<Fixture> {
             args: arg(&[("action", "mode"), ("mode", "auto")]),
             request: Request::IndexControl {
                 action: IndexAction::SetIndexMode(IndexMode::Auto),
+            },
+        },
+        Fixture {
+            name: "index_analysis_lanes",
+            variant: "IndexControl",
+            message_type: MSG_INDEX_CONTROL,
+            args: arg(&[
+                ("action", "analysis_lanes"),
+                ("l2", "1"),
+                ("l2_clip", "0"),
+                ("video_frames", "1"),
+                ("video_asr_seconds", "600"),
+                ("concepts", "1"),
+            ]),
+            request: Request::IndexControl {
+                action: IndexAction::SetAnalysisLanes {
+                    l2: true,
+                    l2_clip: false,
+                    video_frames: true,
+                    video_asr_seconds: 600,
+                    concepts: true,
+                },
             },
         },
         Fixture {

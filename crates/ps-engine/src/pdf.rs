@@ -575,12 +575,25 @@ pub(crate) fn test_jpeg_bytes(seed: u8) -> Vec<u8> {
     out
 }
 
-/// Test-only solid 4097x4097 JPEG (16.79M px > `PHOTO_DECODE_MAX_PIXELS`)
-/// with a tiny byte footprint: compresses to a few KB at q30, so the
-/// over-pixel degradation branch is reachable without a big fixture.
+/// Test-only solid JPEG whose side is the smallest one strictly above
+/// `PHOTO_DECODE_MAX_PIXELS` (4899x4899 = 24,000,201 px at the 24MP cap),
+/// with a tiny byte footprint: a solid q30 frame compresses to a few KB, so
+/// the over-pixel degradation branch stays reachable without a big fixture.
+/// The side is derived from the constant so a cap change cannot silently
+/// make this fixture decodable and the assertion vacuous.
 #[cfg(test)]
 pub(crate) fn test_big_jpeg() -> Vec<u8> {
-    let mut img = image::RgbImage::new(4097, 4097);
+    let cap = ps_media::photo::PHOTO_DECODE_MAX_PIXELS;
+    let mut side = 1u32;
+    while u64::from(side) * u64::from(side) <= cap {
+        side += 1;
+    }
+    assert!(u64::from(side) * u64::from(side) > cap);
+    assert!(
+        side <= ps_media::photo::PHOTO_DECODE_MAX_AXIS,
+        "fixture must trip the pixel cap, not the axis cap"
+    );
+    let mut img = image::RgbImage::new(side, side);
     for pixel in img.pixels_mut() {
         *pixel = image::Rgb([255, 255, 255]);
     }

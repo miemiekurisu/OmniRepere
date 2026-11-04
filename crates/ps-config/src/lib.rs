@@ -33,6 +33,12 @@ pub const MIN_QUEUE_CAP: usize = 64;
 pub const MAX_QUEUE_CAP: usize = 1_048_576;
 pub const MIN_TICK_MS: u64 = 20;
 pub const MAX_TICK_MS: u64 = 5_000;
+/// Root-maintenance worker bounds. One root scan runs for minutes on a cold
+/// corpus, so the default keeps two lanes alive; the cap matches the engine's
+/// `ROOT_WORKERS_MAX` thread budget (AGENTS.md §1: bounded threads).
+pub const MIN_ROOT_WORKERS: usize = 1;
+pub const MAX_ROOT_WORKERS: usize = 4;
+pub const DEFAULT_ROOT_WORKERS: usize = 2;
 pub const MIN_POLL_INTERVAL_SECS: u64 = 1;
 pub const MAX_POLL_INTERVAL_SECS: u64 = 86_400;
 pub const MIN_DEBOUNCE_QUIET_MS: u64 = 50;
@@ -102,6 +108,9 @@ pub struct IndexConfig {
     pub poll_interval_secs: u64,
     /// Per-root watcher event-queue bound.
     pub queue_cap: usize,
+    /// Fixed root-maintenance worker count (1..=4). One root's cold scan must
+    /// not starve every other root behind it.
+    pub root_workers: usize,
     /// Index maintenance tick period.
     pub tick_ms: u64,
     /// Per-file quiet window before re-indexing.
@@ -167,7 +176,7 @@ impl Default for SearchConfig {
         Self {
             rrf_k: 60.0,
             vector_min_similarity: 0.45,
-            clip_min_similarity: 0.12,
+            clip_min_similarity: 0.25,
             object_name_boost: 5.0,
             object_path_boost: 2.0,
             content_name_boost: 1.0,
@@ -185,6 +194,7 @@ impl Default for IndexConfig {
             watch: WatchPolicy::Auto,
             poll_interval_secs: 600,
             queue_cap: 8_192,
+            root_workers: DEFAULT_ROOT_WORKERS,
             tick_ms: 200,
             debounce_quiet_ms: 3_000,
             debounce_max_ms: 30_000,
@@ -255,6 +265,7 @@ struct FileIndex {
     watch: Option<String>,
     poll_interval_secs: Option<u64>,
     queue_cap: Option<u64>,
+    root_workers: Option<u64>,
     tick_ms: Option<u64>,
     debounce_quiet_ms: Option<u64>,
     debounce_max_ms: Option<u64>,
@@ -433,6 +444,12 @@ impl Config {
                 .clamp(MIN_QUEUE_CAP as u64, MAX_QUEUE_CAP as u64),
         )
         .unwrap_or(cfg.queue_cap);
+        cfg.root_workers = usize::try_from(
+            file.root_workers
+                .unwrap_or(cfg.root_workers as u64)
+                .clamp(MIN_ROOT_WORKERS as u64, MAX_ROOT_WORKERS as u64),
+        )
+        .unwrap_or(cfg.root_workers);
         cfg.tick_ms = file
             .tick_ms
             .unwrap_or(cfg.tick_ms)
@@ -774,14 +791,30 @@ mod tests {
             "[index]\n",
             "poll_interval_secs = 999999999\n", // above max → max
             "queue_cap = 1\n",                  // below min → min
+            "root_workers = 0\n",               // below min → min
             "tick_ms = 0\n",                    // below min → min
             "reconcile_cadence_secs = 1\n",     // below min → min
         );
         let cfg = Config::parse(raw).unwrap().index;
         assert_eq!(cfg.poll_interval_secs, MAX_POLL_INTERVAL_SECS);
         assert_eq!(cfg.queue_cap, MIN_QUEUE_CAP);
+        assert_eq!(cfg.root_workers, MIN_ROOT_WORKERS);
         assert_eq!(cfg.tick_ms, MIN_TICK_MS);
         assert_eq!(cfg.reconcile_cadence_secs, MIN_RECONCILE_CADENCE_SECS);
+    }
+
+    #[test]
+    fn index_root_workers_default_and_upper_clamp() {
+        assert_eq!(
+            Config::parse("").unwrap().index.root_workers,
+            DEFAULT_ROOT_WORKERS
+        );
+        let cfg = Config::parse("[index]\nroot_workers = 999\n")
+            .unwrap()
+            .index;
+        assert_eq!(cfg.root_workers, MAX_ROOT_WORKERS);
+        let cfg = Config::parse("[index]\nroot_workers = 1\n").unwrap().index;
+        assert_eq!(cfg.root_workers, 1);
     }
 
     #[test]

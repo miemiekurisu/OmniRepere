@@ -241,6 +241,32 @@ fn build_session_from(
     Ok(session)
 }
 
+/// OCR-only session builder: PP-OCR runs many short, shape-varied
+/// inferences on small models. ORT's CPU arena + memory pattern retain
+/// per-session peak buffers (hundreds of MiB across det/cls/rec), which
+/// dominated the daemon RSS on photo-heavy roots. Allocating per call
+/// keeps the OCR plane bounded and returns memory when the heavy plane
+/// unloads; BGE/PicoDet/ASR keep the arena path.
+fn build_ocr_session_from(
+    model_path: &Path,
+    intra_threads: usize,
+) -> ModelResult<ort::session::Session> {
+    if !model_path.exists() {
+        return Err(ModelError::NotFound(model_path.display().to_string()));
+    }
+    let session = ort::session::Session::builder()
+        .map_err(|e| ModelError::Runtime(e.to_string()))?
+        .with_execution_providers([ort::ep::CPU::default().with_arena_allocator(false).build()])
+        .map_err(|e| ModelError::Runtime(e.to_string()))?
+        .with_intra_threads(intra_threads.max(1))
+        .map_err(|e| ModelError::Runtime(e.to_string()))?
+        .with_memory_pattern(false)
+        .map_err(|e| ModelError::Runtime(e.to_string()))?
+        .commit_from_file(model_path)
+        .map_err(|e| ModelError::Runtime(e.to_string()))?;
+    Ok(session)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     /// Per-test scratch dir under the repo `_tmp` (AGENTS §15); each call

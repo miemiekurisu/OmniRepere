@@ -132,6 +132,8 @@ enum Command {
     /// Report per-root incremental index status (files, reconcile flags,
     /// watcher liveness, doc counts, pending queue).
     IndexStatus,
+    /// Report model lane availability (BGE/OCR/PicoDet/CLIP/VLM/ASR).
+    Models,
     /// Force a full rescan of every root (drops cached per-file state so
     /// the whole extraction pipeline re-runs; test/diag lever).
     Reindex,
@@ -270,6 +272,26 @@ enum Command {
     Pause,
     /// Resume background indexing after a pause.
     Resume,
+    /// Show or change the shared analysis-lane policy (VLM captions, CLIP
+    /// vectors, video frames/ASR, and concept-store writes). With no flags it
+    /// prints the live policy; each flag changes only that lane.
+    Lanes {
+        /// VLM caption lane (`on`/`off`).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        l2: Option<bool>,
+        /// CLIP image-vector lane (`on`/`off`).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        clip: Option<bool>,
+        /// Video keyframe lane (`on`/`off`).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        frames: Option<bool>,
+        /// Video ASR budget in seconds; 0 disables it.
+        #[arg(long = "asr-seconds", value_name = "SECONDS")]
+        asr_seconds: Option<u64>,
+        /// Concept-store lane (`on`/`off`).
+        #[arg(long, value_name = "on|off", value_parser = parse_on_off)]
+        concepts: Option<bool>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -468,9 +490,10 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                     hits,
                     next_cursor,
                     evidence,
+                    total,
                 } => {
                     let mut out = format!(
-                        "generation={generation} n={} next_cursor={}\n",
+                        "generation={generation} n={} total={total} next_cursor={}\n",
                         hits.len(),
                         next_cursor
                             .map(|c| c.to_string())
@@ -650,6 +673,11 @@ fn run(cli: Cli) -> anyhow::Result<String> {
         Command::IndexStatus => match conn.request(Request::IndexStatus)? {
             Response::IndexInfo { status } => Ok(format_index_status(&status)),
             _ => bail!("unexpected response to index-status"),
+        },
+        Command::Models => match conn.request(Request::ModelStatus)? {
+            Response::ModelStatus { status } => Ok(format_model_status(&status)),
+            Response::Error { message } => bail!("model-status rejected: {message}"),
+            _ => bail!("unexpected response to model-status"),
         },
         Command::Reindex => match conn.request(Request::IndexControl {
             action: ps_ipc::IndexAction::RescanAll,
@@ -886,6 +914,41 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::Error { message } => bail!("resume rejected: {message}"),
             _ => bail!("unexpected response to resume"),
         },
+        Command::Lanes {
+            l2,
+            clip,
+            frames,
+            asr_seconds,
+            concepts,
+        } => {
+            let current = current_index_status(&mut conn)?;
+            if l2.is_none()
+                && clip.is_none()
+                && frames.is_none()
+                && asr_seconds.is_none()
+                && concepts.is_none()
+            {
+                return Ok(format_analysis_lanes(&current));
+            }
+            let (l2, l2_clip, video_frames, video_asr_seconds, concepts) =
+                merge_analysis_lanes(&current, l2, clip, frames, asr_seconds, concepts)?;
+            match conn.request(Request::IndexControl {
+                action: ps_ipc::IndexAction::SetAnalysisLanes {
+                    l2,
+                    l2_clip,
+                    video_frames,
+                    video_asr_seconds,
+                    concepts,
+                },
+            })? {
+                Response::Ack { message } => {
+                    let updated = current_index_status(&mut conn)?;
+                    Ok(format!("{message}\n{}", format_analysis_lanes(&updated)))
+                }
+                Response::Error { message } => bail!("lanes rejected: {message}"),
+                _ => bail!("unexpected response to lanes"),
+            }
+        }
     }
 }
 
@@ -954,6 +1017,14 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         "generations object={} content={}\n",
         status.object_generation, status.content_generation
     ));
+    // Plain sums over the root list: nested roots are counted once per
+    // root here, so this is a debug total, not the deduped GUI figure.
+    let expected_total: u64 = status.roots.iter().map(|r| r.expected_files).sum();
+    let skipped_total: u64 = status.roots.iter().map(|r| r.skipped_files).sum();
+    out.push_str(&format!(
+        "scan expected_total={} skipped_total={} (roots may nest)\n",
+        expected_total, skipped_total
+    ));
     let total_denied: u64 = status
         .roots
         .iter()
@@ -961,11 +1032,13 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         .sum();
     for root in &status.roots {
         out.push_str(&format!(
-            "#{} \u{21bb}{} \u{1F916}{} files={} denied={} hashes={}c/{}r offline={} path={}\n",
+            "#{} \u{21bb}{} \u{1F916}{} files={} expected={} skipped={} denied={} hashes={}c/{}r offline={} path={}\n",
             root.id,
             if root.needs_reconcile { "yes" } else { "no" },
             if root.watcher_alive { "up" } else { "--" },
             root.indexed_files,
+            root.expected_files,
+            root.skipped_files,
             root.permission_denied_skipped,
             root.hash_computes,
             root.hash_reuses,
@@ -979,6 +1052,83 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
              \u{26D4} {fix_hint}\n",
             fix_hint = permission_fix_hint()
         ));
+    }
+    out
+}
+
+/// `on`/`off` is friendlier than bare booleans on a CLI and keeps the
+/// settings vocabulary identical to the GUI checkboxes.
+fn parse_on_off(text: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        other => Err(format!("expected on/off, got '{other}'")),
+    }
+}
+
+fn current_index_status(conn: &mut ps_ipc::Connection) -> anyhow::Result<ps_ipc::IndexStatus> {
+    match conn.request(Request::IndexStatus)? {
+        Response::IndexInfo { status } => Ok(status),
+        Response::Error { message } => bail!("index-status rejected: {message}"),
+        _ => bail!("unexpected response to index-status"),
+    }
+}
+
+/// Applies only the flags the operator passed, so a partial update never
+/// silently disables a lane the user left alone. ASR seconds are validated
+/// here as well as in the daemon: an out-of-range value must not reach the
+/// wire at all.
+fn merge_analysis_lanes(
+    status: &ps_ipc::IndexStatus,
+    l2: Option<bool>,
+    clip: Option<bool>,
+    frames: Option<bool>,
+    asr_seconds: Option<u64>,
+    concepts: Option<bool>,
+) -> anyhow::Result<(bool, bool, bool, u64, bool)> {
+    let video_asr_seconds = asr_seconds.unwrap_or(status.video_asr_seconds);
+    if video_asr_seconds > ps_engine::MAX_VIDEO_ASR_SECONDS {
+        bail!(
+            "video ASR seconds {video_asr_seconds} exceeds the {}s ceiling",
+            ps_engine::MAX_VIDEO_ASR_SECONDS
+        );
+    }
+    Ok((
+        l2.unwrap_or(status.l2),
+        clip.unwrap_or(status.l2_clip),
+        frames.unwrap_or(status.video_frames),
+        video_asr_seconds,
+        concepts.unwrap_or(status.concepts),
+    ))
+}
+
+fn format_analysis_lanes(status: &ps_ipc::IndexStatus) -> String {
+    let flag = |value: bool| if value { "on" } else { "off" };
+    format!(
+        "lanes l2={} clip={} frames={} asr_seconds={} concepts={}\n",
+        flag(status.l2),
+        flag(status.l2_clip),
+        flag(status.video_frames),
+        status.video_asr_seconds,
+        flag(status.concepts)
+    )
+}
+
+/// Render the fixed six-lane model roster, one aligned row per lane.
+fn format_model_status(status: &ps_ipc::ModelStatus) -> String {
+    let lanes = [
+        ("bge", &status.bge),
+        ("ocr", &status.ocr),
+        ("picodet", &status.det),
+        ("clip", &status.clip),
+        ("vlm", &status.vlm),
+        ("asr", &status.asr),
+    ];
+    let ready = lanes.iter().filter(|(_, lane)| lane.ready).count();
+    let mut out = format!("models ready {ready}/{}\n", lanes.len());
+    for (name, lane) in lanes {
+        let state = if lane.ready { "READY" } else { "off  " };
+        out.push_str(&format!("{state} {name:<8} {}\n", lane.detail));
     }
     out
 }
@@ -1258,6 +1408,87 @@ fn main() {
 mod tests {
     use super::*;
     use ps_ipc::RootStatus;
+
+    #[test]
+    fn lanes_command_parses_flags_and_rejects_bad_values() {
+        let cli = Cli::try_parse_from([
+            "ps",
+            "lanes",
+            "--l2",
+            "on",
+            "--clip",
+            "off",
+            "--frames",
+            "true",
+            "--asr-seconds",
+            "600",
+            "--concepts",
+            "1",
+        ])
+        .expect("lanes");
+        assert!(matches!(
+            cli.command,
+            Command::Lanes {
+                l2: Some(true),
+                clip: Some(false),
+                frames: Some(true),
+                asr_seconds: Some(600),
+                concepts: Some(true),
+            }
+        ));
+        assert!(Cli::try_parse_from(["ps", "lanes", "--l2", "maybe"]).is_err());
+        assert!(Cli::try_parse_from(["ps", "lanes", "--asr-seconds", "-1"]).is_err());
+        let read_only = Cli::try_parse_from(["ps", "lanes"]).expect("lanes read-only");
+        assert!(matches!(
+            read_only.command,
+            Command::Lanes {
+                l2: None,
+                clip: None,
+                frames: None,
+                asr_seconds: None,
+                concepts: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn merge_analysis_lanes_keeps_untouched_lanes_and_clamps_asr() {
+        let status = ps_ipc::IndexStatus {
+            l2: true,
+            l2_clip: false,
+            video_frames: true,
+            video_asr_seconds: 600,
+            concepts: true,
+            ..Default::default()
+        };
+        let merged =
+            merge_analysis_lanes(&status, None, Some(true), None, Some(0), None).expect("merge");
+        assert_eq!(merged, (true, true, true, 0, true));
+        assert_eq!(
+            merge_analysis_lanes(&status, None, None, None, Some(3600), None).expect("ceiling"),
+            (true, false, true, 3600, true)
+        );
+        assert!(
+            merge_analysis_lanes(&status, None, None, None, Some(3601), None).is_err(),
+            "values above the ceiling must be rejected before the wire"
+        );
+    }
+
+    #[test]
+    fn format_analysis_lanes_is_stable() {
+        let status = ps_ipc::IndexStatus {
+            l2: false,
+            l2_clip: true,
+            video_frames: true,
+            video_asr_seconds: 600,
+            concepts: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_analysis_lanes(&status),
+            "lanes l2=off clip=on frames=on asr_seconds=600 concepts=off\n"
+        );
+    }
 
     #[test]
     fn business_cli_commands_parse() {
@@ -1623,6 +1854,8 @@ mod tests {
                 hash_computes: 1,
                 offline: false,
                 offline_since_ms: 0,
+                expected_files: 0,
+                skipped_files: 0,
             }],
             object_docs: 1,
             content_docs: 1,
@@ -1670,6 +1903,8 @@ mod tests {
                 hash_computes: 34,
                 offline: false,
                 offline_since_ms: 0,
+                expected_files: 41_999,
+                skipped_files: 2,
             }],
             object_docs: 41_997,
             content_docs: 100_000,
@@ -1692,11 +1927,17 @@ mod tests {
         );
         assert!(
             text.contains(
-                "#3 \u{21bb}yes \u{1F916}-- files=41997 denied=7 hashes=34c/12r offline=no path=/sync/tax"
+                "#3 \u{21bb}yes \u{1F916}-- files=41997 expected=41999 skipped=2 denied=7 hashes=34c/12r offline=no path=/sync/tax"
             ),
             "{text}"
         );
         assert!(text.contains("denied=7"), "{text}");
+        assert!(text.contains("expected=41999"), "{text}");
+        assert!(text.contains("skipped=2"), "{text}");
+        assert!(
+            text.contains("scan expected_total=41999 skipped_total=2 (roots may nest)"),
+            "{text}"
+        );
         assert!(text.contains("permission: 7 entries skipped"), "{text}");
         assert!(text.contains(permission_fix_hint()), "{text}");
     }
@@ -1716,6 +1957,8 @@ mod tests {
                 hash_computes: 0,
                 offline: false,
                 offline_since_ms: 0,
+                expected_files: 0,
+                skipped_files: 0,
             }],
             object_docs: 5,
             content_docs: 5,
@@ -1730,7 +1973,43 @@ mod tests {
         };
         let text = format_index_status(&status);
         assert!(text.contains("denied=0"), "{text}");
+        assert!(text.contains("expected=0 skipped=0"), "{text}");
+        assert!(
+            text.contains("scan expected_total=0 skipped_total=0 (roots may nest)"),
+            "{text}"
+        );
         assert!(!text.contains("permission:"), "{text}");
+    }
+
+    #[test]
+    fn format_model_status_lists_every_lane() {
+        let lane = |detail: &str| ps_ipc::ModelLaneStatus {
+            ready: true,
+            detail: detail.into(),
+        };
+        let status = ps_ipc::ModelStatus {
+            bge: lane("loaded"),
+            ocr: lane("artifacts present, lazy load"),
+            det: lane("artifacts present, lazy load"),
+            clip: lane("loaded"),
+            vlm: lane("artifacts present, lazy load"),
+            asr: lane("loaded"),
+        };
+        let text = format_model_status(&status);
+        assert!(text.starts_with("models ready 6/6"), "{text}");
+        for name in ["bge", "ocr", "picodet", "clip", "vlm", "asr"] {
+            assert!(text.contains(name), "{name} missing in {text}");
+        }
+        assert_eq!(text.matches("READY").count(), 6, "{text}");
+        assert!(text.contains("loaded"), "{text}");
+    }
+
+    #[test]
+    fn format_model_status_default_reports_no_lanes_ready() {
+        let text = format_model_status(&ps_ipc::ModelStatus::default());
+        assert!(text.starts_with("models ready 0/6"), "{text}");
+        assert_eq!(text.matches("off  ").count(), 6, "{text}");
+        assert!(!text.contains("READY"), "{text}");
     }
 
     #[test]

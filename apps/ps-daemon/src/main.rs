@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 
 use ps_config::Config;
 use ps_log::RollingLogWriter;
@@ -37,7 +36,7 @@ where
 }
 
 fn init_tracing(config: &Config) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = ps_log::env_filter_from_env();
     let writer =
         RollingLogWriter::open(ps_log::log_file_path(&config.data.data_dir, "daemon"), true);
     tracing_subscriber::fmt()

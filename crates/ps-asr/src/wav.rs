@@ -11,17 +11,31 @@ use crate::AsrError;
 /// Only `(fmt=PCM, bits=16, channels=1)` accepts; everything else is
 /// `Unsupported`/`Corrupt` — callers resample/stereo-collapse upstream.
 pub fn read_pcm16_mono(path: &Path) -> Result<Vec<f32>, AsrError> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        use AsrError::*;
-        match e.kind() {
-            std::io::ErrorKind::NotFound => NotFound(format!("wav missing: {}", path.display())),
-            std::io::ErrorKind::PermissionDenied => {
-                PermanentIo(format!("wav unreadable (perm): {}", path.display()))
-            }
-            _ => PermanentIo(format!("wav read failed: {e}")),
-        }
-    })?;
+    let bytes = std::fs::read(path).map_err(|e| map_read_error(&e, path))?;
     parse_pcm16_mono(&bytes)
+}
+
+fn map_read_error(error: &std::io::Error, path: &Path) -> AsrError {
+    use AsrError::*;
+    match error.kind() {
+        std::io::ErrorKind::NotFound => NotFound(format!("wav missing: {}", path.display())),
+        std::io::ErrorKind::PermissionDenied => {
+            PermanentIo(format!("wav unreadable (perm): {}", path.display()))
+        }
+        _ => PermanentIo(format!("wav read failed: {error}")),
+    }
+}
+
+fn chunk_body_end(body_start: usize, size: usize) -> Result<usize, AsrError> {
+    body_start
+        .checked_add(size)
+        .ok_or_else(|| AsrError::Corrupt("chunk size overflow".into()))
+}
+
+fn chunk_next_pos(body_end: usize, size: usize) -> Result<usize, AsrError> {
+    body_end
+        .checked_add(size & 1)
+        .ok_or_else(|| AsrError::Corrupt("chunk size overflow".into()))
 }
 
 /// Bounds-checked in-memory parser (unit-testable face).
@@ -52,16 +66,11 @@ pub fn parse_pcm16_mono(bytes: &[u8]) -> Result<Vec<f32>, AsrError> {
             bytes[pos + 7],
         ]) as usize;
         let body_start = pos + 8;
-        let body_end = body_start
-            .checked_add(size)
-            .ok_or_else(|| AsrError::Corrupt("chunk size overflow".into()))?;
+        let body_end = chunk_body_end(body_start, size)?;
         let avail = bytes.len().min(body_end);
-        if body_start > bytes.len() {
-            return Err(AsrError::Corrupt("chunk header beyond EOF".into()));
-        }
         match id {
             b"fmt " => {
-                if avail < 16 {
+                if body_start.checked_add(16).is_none_or(|need| need > avail) {
                     return Err(AsrError::Corrupt("fmt chunk truncated".into()));
                 }
                 let b = &bytes[body_start..body_start + 16];
@@ -77,7 +86,7 @@ pub fn parse_pcm16_mono(bytes: &[u8]) -> Result<Vec<f32>, AsrError> {
             }
             _ => {}
         }
-        pos = body_start + size + (size & 1);
+        pos = chunk_next_pos(body_end, size)?;
     }
 
     let data = data.ok_or_else(|| AsrError::Corrupt("no data chunk".into()))?;
@@ -180,11 +189,12 @@ mod tests {
     fn rejects_missing_data_and_oversized_declared_chunk() {
         let mut b = riff(1, 16, 1, &[0, 0]);
         b.truncate(44); // data chunk header kept, body gone -> avail empty
-        let out = parse_pcm16_mono(&b);
-        match out {
-            Ok(v) => assert_eq!(v.len(), 0, "zero-byte data chunk is empty samples"),
-            Err(e) => panic!("unexpected: {e}"),
-        }
+        assert_eq!(
+            parse_pcm16_mono(&b)
+                .expect("zero-byte data chunk is empty samples")
+                .len(),
+            0
+        );
         // Declared size > u32-back math must not panic; it falls back to
         // `avail` slicing (trim-to-EOF behavior accepted for lenient
         // reads; a fully zero-length body stays empty).
@@ -200,6 +210,99 @@ mod tests {
         assert!(matches!(
             parse_pcm16_mono(&bytes),
             Err(AsrError::Corrupt(m)) if m == "data length not frame-aligned"
+        ));
+    }
+
+    #[test]
+    fn rejects_truncated_fmt_chunk_without_panicking() {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(b"WAVE");
+        b.extend_from_slice(b"fmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&[1, 0, 1, 0]);
+        assert!(matches!(
+            parse_pcm16_mono(&b),
+            Err(AsrError::Corrupt(m)) if m == "fmt chunk truncated"
+        ));
+    }
+
+    #[test]
+    fn accepts_unknown_chunk_and_rejects_second_data_chunk() {
+        let base = riff(1, 16, 1, &[0, 0]);
+        let mut with_junk = Vec::new();
+        with_junk.extend_from_slice(&base[..12]);
+        with_junk.extend_from_slice(b"JUNK");
+        with_junk.extend_from_slice(&4u32.to_le_bytes());
+        with_junk.extend_from_slice(&[0, 0, 0, 0]);
+        with_junk.extend_from_slice(&base[12..]);
+        assert_eq!(
+            parse_pcm16_mono(&with_junk)
+                .expect("unknown chunk skipped")
+                .len(),
+            1
+        );
+
+        let mut two_data = base;
+        two_data.extend_from_slice(b"data");
+        two_data.extend_from_slice(&2u32.to_le_bytes());
+        two_data.extend_from_slice(&[0, 0]);
+        assert!(matches!(
+            parse_pcm16_mono(&two_data),
+            Err(AsrError::Corrupt(m)) if m == "more than one data chunk"
+        ));
+    }
+
+    #[test]
+    fn read_pcm16_mono_reads_file_and_maps_io_errors() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/tests/ps-asr/wav");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("wav tmp dir");
+        let path = dir.join("mono.wav");
+        std::fs::write(&path, riff(1, 16, 1, &[0, 0])).expect("wav write");
+        assert_eq!(read_pcm16_mono(&path).expect("read").len(), 1);
+
+        let missing = dir.join("missing.wav");
+        assert!(matches!(
+            read_pcm16_mono(&missing),
+            Err(AsrError::NotFound(_))
+        ));
+
+        let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(matches!(
+            map_read_error(&perm, &path),
+            AsrError::PermanentIo(m) if m.contains("perm")
+        ));
+        let other = std::io::Error::other("boom");
+        assert!(matches!(
+            map_read_error(&other, &path),
+            AsrError::PermanentIo(m) if m.contains("wav read failed")
+        ));
+    }
+
+    #[test]
+    fn chunk_arithmetic_overflow_and_missing_data_are_structured_errors() {
+        assert!(matches!(
+            chunk_body_end(usize::MAX, 1),
+            Err(AsrError::Corrupt(m)) if m == "chunk size overflow"
+        ));
+        assert!(matches!(
+            chunk_next_pos(usize::MAX, 1),
+            Err(AsrError::Corrupt(m)) if m == "chunk size overflow"
+        ));
+
+        let mut no_data = Vec::new();
+        no_data.extend_from_slice(b"RIFF");
+        no_data.extend_from_slice(&0u32.to_le_bytes());
+        no_data.extend_from_slice(b"WAVE");
+        no_data.extend_from_slice(b"JUNK");
+        no_data.extend_from_slice(&4u32.to_le_bytes());
+        no_data.extend_from_slice(&[0, 0, 0, 0]);
+        assert!(matches!(
+            parse_pcm16_mono(&no_data),
+            Err(AsrError::Corrupt(m)) if m == "no data chunk"
         ));
     }
 

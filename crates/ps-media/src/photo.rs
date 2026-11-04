@@ -10,13 +10,26 @@
 use image::imageops::{FilterType, resize, thumbnail};
 use image::{DynamicImage, GrayImage, ImageFormat, RgbImage};
 
-/// Refuse decoded planes above this pixel count (RGB ~37 MiB per plane;
-/// decode is skipped, metrics stay absent) — bounded allocation guard.
-/// Raise from 12MP: real-library survey (_tmp/phase2-smoke corpus walk)
-/// showed the dominant camera tier is 4608x3456 = 15.9MP; decode peak is
-/// bounded to one sequential RGB plane (~46 MiB) per upsert.
-pub const PHOTO_DECODE_MAX_PIXELS: u64 = 16_320_000;
-/// Refuse header dimensions above these on either axis.
+/// Refuse decoded planes above this pixel count — the decode budget is one
+/// sequential RGB plane per upsert, sized from a validated header only.
+///
+/// 12MP -> 16.32MP came from the real-library survey (dominant camera tier
+/// 4608x3456 = 15.9MP). 16.32MP -> 24MP came from the 2026-10-27 neutral-114
+/// evidence: `屏幕截图(3).png` is 6560x2560 = 16.79MP, i.e. an ordinary
+/// full-screen screenshot, and the old guard refused the whole photo lane for
+/// it (OCR, CLIP, PicoDet and caption all sit behind `PhotoFrame::decode`),
+/// zeroing six text queries. 24MP also covers the 6000x4000 full-frame tier.
+///
+/// Peak transient working set per decoded photo, worst case (PNG RGBA8 keeps
+/// the RGBA plane while building the RGB plane): 24M x 7 B ≈ 168 MiB. The
+/// JPEG RGB8 path is a single ≈72 MiB plane because the caller consumes the
+/// decoded `DynamicImage` with `into_rgb8`. Photos decode one at a time in the
+/// photo lane, so this is a per-upsert ceiling, not a steady-state cost.
+/// Files above the cap keep header-grade metadata and are counted in
+/// `photo_decode_refused`.
+pub const PHOTO_DECODE_MAX_PIXELS: u64 = 24_000_000;
+/// Refuse header dimensions above these on either axis. Checked before any
+/// width*height math, so pathological aspect ratios never reach the product.
 pub const PHOTO_DECODE_MAX_AXIS: u32 = 8_192;
 
 /// EXIF facts extracted from the bounded container head. All timestamps are
@@ -676,6 +689,22 @@ fn decode_image_for_header(
         .map_err(|_| PhotoError::Unsupported)
 }
 
+/// Bounded ≤512-axis luma pre-scale shared by the identity summaries.
+fn gray_small_of(img: &DynamicImage) -> GrayImage {
+    if img.width() > 512 || img.height() > 512 {
+        img.thumbnail(512, 512).to_luma8()
+    } else {
+        img.to_luma8()
+    }
+}
+
+/// DCT pHash alone: the 32×32 gray thumbnail and nothing else. Keyframe
+/// lanes need identity evidence per frame but never the PDQ/sharpness/
+/// exposure work of [`photo_metrics_of`].
+fn phash_of_image(img: &DynamicImage) -> u64 {
+    dct_phash(&thumbnail(&gray_small_of(img), 32, 32))
+}
+
 /// Pure pipeline over a decoded image (tests drive this directly).
 #[must_use]
 pub fn photo_metrics_of(img: &DynamicImage, header: PhotoHeader) -> PhotoMetrics {
@@ -689,11 +718,7 @@ pub fn photo_metrics_of(img: &DynamicImage, header: PhotoHeader) -> PhotoMetrics
     // speed). pHash uses a 32×32 gray thumbnail; PDQ uses a square 192×192
     // gray grid. Pre-scaling once at <=512 axis avoids a full-res luma
     // conversion feeding both fixed-size summaries.
-    let gray_small = if img.width() > 512 || img.height() > 512 {
-        img.thumbnail(512, 512).to_luma8()
-    } else {
-        img.to_luma8()
-    };
+    let gray_small = gray_small_of(img);
     let gray32 = thumbnail(&gray_small, 32, 32);
     let gray192 = resize(&gray_small, PDQ_SIZE, PDQ_SIZE, FilterType::Triangle);
     let phash = dct_phash(&gray32);
@@ -895,7 +920,9 @@ pub fn photo_rgb_frame(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), Ph
             u64::from(header.width).saturating_mul(u64::from(header.height)),
         ));
     }
-    let rgb = decode_image_for_header(path, header)?.to_rgb8();
+    // `into_rgb8` consumes the decoded plane instead of cloning it: for the
+    // RGB8 (JPEG) case the 24MP ceiling is one plane, not two.
+    let rgb = decode_image_for_header(path, header)?.into_rgb8();
     Ok((rgb.width(), rgb.height(), rgb.into_raw()))
 }
 
@@ -923,7 +950,8 @@ impl PhotoFrame {
                 u64::from(header.width).saturating_mul(u64::from(header.height)),
             ));
         }
-        let rgb = decode_image_for_header(path, header)?.to_rgb8();
+        // Consume the decoded plane (no clone): see `photo_rgb_frame`.
+        let rgb = decode_image_for_header(path, header)?.into_rgb8();
         Ok(Self {
             header,
             width: rgb.width(),
@@ -983,6 +1011,31 @@ impl PhotoFrame {
     pub fn into_metrics(self) -> Option<PhotoMetrics> {
         RgbImage::from_raw(self.width, self.height, self.rgb)
             .map(|raw| photo_metrics_of(&DynamicImage::ImageRgb8(raw), self.header))
+    }
+
+    /// Identity-only summary over the SAME handed decode: the DCT pHash
+    /// without PDQ/sharpness/exposure. Video keyframe lanes decode one frame
+    /// once and need both the visual models and the identity tail, so this
+    /// must not force a second JPEG decode.
+    #[must_use]
+    pub fn into_phash(self) -> u64 {
+        // Invariant: both constructors refuse width/height == 0 and any
+        // buffer whose length is not w*h*3, so `from_raw` cannot reject it.
+        let raw = RgbImage::from_raw(self.width, self.height, self.rgb)
+            .expect("PhotoFrame rgb layout invariant");
+        phash_of_image(&DynamicImage::ImageRgb8(raw))
+    }
+
+    /// Borrowing variant of [`Self::into_phash`] for callers that still need
+    /// the RGB plane afterwards (the video keyframe lane feeds the model
+    /// pipeline and the pHash tail from ONE decode). The copy is bounded by
+    /// the caller's decode policy: at most `PHOTO_DECODE_MAX_PIXELS * 3`
+    /// bytes for the frame's lifetime, never a full-resolution re-decode.
+    #[must_use]
+    pub fn phash(&self) -> u64 {
+        let raw = RgbImage::from_raw(self.width, self.height, self.rgb.clone())
+            .expect("PhotoFrame rgb layout invariant");
+        phash_of_image(&DynamicImage::ImageRgb8(raw))
     }
 }
 
@@ -1378,6 +1431,57 @@ mod tests {
     }
 
     #[test]
+    fn decode_policy_boundaries_are_inclusive_and_exact() {
+        let header = |width: u32, height: u32| PhotoHeader {
+            width,
+            height,
+            ..PhotoHeader::default()
+        };
+        // Full-screen screenshot tier (the neutral-114 text-question fixture).
+        assert_eq!(6560u64 * 2560u64, 16_793_600);
+        assert!(!decode_policy_refused(header(6560, 2560)));
+        // 24MP full-frame tier decodes; one row past the cap does not.
+        assert_eq!(6_000u64 * 4_000u64, PHOTO_DECODE_MAX_PIXELS);
+        assert!(!decode_policy_refused(header(6_000, 4_000)));
+        assert!(decode_policy_refused(header(6_000, 4_001)));
+        // The axis cap is inclusive on both axes (boundary and boundary + 1).
+        assert!(!decode_policy_refused(header(PHOTO_DECODE_MAX_AXIS, 1)));
+        assert!(!decode_policy_refused(header(1, PHOTO_DECODE_MAX_AXIS)));
+        assert!(decode_policy_refused(header(PHOTO_DECODE_MAX_AXIS + 1, 1)));
+        assert!(decode_policy_refused(header(1, PHOTO_DECODE_MAX_AXIS + 1)));
+        // Degenerate headers are refused even though zero pixels is under cap.
+        assert!(decode_policy_refused(header(0, 1)));
+        assert!(decode_policy_refused(header(1, 0)));
+        // u32 extremes trip the axis guard before any area multiplication.
+        assert!(decode_policy_refused(header(u32::MAX, u32::MAX)));
+    }
+
+    #[test]
+    fn screenshot_tier_above_the_old_cap_decodes() {
+        // Regression for the neutral-114 text questions: the real 6560x2560
+        // screenshot (16.79MP) was refused at the old 16.32MP cap, which
+        // skipped OCR for the whole file. Solid colour keeps the encoded
+        // bytes tiny; the decode itself is what this test exercises.
+        let dir = tmp_dir("screenshot-tier");
+        let path = dir.join("shot.jpg");
+        let mut rgb = RgbImage::new(6560, 2560);
+        for px in rgb.pixels_mut() {
+            *px = image::Rgb([12, 34, 56]);
+        }
+        rgb.save_with_format(&path, ImageFormat::Jpeg)
+            .expect("encode screenshot tier");
+        drop(rgb);
+        let frame = PhotoFrame::decode(&path).expect("16.79MP screenshot decodes");
+        assert_eq!((frame.width(), frame.height()), (6560, 2560));
+        assert_eq!(frame.rgb().len(), 6560 * 2560 * 3);
+        let metrics = photo_metrics(&path).expect("metrics");
+        assert!(
+            metrics.phash.is_some(),
+            "identity lane runs above the old cap"
+        );
+    }
+
+    #[test]
     fn metrics_of_empty_image_is_zero_without_panic() {
         let empty = DynamicImage::new_rgb8(0, 0);
         let metrics = photo_metrics_of(
@@ -1492,6 +1596,31 @@ mod tests {
         let corrupt = dir3.join("c.jpg");
         std::fs::write(&corrupt, b"PSOCRACTXR").unwrap();
         assert!(PhotoFrame::decode(&corrupt).is_err());
+    }
+
+    #[test]
+    fn frame_phash_matches_the_metrics_phash_on_one_decode() {
+        let dir = tmp_dir("pipeline-phash");
+        let jpg = write_jpeg(&dir, "p.jpg", |x, y| {
+            [
+                u8::try_from(x * 5).unwrap_or(255),
+                u8::try_from(y * 9).unwrap_or(255),
+                44,
+            ]
+        });
+        // Borrowing variant (model lane + identity tail share one decode)
+        // must agree with the owning metrics path exactly.
+        let borrowed = PhotoFrame::decode(&jpg).expect("decode").phash();
+        let metrics = PhotoFrame::decode(&jpg)
+            .expect("decode")
+            .into_metrics()
+            .expect("metrics");
+        assert_ne!(borrowed, 0);
+        assert_eq!(metrics.phash, Some(borrowed));
+        assert_eq!(
+            PhotoFrame::decode(&jpg).expect("decode").into_phash(),
+            borrowed
+        );
     }
 
     fn push_tiff_entry(out: &mut Vec<u8>, tag: u16, kind: u16, count: u32, value: [u8; 4]) {

@@ -491,7 +491,13 @@ pub fn try_fast_scan(
     // Pass 1: directories only. Any error here is pre-emission, so it is
     // safe (and preferred) to fall back instead of failing the scan.
     let mut stream = MftStream::new(volume);
-    let dirs = build_dir_map(&mut stream);
+    let max_dirs = usize::try_from(limits.max_dirs).unwrap_or(usize::MAX);
+    let Some(dirs) = build_dir_map(&mut stream, max_dirs) else {
+        // Volume holds more directories than the configured budget: nothing
+        // has been emitted yet, so the bounded portable walk stays
+        // authoritative and memory stays inside the configured cap.
+        return Ok(None);
+    };
     if stream.take_error().is_some() {
         return Ok(None); // pre-emission: portable walk stays authoritative
     }

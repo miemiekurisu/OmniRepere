@@ -8,12 +8,14 @@
 //!   term-level AND plus a contiguous-phrase boost (doc v1.4 A.5.3): term order
 //!   is irrelevant, every term is required, so one unknown term collapses the
 //!   result set to nothing.
-//! * CJK terms follow ADR-SEARCH-001 loose substring plus the A.5.4 bigram
-//!   bonus, where the separator is *invisible* (`tokens.concat()` on Name/Path,
-//!   the per-char phrase on Body).  So "季度 报告" equals "季度报告" and does
-//!   NOT become an AND of 季度 and 报告.  Term-level AND for CJK is still
-//!   eval-gated behind A.5.5, therefore this file documents the boundary
-//!   instead of quietly pretending it is already AND.
+//! * A space is AND for CJK too, matching Everything and Listary: a query is
+//!   split on whitespace first, then each whitespace-delimited term is
+//!   matched with its own contiguous-character rule on the CJK plane. So
+//!   "季度 报告" finds both the adjacent and the separated document, while
+//!   the single word "季度报告" stays one contiguous phrase.
+//! * Explicit syntax follows Everything: `|` is OR (binding tighter than the
+//!   implicit space-AND), `-term` / `!term` excludes, and `"..."` pins a
+//!   contiguous phrase. Listary v7 documents the same space-AND and `-` form.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -90,6 +92,11 @@ fn corpus<B: SearchBackend>(backend: &B) {
             // ... versus the same two concepts separated by other characters.
             IndexOp::Upsert(doc(11, "季度总结与报告.docx", "")),
             IndexOp::Upsert(doc(12, "季度计划.docx", "")),
+            // OR-only operands: neither carries "annual".
+            IndexOp::Upsert(doc(4, "budget.txt", "")),
+            IndexOp::Upsert(doc(5, "report.txt", "")),
+            // Cross-field AND: the two terms live in different fields.
+            IndexOp::Upsert(doc(6, "annual summary.txt", "the report covers Q3")),
         ],
     );
 }
@@ -168,18 +175,22 @@ fn verify_backend<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) 
         );
     }
 
-    // --- CJK: ADR-SEARCH-001, the separator is invisible ------------------
+    // --- CJK: a space is AND, a single word stays contiguous --------------
     let split = "季度 报告";
     let contiguous = "季度报告";
-    let split_ids = search(&backend, split, true);
-    assert_eq!(
-        sorted(split_ids.clone()),
-        sorted(search(&backend, contiguous, true)),
-        "CJK term-level AND is ASCII-only, so a space must be invisible"
+    let split_ids = sorted(search(&backend, split, true));
+    assert!(
+        split_ids.contains(&10) && split_ids.contains(&11),
+        "space-separated CJK concepts are an AND, got {split_ids:?}"
     );
     assert!(
-        split_ids.contains(&10),
-        "adjacent CJK concepts must match, got {split_ids:?}"
+        !split_ids.contains(&12),
+        "an AND must drop the doc missing one CJK term, got {split_ids:?}"
+    );
+    assert_eq!(
+        sorted(search(&backend, contiguous, true)),
+        vec![10],
+        "a single CJK word is one contiguous phrase, not a bag of characters"
     );
 
     let anchor_cjk = sorted(search(&backend, "季度", true));
@@ -194,12 +205,87 @@ fn verify_backend<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) 
         );
     }
 
-    // Documents the open gap: doc 11 holds 季度 and 报告 but not adjacent, so a
-    // space-split CJK query does NOT find it.  When A.5.5 evaluation gates term
-    // level AND for CJK, this assertion is the one to flip deliberately.
+    // --- explicit syntax: Everything-compatible --------------------------
+    let or = sorted(search(&backend, "annual|budget", true));
+    assert_eq!(
+        or,
+        vec![1, 2, 3, 4, 6],
+        "`|` must union both operands, got {or:?}"
+    );
+
+    let excluded = sorted(search(&backend, "annual -budget", true));
+    assert_eq!(
+        excluded,
+        vec![1, 2, 6],
+        "`-term` must exclude the budget doc, got {excluded:?}"
+    );
+    assert_eq!(
+        sorted(search(&backend, "annual !budget", true)),
+        excluded,
+        "`!term` is the second Everything negation spelling"
+    );
+
+    let phrase = sorted(search(&backend, "\"annual report\"", true));
+    assert_eq!(
+        phrase,
+        vec![2],
+        "quoted phrase requires adjacency, got {phrase:?}"
+    );
+
+    // A quoted single token is a one-term phrase. tantivy's
+    // `PhraseQuery::new` asserts `terms.len() > 1`, so `"activity"` used to
+    // panic the query worker and surface only as an 800 ms deadline expiry.
+    // It must degrade to the plain word match instead.
+    for word in ["annual", "report"] {
+        let quoted = format!("\"{word}\"");
+        assert_eq!(
+            sorted(search(&backend, &quoted, true)),
+            sorted(search(&backend, word, true)),
+            "{quoted} must equal the bare single term"
+        );
+    }
+
+    // A CJK run is one word token in the name/path word field, so a quoted
+    // CJK phrase has to reach the substring n-gram field instead of dying on
+    // a per-character phrase. `"季度报告"` must therefore behave like the
+    // unquoted contiguous form: doc 10 only, never doc 11's separated text.
+    assert_eq!(
+        sorted(search(&backend, "\"季度报告\"", true)),
+        vec![10],
+        "a quoted CJK phrase must match the contiguous filename"
+    );
+
+    // One hanzi is below MIN_NGRAM on purpose (doc A.5.4): it is too noisy
+    // for a name/path substring match, quoted or not.
     assert!(
-        !split_ids.contains(&11),
-        "CJK term-level AND would change documented recall; update A.5.3 evidence first, got {split_ids:?}"
+        search(&backend, "\"季\"", true).is_empty(),
+        "a single CJK character must not match whole filenames"
+    );
+
+    // An empty quoted phrase has no term to match; the lexer rejects it
+    // rather than compiling an empty PhraseQuery.
+    assert!(
+        backend.search(&request("\"\"", true)).is_err(),
+        "an empty quoted phrase must be a syntax error"
+    );
+
+    // Everything: OR binds tighter than the implicit AND.
+    // `budget|report annual` == (budget OR report) AND annual -> no doc 4.
+    let precedence = sorted(search(&backend, "budget|report annual", true));
+    assert!(
+        precedence.contains(&1) && precedence.contains(&2) && precedence.contains(&3),
+        "OR-then-AND must keep the annual docs, got {precedence:?}"
+    );
+    assert!(
+        !precedence.contains(&4) && !precedence.contains(&5),
+        "OR binds tighter than AND, so the bare operands must not survive, got {precedence:?}"
+    );
+
+    // Cross-field AND: name says annual, body says report.
+    let cross = sorted(search(&backend, "annual report", true));
+    assert!(
+        cross.contains(&6),
+        "a term may be satisfied by any field, got {cross:?}"
     );
 }
 
@@ -223,12 +309,35 @@ fn reference_and_production_backends_agree_on_space_separated_multiword() {
         "annual",
         "annual zqxvbnmq",
         "   ",
+        "annual|budget",
+        "annual -budget",
+        "annual !budget",
+        "\"annual report\"",
+        "\"annual\"",
+        "\"report\"",
+        "budget|report annual",
+        "annual|",
+        "-annual",
         "季度 报告",
         "季度报告",
         "季度",
     ] {
-        let left = sorted(search(&memory, query, true));
-        let right = sorted(search(&tantivy, query, true));
-        assert_eq!(left, right, "backends disagree on {query:?}");
+        let left = memory.search(&request(query, true));
+        let right = tantivy.search(&request(query, true));
+        match (left, right) {
+            (Ok(left), Ok(right)) => assert_eq!(
+                sorted(left.hits.iter().map(|hit| hit.object_id.0).collect()),
+                sorted(right.hits.iter().map(|hit| hit.object_id.0).collect()),
+                "backends disagree on {query:?}"
+            ),
+            (Err(left), Err(right)) => assert_eq!(
+                std::mem::discriminant(&left),
+                std::mem::discriminant(&right),
+                "backends disagree on the error kind for {query:?}: {left:?} vs {right:?}"
+            ),
+            (left, right) => {
+                panic!("backends disagree on success for {query:?}: {left:?} / {right:?}")
+            }
+        }
     }
 }

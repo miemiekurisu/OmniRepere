@@ -19,6 +19,7 @@ use ps_uat::{
 };
 
 static DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FIXTURE_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 fn uat_root(name: &str) -> PathBuf {
     // same counter-vs-clock rationale as the endpoint ids in ps-uat; the
@@ -40,23 +41,28 @@ fn uat_root(name: &str) -> PathBuf {
 /// 2 object docs + 2 content docs, and the 斑马 text is searchable by the
 /// lexical lane (the old binary photo corpus could not be reproduced here).
 fn fixture_photo_dir() -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/smoke/corpus-two");
-    if !dir.exists() {
-        std::fs::create_dir_all(&dir).expect("create fixture root");
-        for (name, body) in [
-            (
-                "zebra-grass.txt",
-                "斑马在草地上吃草。\nThe zebra is grazing on the grass.\n",
-            ),
-            (
-                "train-platform.txt",
-                "火车进站，站台上人很多。\nThe train arrives at the platform.\n",
-            ),
-        ] {
-            std::fs::write(dir.join(name), body).expect("write fixture file");
-        }
-    }
-    std::fs::canonicalize(&dir).expect("fixture root canonicalizes")
+    FIXTURE_ROOT
+        .get_or_init(|| {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/smoke/corpus-two");
+            // A previous interrupted run can leave the directory behind empty.
+            // Generation is idempotent and always rewrites the deterministic
+            // fixture, so a clean run and a resumed run describe the same corpus.
+            std::fs::create_dir_all(&dir).expect("create fixture root");
+            for (name, body) in [
+                (
+                    "zebra-grass.txt",
+                    "斑马在草地上吃草。\nThe zebra is grazing on the grass.\n",
+                ),
+                (
+                    "train-platform.txt",
+                    "火车进站，站台上人很多。\nThe train arrives at the platform.\n",
+                ),
+            ] {
+                std::fs::write(dir.join(name), body).expect("write fixture file");
+            }
+            std::fs::canonicalize(&dir).expect("fixture root canonicalizes")
+        })
+        .clone()
 }
 
 /// Terminate one process by PID, hard, without touching the rest of the

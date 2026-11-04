@@ -398,7 +398,7 @@ mod tests {
             Request::CancelSearch { request_id } => Response::Ack {
                 message: format!("mock cancelled {request_id}"),
             },
-            Request::SearchPage { .. } => Response::Error {
+            Request::SearchPage { .. } | Request::SearchPageOptions { .. } => Response::Error {
                 message: "mock page server unsupported".into(),
             },
             Request::Ping { client_version } => Response::Pong {
