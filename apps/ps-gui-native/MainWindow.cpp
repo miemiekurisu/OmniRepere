@@ -22,6 +22,7 @@
 #include "insights/ResultDedupe.h"
 #include "insights/RenderPacing.h"
 #include "insights/RowReconcile.h"
+#include "insights/MenuAnchor.h"
 #include "SettingsWindow.h"
 #include "platform/ShellCapabilities.h"
 #include "platform/MonitorDpi.h"
@@ -2884,7 +2885,7 @@ namespace winrt::OmniRepere::implementation
             || arguments.Key() == Windows::System::VirtualKey::Application) {
             if (ResultList().Items().Size() != 0) {
                 arguments.Handled(true);
-                ShowSelectedContextMenu();
+                ShowContextMenuForActiveRow();
             }
             return;
         }
@@ -3057,11 +3058,11 @@ namespace winrt::OmniRepere::implementation
         else if (key == Windows::System::VirtualKey::F10 && IsShiftModifierDown()) {
             // Guide 8: the menu opens on the Active Result from the list, not on a hover leftover.
             arguments.Handled(true);
-            ShowSelectedContextMenu();
+            ShowContextMenuForActiveRow();
         }
         else if (key == Windows::System::VirtualKey::Application) {
             arguments.Handled(true);
-            ShowSelectedContextMenu();
+            ShowContextMenuForActiveRow();
         }
         else if (control && key == Windows::System::VirtualKey::L) {
             arguments.Handled(true);
@@ -3105,17 +3106,27 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::OnResultRightTapped(IInspectable const&, Input::RightTappedRoutedEventArgs const& arguments)
     {
-        FrameworkElement element = arguments.OriginalSource().try_as<FrameworkElement>();
-        while (element) {
-            ListViewItem container = element.try_as<ListViewItem>();
-            if (container) {
-                ResultList().SelectedItem(ResultList().ItemFromContainer(container));
-                break;
-            }
-            auto parent = Media::VisualTreeHelper::GetParent(element);
-            element = parent.try_as<FrameworkElement>();
+        if (!implementation) {
+            return;
         }
-        ShowSelectedContextMenu();
+        // The row the pointer named, not whatever happened to be selected: a right-click on the
+        // blank padding past the answer names no file and must not open a menu for a stale row.
+        const int slot = SlotIndexFromSource(arguments.OriginalSource());
+        if (slot < 0) {
+            return;
+        }
+        std::optional<omni::insights::MenuAnchor> anchor =
+            MenuAnchorForSlot(slot, arguments.GetPosition(RootGrid()));
+        if (!anchor.has_value()) {
+            return;
+        }
+        AbortDuplicateHover();
+        implementation->pointerButtonDown = false;
+        ResultList().SelectedIndex(slot);
+        if (!PinCopyRowForMenu(*anchor)) {
+            return;
+        }
+        ShowSelectedContextMenu(*anchor);
     }
 
     void MainWindow::OnResultContainerChanging(ListViewBase const&, ContainerContentChangingEventArgs const& args)
@@ -8008,18 +8019,24 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::OpenSelectedResult()
     {
-        const std::optional<std::wstring> path = SelectedPath();
-        if (!path) {
+        if (const std::optional<std::wstring> path = SelectedPath()) {
+            OpenPath(*path);
+        }
+    }
+
+    void MainWindow::OpenPath(std::wstring const& path)
+    {
+        if (!implementation || path.empty()) {
             return;
         }
-        if (IsOfflinePath(*path)) {
+        if (IsOfflinePath(path)) {
             // 34: an offline source has to explain itself instead of surfacing a generic
             // ShellExecute failure the user cannot act on.
             ShowStatus(L"该文件所在的源当前离线，请先连接设备后再打开。");
             return;
         }
         // 50 #24: opening a path is delegated to the platform capability layer.
-        const omni::platform::ShellOutcome outcome = omni::platform::ShellService::Current().OpenPath(*path);
+        const omni::platform::ShellOutcome outcome = omni::platform::ShellService::Current().OpenPath(path);
         if (!outcome.Succeeded()) {
             ShowStatus(hstring{ omni::platform::ShellService::DescribeFailure(outcome, L"无法打开该文件") });
             return;
@@ -8033,14 +8050,20 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::RevealSelectedResult()
     {
-        const std::optional<std::wstring> path = SelectedPath();
-        if (!path) {
+        if (const std::optional<std::wstring> path = SelectedPath()) {
+            RevealPath(*path);
+        }
+    }
+
+    void MainWindow::RevealPath(std::wstring const& path)
+    {
+        if (!implementation || path.empty()) {
             return;
         }
         // 50 #14: Reveal opens the parent folder and selects the item. 50 #24: the launcher
         // asks the capability layer instead of calling into the shell itself.
         const omni::platform::ShellOutcome outcome = omni::platform::ShellService::Current()
-            .RevealAndSelect(*path);
+            .RevealAndSelect(path);
         if (!outcome.Succeeded()) {
             ShowStatus(hstring{ omni::platform::ShellService::DescribeFailure(outcome,
                 L"无法在资源管理器中显示该文件") });
@@ -8049,11 +8072,17 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::OpenTerminalForSelected()
     {
-        const std::optional<std::wstring> path = SelectedPath();
-        if (!path || !implementation) {
+        if (const std::optional<std::wstring> path = SelectedPath()) {
+            OpenTerminalPath(*path);
+        }
+    }
+
+    void MainWindow::OpenTerminalPath(std::wstring const& path)
+    {
+        if (!implementation || path.empty()) {
             return;
         }
-        if (IsOfflinePath(*path)) {
+        if (IsOfflinePath(path)) {
             // 35: Open has to say the source is offline instead of failing silently.
             ShowStatus(L"该文件所在的源当前离线，请先连接设备后再打开终端。");
             return;
@@ -8063,17 +8092,207 @@ namespace winrt::OmniRepere::implementation
         const omni::platform::TerminalPreference preference =
             omni::platform::ParseTerminalPreference(implementation->terminal);
         const omni::platform::ShellOutcome outcome = omni::platform::ShellService::Current()
-            .OpenTerminalHere(*path, preference, implementation->terminal);
+            .OpenTerminalHere(path, preference, implementation->terminal);
         if (!outcome.Succeeded()) {
             ShowStatus(hstring{ omni::platform::ShellService::DescribeFailure(outcome,
                 L"无法启动终端") });
         }
     }
 
-    void MainWindow::ShowSelectedContextMenu()
+    // The anchor a context menu acts on, captured before the popup starts.  Pointer events hand in
+    // the click they actually saw; the keyboard path asks for the row centre because it has no
+    // pointer.  Both paths resolve the same row tables under the mutex and only then touch XAML,
+    // so the answer names one file for the whole menu, whatever the daemon streams while it is open.
+    std::optional<omni::insights::MenuAnchor> MainWindow::MenuAnchorForSlot(int slot,
+        std::optional<winrt::Windows::Foundation::Point> clickDip)
     {
-        const std::optional<std::wstring> path = SelectedPath();
-        if (!path || implementation->windowHandle == nullptr) {
+        if (!implementation || implementation->windowHandle == nullptr || slot < 0) {
+            return std::nullopt;
+        }
+        std::wstring path;
+        std::int64_t objectId = 0;
+        bool copyRow = false;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (static_cast<std::size_t>(slot) >= implementation->rowSlots.size()) {
+                return std::nullopt;
+            }
+            const std::optional<SearchResult> hit = SlotHit(slot);
+            if (!hit.has_value() || hit->path.empty() || hit->objectId == 0) {
+                return std::nullopt;
+            }
+            const RowSlot& entry = implementation->rowSlots[static_cast<std::size_t>(slot)];
+            copyRow = omni::insights::IsCopyRowSlot(entry.listed, entry.copy);
+            path = hit->path;
+            objectId = static_cast<std::int64_t>(hit->objectId);
+        }
+        // The tables and the list are published together, but a stale slot must never reach
+        // ContainerFromIndex; the collection raises for an index past its end.
+        if (static_cast<std::size_t>(slot) >= static_cast<std::size_t>(ResultList().Items().Size())) {
+            return std::nullopt;
+        }
+        double anchorXDip = 0.0;
+        double anchorYDip = 0.0;
+        if (clickDip.has_value()) {
+            anchorXDip = static_cast<double>(clickDip->X);
+            anchorYDip = static_cast<double>(clickDip->Y);
+        }
+        else {
+            bool haveCentre = false;
+            if (const auto element = ResultList().ContainerFromIndex(static_cast<std::uint32_t>(slot))
+                    .try_as<FrameworkElement>()) {
+                if (const auto transform = element.TransformToVisual(RootGrid())) {
+                    const Windows::Foundation::Point centre = transform.TransformPoint(
+                        Windows::Foundation::Point{
+                            static_cast<float>(element.ActualWidth() / 2.0),
+                            static_cast<float>(element.ActualHeight() / 2.0) });
+                    anchorXDip = static_cast<double>(centre.X);
+                    anchorYDip = static_cast<double>(centre.Y);
+                    haveCentre = std::isfinite(anchorXDip) && std::isfinite(anchorYDip);
+                }
+            }
+            if (!haveCentre) {
+                // ContainerFromIndex answers null for virtualized rows on this build.  The rows
+                // are one fixed height, so the list own extent recovers it from the list itself.
+                double rowHeightDip = 0.0;
+                double scrollOffsetDip = 0.0;
+                if (const auto viewer = FindListScrollViewer(ResultList(), 0)) {
+                    const std::uint32_t count = ResultList().Items().Size();
+                    if (count != 0 && viewer.ExtentHeight() > 1.0) {
+                        rowHeightDip = viewer.ExtentHeight() / static_cast<double>(count);
+                    }
+                    scrollOffsetDip = viewer.VerticalOffset();
+                }
+                if (rowHeightDip <= 0.0) {
+                    rowHeightDip = implementation->density == insights::GuiDensity::Compact
+                        ? static_cast<double>(CompactResultRowHeightDp)
+                        : static_cast<double>(ResultRowHeightDp);
+                }
+                // The slot arithmetic is relative to the list own viewport, so both axes need the
+                // list origin inside RootGrid: the popup lands on the row, not on the window corner.
+                double listLeftDip = 0.0;
+                double listTopDip = 0.0;
+                if (const auto transform = ResultList().TransformToVisual(RootGrid())) {
+                    const Windows::Foundation::Point listOrigin = transform.TransformPoint(
+                        Windows::Foundation::Point{ 0.0f, 0.0f });
+                    listLeftDip = static_cast<double>(listOrigin.X);
+                    listTopDip = static_cast<double>(listOrigin.Y);
+                }
+                const double listWidthDip = static_cast<double>(ResultList().ActualWidth());
+                anchorXDip = listLeftDip + listWidthDip / 2.0;
+                anchorYDip = listTopDip + static_cast<double>(slot) * rowHeightDip - scrollOffsetDip
+                    + rowHeightDip / 2.0;
+            }
+        }
+        long long anchorXPx = 0;
+        long long anchorYPx = 0;
+        const unsigned dpi = GetDpiForWindow(implementation->windowHandle);
+        if (!omni::insights::ScaleDipToPixels(anchorXDip, dpi, anchorXPx)
+            || !omni::insights::ScaleDipToPixels(anchorYDip, dpi, anchorYPx)) {
+            return std::nullopt;
+        }
+        POINT origin{};
+        if (!ClientToScreen(implementation->windowHandle, &origin)) {
+            return std::nullopt;
+        }
+        omni::insights::MenuAnchor anchor;
+        anchor.valid = true;
+        anchor.copyRow = copyRow;
+        anchor.path = std::move(path);
+        anchor.objectId = objectId;
+        anchor.anchorXPx = anchorXPx + origin.x;
+        anchor.anchorYPx = anchorYPx + origin.y;
+        if (!omni::insights::ValidateMenuAnchor(anchor)) {
+            return std::nullopt;
+        }
+        return anchor;
+    }
+
+    std::optional<omni::insights::MenuAnchor> MainWindow::MenuAnchorForActiveRow()
+    {
+        if (!implementation) {
+            return std::nullopt;
+        }
+        const int slot = ResultList().SelectedIndex();
+        if (slot < 0 || SelectedItem() == nullptr) {
+            return std::nullopt;
+        }
+        return MenuAnchorForSlot(slot, std::nullopt);
+    }
+
+    // Right-clicking one location of an open group is an operation on that location, so the group
+    // stays open: a hover expansion becomes a pin before the pointer leaves for the popup, and the
+    // Active Result is put back on the physical row that was clicked.  SyncRowSlots restores the
+    // selection by objectId, which every copy shares with its parent, so leaving it to that pass
+    // would silently retarget the menu at the parent location.
+    bool MainWindow::PinCopyRowForMenu(omni::insights::MenuAnchor const& anchor)
+    {
+        if (!implementation) {
+            return false;
+        }
+        if (!omni::insights::ShouldPinForContextMenu(anchor)) {
+            return true;
+        }
+        const winrt::OmniRepere::ResultItem parent = FindRenderedItem(anchor.objectId);
+        if (parent == nullptr || parent.DuplicateVisibility() == Visibility::Collapsed) {
+            return false;
+        }
+        if (parent.ObjectId() == implementation->pinnedObjectId) {
+            // Already pinned: no row moved, so the click anchor still names this physical row.
+            return true;
+        }
+        SetRowExpanded(parent, true, true);
+        const std::wstring wanted = NormalizePathKey(TrimTrailingSeparators(anchor.path));
+        int found = -1;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            int normalizedMatch = -1;
+            for (std::size_t index = 0; index < implementation->rowSlots.size(); ++index) {
+                const std::optional<SearchResult> hit = SlotHit(static_cast<int>(index));
+                if (!hit.has_value()) {
+                    continue;
+                }
+                if (hit->path == anchor.path) {
+                    found = static_cast<int>(index);
+                    break;
+                }
+                if (normalizedMatch < 0
+                    && NormalizePathKey(TrimTrailingSeparators(hit->path)) == wanted) {
+                    normalizedMatch = static_cast<int>(index);
+                }
+            }
+            if (found < 0) {
+                found = normalizedMatch;
+            }
+        }
+        if (found < 0) {
+            return false;
+        }
+        ResultList().SelectedIndex(found);
+        return true;
+    }
+
+    void MainWindow::ShowContextMenuForActiveRow()
+    {
+        std::optional<omni::insights::MenuAnchor> anchor = MenuAnchorForActiveRow();
+        if (!anchor.has_value() || !PinCopyRowForMenu(*anchor)) {
+            return;
+        }
+        // Pinning can collapse another group, so the Active Result may have moved.  Its centre is
+        // the honest anchor for a keyboard invocation, where there is no pointer to honour.
+        if (omni::insights::ShouldPinForContextMenu(*anchor)) {
+            anchor = MenuAnchorForActiveRow();
+            if (!anchor.has_value()) {
+                return;
+            }
+        }
+        ShowSelectedContextMenu(*anchor);
+    }
+
+    void MainWindow::ShowSelectedContextMenu(omni::insights::MenuAnchor const& anchor)
+    {
+        if (!implementation || implementation->windowHandle == nullptr
+            || !omni::insights::ValidateMenuAnchor(anchor)) {
             return;
         }
         HMENU menu = CreatePopupMenu();
@@ -8105,41 +8324,45 @@ namespace winrt::OmniRepere::implementation
         if (capabilities.openTerminalHere) {
             AppendMenuW(menu, MF_STRING, CommandTerminal, L"在此处打开终端");
         }
-        POINT cursor{};
-        GetCursorPos(&cursor);
         SetForegroundWindow(implementation->windowHandle);
         // Guide 12: the result menu owns the foreground for the duration of the pump, so the focus
         // loss it causes may not destroy its host; the guard covers the pump only, not the command
         // the pump returns, because 打开 legitimately retires the compact surface afterwards.
         implementation->ownMenuInFlight = true;
         const UINT command = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            cursor.x, cursor.y, implementation->windowHandle, nullptr);
+            static_cast<int>(anchor.anchorXPx), static_cast<int>(anchor.anchorYPx),
+            implementation->windowHandle, nullptr);
         implementation->ownMenuInFlight = false;
         DestroyMenu(menu);
+        // The command acts on the path the menu was opened for, never on "whatever is selected now":
+        // the answer can be replaced while the popup is up, and the verb must still name the row
+        // the user pointed at.
         if (command == CommandOpen) {
-            OpenSelectedResult();
+            OpenPath(anchor.path);
         }
         else if (command == CommandReveal) {
-            RevealSelectedResult();
+            RevealPath(anchor.path);
         }
         else if (command == CommandSystemMenu) {
-            ShowShellContextMenu();
+            ShowShellContextMenu(anchor);
         }
         else if (command == CommandTerminal) {
-            OpenTerminalForSelected();
+            OpenTerminalPath(anchor.path);
         }
     }
 
-    void MainWindow::ShowShellContextMenu()
+    void MainWindow::ShowShellContextMenu(omni::insights::MenuAnchor const& anchor)
     {
-        const std::optional<std::wstring> path = SelectedPath();
-        if (!path || !implementation) {
+        if (!implementation || !omni::insights::ValidateMenuAnchor(anchor)) {
             return;
         }
         // 50 #24: the native menu is a platform capability. The launcher asks the capability
         // layer for it and reports the structured failure; 50 #13: nothing is simulated.
+        // The anchor captured at the right-click travels with the call: the platform layer hands
+        // the same point to TrackPopupMenuEx and to IContextMenu::InvokeCommand.
         const omni::platform::ShellOutcome outcome = omni::platform::ShellService::Current()
-            .ShowSystemContextMenu(implementation->windowHandle, *path);
+            .ShowSystemContextMenu(implementation->windowHandle, anchor.path,
+                anchor.anchorXPx, anchor.anchorYPx);
         if (!outcome.Succeeded()) {
             ShowStatus(hstring{ omni::platform::ShellService::DescribeFailure(outcome,
                 L"无法加载 shell 上下文菜单") });

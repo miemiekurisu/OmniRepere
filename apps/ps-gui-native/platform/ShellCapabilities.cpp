@@ -6,6 +6,7 @@
 #include <objidl.h>
 #include <array>
 #include <filesystem>
+#include <limits>
 #include <vector>
 
 namespace omni::platform
@@ -770,13 +771,22 @@ namespace omni::platform
 #endif
     }
 
-    ShellOutcome ShellService::ShowSystemContextMenu(void* ownerWindow, std::wstring const& path)
+    ShellOutcome ShellService::ShowSystemContextMenu(void* ownerWindow, std::wstring const& path,
+        long long anchorX, long long anchorY)
     {
 #if defined(_WIN32)
         auto* window = static_cast<HWND>(ownerWindow);
-        if (window == nullptr) {
+        // KI-2026-11-01-14: the popup and the verb both use the point the UI captured at the
+        // right-click.  Sampling the cursor here instead would place the menu wherever the
+        // pointer drifted to, and InvokeCommand would inflate the shell's own context at that
+        // wrong point.  A point that cannot narrow to int is rejected, not clamped.
+        constexpr long long kMin = std::numeric_limits<int>::min();
+        constexpr long long kMax = std::numeric_limits<int>::max();
+        if (window == nullptr || path.empty() || anchorX < kMin || anchorX > kMax
+            || anchorY < kMin || anchorY > kMax) {
             return Failure(ShellErrorKind::InvalidInput, 0);
         }
+        const POINT anchorPoint{ static_cast<int>(anchorX), static_cast<int>(anchorY) };
         TrackedMenu& state = TrackedMenuState();
         if (state.tracking) {
             // 82: a second modal pump while the first one still owns the IContextMenu would
@@ -789,8 +799,6 @@ namespace omni::platform
         if (!built.Succeeded()) {
             return built;
         }
-        POINT cursor{};
-        GetCursorPos(&cursor);
         SetForegroundWindow(window);
         // 82: the object stays published for the whole modal pump so the owner window can
         // hand WM_INITMENUPOPUP, WM_DRAWITEM and the rest back to IContextMenu2/3.
@@ -798,7 +806,7 @@ namespace omni::platform
         state.forwarded = 0;
         state.tracking = true;
         const unsigned int command = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            cursor.x, cursor.y, window, nullptr);
+            anchorPoint.x, anchorPoint.y, window, nullptr);
         state.tracking = false;
         state.contextMenu = nullptr;
         DestroyMenu(menu);
@@ -815,7 +823,7 @@ namespace omni::platform
         info.lpVerb = MAKEINTRESOURCEA(static_cast<DWORD>(command - SystemMenuCommandBase));
         info.lpVerbW = MAKEINTRESOURCEW(static_cast<DWORD>(command - SystemMenuCommandBase));
         info.nShow = SW_SHOWNORMAL;
-        info.ptInvoke = cursor;
+        info.ptInvoke = anchorPoint;
         // 82: the verb goes back to the shell untouched; OmniRepere never reinterprets a
         // system verb or guesses what it should have done.
         const HRESULT invoked = contextMenu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
@@ -826,6 +834,8 @@ namespace omni::platform
 #else
         (void)ownerWindow;
         (void)path;
+        (void)anchorX;
+        (void)anchorY;
         return Failure(ShellErrorKind::Unsupported, 0);
 #endif
     }

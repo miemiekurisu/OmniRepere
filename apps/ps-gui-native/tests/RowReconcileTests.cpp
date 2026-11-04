@@ -1,7 +1,9 @@
 #include "../insights/LauncherLayout.h"
+#include "../insights/MenuAnchor.h"
 #include "../insights/RowReconcile.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -140,6 +142,89 @@ int main()
                     throw std::runtime_error("capacity is neither the answer nor the page");
                 }
             }
+        }
+        // KI-2026-11-01-14: the context menu acts on a captured anchor instead of re-reading the
+        // active row, so the helpers that judge and place an anchor are covered at every boundary
+        // before the launcher is allowed to open a popup with one.
+        {
+            using omni::insights::IsCopyRowSlot;
+            using omni::insights::MenuAnchor;
+            using omni::insights::ScaleDipToPixels;
+            using omni::insights::ShouldPinForContextMenu;
+            using omni::insights::ValidateMenuAnchor;
+            const auto expect = [&](bool condition, char const* what) {
+                ++cases;
+                if (!condition) {
+                    throw std::runtime_error(what);
+                }
+            };
+
+            MenuAnchor anchor;
+            anchor.valid = true;
+            anchor.path = L"C:\\data\\photo.jpg";
+            anchor.objectId = 7;
+            anchor.anchorXPx = 100;
+            anchor.anchorYPx = 200;
+            expect(ValidateMenuAnchor(anchor), "valid anchor rejected");
+
+            const auto reject = [&](MenuAnchor const& candidate, char const* what) {
+                expect(!ValidateMenuAnchor(candidate), what);
+            };
+            MenuAnchor broken = anchor;
+            broken.valid = false;
+            reject(broken, "invalid flag accepted");
+            broken = anchor;
+            broken.path.clear();
+            reject(broken, "empty path accepted");
+            broken = anchor;
+            broken.objectId = 0;
+            reject(broken, "zero object id accepted");
+            broken = anchor;
+            broken.anchorXPx = static_cast<long long>(std::numeric_limits<int>::max()) + 1;
+            reject(broken, "x above int range accepted");
+            broken = anchor;
+            broken.anchorYPx = static_cast<long long>(std::numeric_limits<int>::min()) - 1;
+            reject(broken, "y below int range accepted");
+            broken = anchor;
+            broken.anchorXPx = std::numeric_limits<int>::max();
+            broken.anchorYPx = std::numeric_limits<int>::min();
+            expect(ValidateMenuAnchor(broken), "inclusive int limits rejected");
+
+            long long px = -1;
+            expect(ScaleDipToPixels(10.0, 96, px) && px == 10, "96 dpi 10 dip");
+            expect(ScaleDipToPixels(10.0, 120, px) && px == 13, "120 dpi 10 dip rounds up");
+            expect(ScaleDipToPixels(10.0, 144, px) && px == 15, "144 dpi 10 dip");
+            expect(ScaleDipToPixels(10.0, 192, px) && px == 20, "192 dpi 10 dip");
+            expect(ScaleDipToPixels(0.0, 96, px) && px == 0, "zero dip");
+            expect(ScaleDipToPixels(-10.0, 96, px) && px == -10, "negative dip");
+            expect(ScaleDipToPixels(-10.0, 120, px) && px == -13, "negative dip rounds away");
+            expect(!ScaleDipToPixels(10.0, 0, px), "zero dpi accepted");
+            expect(!ScaleDipToPixels(std::numeric_limits<double>::quiet_NaN(), 96, px),
+                "nan dip accepted");
+            expect(!ScaleDipToPixels(std::numeric_limits<double>::infinity(), 96, px),
+                "infinite dip accepted");
+            expect(!ScaleDipToPixels(-std::numeric_limits<double>::infinity(), 96, px),
+                "negative infinite dip accepted");
+            expect(!ScaleDipToPixels(1.0e9 + 1.0, 96, px), "dip above limit accepted");
+            expect(!ScaleDipToPixels(-1.0e9 - 1.0, 96, px), "dip below limit accepted");
+            // 1e9 DIP at 192 dpi scales to 2e9 px, which still fits an int; 240 dpi crosses it.
+            expect(ScaleDipToPixels(1.0e9, 192, px) && px == 2000000000LL, "large dip inside int range");
+            expect(!ScaleDipToPixels(1.0e9, 240, px), "scaled above int range accepted");
+
+            expect(IsCopyRowSlot(-1, 0), "first copy row rejected");
+            expect(IsCopyRowSlot(-1, 4), "later copy row rejected");
+            expect(!IsCopyRowSlot(0, -1), "listed parent taken as copy");
+            expect(!IsCopyRowSlot(-1, -1), "overflow row taken as copy");
+            expect(!IsCopyRowSlot(0, 0), "listed row taken as copy");
+
+            broken = anchor;
+            broken.copyRow = true;
+            expect(ShouldPinForContextMenu(broken), "copy row not pinned");
+            broken.copyRow = false;
+            expect(!ShouldPinForContextMenu(broken), "parent row pinned");
+            broken.valid = false;
+            broken.copyRow = true;
+            expect(!ShouldPinForContextMenu(broken), "invalid anchor pinned");
         }
         std::cout << "ROW_RECONCILE passed=" << cases << " capacity=" << capacityCases
             << " seed=" << Seed << '\n';

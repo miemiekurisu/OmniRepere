@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -297,8 +298,11 @@ namespace
         CheckKind(ShellService::Current().OpenTerminalHere(L"X:\\no\\such\\file.txt",
             TerminalPreference::SystemDefault, std::wstring{}),
             L"guard.terminal_missing_directory", ShellErrorKind::NotFound);
-        CheckKind(ShellService::Current().ShowSystemContextMenu(nullptr, L"C:\\"),
+        CheckKind(ShellService::Current().ShowSystemContextMenu(nullptr, L"C:\\", 0, 0),
             L"guard.menu_without_owner_window", ShellErrorKind::InvalidInput);
+        CheckKind(ShellService::Current().ShowSystemContextMenu(nullptr, L"C:\\",
+            static_cast<long long>(std::numeric_limits<int>::max()) + 1, 0),
+            L"guard.menu_anchor_out_of_range", ShellErrorKind::InvalidInput);
         Check(ShellService::ProbeSystemContextMenuVerbs(std::wstring{}) == 0u,
             L"guard.menu_probe_empty_path", std::wstring{});
         long long forwardingResult = 0;
@@ -451,8 +455,12 @@ namespace
         g_forwardedByWindow = 0;
         // The harness polls this line, waits for the shell popup and then posts a real ESC key.
         Line(L"menu.track.opening");
+        // A real screen point: the service no longer samples the cursor, so the probe has to
+        // supply the same anchor the launcher would have captured (KI-2026-11-01-14).
+        const long long anchorX = static_cast<long long>(GetSystemMetrics(SM_CXSCREEN)) / 2;
+        const long long anchorY = static_cast<long long>(GetSystemMetrics(SM_CYSCREEN)) / 2;
         const ShellOutcome shown =
-            ShellService::Current().ShowSystemContextMenu(window, args.target);
+            ShellService::Current().ShowSystemContextMenu(window, args.target, anchorX, anchorY);
         const unsigned long serviceForwarded = ShellService::ForwardedContextMenuMessages();
         CheckKind(shown, L"menu.track.dismissed", ShellErrorKind::None);
         Check(g_forwardedByWindow > 0u, L"menu.track_owner_window_forwarded_messages",

@@ -124,8 +124,12 @@ namespace omni::platform
         // directory is its own target, a file uses its parent (83).
         ShellOutcome OpenTerminalHere(std::wstring const& path, TerminalPreference preference,
             std::wstring const& customExecutable) const;
-        // ownerWindow is an HWND; it is void* so this header stays platform neutral.
-        ShellOutcome ShowSystemContextMenu(void* ownerWindow, std::wstring const& path);
+        // ownerWindow is an HWND; it is void* so this header stays platform neutral.  The anchor is
+        // the screen point the menu must open at (and the point IContextMenu is invoked with): the
+        // UI captures it from the right-click, because the pointer is gone by the time the verb runs
+        // (KI-2026-11-01-14).  A point outside int range is InvalidInput, never a silent clamp.
+        ShellOutcome ShowSystemContextMenu(void* ownerWindow, std::wstring const& path,
+            long long anchorX, long long anchorY);
 
         // Doc 66: the five operations, executed by the platform rather than by a command line the
         // UI assembled.  Nothing is confirmed here -- the window has already shown the object-by-

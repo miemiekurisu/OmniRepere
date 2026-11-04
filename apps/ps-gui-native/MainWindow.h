@@ -1,6 +1,7 @@
 #pragma once
 #include "ipc/SearchClient.h"
 #include "insights/FileMeta.h"
+#include "insights/MenuAnchor.h"
 #include "insights/PreviewDecode.h"
 #include "platform/ShellIcons.h"
 #include "MainWindow.g.h"
@@ -157,8 +158,22 @@ namespace winrt::OmniRepere::implementation
         void OpenSelectedResult();
         void RevealSelectedResult();
         void OpenTerminalForSelected();
-        void ShowSelectedContextMenu();
-        void ShowShellContextMenu();
+        // Path-based forms used by the context menu: a menu is a modal pump and the list may
+        // re-select while it is open, so a command runs against the captured path instead of
+        // re-reading the active row afterwards.
+        void OpenPath(std::wstring const& path);
+        void RevealPath(std::wstring const& path);
+        void OpenTerminalPath(std::wstring const& path);
+        void ShowContextMenuForActiveRow();
+        void ShowSelectedContextMenu(omni::insights::MenuAnchor const& anchor);
+        void ShowShellContextMenu(omni::insights::MenuAnchor const& anchor);
+        // The row the pointer named, with the click point it saw, or the Active Result centre
+        // for the keyboard.  Resolved before the popup so the menu cannot drift to another row.
+        std::optional<omni::insights::MenuAnchor> MenuAnchorForSlot(int slot,
+            std::optional<winrt::Windows::Foundation::Point> clickDip);
+        std::optional<omni::insights::MenuAnchor> MenuAnchorForActiveRow();
+        // Keeps a right-clicked duplicate child row visible and selected while its menu is open.
+        bool PinCopyRowForMenu(omni::insights::MenuAnchor const& anchor);
         std::optional<std::wstring> SelectedPath();
         void ShowStatus(winrt::hstring const& text);
         void RefreshStatus();

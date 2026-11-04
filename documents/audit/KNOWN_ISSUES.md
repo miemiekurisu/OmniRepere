@@ -29,7 +29,7 @@
 | KI-2026-11-01-11 | `search` 的尺寸/时间过滤无条件返回空结果 | P1 | 已记录（未修改） |
 | KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已记录（待统一修改，见 KI-13） |
 | KI-2026-11-01-13 | 大体积媒体去重修复方案（采样哈希 + 视频相似折叠 + GUI 折叠，待统一实施） | P1 | 方案已记录（未实施） |
-| KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已记录（未修改） |
+| KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
 
 ---
 
@@ -888,7 +888,7 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
 ## KI-2026-11-01-14 — 结果右键菜单的弹出锚点与动作对象都可能偏离鼠标所指的物理行
 
 **严重性**：P2（用户可见的交互错位；若动作对象错位则升级为 P1）
-**状态**：`已记录（未修改）`
+**状态**：`已修复（2026-11-05）`
 **发现**：2026-11-01 20:50 CST（用户现场反馈）
 **用户原话**：「系统右键菜单，没有打开在该打开的地方，应该出现在文件列表对应的文件上，也就是跟文件管理器的位置一致」
 **复报**：2026-11-01 21:17 CST（同一现象再次出现，措辞一致；用户强调与文件管理器位置一致）
@@ -929,7 +929,7 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
 - 若选中态未同步，可能对**另一个文件**执行打开 / 在文件管理器中显示 / 系统 Shell 动词，
   属于潜在误操作（这也是严重性需要按 P1 复核的原因）。
 
-### 修复方向（未实施，等决策）
+### 修复方向（2026-11-05 已按此实施）
 
 1. 在 `RightTapped` 时把 `(rowRect, clickPoint, objectId/path)` 一起保存为 `menuAnchor`，
    两级菜单都使用该锚点；键盘路径使用 Active Result 所在的 `ListViewItem` 矩形
@@ -949,6 +949,21 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
 - 连续右键不同行不出现「作用于上一行」；
 - 系统 Shell 菜单的 `ptInvoke` 与锚点一致。
 
+### 实施记录（2026-11-05）
+
+- 新增 `apps/ps-gui-native/insights/MenuAnchor.h`：`MenuAnchor`、`Validate`、`ScaleDipToPixels`、`IsCopyRowSlot`、`ShouldPinForContextMenu`；DIP→像素先做 ±1e9 与 DPI 非零校验，再校验 `int` 范围，不静默截断或夹取。
+- `OnResultRightTapped` → `SlotIndexFromSource` → `MenuAnchorForSlot(slot, GetPosition(RootGrid()))`；命中失败时不修改选中态、不弹出菜单。
+- 键盘路径 `Shift+F10` / Menu 键统一走 `ShowContextMenuForActiveRow()` → 行中心锚点（`ContainerFromIndex` + `TransformToVisual`；虚拟化行按 `ExtentHeight / Items.Size` 行高与 `VerticalOffset` 推算，并补列表原点 X/Y）。
+- 两级菜单（四项菜单与系统 Shell 菜单）共用同一锚点；平台层同一锚点用于 `TrackPopupMenuEx` 与 `info.ptInvoke`；锚点越界或空路径返回 `InvalidInput`。
+- 菜单命令按锚点携带的 `path` 执行（`OpenPath` / `RevealPath` / `OpenTerminalPath`），不再读取选中态。
+- 重复组子行：`PinCopyRowForMenu` → `SetRowExpanded(parent, true, true)` → 按 path 精确优先、归一化兜底重定位；重定位失败则放弃本次菜单，不自动合拢折叠。
+- 测试：`tools/gui-verify/Unit.ps1` 通过（`ROW_RECONCILE passed=18181 capacity=1697 seed=1380931411`）；`tests/ShellProbe.cpp` 新增 `guard.menu_anchor_out_of_range`。
+- 构建：`tools/gui-verify/Build.ps1 -Tag ki14`，`warnings=0`，`compiled_units=32`。
+
+### 残余风险
+
+- staging 二进制未替换（用户要求不中断当前实例）；四类视图与重复组展开态的实机目视验收待下一次 staging 更新时执行。
+- 虚拟化行锚点依赖固定行高推算；若后续引入可变行高，需要改为累积高度表。
 ### 代码参考
 
 `apps/ps-gui-native/MainWindow.cpp:8073-8145`、`apps/ps-gui-native/MainWindow.cpp:3103-3118`、
