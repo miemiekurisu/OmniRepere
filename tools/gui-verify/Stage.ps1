@@ -1,0 +1,313 @@
+[CmdletBinding()]
+param(
+    [string]$Configuration = 'Release',
+    [string]$GuiBin,
+    [string]$Tag = 'staging',
+    # L2/VLM captions and L2-CLIP image vectors are opt-in: enabling them
+    # during a full library scan serialises every photo through the VLM.
+    # Watch mode written into the generated config.toml.  'journal' tails the
+    # NTFS USN journal and falls back to native change notifications where a
+    # volume has none, which is what a desktop launcher needs; 'slow' only
+    # polls every poll_interval_secs and leaves a new file unsearchable for
+    # minutes.  poll_interval_secs stays as the reconcile/fallback cadence.
+    [ValidateSet('auto', 'poll', 'slow', 'journal')][string]$Watch = 'journal',
+    [switch]$AdvancedAnalysis,
+    # Copies models/runtime into the staged tree instead of junctioning the
+    # shared _tmp stores.  Junctions are the fast path for local rebuilds; a
+    # self-contained tree behaves like a green install and can be moved or
+    # zipped as one directory.
+    [switch]$SelfContained
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$repo = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+if ($Configuration -notin @('Debug', 'Release')) {
+    throw "Configuration must be Debug or Release: $Configuration"
+}
+if (-not $GuiBin) {
+    # Build.ps1's default tag is `current`; staging must consume that exact
+    # output instead of a one-off tag that silently goes stale.
+    $GuiBin = Join-Path $repo "_tmp\build\gui\current\$Configuration\bin"
+}
+$tmpRoot = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp'))
+$out = [System.IO.Path]::GetFullPath((Join-Path $repo "_tmp\staging\OmniRepere\$Configuration"))
+if (-not $out.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "staging output escaped _tmp: $out"
+}
+
+$guiExe = Join-Path $GuiBin 'OmniRepere.exe'
+if (-not (Test-Path -LiteralPath $guiExe -PathType Leaf)) {
+    throw "GUI binary missing: $guiExe (run tools/gui-verify/Build.ps1 first)"
+}
+$rustDir = Join-Path $repo ("_tmp\target\" + $Configuration.ToLowerInvariant())
+$rustExes = @('personal-searchd.exe', 'personal-indexd.exe', 'personal-queryd.exe', 'ps.exe')
+foreach ($name in $rustExes) {
+    $path = Join-Path $rustDir $name
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "Rust binary missing: $path (run the $Configuration cargo build first)"
+    }
+}
+
+$modelsSource = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\models'))
+$runtimeSource = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\runtime'))
+foreach ($source in @($modelsSource, $runtimeSource)) {
+    if (-not $source.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "staging link target escaped _tmp: $source"
+    }
+    if (-not (Test-Path -LiteralPath $source -PathType Container)) {
+        throw "staging payload source missing: $source"
+    }
+}
+
+# Junction-aware cleanup.  A staged tree may contain `models` and `runtime`
+# junctions; Remove-Item -Recurse would walk through them and delete the real
+# model store.  Reparse points are unlinked, never recursed into.
+function Remove-StagingEntry {
+    param([Parameter(Mandatory)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        if ($item.PSIsContainer) {
+            [System.IO.Directory]::Delete($Path, $false)
+        }
+        else {
+            [System.IO.File]::Delete($Path)
+        }
+        return
+    }
+    if ($item.PSIsContainer) {
+        foreach ($child in Get-ChildItem -LiteralPath $Path -Force) {
+            Remove-StagingEntry -Path $child.FullName
+        }
+        Remove-Item -LiteralPath $Path -Force
+        return
+    }
+    Remove-Item -LiteralPath $Path -Force
+}
+
+if (Test-Path -LiteralPath $out) {
+    foreach ($child in Get-ChildItem -LiteralPath $out -Force) {
+        # `data` holds the index, databases and logs.  Rebuilding binaries and
+        # assets must never discard the user's index, so it survives staging.
+        if ($child.Name -eq 'data') { continue }
+        Remove-StagingEntry -Path $child.FullName
+    }
+}
+else {
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+}
+
+Copy-Item -Path (Join-Path $GuiBin '*') -Destination $out -Recurse -Force
+foreach ($name in $rustExes) {
+    Copy-Item -LiteralPath (Join-Path $rustDir $name) -Destination $out -Force
+}
+
+# PDB/ILK/EXP/LIB are build debris and make a staged app look like a build
+# tree. Runtime payload (DLL/PRI/XBF/WinMD/locales) stays intact.
+# Extension filtering is explicit: Windows PowerShell 5.1's -Include only
+# matches the leaf of a wildcard path and silently copied nothing (or, with
+# -Recurse, behaved differently across hosts) -- a staging tree must not
+# depend on which PowerShell starts the script.
+Get-ChildItem -LiteralPath $out -Recurse -File -Force |
+    Where-Object { $_.Extension -in @('.pdb', '.ilk', '.exp', '.lib') } |
+    Remove-Item -Force
+
+
+# A machine-local leftover "Image File Execution Options" page heap for
+# omnirepere.exe (GlobalFlag 0x02000000, PageHeapFlags 0x3) inflates RSS about
+# 3x and slows every UI operation.  Clearing it needs administrator rights, so
+# the staging tree also publishes a second launch name for the *identical*
+# bytes: IFEO matches on image name, therefore a hard link (never a copy -- a
+# copy can drift out of sync with the primary binary) can be launched
+# page-heap-free by the test harness and by manual QA on such a machine.  The
+# .pri travels with the exe under the same name because unpackaged WinUI
+# resolves its resource index from `<ExeName>.pri`.
+#
+# Hard links have no portable managed API across PowerShell hosts (5.1 runs on
+# .NET Framework, which has no File::CreateHardLink), so staging declares the
+# kernel32 entry point once and fails loudly on a Win32 error.  No
+# -UsingNamespace (5.1 already emits it) and resolves the type through
+# -PassThru because Add-Type puts it in a generated namespace.
+$nativeLink = 'PsNativeLink' -as [type]
+if (-not $nativeLink) {
+    $nativeLink = Add-Type -Name PsNativeLink -MemberDefinition @"
+[DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern bool CreateHardLink(string fileName, string existingFileName, IntPtr securityAttributes);
+"@ -PassThru
+}
+
+$secondaryNames = @('OmniRepereNoHeap.exe', 'OmniRepereNoHeap.pri')
+$primaryNames = @('OmniRepere.exe', 'OmniRepere.pri')
+for ($i = 0; $i -lt $secondaryNames.Length; $i++) {
+    $link = Join-Path $out $secondaryNames[$i]
+    $primary = Join-Path $out $primaryNames[$i]
+    if (-not (Test-Path -LiteralPath $primary -PathType Leaf)) {
+        throw ('cannot hard link staging alias, primary missing: ' + $primary)
+    }
+    if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
+    if (-not $nativeLink::CreateHardLink($link, $primary, [IntPtr]::Zero)) {
+        throw ('failed to create staging alias ' + $link + ' (Win32 error ' +
+            [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() + ')')
+    }
+}
+$modelsLink = Join-Path $out 'models'
+$runtimeLink = Join-Path $out 'runtime'
+if ($SelfContained) {
+    Copy-Item -LiteralPath $modelsSource -Destination $modelsLink -Recurse -Force
+    Copy-Item -LiteralPath $runtimeSource -Destination $runtimeLink -Recurse -Force
+}
+else {
+    New-Item -ItemType Junction -Path $modelsLink -Target $modelsSource | Out-Null
+    New-Item -ItemType Junction -Path $runtimeLink -Target $runtimeSource | Out-Null
+}
+
+# Debug and Release binaries must never share one index/data store: a schema
+# change between builds would make the other staging tree unreadable and would
+# mix benchmark numbers.  Each staged configuration owns `data` inside its own
+# application directory, which is what a green install looks like: index,
+# databases, previews and logs all travel with the binaries.
+$dataDir = Join-Path $out 'data'
+$modelDir = $modelsLink
+$sherpaDir = Join-Path $runtimeLink 'sherpa'
+$config = @"
+# Staging config generated by tools/gui-verify/Stage.ps1.
+# Regenerable: this whole tree lives under _tmp and may be deleted.
+[ipc]
+endpoint_name = "personal-searchd-staging"
+
+[data]
+data_dir = "$($dataDir -replace '\\', '/')"
+
+[index]
+$(if ($AdvancedAnalysis) { 'l2 = true' } else { 'l2 = false' })
+$(if ($AdvancedAnalysis) { 'l2_clip = true' } else { 'l2_clip = false' })
+video_frames = true
+video_asr_seconds = 600
+concepts = true
+watch = "$Watch"
+poll_interval_secs = 300
+"@
+[System.IO.File]::WriteAllText(
+    (Join-Path $out 'config.toml'),
+    $config,
+    [System.Text.UTF8Encoding]::new($false))
+
+# Single source of truth for the staged environment.  The GUI reads this file
+# from its own directory before spawning the supervisor, so a double-clicked
+# staging exe behaves exactly like a dot-sourced shell.
+$envEntries = [ordered]@{
+    PS_GUI_ENDPOINT = '\\.\pipe\personal-searchd-staging'
+    PS_INDEXD_ENDPOINT = 'personal-indexd-staging'
+    PS_MODEL_DIR = $modelDir
+    PS_OCR_MODEL_DIR = (Join-Path $modelsLink 'ppocr')
+    PS_L1_MODEL_DIR = (Join-Path $modelsLink 'picodet')
+    PS_CLIP_MODEL_DIR = (Join-Path $modelsLink 'clip')
+    PS_L2_MODEL_DIR = (Join-Path $modelsLink 'vlm')
+    PS_ASR_DOLPHIN_DIR = (Join-Path $modelsLink 'dolphin')
+    SHERPA_ONNX_DLL_DIR = $sherpaDir
+    PS_DAEMON_EXE = (Join-Path $out 'personal-searchd.exe')
+    PS_DAEMON_CONFIG = (Join-Path $out 'config.toml')
+}
+
+$envLines = New-Object 'System.Collections.Generic.List[string]'
+$envLines.Add('# Staging environment generated by tools/gui-verify/Stage.ps1.')
+foreach ($key in $envEntries.Keys) {
+    $envLines.Add(('{0}={1}' -f $key, $envEntries[$key]))
+}
+[System.IO.File]::WriteAllText(
+    (Join-Path $out 'staging.env'),
+    (($envLines -join "`r`n") + "`r`n"),
+    [System.Text.UTF8Encoding]::new($false))
+
+$scriptLines = New-Object 'System.Collections.Generic.List[string]'
+$scriptLines.Add('# Dot-source this to reproduce the staging daemon environment in a shell.')
+foreach ($key in $envEntries.Keys) {
+    $value = [string]$envEntries[$key]
+    $scriptLines.Add(('$env:{0} = ''{1}''' -f $key, ($value -replace '''', '''''')))
+}
+[System.IO.File]::WriteAllText(
+    (Join-Path $out 'staging-env.ps1'),
+    (($scriptLines -join "`r`n") + "`r`n"),
+    [System.Text.UTF8Encoding]::new($false))
+
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+
+# Manifest covers files physically stored in staging.  Junctions are recorded
+# as links and never traversed, so the manifest stays bounded and cannot hash
+# or count the shared model/runtime stores.
+function Get-StagingRegularFiles {
+    param([Parameter(Mandatory)][string]$Root)
+    $result = New-Object 'System.Collections.Generic.List[object]'
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        foreach ($child in Get-ChildItem -LiteralPath $dir -Force) {
+            if ($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if ($child.PSIsContainer) {
+                $stack.Push($child.FullName)
+            }
+            else {
+                $result.Add($child)
+            }
+        }
+    }
+    return $result
+}
+
+# The manifest describes the application payload only.  `data` is the live
+# index and `models`/`runtime` are multi-gigabyte asset stores, so hashing them
+# would make one staging run cost minutes and produce a manifest that is not a
+# release artifact.  Each asset directory is recorded separately below.
+$manifestRoots = Get-ChildItem -LiteralPath $out -Force |
+    Where-Object { $_.Name -notin @('data', 'models', 'runtime') -and
+        -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
+$files = @($manifestRoots | ForEach-Object {
+    if ($_.PSIsContainer) { Get-StagingRegularFiles -Root $_.FullName } else { $_ }
+}) |
+    Sort-Object FullName |
+    ForEach-Object {
+        [pscustomobject][ordered]@{
+            path = $_.FullName.Substring($out.Length + 1)
+            bytes = $_.Length
+            sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+        }
+    }
+$links = if ($SelfContained) {
+    @()
+}
+else {
+    @(
+        [ordered]@{ path = 'models'; target = $modelsSource },
+        [ordered]@{ path = 'runtime'; target = $runtimeSource }
+    )
+}
+$manifest = [ordered]@{
+    tag = $Tag
+    configuration = $Configuration
+    self_contained = [bool]$SelfContained
+    built_at = (Get-Date).ToUniversalTime().ToString('o')
+    commit = (& git -C $repo rev-parse HEAD)
+    dirty = ((& git -C $repo status --porcelain | Measure-Object).Count -gt 0)
+    gui_bin = $GuiBin
+    data_dir = $dataDir
+    files = $files
+    links = $links
+}
+$manifest | ConvertTo-Json -Depth 5 |
+    Set-Content -LiteralPath (Join-Path $out 'manifest.json') -Encoding utf8
+
+$payloadBytes = ($files | Measure-Object -Property bytes -Sum).Sum
+[ordered]@{
+    staging_root = $out
+    configuration = $Configuration
+    file_count = $files.Count
+    payload_bytes = $payloadBytes
+    gui_exe_sha256 = (Get-FileHash -LiteralPath (Join-Path $out 'OmniRepere.exe') -Algorithm SHA256).Hash
+    daemon_sha256 = (Get-FileHash -LiteralPath (Join-Path $out 'personal-searchd.exe') -Algorithm SHA256).Hash
+    data_dir = $dataDir
+    self_contained = [bool]$SelfContained
+    models_dir = $modelsLink
+    runtime_dir = $runtimeLink
+} | ConvertTo-Json -Depth 3
