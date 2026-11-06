@@ -449,6 +449,16 @@ namespace omni::insights
     {
         std::stable_sort(hits.begin(), hits.end(), [mode](omni::ipc::SearchResult const& a,
             omni::ipc::SearchResult const& b) {
+            // A folder row always leads a file row, whichever column the person
+            // sorted by.  Inside each group the selected mode still decides the
+            // order, so "size" compares folders with folders and files with
+            // files rather than mixing a directory's zero byte count into the
+            // file ranking.
+            const bool aFolder = IsDirectoryHit(a.kind, a.path);
+            const bool bFolder = IsDirectoryHit(b.kind, b.path);
+            if (aFolder != bFolder) {
+                return aFolder;
+            }
             switch (mode) {
             case SortMode::Name: {
                 const bool forward = LessName(a.name, b.name);

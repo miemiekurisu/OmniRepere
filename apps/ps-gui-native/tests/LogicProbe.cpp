@@ -6,6 +6,7 @@
 #include "insights/DuplicatePresentation.h"
 #include "insights/FileOperations.h"
 #include "insights/History.h"
+#include "insights/IndexStats.h"
 #include "insights/Hotkey.h"
 #include "insights/Insights.h"
 #include "insights/KeyState.h"
@@ -1877,7 +1878,7 @@ namespace
         // catch-all is whatever the named sets do not claim.
         Check(TypeFilterExtensions(TypeFilterAll).empty(), L"typefilter.all_owns_no_extension");
         Check(TypeFilterExtensions(TypeFilterOther).empty(), L"typefilter.other_owns_no_extension");
-        CheckCount(TypeFilterExtensions(1u).size(), 10u, L"typefilter.document_extension_count");
+        CheckCount(TypeFilterExtensions(1u).size(), 15u, L"typefilter.document_extension_count");
         CheckEq(TypeFilterExtensions(1u)[0], L"pdf", L"typefilter.document_first_extension");
         CheckCount(TypeFilterExtensions(2u).size(), 10u, L"typefilter.image_extension_count");
         CheckEq(TypeFilterExtensions(2u)[0], L"png", L"typefilter.image_first_extension");
@@ -1888,7 +1889,7 @@ namespace
         // A stale index normalises instead of running off the end of the table.
         Check(TypeFilterExtensions(TypeFilterCount).empty(),
             L"typefilter.extension_index_wraps_to_all");
-        CheckCount(TypeFilterExtensions(TypeFilterCount + 1u).size(), 10u,
+        CheckCount(TypeFilterExtensions(TypeFilterCount + 1u).size(), 15u,
             L"typefilter.extension_index_wraps_to_document");
         // 4294967295 % 6 == 3, so the largest index a caller can hand over names the video set
         // rather than running off the end of the table.
@@ -1898,6 +1899,22 @@ namespace
             L"typefilter.note_hit_is_other");
         Check(TypeFilterIndexForHit(L"file", L"report.pdf") == 1u,
             L"typefilter.pdf_is_document");
+        // Every extension the backend ingests as plain text must reach the document tab; when it
+        // did not, a txt hit was counted under 其他 and the batch histogram under-reported 文档.
+        Check(TypeFilterIndexForHit(L"file", L"readme.txt") == 1u,
+            L"typefilter.txt_is_document");
+        Check(TypeFilterIndexForHit(L"file", L"README.TXT") == 1u,
+            L"typefilter.txt_extension_case_folds");
+        Check(TypeFilterIndexForHit(L"file", L"cn.srt") == 1u,
+            L"typefilter.srt_is_document");
+        Check(TypeFilterIndexForHit(L"file", L"page.html") == 1u,
+            L"typefilter.html_is_document");
+        Check(TypeFilterIndexForHit(L"file", L"page.htm") == 1u,
+            L"typefilter.htm_is_document");
+        Check(TypeFilterIndexForHit(L"file", L"app.log") == 1u,
+            L"typefilter.log_is_document");
+        Check(TypeFilterIndexForHit(L"file", L"book.epub") == 1u,
+            L"typefilter.epub_is_document");
         Check(TypeFilterIndexForHit(L"file", L"PHOTO.JPG") == 2u,
             L"typefilter.image_extension_case_folds");
         // The ASCII fast path inside the extension fold: bench-results/gui-diag traced
@@ -2841,6 +2858,40 @@ namespace
         tied.push_back(row(4, 0.3, L"same", 1ull, 1ull));
         SortHits(tied, SortMode::Size);
         CheckEq(ids(tied), L"4,5", L"workspace.sort_ties_break_on_object_id");
+
+        // Folder rows lead file rows under every sort mode; the selected column
+        // only orders rows inside each group.  Without this, sorting by size put
+        // a directory between two files because its indexed size was zero.
+        std::vector<SearchResult> mixed;
+        SearchResult folderHigh = facetHit(14, L"folder", L"alpha-folder", L"C:\\Work\\alpha-folder\\",
+            1000ull);
+        folderHigh.score = 0.9;
+        folderHigh.indexedSize = 1000ull;
+        SearchResult folderLow = facetHit(12, L"folder", L"zeta-folder", L"C:\\Work\\zeta-folder\\",
+            100ull);
+        folderLow.score = 0.2;
+        folderLow.indexedSize = 1ull;
+        SearchResult fileHigh = facetHit(13, L"file", L"alpha.txt", L"C:\\Work\\alpha.txt",
+            10ull);
+        fileHigh.score = 0.8;
+        fileHigh.indexedSize = 2ull;
+        SearchResult fileLow = facetHit(11, L"file", L"zeta.txt", L"C:\\Work\\zeta.txt",
+            2000ull);
+        fileLow.score = 0.1;
+        fileLow.indexedSize = 2000ull;
+        mixed = { fileHigh, folderLow, fileLow, folderHigh };
+        std::vector<SearchResult> mixedRelevance = mixed;
+        SortHits(mixedRelevance, SortMode::Relevance);
+        CheckEq(ids(mixedRelevance), L"14,12,13,11", L"workspace.sort_folders_lead_relevance");
+        std::vector<SearchResult> mixedName = mixed;
+        SortHits(mixedName, SortMode::Name);
+        CheckEq(ids(mixedName), L"14,12,13,11", L"workspace.sort_folders_lead_name");
+        std::vector<SearchResult> mixedSize = mixed;
+        SortHits(mixedSize, SortMode::Size);
+        CheckEq(ids(mixedSize), L"14,12,11,13", L"workspace.sort_folders_lead_size");
+        std::vector<SearchResult> mixedModified = mixed;
+        SortHits(mixedModified, SortMode::Modified);
+        CheckEq(ids(mixedModified), L"14,12,11,13", L"workspace.sort_folders_lead_modified");
 
         // Doc 75: an incomplete page is reported as incomplete, never as an exact total.
         CheckEq(ResultCountLabel(0u, false), L"0 \u6761\u7ed3\u679c", L"workspace.count_zero");
@@ -9764,21 +9815,21 @@ namespace omni::diagnostics
         insights::LaunchStatusInput paused = caughtUp();
         paused.paused = true;
         paused.contentDocs = 9;
-        CheckEq(insights::LaunchStatusLine(paused), L"索引已暂停 \xB7 文件 12 \xB7 内容 9",
+        CheckEq(insights::LaunchStatusLine(paused), L"索引已暂停 \xB7 文件 12 \xB7 内容段 9",
             L"launchstatus.paused_keeps_counters");
 
         insights::LaunchStatusInput pending = caughtUp();
         pending.pendingWork = true;
         pending.contentDocs = 9;
-        CheckEq(insights::LaunchStatusLine(pending), L"正在后台索引 \xB7 文件 12 \xB7 内容 9",
+        CheckEq(insights::LaunchStatusLine(pending), L"正在后台索引 \xB7 文件 12 \xB7 内容段 9",
             L"launchstatus.pending_work_reports_progress");
 
-        insights::LaunchStatusInput incomplete = caughtUp();
-        incomplete.contentIncomplete = true;
-        incomplete.contentDocs = 9;
-        CheckEq(insights::LaunchStatusLine(incomplete),
-            L"当前索引仍在完善，文档内容/图片理解尚未全部完成 \xB7 文件 12 \xB7 内容 9",
-            L"launchstatus.incomplete_content_is_admitted");
+        // A content plane that lags the object plane is ordinary, not a state the person can act
+        // on: content segments are not files, so a smaller number never means "still indexing".
+        insights::LaunchStatusInput caughtUpPartially = caughtUp();
+        caughtUpPartially.contentDocs = 9;
+        CheckEq(insights::LaunchStatusLine(caughtUpPartially), std::wstring{},
+            L"launchstatus.content_tail_is_not_a_message");
 
         // A daemon that never answered is not a healthy index either: the row says what is being
         // done about it instead of guessing at counts that were never received.
@@ -9792,21 +9843,19 @@ namespace omni::diagnostics
         CheckEq(insights::LaunchStatusLine(unconfigured), L"尚未配置扫描位置，请在设置中添加",
             L"launchstatus.no_roots_points_at_settings");
 
-        // Precedence, because one row tells one story: a pause outranks queued work and queued
-        // work outranks a content tail, while a lost daemon or an unconfigured machine outranks
-        // both -- neither of them can honestly report progress.
+        // Precedence, because one row tells one story: a pause outranks queued work, while a lost
+        // daemon or an unconfigured machine outranks both -- neither of them can honestly report
+        // progress.
         insights::LaunchStatusInput stacked = caughtUp();
         stacked.paused = true;
         stacked.pendingWork = true;
-        stacked.contentIncomplete = true;
-        CheckEq(insights::LaunchStatusLine(stacked), L"索引已暂停 \xB7 文件 12 \xB7 内容 12",
+        CheckEq(insights::LaunchStatusLine(stacked), L"索引已暂停 \xB7 文件 12 \xB7 内容段 12",
             L"launchstatus.paused_outranks_the_rest");
 
         insights::LaunchStatusInput queued = caughtUp();
         queued.pendingWork = true;
-        queued.contentIncomplete = true;
-        CheckEq(insights::LaunchStatusLine(queued), L"正在后台索引 \xB7 文件 12 \xB7 内容 12",
-            L"launchstatus.pending_outranks_incomplete_content");
+        CheckEq(insights::LaunchStatusLine(queued), L"正在后台索引 \xB7 文件 12 \xB7 内容段 12",
+            L"launchstatus.pending_reports_the_counters");
 
         insights::LaunchStatusInput darkPaused = paused;
         darkPaused.daemonUnavailable = true;
@@ -9842,7 +9891,7 @@ namespace omni::diagnostics
         joined.offlineCount = 2;
         joined.hotkeyNotice = L"全局热键配置无效";
         CheckEq(insights::LaunchStatusLine(joined),
-            L"索引已暂停 \xB7 文件 12 \xB7 内容 9 \xB7 2 个源当前离线，已有结果仍可用 \xB7 全局热键配置无效",
+            L"索引已暂停 \xB7 文件 12 \xB7 内容段 9 \xB7 2 个源当前离线，已有结果仍可用 \xB7 全局热键配置无效",
             L"launchstatus.state_and_notices_join_in_order");
 
         // The joiner itself: an empty segment is a no-op, the first segment never pays for a
@@ -9857,7 +9906,7 @@ namespace omni::diagnostics
 
         // Counter formatting is bounded only by what the daemon can report, so both ends of the
         // range are pinned: zero is a real count, and the widest value must not wrap shorter.
-        CheckEq(insights::WithIndexCounters(L"s", 0, 0), L"s \xB7 文件 0 \xB7 内容 0",
+        CheckEq(insights::WithIndexCounters(L"s", 0, 0), L"s \xB7 文件 0 \xB7 内容段 0",
             L"launchstatus.counters_at_zero");
         const std::wstring widest = insights::WithIndexCounters(L"s",
             std::numeric_limits<std::uint64_t>::max(), std::numeric_limits<std::uint64_t>::max());
@@ -9868,16 +9917,15 @@ namespace omni::diagnostics
         // reason to, and it never opens, closes or doubles a separator.
         unsigned int badSilence = 0;
         unsigned int badShape = 0;
-        for (unsigned int mask = 0; mask < 32u; ++mask) {
+        for (unsigned int mask = 0; mask < 16u; ++mask) {
             insights::LaunchStatusInput input;
             input.daemonUnavailable = (mask & 1u) != 0;
             input.noRoots = (mask & 2u) != 0;
             input.paused = (mask & 4u) != 0;
             input.pendingWork = (mask & 8u) != 0;
-            input.contentIncomplete = (mask & 16u) != 0;
             const std::wstring spoken = insights::LaunchStatusLine(input);
             const bool reason = input.daemonUnavailable || input.noRoots || input.paused
-                || input.pendingWork || input.contentIncomplete;
+                || input.pendingWork;
             if (spoken.empty() == reason) { ++badSilence; }
             if (!spoken.empty() && (spoken.front() == 32 || spoken.back() == 32
                 || spoken.rfind(L"\xB7 ", 0) == 0
@@ -9887,6 +9935,60 @@ namespace omni::diagnostics
             L"violations=" + std::to_wstring(badSilence));
         Check(badShape == 0u, L"launchstatus.never_leads_or_doubles_a_separator",
             L"violations=" + std::to_wstring(badShape));
+    }
+
+    void RunIndexStats()
+    {
+        // Wording: the counter is content segments, never files, because one file can produce many
+        // segments and the two numbers are not a progress pair.
+        insights::IndexTotalsInput ready;
+        ready.rootCount = 3;
+        ready.indexedFiles = 15522;
+        ready.objectDocs = 15525;
+        ready.contentDocs = 171420;
+        CheckEq(insights::IndexTotalsLine(ready),
+            L"索引已就绪 \xB7 全部 3 个位置 \xB7 文件 15,522 \xB7 内容段 171,420",
+            L"indexstats.ready_counts_segments");
+
+        // The regression: contentDocs < objectDocs used to print a permanent "still finishing"
+        // notice even though the two numbers count different things.
+        insights::IndexTotalsInput lagging = ready;
+        lagging.contentDocs = 9;
+        CheckEq(insights::IndexTotalsLine(lagging),
+            L"索引已就绪 \xB7 全部 3 个位置 \xB7 文件 15,522 \xB7 内容段 9",
+            L"indexstats.lagging_segments_are_not_a_warning");
+
+        insights::IndexTotalsInput unavailable = ready;
+        unavailable.daemonUnavailable = true;
+        CheckEq(insights::IndexTotalsLine(unavailable), L"后台未响应，索引状态未知",
+            L"indexstats.daemon_loss_owns_the_line");
+
+        insights::IndexTotalsInput noRoots;
+        CheckEq(insights::IndexTotalsLine(noRoots),
+            L"尚未配置扫描位置 \xB7 全部 0 个位置 \xB7 文件 0 \xB7 内容段 0",
+            L"indexstats.no_roots");
+
+        insights::IndexTotalsInput paused = ready;
+        paused.paused = true;
+        paused.pendingChanges = 5;
+        CheckEq(insights::IndexTotalsLine(paused),
+            L"索引已暂停 \xB7 全部 3 个位置 \xB7 文件 15,522 \xB7 内容段 171,420 \xB7 待处理 5",
+            L"indexstats.pause_outranks_pending");
+
+        insights::IndexTotalsInput working = ready;
+        working.pendingChanges = 1;
+        working.heavyPending = 2;
+        CheckEq(insights::IndexTotalsLine(working),
+            L"正在后台索引 \xB7 全部 3 个位置 \xB7 文件 15,522 \xB7 内容段 171,420 \xB7 待处理 1 \xB7 深度待处理 2",
+            L"indexstats.pending_and_heavy_are_named");
+
+        // GroupCount boundaries: no separator below four digits, one at four, and the u64 maximum
+        // must neither wrap nor lose a digit.
+        CheckEq(insights::GroupCount(0), L"0", L"indexstats.group_zero");
+        CheckEq(insights::GroupCount(999), L"999", L"indexstats.group_three_digits");
+        CheckEq(insights::GroupCount(1000), L"1,000", L"indexstats.group_four_digits");
+        CheckEq(insights::GroupCount(std::numeric_limits<std::uint64_t>::max()),
+            L"18,446,744,073,709,551,615", L"indexstats.group_u64_max");
     }
 
     // Marquee: the timing arithmetic behind the horizontal reveal on the selected row.
@@ -10332,6 +10434,7 @@ namespace omni::diagnostics
         matched = run(L"protocol", RunProtocolContract) || matched;
         matched = run(L"renderpacing", RunRenderPacing) || matched;
         matched = run(L"launchstatus", RunLaunchStatus) || matched;
+        matched = run(L"indexstats", RunIndexStats) || matched;
         matched = run(L"previewsurface", RunPreviewSurface) || matched;
         matched = run(L"previewcache", RunPreviewCache) || matched;
         matched = run(L"resultdedupe", RunResultDedupe) || matched;
@@ -10375,6 +10478,7 @@ namespace omni::diagnostics
             RunProtocolContract();
             RunRenderPacing();
             RunLaunchStatus();
+            RunIndexStats();
             RunPreviewSurface();
             RunPreviewCache();
             RunResultDedupe();

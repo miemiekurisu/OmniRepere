@@ -230,15 +230,12 @@ namespace omni::insights
         else if (totals.pendingChanges != 0ull || totals.heavyPending != 0ull) {
             line = L"正在后台索引";
         }
-        else if (totals.contentDocs < totals.objectDocs) {
-            line = L"内容索引仍在完善";
-        }
         else {
             line = L"索引已就绪";
         }
         AppendStatusSegment(line, L"全部 " + std::to_wstring(totals.rootCount) + L" 个位置");
         AppendStatusSegment(line, L"文件 " + GroupCount(totals.indexedFiles));
-        AppendStatusSegment(line, L"内容 " + GroupCount(totals.contentDocs));
+        AppendStatusSegment(line, L"内容段 " + GroupCount(totals.contentDocs));
         if (totals.pendingChanges != 0ull) {
             AppendStatusSegment(line, L"待处理 " + GroupCount(totals.pendingChanges));
         }

@@ -228,8 +228,8 @@ namespace winrt::OmniRepere::implementation
                 + (status.indexMode.empty() ? std::wstring{ L"auto" } : status.indexMode));
             AppendDiagnosticsLine(text, L"后台索引已暂停: " + YesNoText(status.paused));
             AppendDiagnosticsLine(text, L"索引隐藏文件: " + YesNoText(status.includeHidden));
-            AppendDiagnosticsLine(text, L"对象文档: " + std::to_wstring(status.objectDocs));
-            AppendDiagnosticsLine(text, L"内容文档: " + std::to_wstring(status.contentDocs));
+            AppendDiagnosticsLine(text, L"对象记录: " + std::to_wstring(status.objectDocs));
+            AppendDiagnosticsLine(text, L"内容段: " + std::to_wstring(status.contentDocs));
             AppendDiagnosticsLine(text, L"待处理变更: " + std::to_wstring(status.pendingChanges));
             AppendDiagnosticsLine(text, L"深度索引待处理: " + std::to_wstring(status.heavyPending));
             AppendDiagnosticsLine(text, L"排除目录: "

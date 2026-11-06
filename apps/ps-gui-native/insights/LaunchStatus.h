@@ -33,8 +33,6 @@ namespace omni::insights
         bool paused = false;
         // Walk or heavy-lane work is still queued, so the rows on screen may miss a file.
         bool pendingWork = false;
-        // Every file is known but document content and image understanding have not caught up.
-        bool contentIncomplete = false;
         std::uint64_t objectDocs = 0;
         std::uint64_t contentDocs = 0;
         // Offline sources.  The first leaf is named because a leaf is what the person recognises;
@@ -51,7 +49,7 @@ namespace omni::insights
         std::uint64_t contentDocs)
     {
         return state + L" \xB7 文件 " + std::to_wstring(objectDocs)
-            + L" \xB7 内容 " + std::to_wstring(contentDocs);
+            + L" \xB7 内容段 " + std::to_wstring(contentDocs);
     }
 
     // Joins a sentence and its trailing notices without ever starting a line on the separator,
@@ -81,10 +79,6 @@ namespace omni::insights
         }
         else if (input.pendingWork) {
             line = WithIndexCounters(L"正在后台索引", input.objectDocs, input.contentDocs);
-        }
-        else if (input.contentIncomplete) {
-            line = WithIndexCounters(L"当前索引仍在完善，文档内容/图片理解尚未全部完成",
-                input.objectDocs, input.contentDocs);
         }
         // And otherwise the index is healthy, which is not a message.  Notices that still deserve
         // the row are appended below, so an offline source is named even while everything else is

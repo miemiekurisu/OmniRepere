@@ -63,7 +63,7 @@ namespace omni::insights
     {
         static constexpr wchar_t const* document[]{
             L"pdf", L"docx", L"doc", L"txt", L"md", L"xlsx", L"pptx",
-            L"csv", L"rtf", L"ofd",
+            L"csv", L"rtf", L"ofd", L"log", L"htm", L"html", L"srt", L"epub",
         };
         static constexpr wchar_t const* image[]{
             L"png", L"jpg", L"jpeg", L"webp", L"bmp", L"gif", L"svg",

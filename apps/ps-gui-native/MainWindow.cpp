@@ -8964,7 +8964,6 @@ namespace winrt::OmniRepere::implementation
         input.noRoots = status.roots.empty();
         input.paused = status.paused;
         input.pendingWork = status.pendingChanges != 0 || status.heavyPending != 0;
-        input.contentIncomplete = status.contentDocs < status.objectDocs;
         input.objectDocs = status.objectDocs;
         input.contentDocs = status.contentDocs;
         input.offlineCount = offlineCount;

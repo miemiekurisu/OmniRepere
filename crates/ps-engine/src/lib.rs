@@ -1543,6 +1543,19 @@ const fn kind_of(object_id: u64) -> &'static str {
     }
 }
 
+/// First-screen ordering: a folder row always precedes a file row, then the
+/// existing score/id order applies inside each group. Folded folder rows carry
+/// the best child score, so a directory that only matched by name must not be
+/// pushed below unrelated files by a purely numeric comparison.
+fn folder_first_order(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
+    let a_folder = a.kind == "folder";
+    let b_folder = b.kind == "folder";
+    b_folder
+        .cmp(&a_folder)
+        .then_with(|| b.score.total_cmp(&a.score))
+        .then_with(|| a.object_id.cmp(&b.object_id))
+}
+
 /// Rows fed into the directory/entity hierarchy aggregation. A synthetic
 /// folder row is already an aggregate; re-aggregating it would attribute its
 /// evidence to its own parent and double-count it.
@@ -8084,11 +8097,7 @@ impl Engine {
             selected.push(annotated);
         }
 
-        selected.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| a.object_id.cmp(&b.object_id))
-        });
+        selected.sort_by(folder_first_order);
         selected.truncate(requested);
         for hit in selected.iter_mut() {
             if let Some(token) = hit.group_token
@@ -12632,20 +12641,66 @@ mod tests {
         let folded = engine.fold_hits(hits, "电影", 10);
         assert_eq!(folded.len(), 2);
         assert_eq!(
-            folded[0].kind, "file",
-            "the name match outranks the folded folder"
+            folded[0].kind, "folder",
+            "folder rows lead the first screen even with a lower score"
         );
-        assert_eq!(folded[0].object_id, 13);
-        assert_eq!(folded[1].kind, "folder");
+        assert_eq!(folded[1].kind, "file");
+        assert_eq!(folded[1].object_id, 13);
         assert_eq!(
-            folded[1].path,
+            folded[0].path,
             format!("/r/电影{}", std::path::MAIN_SEPARATOR)
         );
         assert!(
-            (folded[1].score - 3.0).abs() < f64::EPSILON,
+            (folded[0].score - 3.0).abs() < f64::EPSILON,
             "folder keeps its best child score"
         );
-        assert!(folded[1].group_token.is_none() && folded[1].duplicates == 0);
+        assert!(folded[0].group_token.is_none() && folded[0].duplicates == 0);
+    }
+
+    #[test]
+    fn folder_first_order_groups_folders_then_files() {
+        let low_folder = folder_row("/r/low/");
+        let high_folder = SearchHit {
+            score: 9.0,
+            ..folder_row("/r/high/")
+        };
+        let high_file = fold_hit(1, 10.0, "/r/high.txt");
+        let low_file = fold_hit(2, 0.1, "/r/low.txt");
+        let mut rows = [
+            low_file.clone(),
+            high_file.clone(),
+            low_folder.clone(),
+            high_folder.clone(),
+        ];
+        rows.sort_by(folder_first_order);
+        assert_eq!(rows[0].path, high_folder.path, "highest-score folder first");
+        assert_eq!(rows[1].path, low_folder.path, "folder before every file");
+        assert_eq!(rows[2].path, high_file.path, "files keep score order");
+        assert_eq!(rows[3].path, low_file.path);
+    }
+
+    #[test]
+    fn folder_first_order_breaks_score_ties_by_object_id() {
+        let first = folder_row("/r/a/");
+        let second = folder_row("/r/b/");
+        let mut rows = [second.clone(), first.clone()];
+        rows.sort_by(folder_first_order);
+        assert_eq!(
+            rows[0].object_id,
+            first.object_id.min(second.object_id),
+            "equal scores stay deterministic"
+        );
+    }
+
+    #[test]
+    fn fold_content_hits_keeps_folder_when_truncating() {
+        let engine = make_engine("folder-first-truncate");
+        let folder = folder_row("/r/电影/");
+        let file = fold_hit(13, 100.0, "/r/电影/name.txt");
+        let folded = engine.fold_content_hits(vec![file, folder.clone()], 1);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].kind, "folder");
+        assert_eq!(folded[0].object_id, folder.object_id);
     }
 
     #[test]
@@ -15019,11 +15074,15 @@ mod tests {
 
         let (_, hits) = engine.search("quarterly report", 10).expect("search");
         assert_eq!(hits.len(), 2, "{hits:?}");
-        // The name-exact hit is promoted above the equally-strong row.
-        assert_eq!(hits[0].name, "quarterly.docx", "{hits:?}");
+        // Folder rows lead the first screen (the folder-first rule), and the
+        // path-only child folds into that row, so its evidence now rides on
+        // the folder's best-child score. The A.5.1 proof is unchanged: the
+        // name-exact file still out-scores that folded row.
+        assert_eq!(hits[0].kind, "folder", "{hits:?}");
+        assert_eq!(hits[1].name, "quarterly.docx", "{hits:?}");
         // Promotion is score-driven: the winner carries the exact-name
         // bonus on top of the shared path evidence.
-        assert!(hits[0].score > hits[1].score, "{hits:?}");
+        assert!(hits[1].score > hits[0].score, "{hits:?}");
     });
 
     timed_test!(search_filtered_hard_extension_filters, 60, {
