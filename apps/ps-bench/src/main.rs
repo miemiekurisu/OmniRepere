@@ -217,6 +217,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::ClearBookmarks
         | Request::ModelStatus
         | Request::HierarchyDirs { .. }
+        | Request::ObjectStatus { .. }
         | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },
@@ -1133,13 +1134,16 @@ fn run_ingest(
         let cpu = proc_stat_cpu_secs().unwrap_or(0.0);
         let (ior, iow) = proc_io_bytes().unwrap_or((0, 0));
         println!(
-            "ingest phase=sample t={:.0}s files={} object_docs={} content_docs={} pending={} heavy={} rss={rss} cpu_s={cpu:.1} io_r={ior} io_w={iow} rate={}f/s",
+            "ingest phase=sample t={:.0}s files={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_enabled={} rss={rss} cpu_s={cpu:.1} io_r={ior} io_w={iow} rate={}f/s",
             elapsed,
             total_files,
             status.object_docs,
             status.content_docs,
             status.pending_changes,
             status.heavy_pending,
+            status.heavy_in_flight,
+            status.heavy_pending_saturated,
+            status.heavy_enabled,
             if elapsed > 0.0 {
                 total_files as f64 / elapsed
             } else {
@@ -1155,6 +1159,8 @@ fn run_ingest(
         let settled = !status.paused
             && status.pending_changes == 0
             && status.heavy_pending == 0
+            && status.heavy_in_flight == 0
+            && !status.heavy_pending_saturated
             && status
                 .roots
                 .iter()
@@ -1186,7 +1192,7 @@ fn run_ingest(
     let cpu = proc_stat_cpu_secs().unwrap_or(0.0);
     let (ior, iow) = proc_io_bytes().unwrap_or((0, 0));
     println!(
-        "ingest phase=final converged={} elapsed_s={:.1} files={} object_docs={} content_docs={} pending={} heavy={} rate={}f/s cpu_s={cpu:.1} cpu_per_1k_files={:.2} rss_final={} rss_peak={} io_r={ior} io_w={iow}",
+        "ingest phase=final converged={} elapsed_s={:.1} files={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_enabled={} rate={}f/s cpu_s={cpu:.1} cpu_per_1k_files={:.2} rss_final={} rss_peak={} io_r={ior} io_w={iow}",
         converged_at.is_some(),
         elapsed,
         total_files,
@@ -1194,6 +1200,9 @@ fn run_ingest(
         final_status.content_docs,
         final_status.pending_changes,
         final_status.heavy_pending,
+        final_status.heavy_in_flight,
+        final_status.heavy_pending_saturated,
+        final_status.heavy_enabled,
         if elapsed > 0.0 {
             total_files as f64 / elapsed
         } else {

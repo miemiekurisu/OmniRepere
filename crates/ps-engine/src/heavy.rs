@@ -64,6 +64,20 @@ pub struct HeavyJob {
     pub revision: u64,
 }
 
+/// Per-object heavy-lane evidence as of one instant.
+///
+/// KI-2026-11-01-08: the durable `b'h'` row alone cannot answer "is this
+/// file already analysed?" because it disappears on completion AND on
+/// abandonment. This snapshot is the queue's share of the answer; the
+/// caller combines it with the durable row and the completion marker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeavyObjectState {
+    pub pending_photo: bool,
+    pub pending_video: bool,
+    pub in_flight_photo: bool,
+    pub in_flight_video: bool,
+}
+
 #[derive(Debug)]
 struct Slot {
     jobs: VecDeque<HeavyJob>,
@@ -267,6 +281,34 @@ impl HeavyQueue {
             .unwrap_or_else(|poison| poison.into_inner())
             .in_flight
             .len()
+    }
+
+    /// Point-in-time evidence for one `(root, object)` pair. One lock
+    /// acquisition; never scans the queue.
+    #[must_use]
+    pub fn state_for(&self, root_id: u64, object_id: u64) -> HeavyObjectState {
+        let slot = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        HeavyObjectState {
+            pending_photo: slot
+                .index
+                .contains_key(&(root_id, object_id, HeavyKind::PhotoAnalyze)),
+            pending_video: slot
+                .index
+                .contains_key(&(root_id, object_id, HeavyKind::VideoAnalyze)),
+            in_flight_photo: slot.in_flight.contains(&(
+                root_id,
+                object_id,
+                HeavyKind::PhotoAnalyze,
+            )),
+            in_flight_video: slot.in_flight.contains(&(
+                root_id,
+                object_id,
+                HeavyKind::VideoAnalyze,
+            )),
+        }
     }
 
     /// Blocks up to `timeout` until at least one job is pending.

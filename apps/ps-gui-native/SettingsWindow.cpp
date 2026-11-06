@@ -588,6 +588,9 @@ namespace winrt::OmniRepere::implementation
                 snapshot.skippedFiles = insights::SumUniqueRootCounts(rootPaths, rootSkipped);
                 snapshot.pendingChanges = index.pendingChanges;
                 snapshot.heavyPending = index.heavyPending;
+                snapshot.heavyInFlight = index.heavyInFlight;
+                snapshot.heavyPendingSaturated = index.heavyPendingSaturated;
+                snapshot.heavyEnabled = index.heavyEnabled;
                 snapshot.paused = index.paused;
                 snapshot.detail = L"索引服务已连接 · 服务版本 " + version;
             }
@@ -2388,6 +2391,9 @@ namespace winrt::OmniRepere::implementation
             snapshot.skippedFiles,
             snapshot.pendingChanges,
             snapshot.heavyPending,
+            snapshot.heavyInFlight,
+            snapshot.heavyPendingSaturated,
+            snapshot.heavyEnabled,
             snapshot.paused);
         IndexProgressText().Text(winrt::hstring{ progress });
         // SetToolTip rather than the XAML attached-property read: the projection exposes the

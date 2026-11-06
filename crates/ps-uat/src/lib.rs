@@ -403,6 +403,8 @@ pub fn wait_converged(endpoint: &str, budget: Duration) -> Result<ps_ipc::IndexS
         };
         let busy = status.pending_changes != 0
             || status.heavy_pending != 0
+            || status.heavy_in_flight != 0
+            || status.heavy_pending_saturated
             || status.roots.iter().any(|root| root.needs_reconcile);
         let same =
             stable
@@ -412,6 +414,8 @@ pub fn wait_converged(endpoint: &str, budget: Duration) -> Result<ps_ipc::IndexS
                         && previous.content_docs == status.content_docs
                         && previous.pending_changes == status.pending_changes
                         && previous.heavy_pending == status.heavy_pending
+                        && previous.heavy_in_flight == status.heavy_in_flight
+                        && previous.heavy_pending_saturated == status.heavy_pending_saturated
                         && previous.roots.iter().zip(status.roots.iter()).all(
                             |(previous, current)| {
                                 previous.hash_computes == current.hash_computes
@@ -427,11 +431,13 @@ pub fn wait_converged(endpoint: &str, budget: Duration) -> Result<ps_ipc::IndexS
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "convergence timeout: docs={}/{}, pending={}, heavy={}, roots_busy={}",
+                "convergence timeout: docs={}/{}, pending={}, heavy={}, heavy_in_flight={}, heavy_saturated={}, roots_busy={}",
                 status.object_docs,
                 status.content_docs,
                 status.pending_changes,
                 status.heavy_pending,
+                status.heavy_in_flight,
+                status.heavy_pending_saturated,
                 status
                     .roots
                     .iter()

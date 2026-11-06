@@ -21,9 +21,11 @@
 #include "insights/Preferences.h"
 #include "insights/PreviewCache.h"
 #include "insights/ResultDedupe.h"
+#include "insights/ResultRowNavigation.h"
 #include "insights/RenderPacing.h"
 #include "insights/RowReconcile.h"
 #include "insights/MenuAnchor.h"
+#include "insights/Marquee.h"
 #include "SettingsWindow.h"
 #include "platform/ShellCapabilities.h"
 #include "platform/MonitorDpi.h"
@@ -834,6 +836,32 @@ namespace winrt::OmniRepere::implementation
             return nullptr;
         }
 
+        // Finds one of a realized row's two text bands by its XAML automation id.  The template
+        // owns those ids, so this is a lookup through the template's control tree rather than a
+        // field of ours; the walk is depth bounded for the same reason the list walk is.
+        ScrollViewer FindRowMarquee(DependencyObject const& root, wchar_t const* automationId,
+            std::uint32_t depth)
+        {
+            constexpr std::uint32_t MaxMarqueeWalkDepth = 24;
+            if (root == nullptr || automationId == nullptr || depth > MaxMarqueeWalkDepth) {
+                return nullptr;
+            }
+            if (auto const viewer = root.try_as<ScrollViewer>()) {
+                if (Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(root)
+                    == winrt::hstring{ automationId }) {
+                    return viewer;
+                }
+            }
+            const std::int32_t count = Media::VisualTreeHelper::GetChildrenCount(root);
+            for (std::int32_t index = 0; index < count; ++index) {
+                if (auto const found = FindRowMarquee(
+                        Media::VisualTreeHelper::GetChild(root, index), automationId, depth + 1)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        }
+
         // Whether the row at `index` is already inside the list viewport.  `ScrollIntoView` costs
         // about 19 ms here whatever it is asked to do -- it is a realization-and-scroll request, not
         // a no-op when the row happens to be on screen already -- and every arrow key plus every
@@ -1071,6 +1099,10 @@ namespace winrt::OmniRepere::implementation
             // else, so listed == copy == -1 is the one row that names no file at all: the line that
             // says how many locations the wire never listed.
             int copy = -1;
+            // The count line is the one no-file row that belongs to the open group.  Pointer
+            // hover there must hold the group instead of starting the leave timer; blank padding
+            // past the answer has no such owner.
+            bool overflow = false;
         };
 
         // The rows and the batch offsets one open group owns.  Kept together so a re-render can
@@ -1612,6 +1644,24 @@ namespace winrt::OmniRepere::implementation
         Microsoft::UI::Dispatching::DispatcherQueueTimer busyTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer hoverTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer collapseTimer{ nullptr };
+        // The selected row's horizontal reveal.  Two bands per row -- title and folder -- each
+        // with its own distance and phase, driven by one repeating timer that only runs while at
+        // least one band is actually scrolling.  UI-thread-only, like every other row fact.
+        struct MarqueeBand
+        {
+            Microsoft::UI::Xaml::Controls::ScrollViewer viewer{ nullptr };
+            omni::insights::Marquee marquee{};
+            // The offset last pushed into the ScrollViewer.  Holds and snap backs repeat the same
+            // value for thousands of ticks; re-issuing ChangeView there costs a scroll update for
+            // no visible pixel.
+            double appliedOffsetPx{ 0.0 };
+        };
+        std::array<MarqueeBand, 2> marqueeBands{};
+        Microsoft::UI::Dispatching::DispatcherQueueTimer marqueeTimer{ nullptr };
+        std::chrono::steady_clock::time_point marqueeLastTick{};
+        // The list virtualizes, so a reveal asked for before layout found a container stays owed
+        // and the layout hook retries it.  A row the panel never realizes simply never scrolls.
+        bool marqueeDirty{};
         Microsoft::UI::Dispatching::DispatcherQueueTimer scrollSettleTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer announceTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer revealTimer{ nullptr };
@@ -1913,6 +1963,10 @@ namespace winrt::OmniRepere::implementation
         implementation->collapseTimer = CreateTimer(HoverCollapseDelayMs, false, [this] { ExpireHoverCollapse(); });
         implementation->scrollSettleTimer = CreateTimer(ScrollSettleDelayMs, false,
             [this] { SetListScrolling(false); });
+        // The reveal only ticks while a selected row overflows, so an idle launcher carries no
+        // animation cost at all.  The interval comes from the state machine that consumes it.
+        implementation->marqueeTimer = CreateTimer(
+            insights::MarqueeTiming{}.tickMs, true, [this] { AdvanceMarquee(); });
         // 18.2: the settle pause in front of the one and only R1 action of the preview column.
         implementation->previewTimer = CreateTimer(PreviewEnrichDelayMs, false, [this]
         {
@@ -3195,6 +3249,16 @@ namespace winrt::OmniRepere::implementation
         // this can honestly do is say that a pass is owed; SyncRowNames runs it once the list has
         // been laid out and the container can speak for itself.
         implementation->rowNamesDirty = true;
+        // Only the selected row owns a moving band.  Any other row changing hands is unrelated to
+        // the reveal, and stopping on every streamed container would drag the marquee back to the
+        // origin several times per second.
+        const std::int32_t selected = ResultList().SelectedIndex();
+        if (selected >= 0 && static_cast<std::int64_t>(args.ItemIndex()) == selected) {
+            // The container the band lives in is the one being recycled, so the stale viewer is
+            // released before the panel takes the row away.
+            StopRowMarquee();
+            implementation->marqueeDirty = true;
+        }
     }
 
     void MainWindow::OnResultPointerMoved(IInspectable const&, Input::PointerRoutedEventArgs const& arguments)
@@ -3229,8 +3293,40 @@ namespace winrt::OmniRepere::implementation
                 // "the main row or the sub-list", so inside a group the pointer neither arms the
                 // expand hover nor starts the leave timer.
                 const int slot = SlotIndexFromSource(element);
+                if (slot >= 0
+                    && static_cast<std::size_t>(slot) < implementation->rowSlots.size()) {
+                    const RowSlot& entry =
+                        implementation->rowSlots[static_cast<std::size_t>(slot)];
+                    if (insights::IsNoFileRowSlot(entry.listed, entry.copy)) {
+                        // The count line belongs to the open group, so holding the pointer there
+                        // must not start the leave timer -- and it pins the group, because a press
+                        // on the line is an operation on the copy list it counts, not a request to
+                        // close it.  Blank padding belongs to nothing and still closes a
+                        // hover-opened group.
+                        const bool overflow = entry.overflow;
+                        AbortDuplicateHover();
+                        if (overflow) {
+                            PinOverflowGroup(slot);
+                            if (implementation->collapseTimer) {
+                                implementation->collapseTimer.Stop();
+                            }
+                        }
+                        else {
+                            ScheduleHoverCollapse();
+                        }
+                        return;
+                    }
+                    // Re-entering any row of the open group cancels a leave timer that was armed
+                    // when the pointer crossed the gap between two rows.
+                    if (implementation->collapseTimer) {
+                        implementation->collapseTimer.Stop();
+                    }
+                }
                 const bool copyRow = slot >= 0
                     && static_cast<std::size_t>(slot) < implementation->rowSlots.size()
+                    && insights::IsFileRowSlot(
+                        implementation->rowSlots[static_cast<std::size_t>(slot)].listed,
+                        implementation->rowSlots[static_cast<std::size_t>(slot)].copy)
                     && implementation->rowSlots[static_cast<std::size_t>(slot)].listed < 0
                     && implementation->rowSlots[static_cast<std::size_t>(slot)].copy >= 0;
                 const std::int64_t objectId = RowIdFromSource(element);
@@ -3274,6 +3370,28 @@ namespace winrt::OmniRepere::implementation
         FrameworkElement element = arguments.OriginalSource().try_as<FrameworkElement>();
         while (element) {
             if (element.try_as<ListViewItem>() != nullptr) {
+                const int slot = SlotIndexFromSource(element);
+                if (slot >= 0
+                    && static_cast<std::size_t>(slot) < implementation->rowSlots.size()) {
+                    const RowSlot& entry =
+                        implementation->rowSlots[static_cast<std::size_t>(slot)];
+                    if (insights::IsNoFileRowSlot(entry.listed, entry.copy)) {
+                        // The count line and blank padding name no file, so a press there must
+                        // not arm the chevron or hand the list a row without an Active Result.
+                        // A press on the count line still pins the group it counts, so the click
+                        // does not fold the copy list back into the main answer.
+                        const bool overflow = entry.overflow;
+                        implementation->pendingChevronId = 0;
+                        AbortDuplicateHover();
+                        if (overflow) {
+                            PinOverflowGroup(slot);
+                            if (implementation->collapseTimer) {
+                                implementation->collapseTimer.Stop();
+                            }
+                        }
+                        return;
+                    }
+                }
                 break;
             }
             // Template-scoped names are not guaranteed to survive on the runtime element,
@@ -5538,7 +5656,16 @@ namespace winrt::OmniRepere::implementation
     // disagree with itself.
     void MainWindow::SyncRowNames()
     {
-        if (!implementation || implementation->updatingRows || !implementation->rowNamesDirty) {
+        if (!implementation || implementation->updatingRows) {
+            return;
+        }
+        // A reveal owed from before layout is measured here, because this hook runs exactly when
+        // the panel has finished placing rows.  It is cleared on success and re-set when the row
+        // is still unrealized or its bands have no viewport yet.
+        if (implementation->marqueeDirty) {
+            StartRowMarquee();
+        }
+        if (!implementation->rowNamesDirty) {
             return;
         }
         implementation->rowNamesDirty = false;
@@ -5578,6 +5705,143 @@ namespace winrt::OmniRepere::implementation
             omni::diag::LatencyLog::Instance().Phase("rows.viewport", measuredAt - viewportAt,
                 viewportDp > 0.0 && viewportDp < 1.0e9 ? static_cast<std::uint64_t>(viewportDp) : 0);
         }
+    }
+
+    // The selected row is the only row whose text moves.  Everything below is UI-thread-only:
+    // the timer, the containers it measures and the phases it advances.
+    void MainWindow::StartRowMarquee()
+    {
+        if (!implementation) {
+            return;
+        }
+        implementation->marqueeDirty = false;
+        const int selected = ResultList().SelectedIndex();
+        if (implementation->reducedMotion || SystemDisablesAnimations()
+            || implementation->listScrolling || implementation->updatingRows || selected < 0
+            || implementation->windowHandle == nullptr
+            || !IsWindowVisible(implementation->windowHandle)) {
+            StopRowMarquee();
+            return;
+        }
+        ListViewItem container{ nullptr };
+        if (auto const realized = ResultList()
+                .ContainerFromIndex(static_cast<std::uint32_t>(selected)).try_as<ListViewItem>()) {
+            container = realized;
+        }
+        if (container == nullptr) {
+            // The panel has not realized the selected row yet.  Leaving the work owed lets the
+            // layout hook retry; StopRowMarquee released any band that belonged to the old row.
+            implementation->marqueeDirty = true;
+            StopRowMarquee();
+            return;
+        }
+        constexpr wchar_t const* bandIds[2] = { L"TitleMarquee", L"LocationMarquee" };
+        bool anyRunning = false;
+        bool unmeasured = false;
+        for (std::size_t index = 0; index < implementation->marqueeBands.size(); ++index) {
+            auto& band = implementation->marqueeBands[index];
+            // The band is about to point at another row.  The row it leaves must not keep a
+            // half-scrolled offset: once this container is recycled it would show a name starting
+            // mid-word with no ellipsis, which reads as corrupt data rather than as an overflow.
+            if (band.viewer) {
+                band.viewer.ChangeView(winrt::Windows::Foundation::IReference<double>{ 0.0 },
+                    nullptr, nullptr, true);
+                band.viewer = nullptr;
+                band.appliedOffsetPx = 0.0;
+            }
+            band.marquee.Stop();
+            band.viewer = FindRowMarquee(container, bandIds[index], 0);
+            if (band.viewer == nullptr) {
+                continue;
+            }
+            // A recycled band keeps whatever offset its last occupant left, and a marquee that
+            // begins mid-word is the one thing this feature must never do.
+            band.viewer.ChangeView(winrt::Windows::Foundation::IReference<double>{ 0.0 }, nullptr, nullptr, true);
+            band.appliedOffsetPx = 0.0;
+            const double extent = band.viewer.ExtentWidth();
+            const double viewport = band.viewer.ViewportWidth();
+            if (!std::isfinite(extent) || !std::isfinite(viewport)
+                || extent <= 0.0 || viewport <= 0.0) {
+                unmeasured = true;
+                continue;
+            }
+            const double distance = extent - viewport;
+            if (!std::isfinite(distance) || distance < 1.0) {
+                continue;
+            }
+            if (band.marquee.Start(distance)) {
+                anyRunning = true;
+            }
+        }
+        if (!anyRunning) {
+            implementation->marqueeDirty = unmeasured;
+            StopRowMarquee();
+            return;
+        }
+        implementation->marqueeLastTick = std::chrono::steady_clock::now();
+        if (implementation->marqueeTimer) {
+            implementation->marqueeTimer.Start();
+        }
+    }
+
+    void MainWindow::AdvanceMarquee()
+    {
+        if (!implementation) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (implementation->marqueeLastTick.time_since_epoch().count() == 0) {
+            implementation->marqueeLastTick = now;
+            return;
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - implementation->marqueeLastTick).count();
+        implementation->marqueeLastTick = now;
+        if (elapsed <= 0) {
+            return;
+        }
+        const int step = static_cast<int>(std::min<std::int64_t>(
+            elapsed, omni::insights::MaxMarqueeAdvanceMs));
+        bool anyRunning = false;
+        for (auto& band : implementation->marqueeBands) {
+            if (!band.marquee.Running()) {
+                continue;
+            }
+            band.marquee.Advance(step);
+            if (band.viewer) {
+                const double offset = band.marquee.OffsetPx();
+                if (offset != band.appliedOffsetPx) {
+                    band.viewer.ChangeView(winrt::Windows::Foundation::IReference<double>{ offset },
+                        nullptr, nullptr, true);
+                    band.appliedOffsetPx = offset;
+                }
+            }
+            anyRunning = anyRunning || band.marquee.Running();
+        }
+        if (!anyRunning) {
+            StopRowMarquee();
+        }
+    }
+
+    void MainWindow::StopRowMarquee()
+    {
+        if (!implementation) {
+            return;
+        }
+        if (implementation->marqueeTimer) {
+            implementation->marqueeTimer.Stop();
+        }
+        for (auto& band : implementation->marqueeBands) {
+            band.marquee.Stop();
+            if (band.viewer) {
+                // Leaving a recycled band one pixel off the origin would be indistinguishable from
+                // a row that simply does not fit, so the offset is released with the reference.
+                band.viewer.ChangeView(winrt::Windows::Foundation::IReference<double>{ 0.0 }, nullptr, nullptr, true);
+                band.viewer = nullptr;
+            }
+            band.appliedOffsetPx = 0.0;
+        }
+        implementation->marqueeLastTick = {};
     }
 
     winrt::OmniRepere::ResultItem MainWindow::SelectedItem()
@@ -5632,40 +5896,64 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return 0;
         }
-        return static_cast<int>(std::min(implementation->realRowCount,
-            static_cast<std::size_t>(ResultList().Items().Size())));
+        const std::size_t limit = std::min(implementation->realRowCount,
+            static_cast<std::size_t>(ResultList().Items().Size()));
+        const std::size_t files =
+            insights::ResultFileRowCount(implementation->rowSlots, limit);
+        return static_cast<int>(files < insights::MaxResultRowIndex
+            ? files : insights::MaxResultRowIndex);
     }
 
     void MainWindow::SelectNext()
     {
-        const int count = NavigableRowCount();
-        if (count == 0) {
+        if (!implementation) {
+            return;
+        }
+        const std::size_t limit = std::min(implementation->realRowCount,
+            static_cast<std::size_t>(ResultList().Items().Size()));
+        if (insights::ResultFileRowCount(implementation->rowSlots, limit) == 0) {
             return;
         }
         AbortDuplicateHover();
-        int index = ResultList().SelectedIndex();
-        index = index < 0 ? 0 : std::min(index + 1, count - 1);
-        ResultList().SelectedIndex(index);
-        ScrollRowIntoView(ResultList(), index);
+        int next = insights::NextResultFileRow(
+            implementation->rowSlots, limit, ResultList().SelectedIndex());
+        if (next < 0) {
+            next = insights::LastResultFileRow(implementation->rowSlots, limit);
+        }
+        if (next < 0) {
+            return;
+        }
+        ResultList().SelectedIndex(next);
+        ScrollRowIntoView(ResultList(), next);
         // The arrow key reached the last row the card is holding.  Whether the answer has more to give
         // is a size comparison against the batch, so the key that reveals it costs nothing when it is
         // already showing everything there is.
-        if (index >= count - 1) {
+        if (next >= insights::LastResultFileRow(implementation->rowSlots, limit)) {
             ExtendResultPage();
         }
     }
 
     void MainWindow::SelectPrevious()
     {
-        const int count = NavigableRowCount();
-        if (count == 0) {
+        if (!implementation) {
+            return;
+        }
+        const std::size_t limit = std::min(implementation->realRowCount,
+            static_cast<std::size_t>(ResultList().Items().Size()));
+        if (insights::ResultFileRowCount(implementation->rowSlots, limit) == 0) {
             return;
         }
         AbortDuplicateHover();
-        int index = ResultList().SelectedIndex();
-        index = index < 0 ? 0 : std::max(index - 1, 0);
-        ResultList().SelectedIndex(index);
-        ScrollRowIntoView(ResultList(), index);
+        int previous = insights::PreviousResultFileRow(
+            implementation->rowSlots, limit, ResultList().SelectedIndex());
+        if (previous < 0) {
+            previous = insights::FirstResultFileRow(implementation->rowSlots, limit);
+        }
+        if (previous < 0) {
+            return;
+        }
+        ResultList().SelectedIndex(previous);
+        ScrollRowIntoView(ResultList(), previous);
     }
 
     // Guide 5/11: PageDown/PageUp move the Active Result by one screenful of rows -- the same page
@@ -5673,20 +5961,32 @@ namespace winrt::OmniRepere::implementation
     // page size the step degenerates to one row, so a short list cannot jump past its own end.
     void MainWindow::PageResults(bool forward)
     {
-        const int count = NavigableRowCount();
-        if (count == 0) {
+        if (!implementation) {
+            return;
+        }
+        const std::size_t limit = std::min(implementation->realRowCount,
+            static_cast<std::size_t>(ResultList().Items().Size()));
+        if (insights::ResultFileRowCount(implementation->rowSlots, limit) == 0) {
             return;
         }
         AbortDuplicateHover();
-        const int index = ResultList().SelectedIndex();
+        const int count = NavigableRowCount();
         const int page = insights::launcher::VisibleRowCount(count) > 0
             ? insights::launcher::VisibleRowCount(count) : 1;
-        const int next = forward
-            ? std::min(index < 0 ? 0 : index + page, count - 1)
-            : std::max(index < 0 ? 0 : index - page, 0);
+        int next = insights::PageResultFileRow(implementation->rowSlots, limit,
+            ResultList().SelectedIndex(), page, forward);
+        if (next < 0) {
+            next = forward
+                ? insights::LastResultFileRow(implementation->rowSlots, limit)
+                : insights::FirstResultFileRow(implementation->rowSlots, limit);
+        }
+        if (next < 0) {
+            return;
+        }
         ResultList().SelectedIndex(next);
         ScrollRowIntoView(ResultList(), next);
-        if (next >= count - 1) {
+        if (forward
+            && next >= insights::LastResultFileRow(implementation->rowSlots, limit)) {
             ExtendResultPage();
         }
     }
@@ -5857,6 +6157,42 @@ namespace winrt::OmniRepere::implementation
         SetRowExpanded(item, implementation->pinnedObjectId != item.ObjectId(), true);
     }
 
+    bool MainWindow::PinOverflowGroup(int slot)
+    {
+        if (!implementation || slot < 0
+            || static_cast<std::size_t>(slot) >= implementation->rowSlots.size()) {
+            return false;
+        }
+        // Read the row's identity before pinning: SetRowExpanded rebuilds rowSlots, so a reference
+        // into it would dangle by the time the call returns.
+        if (!implementation->rowSlots[static_cast<std::size_t>(slot)].overflow) {
+            return false;
+        }
+        const std::size_t limit = std::min(
+            implementation->realRowCount,
+            std::min(implementation->rowSlots.size(), implementation->rows.size()));
+        const int owner = insights::OwningParentRowForSlot(implementation->rowSlots, limit, slot);
+        if (owner < 0 || static_cast<std::size_t>(owner) >= implementation->rows.size()) {
+            return false;
+        }
+        const std::int64_t objectId =
+            implementation->rows[static_cast<std::size_t>(owner)].ObjectId();
+        if (objectId == 0) {
+            return false;
+        }
+        // Already pinned: pinning again would rebuild every row under a stationary pointer.
+        if (objectId == implementation->pinnedObjectId) {
+            return true;
+        }
+        const winrt::OmniRepere::ResultItem parent = FindRenderedItem(objectId);
+        if (parent == nullptr || parent.DuplicateVisibility() == Visibility::Collapsed) {
+            return false;
+        }
+        // The count line is the label of the group above it, so pressing it keeps that group open
+        // rather than letting the hover that opened it expire back to the main list.
+        SetRowExpanded(parent, true, true);
+        return true;
+    }
     bool MainWindow::CollapseActiveRow()
     {
         if (!implementation) {
@@ -5881,15 +6217,92 @@ namespace winrt::OmniRepere::implementation
         return true;
     }
 
-    void MainWindow::OnResultSelectionChanged(IInspectable const&, SelectionChangedEventArgs const&)
+    void MainWindow::OnResultSelectionChanged(
+        IInspectable const&, SelectionChangedEventArgs const& arguments)
     {
-        if (!implementation || implementation->updatingRows) {
+        if (!implementation) {
             return;
+        }
+        // The row under the caret changed hands, so its reveal is owed a fresh measure even while
+        // a render transaction is running: the layout hook that runs afterwards is what retries.
+        implementation->marqueeDirty = true;
+        if (implementation->updatingRows) {
+            return;
+        }
+        const int selected = ResultList().SelectedIndex();
+        if (selected >= 0
+            && static_cast<std::size_t>(selected) < implementation->rowSlots.size()
+            && insights::IsNoFileRowSlot(
+                implementation->rowSlots[static_cast<std::size_t>(selected)].listed,
+                implementation->rowSlots[static_cast<std::size_t>(selected)].copy)) {
+            // A native ListView still selects a row that names no file.  Put the Active Result
+            // back before the inspector or preview reads it; a row without a file is a label, not
+            // an answer.
+            RepairSelectionAfterNoFileRow(arguments);
         }
         // Guide 6.1: the Active Result may have moved by keyboard or pointer; the right column
         // follows it instead of showing a stale object.
         UpdateDetailsPanel();
         UpdatePreview();
+        // Post it so the attempt happens after this frame's layout; if the panel has still not
+        // realized the row, the layout hook keeps the work owed rather than inventing a container.
+        PostToUi([this] { StartRowMarquee(); });
+    }
+
+    void MainWindow::RepairSelectionAfterNoFileRow(
+        SelectionChangedEventArgs const& arguments)
+    {
+        if (!implementation) {
+            return;
+        }
+        const std::size_t limit = std::min(
+            implementation->realRowCount,
+            static_cast<std::size_t>(ResultList().Items().Size()));
+        int target = -1;
+        // The row that held the Active Result before this change is the only honest target.
+        // RemovedItems is the one place the list still names it after the selection moved.
+        const auto removed = arguments.RemovedItems();
+        for (std::uint32_t index = removed.Size(); index > 0 && target < 0; --index) {
+            const auto removedItem =
+                removed.GetAt(index - 1).try_as<winrt::OmniRepere::ResultItem>();
+            if (removedItem == nullptr) {
+                continue;
+            }
+            const std::int64_t objectId = removedItem.ObjectId();
+            if (objectId == 0) {
+                continue;
+            }
+            for (std::size_t row = 0; row < limit; ++row) {
+                if (implementation->rows[row] != removedItem) {
+                    continue;
+                }
+                const RowSlot& slot = implementation->rowSlots[row];
+                if (insights::IsFileRowSlot(slot.listed, slot.copy)
+                    && implementation->rows[row].ObjectId() == objectId) {
+                    target = static_cast<int>(row);
+                }
+                break;
+            }
+            if (target < 0) {
+                for (std::size_t row = 0; row < limit; ++row) {
+                    const RowSlot& slot = implementation->rowSlots[row];
+                    if (insights::IsFileRowSlot(slot.listed, slot.copy)
+                        && implementation->rows[row].ObjectId() == objectId) {
+                        target = static_cast<int>(row);
+                        break;
+                    }
+                }
+            }
+        }
+        if (target < 0) {
+            target = insights::NearestResultFileRow(
+                implementation->rowSlots, limit, ResultList().SelectedIndex());
+        }
+        {
+            const RestoreFlag updating{ implementation->updatingRows };
+            implementation->updatingRows = true;
+            ResultList().SelectedIndex(target);
+        }
     }
     void MainWindow::UpdatePreview()
     {
@@ -6950,9 +7363,15 @@ namespace winrt::OmniRepere::implementation
             MaybeExtendForScroll();
             // The gesture is over, so the next wheel burst may spend its one page.
             implementation->wheelPageConsumed = false;
+            // The selection may have been virtualized away mid-gesture; the reveal is re-measured
+            // once the wheel has stopped rather than fighting the list for the viewport.
+            implementation->marqueeDirty = true;
+            PostToUi([this] { StartRowMarquee(); });
             return;
         }
         AbortDuplicateHover();
+        // A list being wheeled is not a place for horizontal motion.
+        StopRowMarquee();
         if (implementation->scrollSettleTimer) {
             implementation->scrollSettleTimer.Stop();
             implementation->scrollSettleTimer.Start();
@@ -7059,7 +7478,7 @@ namespace winrt::OmniRepere::implementation
             }
             if (group->second.overflow != nullptr) {
                 nextRows.push_back(group->second.overflow);
-                nextSlots.push_back(RowSlot{ -1, -1 });
+                nextSlots.push_back(RowSlot{ -1, -1, true });
             }
         }
         // The positions past the answer stay on the list, painted blank.  Releasing a realized
@@ -7214,6 +7633,9 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        // Every row is about to be released, so the bands must stop before the containers do.
+        StopRowMarquee();
+        implementation->marqueeDirty = false;
         // Emptying the list is a change of hands like any other: Clear() and the dropped selection
         // raise the same removal and selection events the row pass guards against, and those handlers
         // answer "which file is this row?" out of the row tables.  Clearing the tables first would
@@ -7714,6 +8136,9 @@ namespace winrt::OmniRepere::implementation
                     : insights::launcher::kCompactWidthDp,
                 workWidthDp),
             roomWidthDp);
+        // The column width is what decides whether a name or folder overflows, so a width change
+        // owes the selected row a fresh measurement.
+        implementation->marqueeDirty = true;
         if (auto panel = DetailsPanel()) {
             panel.Width(static_cast<double>(insights::launcher::PreviewColumnDp(
                 implementation->surfaceWidthDp)));
@@ -9127,6 +9552,10 @@ namespace winrt::OmniRepere::implementation
         if (implementation->scrollSettleTimer) {
             implementation->scrollSettleTimer.Stop();
         }
+        // A hidden launcher has no row to reveal, and the container that carries the bands is
+        // about to be released with the surface.
+        StopRowMarquee();
+        implementation->marqueeDirty = false;
         if (implementation->announceTimer) {
             implementation->announceTimer.Stop();
         }

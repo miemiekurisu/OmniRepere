@@ -691,6 +691,10 @@ namespace omni::ipc
             else if (kind == L"section") result.evidenceLabel = L"章节";
             else if (kind == L"ocr") result.evidenceLabel = L"OCR";
             else if (kind == L"semantic") result.evidenceLabel = L"相关内容";
+            // A folder row means the query matched an ancestor directory name, not the
+            // file itself; the engine folded those rows so the list cannot be flooded by
+            // descendants that only inherited the folder's name.
+            else if (kind == L"folder") result.evidenceLabel = L"文件夹匹配";
             else result.evidenceLabel = std::move(kind);
         }
 
@@ -1697,6 +1701,15 @@ namespace omni::ipc
         status.videoFrames = reader.Byte() != 0;
         status.videoAsrSeconds = reader.Varint();
         status.concepts = reader.Byte() != 0;
+        // KI-2026-11-01-02 trailing fields.  A daemon that ends at `concepts`
+        // is older, not truncated; a frame that stops inside this group still
+        // trips the reader's truncation check.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.heavyPendingSaturated = reader.Byte() != 0;
+        status.heavyInFlight = reader.Varint();
+        status.heavyEnabled = reader.Byte() != 0;
         return status;
     }
 

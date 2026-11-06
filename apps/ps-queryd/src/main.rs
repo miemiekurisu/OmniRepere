@@ -375,6 +375,7 @@ fn should_serve_locally(request: &Request) -> bool {
         // empty-mirror reason. These own identity rows the mirror does not
         // have, so forwarding them is a correctness requirement, not a default.
         Request::IndexStatus
+        | Request::ObjectStatus { .. }
         | Request::TimeNeighbors { .. }
         | Request::SimilarTo { .. }
         | Request::PhotoSimilar { .. }
@@ -614,6 +615,10 @@ mod tests {
             },
             Request::RemoveRoot { id: 1 },
             Request::IndexStatus,
+            Request::ObjectStatus {
+                root_id: 1,
+                object_id: 2,
+            },
             Request::SetRoot {
                 id: 1,
                 enabled: true,

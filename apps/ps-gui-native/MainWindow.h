@@ -3,6 +3,7 @@
 #include "insights/FileMeta.h"
 #include "insights/MenuAnchor.h"
 #include "insights/PreviewDecode.h"
+#include "insights/Marquee.h"
 #include "platform/ShellIcons.h"
 #include "MainWindow.g.h"
 #include <chrono>
@@ -23,7 +24,7 @@ namespace winrt::OmniRepere::implementation
         void OnFilterChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnFilterKeyDown(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
         void OnResultKeyDown(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
-        void OnResultSelectionChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void OnResultSelectionChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const& arguments);
         void OnResultActivated(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::DoubleTappedRoutedEventArgs const&);
         void OnResultRightTapped(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::RightTappedRoutedEventArgs const&);
         void OnResultContainerChanging(Microsoft::UI::Xaml::Controls::ListViewBase const&, Microsoft::UI::Xaml::Controls::ContainerContentChangingEventArgs const&);
@@ -354,10 +355,20 @@ namespace winrt::OmniRepere::implementation
         // Name the realized rows from the containers that show them, once the list has been laid
         // out.  Owed by SyncRowSlots and by the container-changing event.
         void SyncRowNames();
+        // The horizontal reveal for the selected row: hold at the start, scroll to the tail,
+        // rest there for two seconds, snap back, repeat.  Only the selected row animates, and
+        // only when its title or folder is wider than the column it is painted in.
+        void StartRowMarquee();
+        void StopRowMarquee();
+        void AdvanceMarquee();
 
         void ApplyExpansionState();
         void SetRowExpanded(winrt::OmniRepere::ResultItem const& item, bool expand, bool pinned);
         void HandleChevronToggle(winrt::OmniRepere::ResultItem const& item);
+        // The duplicate count line names no file, but it belongs to the group above it.  Pressing
+        // or holding the pointer on it pins that group so the count does not close the very list
+        // it is counting.  Answers whether a group was found and is now pinned.
+        bool PinOverflowGroup(int slot);
         bool CollapseActiveRow();
         std::int64_t RowIdFromSource(winrt::Windows::Foundation::IInspectable const& source);
         // The list position a pointer event came from, or -1.  A position in the list is no longer a
@@ -367,6 +378,10 @@ namespace winrt::OmniRepere::implementation
         // The file a list position shows, or nothing when the row names no file at all.  The one
         // answer to that question, shared by the inspector, Quick Look, Enter and the shell menu.
         std::optional<omni::ipc::SearchResult> SlotHit(int slot);
+        // A selection that landed on the duplicate count line or blank padding is repaired to
+        // the file row the person was on, so a no-file row never becomes the Active Result.
+        void RepairSelectionAfterNoFileRow(
+            Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const& arguments);
         // How many list positions name a file.  The list holds the page as well as the answer, so
         // the arrows, PageUp/PageDown and the page-extension trigger all count these.
         int NavigableRowCount();

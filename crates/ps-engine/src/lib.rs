@@ -18,8 +18,8 @@ use ps_fs::{
 
 use ps_ipc::{
     HierarchyDir, IndexAction, IndexMode, IndexStatus, ModelLaneStatus, ModelStatus,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo, RootStatus, SearchFilter,
-    SearchFilterExpr, SearchHit,
+    ObjectHeavyStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo, RootStatus,
+    SearchFilter, SearchFilterExpr, SearchHit,
 };
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{
@@ -37,6 +37,7 @@ mod decoded_meta;
 pub mod dupplane;
 pub mod ebook;
 mod embed_cache;
+mod folder_fold;
 pub mod heavy;
 pub mod hierarchy;
 mod timeline;
@@ -52,6 +53,23 @@ pub(crate) const HEAVY_BATCH: usize = 16;
 pub(crate) const HEAVY_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 /// Worker cadence: governor-gate re-check + queue wait granularity.
 pub(crate) const HEAVY_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+/// KI-2026-11-01-02: durable heavy-pending census page size. The status
+/// call must report a truthful backlog without an unbounded state walk;
+/// 1024 keys per page x 256 pages caps the work at ~262k rows (§6/§9.1).
+pub(crate) const HEAVY_STATUS_PAGE: usize = 1024;
+pub(crate) const HEAVY_STATUS_MAX_PAGES: usize = 256;
+/// `IndexStatus` is polled about once a second by the GUI. Re-scanning the
+/// durable backlog on every poll would compete with the heavy worker it is
+/// describing, so a snapshot younger than this is reused.
+const HEAVY_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Point-in-time durable heavy-backlog census. Cached so a 1 Hz
+/// `IndexStatus` poll cannot turn into repeated state walks.
+#[derive(Debug, Clone, Copy)]
+struct HeavyPendingSnapshot {
+    at: Instant,
+    count: u64,
+    saturated: bool,
+}
 /// Operator lever: default on, `PS_HEAVY_LANES=0` forces synchronous lanes.
 const HEAVY_GATE_ENV: &str = "PS_HEAVY_LANES";
 pub mod identity;
@@ -1518,9 +1536,21 @@ const fn kind_of(object_id: u64) -> &'static str {
         "schedule"
     } else if object_id & SETTING_ID_PREFIX == SETTING_ID_PREFIX {
         "setting"
+    } else if object_id & folder_fold::FOLDER_ID_PREFIX == folder_fold::FOLDER_ID_PREFIX {
+        "folder"
     } else {
         "file"
     }
+}
+
+/// Rows fed into the directory/entity hierarchy aggregation. A synthetic
+/// folder row is already an aggregate; re-aggregating it would attribute its
+/// evidence to its own parent and double-count it.
+fn hierarchy_input(hits: Vec<SearchHit>) -> Vec<(String, f64)> {
+    hits.into_iter()
+        .filter(|hit| hit.kind != "folder")
+        .map(|hit| (hit.path, hit.score))
+        .collect()
 }
 
 /// Logs the guard's own view of this machine so the operator can see, in the
@@ -1613,6 +1643,12 @@ pub struct Engine {
     heavy_stop: Arc<std::sync::atomic::AtomicBool>,
     heavy_join: Mutex<Option<std::thread::JoinHandle<usize>>>,
     heavy_router: Arc<HeavyRouter>,
+    /// KI-2026-11-01-02: cached durable backlog census (TTL bounded).
+    heavy_pending_cache: Mutex<Option<HeavyPendingSnapshot>>,
+    /// Whether this plane can run deep-analysis lanes. The ingest plane
+    /// reports the artifact/gate outcome; the read-only query mirror reports
+    /// `true` because it describes the owning ingest plane, not itself.
+    heavy_enabled: bool,
     /// Query-side CLIP text-tower idle reaper (one bounded thread). The
     /// ingest plane keeps `stop = true` and no handle: only the query mirror
     /// ever opens the query-text session.
@@ -2952,6 +2988,8 @@ impl Engine {
             heavy_stop,
             heavy_join: Mutex::new(heavy_join),
             heavy_router,
+            heavy_pending_cache: Mutex::new(None),
+            heavy_enabled: heavy_available,
             clip_reaper_stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             clip_reaper_join: Mutex::new(None),
             business_lock: Arc::new(Mutex::new(())),
@@ -3311,6 +3349,8 @@ impl Engine {
             heavy_stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             heavy_join: Mutex::new(None),
             heavy_router: Arc::new(HeavyRouter::new()),
+            heavy_pending_cache: Mutex::new(None),
+            heavy_enabled: true,
             clip_reaper_stop,
             clip_reaper_join,
             business_lock: Arc::new(Mutex::new(())),
@@ -3435,9 +3475,14 @@ impl Engine {
                     // B6: the durable row keys shape only; kind is derived
                     // from the stored path's extension so photo vs. keyframe
                     // work reroutes to the correct updater after restart.
-                    let ext = path
-                        .extension()
-                        .map_or_else(String::new, |e| e.to_string_lossy().into_owned());
+                    // Route through `indexer::path_extension` (ASCII
+                    // lowercase) for exactly the same reason the live scan
+                    // does: `is_video_ext` is a lowercase table and real
+                    // files carry `.MP4` / `.MKV` freely. Only the kind is
+                    // normalized here; the stored `path` keeps its original
+                    // bytes, so case-sensitive filesystems still see two
+                    // distinct objects for `a.mp4` and `a.MP4`.
+                    let ext = crate::indexer::path_extension(&path);
                     let kind = if ps_media::video::is_video_ext(&ext) {
                         heavy::HeavyKind::VideoAnalyze
                     } else {
@@ -5859,13 +5904,20 @@ impl Engine {
             self.check_cancel(cancel)?;
             let fuzzy = self.lexical_core_filtered(query, fetch, &[], None, cancel, true)?;
             if !fuzzy.0.is_empty() {
-                let hits = self
-                    .fold_content_hits(self.hits_from_merged(fuzzy.0.into_iter(), query), top_k);
+                let hits = self.fold_hits(
+                    self.hits_from_merged(fuzzy.0.into_iter(), query),
+                    query,
+                    top_k,
+                );
                 return Ok((fuzzy.1, hits));
             }
         }
         let merged = self.semantic_fusion_with_cancel(merged, query, fetch, cancel, &[], None)?;
-        let hits = self.fold_content_hits(self.hits_from_merged(merged.into_iter(), query), top_k);
+        let hits = self.fold_hits(
+            self.hits_from_merged(merged.into_iter(), query),
+            query,
+            top_k,
+        );
         // Cache only when no plane mutated across the query, so the stored
         // result is consistent with `sig`.
         if let Some(sig) = signature
@@ -5912,7 +5964,10 @@ impl Engine {
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<(u64, Vec<hierarchy::DirAggregate>), String> {
         let (generation, hits) = self.search_with_cancel(query, top_k, cancel)?;
-        let input: Vec<(String, f64)> = hits.into_iter().map(|hit| (hit.path, hit.score)).collect();
+        // A folder row is the aggregate itself; feeding it back into the
+        // directory aggregate would attribute it to its own parent and
+        // double-count the folder's evidence.
+        let input = hierarchy_input(hits);
         Ok((generation, hierarchy::aggregate_by_directory(&input, top_k)))
     }
 
@@ -5927,7 +5982,7 @@ impl Engine {
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<Vec<hierarchy::EntityAggregate>, String> {
         let (_, hits) = self.search_with_cancel(query, top_k, cancel)?;
-        let input: Vec<(String, f64)> = hits.into_iter().map(|hit| (hit.path, hit.score)).collect();
+        let input = hierarchy_input(hits);
         Ok(hierarchy::aggregate_by_entity(&input, projector, top_k))
     }
 
@@ -6756,8 +6811,11 @@ impl Engine {
                 .lexical_core_filtered(query, fetch, &[], None, cancel, true)?
                 .0;
         }
-        let lexical_hits =
-            self.fold_content_hits(self.hits_from_merged(merged.iter().cloned(), query), top_k);
+        let lexical_hits = self.fold_hits(
+            self.hits_from_merged(merged.iter().cloned(), query),
+            query,
+            top_k,
+        );
         Ok((merged, lexical_hits, generation))
     }
 
@@ -6777,7 +6835,11 @@ impl Engine {
         } else {
             merged
         };
-        Ok(self.fold_content_hits(self.hits_from_merged(fused.into_iter(), query), top_k))
+        Ok(self.fold_hits(
+            self.hits_from_merged(fused.into_iter(), query),
+            query,
+            top_k,
+        ))
     }
 
     /// Doc 7A.3 burst on an incremental emitter: `Start` and `Lexical` leave
@@ -7805,6 +7867,17 @@ impl Engine {
             .max(requested)
     }
 
+    /// One fold pass for every first-screen caller: path-only rows collapse
+    /// into folder rows first (see `folder_fold`), then ContentIdentity groups
+    /// collapse into one row each. The order matters -- folding duplicates
+    /// first would let a group's canonical member hide the directory the other
+    /// members matched.
+    #[must_use]
+    fn fold_hits(&self, hits: Vec<SearchHit>, query: &str, requested: usize) -> Vec<SearchHit> {
+        let hits = folder_fold::fold_path_only_hits(hits, query, requested);
+        self.fold_content_hits(hits, requested)
+    }
+
     #[must_use]
     fn group_duplicate_count(row: &content_group::ContentGroupRow) -> u16 {
         let distinct = row
@@ -7942,6 +8015,13 @@ impl Engine {
         let mut slots_by_token: HashMap<identity::Hash, usize> = HashMap::new();
 
         for hit in hits {
+            // A synthetic folder row has no state entry and no content group:
+            // it must reach the client exactly once, never annotated with a
+            // duplicate token that a `Duplicates` click could not resolve.
+            if hit.kind == "folder" {
+                selected.push(hit);
+                continue;
+            }
             let token = if kind_of(hit.object_id) == "file" {
                 view.pointer(hit.object_id)
             } else {
@@ -8765,6 +8845,13 @@ impl Engine {
     }
 
     fn index_status(&self) -> Result<IndexStatus, String> {
+        // Census the durable backlog before taking the indexer registry lock:
+        // the census touches the state store, and holding `indexers` across a
+        // state walk would invert the lock order used by ingest paths.
+        let (heavy_pending, heavy_pending_saturated) = self.durable_heavy_pending()?;
+        let heavy_in_flight = self.heavy_queue.as_ref().map_or(0, |queue| {
+            u64::try_from(queue.in_flight_len()).unwrap_or(u64::MAX)
+        });
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
         let registry = self
@@ -8875,7 +8962,10 @@ impl Engine {
             },
             on_battery: signals.on_battery,
             user_uninterruptible: signals.user_uninterruptible,
-            heavy_pending: self.durable_heavy_pending()?,
+            heavy_pending,
+            heavy_pending_saturated,
+            heavy_in_flight,
+            heavy_enabled: self.heavy_enabled,
             object_generation,
             content_generation,
             l2: self.l2.load(Ordering::SeqCst),
@@ -8883,6 +8973,58 @@ impl Engine {
             video_frames: self.video_frames.load(Ordering::SeqCst),
             video_asr_seconds: self.video_asr_seconds.load(Ordering::SeqCst),
             concepts: self.concept_lane.load(Ordering::SeqCst),
+        })
+    }
+
+    /// KI-2026-11-01-08: per-object heavy-lane state, so "has this file been
+    /// analysed?" is answerable without rescanning it.
+    ///
+    /// The two durable planes answer different halves and must be combined:
+    /// the pending row proves work is outstanding (it covers both kinds and
+    /// carries no kind byte), the `b'D'` markers prove a kind finished. The
+    /// in-memory queue adds the transient pending/in-flight detail. An object
+    /// indexed before the markers existed reads `done_* == false` with no
+    /// pending row; that is "unknown", not "not analysed".
+    ///
+    /// Reads state WITHOUT the indexer registry lock: ingest writes state
+    /// under that registry, so taking it here would invert the lock order.
+    fn object_status(&self, root_id: u64, object_id: u64) -> Result<ObjectHeavyStatus, String> {
+        let indexed = state::state_get(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| format!("object state read: {e}"))?
+            .is_some();
+        let durable_pending = state::heavy_pending_exists(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| format!("heavy pending read: {e}"))?;
+        let done_photo = state::heavy_done_exists(
+            self.state.as_ref(),
+            root_id,
+            object_id,
+            state::HEAVY_DONE_KIND_PHOTO,
+        )
+        .map_err(|e| format!("heavy photo marker read: {e}"))?;
+        let done_video = state::heavy_done_exists(
+            self.state.as_ref(),
+            root_id,
+            object_id,
+            state::HEAVY_DONE_KIND_VIDEO,
+        )
+        .map_err(|e| format!("heavy video marker read: {e}"))?;
+        let queue_state = self
+            .heavy_queue
+            .as_ref()
+            .map_or_else(crate::heavy::HeavyObjectState::default, |queue| {
+                queue.state_for(root_id, object_id)
+            });
+        Ok(ObjectHeavyStatus {
+            root_id,
+            object_id,
+            indexed,
+            durable_pending,
+            pending_photo: queue_state.pending_photo,
+            pending_video: queue_state.pending_video,
+            in_flight_photo: queue_state.in_flight_photo,
+            in_flight_video: queue_state.in_flight_video,
+            done_photo,
+            done_video,
         })
     }
 
@@ -9623,6 +9765,12 @@ impl Engine {
                 Ok(status) => Response::IndexInfo { status },
                 Err(e) => Response::Error { message: e },
             },
+            Request::ObjectStatus { root_id, object_id } => {
+                match self.object_status(root_id, object_id) {
+                    Ok(status) => Response::ObjectStatus { status },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
             Request::Duplicates {
                 root_id,
                 object_id,
@@ -10549,30 +10697,95 @@ impl Engine {
     /// Refills the bounded queue from the durable heavy-pending backlog.
     /// This is intentionally cheap: it only scans when the in-memory queue
     /// is empty, and the scan itself is capped by `HEAVY_QUEUE_CAP`.
-    /// Durable photo-heavy backlog, capped at one queue full plus one probe
-    /// entry. This is the convergence-facing count: it survives restart and
-    /// includes jobs waiting in the bounded in-memory queue.
-    fn durable_heavy_pending(&self) -> Result<u64, String> {
-        if self.heavy_queue.is_none() {
-            return Ok(0);
+    /// Durable deep-analysis backlog plus whether the census was truncated.
+    ///
+    /// This is the convergence-facing number: it survives restart, covers
+    /// jobs waiting in the bounded in-memory queue and jobs already handed
+    /// to the worker (their durable row is removed only when the job
+    /// finishes), and is read on the read-only query mirror too so both
+    /// planes agree (KI-2026-11-01-02).
+    fn durable_heavy_pending(&self) -> Result<(u64, bool), String> {
+        {
+            let cache = self
+                .heavy_pending_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(snapshot) = *cache
+                && snapshot.at.elapsed() < HEAVY_STATUS_CACHE_TTL
+            {
+                return Ok((snapshot.count, snapshot.saturated));
+            }
         }
-        let max_items = HEAVY_QUEUE_CAP.saturating_add(1);
-        let rows = self
-            .state
-            .scan_range(
-                state::heavy_pending_scan_start(),
-                state::heavy_pending_scan_end(),
-                max_items,
-            )
-            .map_err(|e| format!("heavy pending status scan failed: {e}"))?;
-        let count = rows
-            .iter()
-            .filter(|(key, value)| {
-                state::heavy_pending_parse_key(key).is_some()
+        let (count, saturated) = Self::count_heavy_pending_paged(
+            self.state.as_ref(),
+            HEAVY_STATUS_PAGE,
+            HEAVY_STATUS_MAX_PAGES,
+        )?;
+        let mut cache = self
+            .heavy_pending_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *cache = Some(HeavyPendingSnapshot {
+            at: Instant::now(),
+            count,
+            saturated,
+        });
+        Ok((count, saturated))
+    }
+
+    /// Counts durable heavy-pending rows without an unbounded state walk.
+    ///
+    /// Returns `(count, saturated)`. Only rows whose key and stored path
+    /// both decode are counted: a corrupt row cannot prove work exists and
+    /// must never keep convergence waiting forever. Pagination advances past
+    /// every row it reads (including corrupt ones), so a damaged prefix can
+    /// delay a page but never stall the census. `saturated` is true when at
+    /// least one more row exists beyond the page budget, letting callers
+    /// report "at least `count`" instead of presenting a truncated depth as
+    /// exact (KI-2026-11-01-02).
+    fn count_heavy_pending_paged(
+        state: &dyn ps_engine_state::EngineStateStore,
+        page_size: usize,
+        max_pages: usize,
+    ) -> Result<(u64, bool), String> {
+        let start_bound = state::heavy_pending_scan_start().to_vec();
+        let end_bound = state::heavy_pending_scan_end().to_vec();
+        if page_size == 0 || max_pages == 0 {
+            let probe = state
+                .scan_range(&start_bound, &end_bound, 1)
+                .map_err(|e| format!("heavy pending status scan failed: {e}"))?;
+            return Ok((0, !probe.is_empty()));
+        }
+        let mut cursor = start_bound;
+        let mut count: u64 = 0;
+        for _ in 0..max_pages {
+            let rows = state
+                .scan_range(&cursor, &end_bound, page_size)
+                .map_err(|e| format!("heavy pending status scan failed: {e}"))?;
+            if rows.is_empty() {
+                return Ok((count, false));
+            }
+            for (key, value) in &rows {
+                if state::heavy_pending_parse_key(key).is_some()
                     && state::heavy_pending_decode_path(value).is_some()
-            })
-            .count();
-        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+            if rows.len() < page_size {
+                return Ok((count, false));
+            }
+            // `rows` is non-empty (checked above), so the last row exists.
+            let last_key = &rows[rows.len() - 1].0;
+            cursor = last_key.clone();
+            cursor.push(0);
+        }
+        // The page budget is spent. One probe row separates "exactly at the
+        // cap" (nothing left, not saturated) from "more remained".
+        let probe = state
+            .scan_range(&cursor, &end_bound, 1)
+            .map_err(|e| format!("heavy pending status scan failed: {e}"))?;
+        Ok((count, !probe.is_empty()))
     }
 
     /// Re-arm the durable heavy backlog, but only when the queue is idle in
@@ -12364,6 +12577,93 @@ mod tests {
             path: path.to_owned(),
             ..ps_ipc::SearchHit::default()
         }
+    }
+
+    fn path_fold_hit(object_id: u64, score: f64, path: &str) -> SearchHit {
+        let mut hit = fold_hit(object_id, score, path);
+        hit.evidence = Some(ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::PATH.to_owned(),
+            ..Default::default()
+        });
+        hit
+    }
+
+    fn folder_row(dir: &str) -> SearchHit {
+        let path = Path::new(dir);
+        SearchHit {
+            object_id: folder_fold::folder_object_id(path),
+            score: 1.0,
+            kind: "folder".to_owned(),
+            name: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_owned(),
+            path: dir.to_owned(),
+            evidence: Some(ps_ipc::MatchEvidence {
+                kind: ps_ipc::evidence_kind::FOLDER.to_owned(),
+                ..Default::default()
+            }),
+            ..ps_ipc::SearchHit::default()
+        }
+    }
+
+    #[test]
+    fn folder_object_id_reports_folder_kind_and_files_stay_files() {
+        assert_eq!(
+            kind_of(folder_fold::folder_object_id(Path::new("/r/电影"))),
+            "folder"
+        );
+        assert_eq!(
+            kind_of(crate::path_object_id(Path::new("/r/电影/a.txt"))),
+            "file"
+        );
+        assert_eq!(kind_of(crate::note_object_id(1)), "note");
+    }
+
+    #[test]
+    fn fold_hits_collapses_path_children_and_keeps_name_matches() {
+        let engine = make_engine("folder-fold-engine");
+        let hits = vec![
+            path_fold_hit(11, 1.0, "/r/电影/a.txt"),
+            path_fold_hit(12, 3.0, "/r/电影/b.txt"),
+            fold_hit(13, 5.0, "/r/电影/c.txt"),
+        ];
+        let folded = engine.fold_hits(hits, "电影", 10);
+        assert_eq!(folded.len(), 2);
+        assert_eq!(
+            folded[0].kind, "file",
+            "the name match outranks the folded folder"
+        );
+        assert_eq!(folded[0].object_id, 13);
+        assert_eq!(folded[1].kind, "folder");
+        assert_eq!(
+            folded[1].path,
+            format!("/r/电影{}", std::path::MAIN_SEPARATOR)
+        );
+        assert!(
+            (folded[1].score - 3.0).abs() < f64::EPSILON,
+            "folder keeps its best child score"
+        );
+        assert!(folded[1].group_token.is_none() && folded[1].duplicates == 0);
+    }
+
+    #[test]
+    fn fold_content_hits_leaves_folder_rows_untouched() {
+        let engine = make_engine("folder-fold-content");
+        let row = folder_row("/r/电影/");
+        let folded = engine.fold_content_hits(vec![row.clone()], 10);
+        assert_eq!(folded, vec![row]);
+        assert!(folded.iter().all(|hit| hit.group_token.is_none()));
+    }
+
+    #[test]
+    fn hierarchy_input_drops_folder_rows() {
+        let input = hierarchy_input(vec![
+            folder_row("/r/电影/"),
+            fold_hit(11, 1.0, "/r/电影/a.txt"),
+        ]);
+        assert_eq!(input, vec![("/r/电影/a.txt".to_owned(), 1.0)]);
     }
 
     #[test]
@@ -16918,9 +17218,18 @@ mod tests {
     timed_test!(index_status_reports_durable_heavy_backlog_count, 60, {
         let mut engine = make_engine("index-status-heavy");
         engine.heavy_queue = Some(Arc::new(heavy::HeavyQueue::new(16)));
-        let status_of = |engine: &Engine| match engine.handle(Request::IndexStatus) {
-            Response::IndexInfo { status } => status.heavy_pending,
-            other => panic!("{other:?}"),
+        // `index_status` memoises the durable census for two seconds so the
+        // status poll cannot walk the state store on every tick. This test
+        // asserts the census itself, so each observation must start uncached.
+        let status_of = |engine: &Engine| {
+            *engine
+                .heavy_pending_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = None;
+            match engine.handle(Request::IndexStatus) {
+                Response::IndexInfo { status } => status.heavy_pending,
+                other => panic!("{other:?}"),
+            }
         };
         assert_eq!(status_of(&engine), 0);
         state::heavy_pending_put(engine.state.as_ref(), 1, 10, Path::new("a.jpg")).unwrap();
@@ -16935,6 +17244,218 @@ mod tests {
         );
         state::heavy_pending_remove(engine.state.as_ref(), 1, 10).unwrap();
         assert_eq!(status_of(&engine), 0);
+    });
+
+    // KI-2026-11-01-02: the backlog census must be exact up to the page
+    // budget and report saturation beyond it, so a truncated depth is never
+    // presented as the real remaining work.
+    timed_test!(heavy_pending_census_is_exact_up_to_the_page_budget, 60, {
+        let dir = tmp_dir("ps-engine", "heavy-census-budget");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        let census = |page: usize, pages: usize| {
+            Engine::count_heavy_pending_paged(store.as_ref(), page, pages).expect("census")
+        };
+        // page_size = 2, max_pages = 2 -> a 4-row budget. Row counts walk
+        // page_size-1 / page_size / page_size+1 and then the cap boundary.
+        for n in 0..=5u64 {
+            if n > 0 {
+                state::heavy_pending_put(store.as_ref(), 1, n, Path::new("p.jpg")).unwrap();
+            }
+            let expected = if n <= 4 { (n, false) } else { (4, true) };
+            assert_eq!(census(2, 2), expected, "rows={n}");
+        }
+        // One more page of budget makes the fifth row visible again, and the
+        // census is exact because the scan ends naturally.
+        assert_eq!(census(2, 3), (5, false));
+    });
+
+    // Corrupt rows must neither be counted nor stall pagination: a damaged
+    // prefix can cost one page but must never wedge convergence.
+    timed_test!(
+        heavy_pending_census_skips_corrupt_rows_without_stalling,
+        60,
+        {
+            let dir = tmp_dir("ps-engine", "heavy-census-corrupt");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            state::heavy_pending_put(store.as_ref(), 1, 1, Path::new("a.jpg")).unwrap();
+            store
+                .put_batch(&[
+                    (b"hbad".to_vec(), b"corrupt".to_vec()),
+                    (vec![b'h'; 9], b"short-key".to_vec()),
+                ])
+                .unwrap();
+            // page_size = 1 forces one row per page, so each corrupt key sits at
+            // its own cursor and the advance must still move past it.
+            assert_eq!(
+                Engine::count_heavy_pending_paged(store.as_ref(), 1, 8).expect("census"),
+                (1, false)
+            );
+        }
+    );
+
+    #[cfg(windows)]
+    timed_test!(heavy_pending_census_ignores_undecodable_stored_paths, 60, {
+        let dir = tmp_dir("ps-engine", "heavy-census-badpath");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        state::heavy_pending_put(store.as_ref(), 1, 1, Path::new("a.jpg")).unwrap();
+        // A decodable 17-byte key with an odd-width UTF-16 payload: the
+        // row cannot prove work exists, and the cursor must still move.
+        store
+            .put_batch(&[(state::heavy_pending_key(1, 2), vec![0x41])])
+            .unwrap();
+        assert_eq!(
+            Engine::count_heavy_pending_paged(store.as_ref(), 1, 8).expect("census"),
+            (1, false)
+        );
+    });
+
+    timed_test!(
+        heavy_pending_census_zero_budget_probes_without_counting,
+        60,
+        {
+            let dir = tmp_dir("ps-engine", "heavy-census-zero");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            for (page, pages) in [(0usize, 8usize), (8, 0), (0, 0)] {
+                assert_eq!(
+                    Engine::count_heavy_pending_paged(store.as_ref(), page, pages).expect("census"),
+                    (0, false),
+                    "empty backlog page={page} pages={pages}"
+                );
+            }
+            state::heavy_pending_put(store.as_ref(), 1, 1, Path::new("a.jpg")).unwrap();
+            for (page, pages) in [(0usize, 8usize), (8, 0), (0, 0)] {
+                assert_eq!(
+                    Engine::count_heavy_pending_paged(store.as_ref(), page, pages).expect("census"),
+                    (0, true),
+                    "non-empty backlog page={page} pages={pages}"
+                );
+            }
+        }
+    );
+
+    #[test]
+    fn index_status_default_reports_heavy_enabled() {
+        let status = IndexStatus::default();
+        assert!(status.heavy_enabled);
+        assert!(!status.heavy_pending_saturated);
+        assert_eq!(status.heavy_pending, 0);
+        assert_eq!(status.heavy_in_flight, 0);
+    }
+
+    // KI-2026-11-01-08: one object's heavy-lane state must be answerable
+    // without scanning the queue or rescanning the file.
+    timed_test!(object_status_combines_durable_rows_and_queue_state, 60, {
+        let mut engine = make_engine("object-status");
+        let queue = Arc::new(heavy::HeavyQueue::new(8));
+        engine.heavy_queue = Some(Arc::clone(&queue));
+        let (root, object) = (1u64, 42u64);
+
+        let nothing = ObjectHeavyStatus {
+            root_id: root,
+            object_id: object,
+            indexed: false,
+            durable_pending: false,
+            pending_photo: false,
+            pending_video: false,
+            in_flight_photo: false,
+            in_flight_video: false,
+            done_photo: false,
+            done_video: false,
+        };
+        assert_eq!(engine.object_status(root, object).expect("status"), nothing);
+
+        // Indexed but no heavy evidence is "unknown", never "not analysed".
+        engine
+            .state
+            .put_batch(&[(
+                state::file_key(root, object),
+                state::FileRecord::ZERO.encode().to_vec(),
+            )])
+            .unwrap();
+        let indexed = engine.object_status(root, object).expect("status");
+        assert!(indexed.indexed);
+        assert!(!indexed.durable_pending);
+        assert!(!indexed.done_photo && !indexed.done_video);
+
+        state::heavy_pending_put(engine.state.as_ref(), root, object, Path::new("photo.jpg"))
+            .unwrap();
+        queue.push(
+            root,
+            object,
+            heavy::HeavyKind::PhotoAnalyze,
+            PathBuf::from("photo.jpg"),
+        );
+        let pending = engine.object_status(root, object).expect("status");
+        assert!(pending.durable_pending);
+        assert!(pending.pending_photo);
+        assert!(!pending.pending_video);
+        assert!(!pending.in_flight_photo);
+
+        let jobs = queue.pop_batch(8);
+        assert_eq!(jobs.len(), 1);
+        let flight = engine.object_status(root, object).expect("status");
+        assert!(
+            flight.durable_pending,
+            "the durable row survives until the job completes"
+        );
+        assert!(!flight.pending_photo);
+        assert!(flight.in_flight_photo);
+
+        queue.release_in_flight(&jobs);
+        state::heavy_done_put(
+            engine.state.as_ref(),
+            root,
+            object,
+            state::HEAVY_DONE_KIND_PHOTO,
+        )
+        .unwrap();
+        state::heavy_pending_remove(engine.state.as_ref(), root, object).unwrap();
+        let done = engine.object_status(root, object).expect("status");
+        assert!(!done.durable_pending);
+        assert!(!done.in_flight_photo && !done.pending_photo);
+        assert!(done.done_photo);
+        assert!(!done.done_video, "photo completion must not mark video");
+
+        queue.push(
+            root,
+            object,
+            heavy::HeavyKind::VideoAnalyze,
+            PathBuf::from("clip.mp4"),
+        );
+        let video = engine.object_status(root, object).expect("status");
+        assert!(video.pending_video);
+        assert!(!video.pending_photo);
+        assert!(video.done_photo, "kind markers are independent");
+        assert!(
+            !engine
+                .object_status(root + 1, object)
+                .expect("status")
+                .pending_video
+        );
+
+        match engine.handle(Request::ObjectStatus {
+            root_id: root,
+            object_id: object,
+        }) {
+            Response::ObjectStatus { status } => assert!(status.pending_video),
+            other => panic!("{other:?}"),
+        }
     });
 
     timed_test!(heavy_backlog_recovery_loads_and_arms_cap_overflow, 60, {
@@ -17028,6 +17549,57 @@ mod tests {
                 Some(heavy::HeavyKind::PhotoAnalyze),
                 "photo paths keep the photo updater"
             );
+        }
+    );
+
+    // KI-2026-11-01-03: durable rows come from real directories where
+    // extensions carry case freely (DSLR DSC*.JPG, phone clips .MP4/.MOV).
+    // The media gates are lowercase tables, so the reload path must normalize
+    // exactly like the live scan; before the fix `.MP4` fell into
+    // PhotoAnalyze and re-ran `force_rescan` over an entire video.
+    timed_test!(
+        heavy_backlog_recovery_normalizes_uppercase_extensions,
+        60,
+        {
+            let dir = test_support::tmp_dir("ps-engine", "heavy-recovery-kind-case");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            let rows = [
+                (10, "CLIP.MP4", heavy::HeavyKind::VideoAnalyze),
+                (20, "footage.MKV", heavy::HeavyKind::VideoAnalyze),
+                (30, "clip.MoV", heavy::HeavyKind::VideoAnalyze),
+                (40, "DSC00916.JPG", heavy::HeavyKind::PhotoAnalyze),
+                (50, "scan.JpG", heavy::HeavyKind::PhotoAnalyze),
+                (60, "notes.TXT", heavy::HeavyKind::PhotoAnalyze),
+                (70, "no_extension", heavy::HeavyKind::PhotoAnalyze),
+            ];
+            for (object_id, name, _) in rows {
+                state::heavy_pending_put(store.as_ref(), 1, object_id, Path::new(name)).unwrap();
+            }
+
+            let queue = heavy::HeavyQueue::new(16);
+            Engine::load_heavy_pending_with_cap(store.as_ref(), &queue, 16)
+                .expect("heavy backlog load");
+            let loaded = queue.pop_batch(16);
+            let kinds: std::collections::HashMap<u64, (heavy::HeavyKind, PathBuf)> = loaded
+                .iter()
+                .map(|job| (job.object_id, (job.kind, job.path.clone())))
+                .collect();
+            for (object_id, name, want) in rows {
+                let (kind, path) = kinds.get(&object_id).expect("row loaded");
+                assert_eq!(
+                    *kind, want,
+                    "{name}: extension case must not change heavy routing"
+                );
+                assert_eq!(
+                    path,
+                    &PathBuf::from(name),
+                    "{name}: normalization is decision-only, identity keeps case"
+                );
+            }
         }
     );
 

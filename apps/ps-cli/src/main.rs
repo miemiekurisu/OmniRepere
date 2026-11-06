@@ -144,6 +144,12 @@ enum Command {
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
+    /// Report the heavy-lane state of one indexed object (KI-2026-11-01-08).
+    ///
+    /// `analysis=unknown` means the object carries neither a pending row nor
+    /// a durable completion marker: it may have been analysed before the v23
+    /// markers existed, so it must not be read as "never analysed".
+    Object { root_id: u64, object_id: ObjectKey },
     /// List near-duplicate texts of one indexed object (SimHash 64-bit).
     SimilarTo {
         root_id: u64,
@@ -699,6 +705,14 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::Error { message } => bail!("duplicates rejected: {message}"),
             _ => bail!("unexpected response to duplicates"),
         },
+        Command::Object { root_id, object_id } => match conn.request(Request::ObjectStatus {
+            root_id,
+            object_id: object_id.value(),
+        })? {
+            Response::ObjectStatus { status } => Ok(format_object_status(&status)),
+            Response::Error { message } => bail!("object-status rejected: {message}"),
+            _ => bail!("unexpected response to object-status"),
+        },
         Command::SimilarTo {
             root_id,
             object_id,
@@ -985,6 +999,12 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
     if status.heavy_pending > 0 {
         problems.push("heavy-pending");
     }
+    if status.heavy_pending_saturated {
+        problems.push("heavy-pending-saturated");
+    }
+    if status.heavy_pending > 0 && !status.heavy_enabled {
+        problems.push("heavy-disabled-backlog");
+    }
     if status.roots.iter().any(|root| root.needs_reconcile) {
         problems.push("reconcile");
     }
@@ -1006,12 +1026,15 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
 
 fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
     let mut out = format!(
-        "index paused={} object_docs={} content_docs={} pending={} heavy={}\n",
+        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_enabled={}\n",
         status.paused,
         status.object_docs,
         status.content_docs,
         status.pending_changes,
-        status.heavy_pending
+        status.heavy_pending,
+        status.heavy_in_flight,
+        status.heavy_pending_saturated,
+        status.heavy_enabled,
     );
     out.push_str(&format!(
         "generations object={} content={}\n",
@@ -1182,7 +1205,9 @@ fn format_evidence_line(evidence: Option<ps_ipc::MatchEvidence>) -> String {
         ps_ipc::evidence_kind::EXTENSION => "扩展名",
         ps_ipc::evidence_kind::BODY => "正文",
         ps_ipc::evidence_kind::SECTION => "章节",
+        ps_ipc::evidence_kind::OCR => "OCR",
         ps_ipc::evidence_kind::SEMANTIC => "语义相关",
+        ps_ipc::evidence_kind::FOLDER => "文件夹匹配",
         other => other,
     };
     let mut out = format!("      [{label}]");
@@ -1212,6 +1237,44 @@ fn format_duplicate_suffix(hit: &ps_ipc::SearchHit) -> String {
         ));
     }
     out
+}
+
+/// One-line, grep-friendly heavy-lane report. `analysis` collapses the lane
+/// flags into the only question a user asks: is this object analysed?
+///
+/// `unknown` is deliberate: the durable completion markers only exist from
+/// protocol v23 on, so an object that has neither a pending row nor a marker
+/// may still have been analysed by an older daemon. Reporting it as "not
+/// analysed" would be a false negative.
+fn format_object_status(status: &ps_ipc::ObjectHeavyStatus) -> String {
+    let has_pending = status.durable_pending
+        || status.pending_photo
+        || status.pending_video
+        || status.in_flight_photo
+        || status.in_flight_video;
+    let analysis = if !status.indexed {
+        "none"
+    } else if has_pending {
+        "pending"
+    } else if status.done_photo || status.done_video {
+        "done"
+    } else {
+        "unknown"
+    };
+    format!(
+        "object root={} id={} indexed={} pending={} pending_photo={} pending_video={} in_flight_photo={} in_flight_video={} done_photo={} done_video={} analysis={}\n",
+        status.root_id,
+        status.object_id,
+        status.indexed,
+        status.durable_pending,
+        status.pending_photo,
+        status.pending_video,
+        status.in_flight_photo,
+        status.in_flight_video,
+        status.done_photo,
+        status.done_video,
+        analysis,
+    )
 }
 
 fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {
@@ -1604,6 +1667,79 @@ mod tests {
         assert!(parse_gps_e7(Some("312300000")).is_err());
         assert!(parse_gps_e7(Some("x,1")).is_err());
         assert!(parse_gps_e7(Some("1,2,3")).is_err());
+    }
+
+    #[test]
+    fn object_command_parses_root_and_object_id() {
+        let cli = Cli::try_parse_from(["ps", "object", "7", "1234"]).expect("object");
+        assert!(matches!(
+            cli.command,
+            Command::Object {
+                root_id: 7,
+                object_id: ObjectKey(1234),
+            }
+        ));
+        let cli = Cli::try_parse_from(["ps", "object", "7", "#ff"]).expect("object hex");
+        assert!(matches!(
+            cli.command,
+            Command::Object {
+                object_id: ObjectKey(255),
+                ..
+            }
+        ));
+        // Wire validation rejects 0; the parser only checks the numeric shape.
+        assert!(Cli::try_parse_from(["ps", "object", "7", "0"]).is_ok());
+        assert!(Cli::try_parse_from(["ps", "object", "7"]).is_err());
+        assert!(Cli::try_parse_from(["ps", "object", "7", "nope"]).is_err());
+    }
+
+    #[test]
+    fn format_object_status_collapses_lane_flags() {
+        let status = |indexed: bool, durable: bool, in_flight_photo: bool, done_photo: bool| {
+            ps_ipc::ObjectHeavyStatus {
+                root_id: 7,
+                object_id: 1234,
+                indexed,
+                durable_pending: durable,
+                pending_photo: false,
+                pending_video: false,
+                in_flight_photo,
+                in_flight_video: false,
+                done_photo,
+                done_video: false,
+            }
+        };
+        assert_eq!(
+            format_object_status(&status(false, false, false, false)),
+            "object root=7 id=1234 indexed=false pending=false pending_photo=false \
+             pending_video=false in_flight_photo=false in_flight_video=false \
+             done_photo=false done_video=false analysis=none\n"
+        );
+        assert_eq!(
+            format_object_status(&status(true, true, false, false)),
+            "object root=7 id=1234 indexed=true pending=true pending_photo=false \
+             pending_video=false in_flight_photo=false in_flight_video=false \
+             done_photo=false done_video=false analysis=pending\n"
+        );
+        assert_eq!(
+            format_object_status(&status(true, false, true, false)),
+            "object root=7 id=1234 indexed=true pending=false pending_photo=false \
+             pending_video=false in_flight_photo=true in_flight_video=false \
+             done_photo=false done_video=false analysis=pending\n"
+        );
+        assert_eq!(
+            format_object_status(&status(true, false, false, true)),
+            "object root=7 id=1234 indexed=true pending=false pending_photo=false \
+             pending_video=false in_flight_photo=false in_flight_video=false \
+             done_photo=true done_video=false analysis=done\n"
+        );
+        // No pending row and no v23 marker: unknown, never "not analysed".
+        assert_eq!(
+            format_object_status(&status(true, false, false, false)),
+            "object root=7 id=1234 indexed=true pending=false pending_photo=false \
+             pending_video=false in_flight_photo=false in_flight_video=false \
+             done_photo=false done_video=false analysis=unknown\n"
+        );
     }
 
     #[test]

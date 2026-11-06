@@ -63,6 +63,9 @@ namespace omni::insights
         std::uint64_t skippedFiles,
         std::uint64_t pendingChanges,
         std::uint64_t heavyPending,
+        std::uint64_t heavyInFlight,
+        bool heavyPendingSaturated,
+        bool heavyEnabled,
         bool paused)
     {
         if (!connected) {
@@ -95,18 +98,47 @@ namespace omni::insights
             progress += L" · 正在扫描";
         }
         else {
+            // The census denominator only describes filesystem work.  A deep
+            // analysis backlog is not part of that fraction, so 100% may only
+            // appear once every lane is converged; until then the honest
+            // reading is "at most 99%".  KI-2026-11-01-01.
+            const bool converged = completed >= expectedFiles
+                && pendingChanges == 0
+                && heavyPending == 0
+                && heavyInFlight == 0
+                && !heavyPendingSaturated;
             const std::uint64_t counted = completed < expectedFiles ? completed : expectedFiles;
-            progress += L" · 进度 "
-                + std::to_wstring(ProgressPercent(counted, expectedFiles)) + L"%";
+            unsigned long long percent = ProgressPercent(counted, expectedFiles);
+            if (!converged && percent >= 100) {
+                percent = 99;
+            }
+            progress += L" · 进度 " + std::to_wstring(percent) + L"%";
             if (pendingChanges > 0) {
                 progress += L" · 待处理 " + CountText(pendingChanges);
             }
-            if (heavyPending > 0) {
-                progress += L" · 重型任务 " + CountText(heavyPending);
-            }
-            if (completed >= expectedFiles && pendingChanges == 0 && heavyPending == 0) {
+            if (converged) {
                 progress += L" · 已完成";
             }
+        }
+        // Backlog evidence is useful even before a census has landed: a scan
+        // can be running while the heavy lane is already grinding, or stuck
+        // with the lane disabled.  Kept outside the denominator branch so the
+        // line never hides outstanding deep-analysis work.
+        if (heavyPending > 0) {
+            // A saturated census is a lower bound, never an exact depth
+            // (KI-2026-11-01-02).  Keep the ">=" visible so a truncated
+            // backlog is not mistaken for the whole queue.
+            progress += L" · 重型任务 "
+                + (heavyPendingSaturated ? std::wstring{ L"≥" } : std::wstring{})
+                + CountText(heavyPending);
+            if (!heavyEnabled) {
+                // Nothing will drain this backlog while the lane is off;
+                // say so instead of implying progress that cannot happen.
+                progress += L"（未启用）";
+            }
+        }
+        if (heavyInFlight > 0) {
+            progress += L" · 进行中 " + CountText(heavyInFlight);
         }
         if (paused) {
             progress += L" · 已暂停";

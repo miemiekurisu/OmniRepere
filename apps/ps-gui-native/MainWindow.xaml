@@ -603,20 +603,52 @@
                                 Grid.Column="2"
                                 Spacing="2"
                                 VerticalAlignment="Center">
-                                <TextBlock
-                                    Text="{Binding Title}"
-                                    FontSize="15"
-                                    FontWeight="SemiBold"
-                                    Foreground="{ThemeResource LauncherTitleBrush}"
-                                    TextTrimming="CharacterEllipsis"
-                                    VerticalAlignment="Center" />
-                                <TextBlock
-                                    AutomationProperties.AutomationId="LocationText"
-                                    Text="{Binding Location}"
-                                    FontSize="13"
-                                    Foreground="{ThemeResource LauncherMetaBrush}"
-                                    TextTrimming="CharacterEllipsis"
-                                    VerticalAlignment="Center" />
+                                <!--  A name or folder that does not fit is revealed by the marquee
+                                      in insights/Marquee.h: the selected row scrolls its text band,
+                                      rests at the tail, snaps back and repeats.  The horizontal
+                                      ScrollViewer is what makes that possible: it measures its
+                                      content at the text's natural width and clips it to the
+                                      column, so the row never paints over the duplicate badge and
+                                      the code can read the overflow as ExtentWidth - ViewportWidth.
+                                      It takes no pointer input and no tab stop; only this code
+                                      moves the viewer's horizontal offset.  -->
+                                <ScrollViewer
+                                    AutomationProperties.AutomationId="TitleMarquee"
+                                    HorizontalScrollMode="Enabled"
+                                    HorizontalScrollBarVisibility="Hidden"
+                                    VerticalScrollMode="Disabled"
+                                    VerticalScrollBarVisibility="Hidden"
+                                    IsHitTestVisible="False"
+                                    IsTabStop="False"
+                                    Padding="0"
+                                    BorderThickness="0">
+                                    <TextBlock
+                                        AutomationProperties.AutomationId="TitleText"
+                                        Text="{Binding Title}"
+                                        FontSize="15"
+                                        FontWeight="SemiBold"
+                                        Foreground="{ThemeResource LauncherTitleBrush}"
+                                        TextWrapping="NoWrap"
+                                        VerticalAlignment="Center" />
+                                </ScrollViewer>
+                                <ScrollViewer
+                                    AutomationProperties.AutomationId="LocationMarquee"
+                                    HorizontalScrollMode="Enabled"
+                                    HorizontalScrollBarVisibility="Hidden"
+                                    VerticalScrollMode="Disabled"
+                                    VerticalScrollBarVisibility="Hidden"
+                                    IsHitTestVisible="False"
+                                    IsTabStop="False"
+                                    Padding="0"
+                                    BorderThickness="0">
+                                    <TextBlock
+                                        AutomationProperties.AutomationId="LocationText"
+                                        Text="{Binding Location}"
+                                        FontSize="13"
+                                        Foreground="{ThemeResource LauncherMetaBrush}"
+                                        TextWrapping="NoWrap"
+                                        VerticalAlignment="Center" />
+                                </ScrollViewer>
                             </StackPanel>
                             <!--  mock 05 draws the count as a pale-blue capsule with accent text, not
                                   a grey chip: it belongs to the group affordance, whose arrow is a

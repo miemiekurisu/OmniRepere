@@ -38,6 +38,19 @@ namespace winrt::OmniRepere::implementation
 
         std::uint64_t heavyPending = 0;
 
+        // Deep-analysis liveness layered on top of `heavyPending`: jobs the
+        // worker has popped but not finished.  The durable pending row is
+        // still present for those, so completion needs both counters at zero.
+        std::uint64_t heavyInFlight = 0;
+
+        // True when the durable backlog census hit its page budget, making
+        // `heavyPending` a lower bound rather than an exact depth.
+        bool heavyPendingSaturated = false;
+
+        // Whether the backend can run deep analysis at all.  False means a
+        // non-zero backlog will never drain on its own.
+        bool heavyEnabled = true;
+
         bool paused = false;
 
         // False when IndexStatus could not be read at all.  The progress line then says

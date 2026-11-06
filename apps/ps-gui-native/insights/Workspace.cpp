@@ -862,9 +862,15 @@ namespace omni::insights
         for (omni::ipc::SearchResult const& hit : hits) {
             // A full key table rejects the key, not the row: the row still has to show up in
             // the remainder so the facet counts add up to the rows on screen.
-            if (!hit.kind.empty() && !AddFacetCount(kinds, hit.kind)
-                && hiddenKinds != std::numeric_limits<std::uint32_t>::max()) {
-                ++hiddenKinds;
+            // A folder row is a presentation hit the engine folded out of path-only matches;
+            // the daemon's kind filter does not accept "folder", so it must never become a
+            // clickable type facet. It is still counted, into the remainder bucket.
+            if (!hit.kind.empty()) {
+                if (hit.kind == L"folder" || !AddFacetCount(kinds, hit.kind)) {
+                    if (hiddenKinds != std::numeric_limits<std::uint32_t>::max()) {
+                        ++hiddenKinds;
+                    }
+                }
             }
             std::wstring const label = RootLabelForPath(hit.path, roots);
             if (!label.empty() && !AddFacetCount(sources, label)

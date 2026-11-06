@@ -493,23 +493,8 @@ impl MemoryBackend {
             // same rule `compile_term` -> `field_clause` applies in tantivy.
             // Treating `季度报告` as a bag of four chars would match
             // `季度总结与报告`, which is not what the user typed.
-            LexicalField::Name | LexicalField::Path if cjk_multi => {
-                let concat = tokens.concat();
-                let length = concat.chars().count();
-                ((MIN_NGRAM..=MAX_NGRAM).contains(&length) && text_lower.contains(concat.as_str()))
-                    || terms.iter().any(|term| term == &concat)
-            }
             LexicalField::Name | LexicalField::Path => {
-                if tokens.len() == 1 && tokens[0].chars().count() < MIN_NGRAM {
-                    false
-                } else {
-                    tokens.iter().all(|token| {
-                        (token.chars().count() >= MIN_NGRAM
-                            && token.chars().count() <= MAX_NGRAM
-                            && text_lower.contains(token.as_str()))
-                            || terms.iter().any(|term| term == token)
-                    })
-                }
+                name_path_term_match_with_terms(&text_lower, tokens, &terms)
             }
             LexicalField::Body | LexicalField::Section | LexicalField::Ocr if cjk_multi => {
                 terms.windows(tokens.len()).any(|window| window == tokens)
@@ -638,6 +623,47 @@ fn self_boost(request: &LexicalRequest, field: LexicalField) -> f64 {
 /// True when any token contains a non-ASCII character (CJK etc.).
 fn has_non_ascii(tokens: &[String]) -> bool {
     tokens.iter().any(|tk| !tk.is_ascii())
+}
+
+/// The Name/Path substring rule, exposed so search-side consumers (the
+/// folder-hit fold) answer "does this directory component match the query"
+/// with exactly the backend's semantics instead of a look-alike copy.
+///
+/// `text_lower` is the lowercased candidate text (a file name, a path, or one
+/// directory component). A multi-token CJK query is a contiguous phrase; any
+/// other query needs every token present (2..=MAX_NGRAM chars) or the exact
+/// whitespace word. Mirrors `field_term_score`'s Name/Path arms.
+#[must_use]
+pub fn name_path_term_match(text_lower: &str, tokens: &[String]) -> bool {
+    name_path_term_match_with_terms(text_lower, tokens, &tokenize(text_lower))
+}
+
+/// [`name_path_term_match`] with the caller's already-computed [`tokenize`]
+/// of `text_lower`. The caller must pass exactly `tokenize(text_lower)`; the
+/// folder fold reuses one tokenization of a directory component across every
+/// query leaf (hot path).
+#[must_use]
+pub fn name_path_term_match_with_terms(
+    text_lower: &str,
+    tokens: &[String],
+    terms: &[String],
+) -> bool {
+    let cjk_multi = tokens.len() > 1 && has_non_ascii(tokens);
+    if cjk_multi {
+        let concat = tokens.concat();
+        let length = concat.chars().count();
+        ((MIN_NGRAM..=MAX_NGRAM).contains(&length) && text_lower.contains(concat.as_str()))
+            || terms.iter().any(|term| term == &concat)
+    } else if tokens.len() == 1 && tokens[0].chars().count() < MIN_NGRAM {
+        false
+    } else {
+        tokens.iter().all(|token| {
+            (token.chars().count() >= MIN_NGRAM
+                && token.chars().count() <= MAX_NGRAM
+                && text_lower.contains(token.as_str()))
+                || terms.iter().any(|term| term == token)
+        })
+    }
 }
 
 /// Same envelope as tantivy_backend::fuzzy_distance (one policy, two impls).

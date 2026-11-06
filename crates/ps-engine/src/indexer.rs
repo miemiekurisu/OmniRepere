@@ -282,6 +282,21 @@ struct PlanRemove {
     seg_count: u32,
 }
 
+/// One heavy job whose durable pending row rides the next [`Indexer::flush`].
+///
+/// KI-2026-11-01-08: the in-memory queue is fed only after that flush commits
+/// the row (and clears the stale completion marker). Pushing first let a fast
+/// worker finish before the row existed, after which the flush re-wrote the
+/// pending row and erased the "done" marker - finished work resurrected for
+/// another full analysis.
+#[derive(Debug)]
+struct PlannedHeavyEnqueue {
+    root_id: u64,
+    object_id: u64,
+    kind: crate::heavy::HeavyKind,
+    path: PathBuf,
+}
+
 #[derive(Debug)]
 struct Diff {
     upserts: Vec<PlanUpsert>,
@@ -2153,9 +2168,30 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Some(segments)
     }
 
-    /// Removes the durable heavy-pending row after the worker has completed
-    /// (or deliberately skipped) this job. Idempotent.
-    pub(crate) fn complete_heavy_job(&self, object_id: u64) -> Result<(), String> {
+    /// Records the durable outcome of one heavy job and then releases the
+    /// shared pending row. Idempotent.
+    ///
+    /// KI-2026-11-01-08: the pending row alone cannot distinguish "finished"
+    /// from "never queued" or "abandoned after bounded retries", so a
+    /// successful job also writes a per-kind completion marker (`b'D'`). The
+    /// marker is written BEFORE the pending row is cleared: a crash between
+    /// the two leaves a job that is merely re-analysed (idempotent), never one
+    /// whose completion evidence was lost. An abandoned job writes no marker -
+    /// it did not finish, and claiming otherwise would hide it from reconcile.
+    pub(crate) fn complete_heavy_job(
+        &self,
+        object_id: u64,
+        kind: crate::heavy::HeavyKind,
+        success: bool,
+    ) -> Result<(), String> {
+        if success {
+            let kind_byte = match kind {
+                crate::heavy::HeavyKind::PhotoAnalyze => crate::state::HEAVY_DONE_KIND_PHOTO,
+                crate::heavy::HeavyKind::VideoAnalyze => crate::state::HEAVY_DONE_KIND_VIDEO,
+            };
+            crate::state::heavy_done_put(self.state.as_ref(), self.root_id, object_id, kind_byte)
+                .map_err(|e| format!("heavy done marker write failed: {e}"))?;
+        }
         crate::state::heavy_pending_remove(self.state.as_ref(), self.root_id, object_id)
             .map_err(|e| format!("heavy pending clear failed: {e}"))
     }
@@ -2206,7 +2242,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     "heavy rescan abandoned after bounded retries; awaiting reconcile"
                 );
                 self.forget_heavy_failure(job.object_id);
-                if let Err(error) = self.complete_heavy_job(job.object_id) {
+                if let Err(error) = self.complete_heavy_job(job.object_id, job.kind, false) {
                     tracing::warn!(
                         root = job.root_id,
                         object = job.object_id,
@@ -2227,7 +2263,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         } else {
             self.forget_heavy_failure(job.object_id);
-            if let Err(e) = self.complete_heavy_job(job.object_id) {
+            if let Err(e) = self.complete_heavy_job(job.object_id, job.kind, true) {
                 tracing::debug!(
                     root = job.root_id,
                     kind = job.kind.as_str(),
@@ -2747,6 +2783,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // stale ledger row that the next rescan overwrite fixes.
         let mut concept_rows: Vec<(u64, Vec<ps_concepts::ConceptHit>)> = Vec::new();
         let mut heavy_state_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        // KI-2026-11-01-08: re-enqueueing a kind invalidates its old
+        // completion marker. Removals ride the same content flush but are
+        // applied AFTER the pending-row put, so a crash in between leaves
+        // "pending AND done" (a job re-runs) instead of a lost job.
+        let mut heavy_state_removes: Vec<Vec<u8>> = Vec::new();
+        // KI-2026-11-01-08: heavy queue pushes are deferred until the batch's
+        // pending rows are durable (see `flush`).
+        let mut heavy_enqueues: Vec<PlannedHeavyEnqueue> = Vec::new();
         // Batch 2F: identical-content membership deltas accumulated per
         // chunk and applied after the chunk's state commit succeeds.
         let mut group_deltas: Vec<crate::content_group::GroupDelta> = Vec::new();
@@ -2773,7 +2817,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 photo_frame,
                 video_phashes,
                 concept_hits,
-            ) = self.build_file_docs(&plan, &mut heavy_state_rows, &mut timeline_ops);
+            ) = self.build_file_docs(
+                &plan,
+                &mut heavy_state_rows,
+                &mut heavy_state_removes,
+                &mut heavy_enqueues,
+                &mut timeline_ops,
+            );
             applied += 1;
             progress_batch = progress_batch.saturating_add(1);
             obj_ops.push(IndexOp::Upsert(object_doc));
@@ -2853,6 +2903,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &mut obj_ops,
                     &mut content_ops,
                     &mut state_rows,
+                    &mut heavy_state_removes,
+                    &mut heavy_enqueues,
                     &mut text_ops,
                     &mut timeline_ops,
                     &mut concept_rows,
@@ -2869,6 +2921,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut obj_ops,
             &mut content_ops,
             &mut state_rows,
+            &mut heavy_state_removes,
+            &mut heavy_enqueues,
             &mut text_ops,
             &mut timeline_ops,
             &mut concept_rows,
@@ -2901,6 +2955,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         &self,
         plan: &PlanUpsert,
         heavy_state_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        heavy_state_removes: &mut Vec<Vec<u8>>,
+        heavy_enqueues: &mut Vec<PlannedHeavyEnqueue>,
         timeline_ops: &mut Vec<(ContentId, TextOutcome)>,
     ) -> (
         SearchDoc,
@@ -2989,31 +3045,28 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // (loop-free).
                 let analysis_plane = self.analysis_plane_snapshot();
                 let injected = analysis_plane.is_some();
-                if self.config.photo_heavy_async
-                    && !injected
-                    && let Some(queue) = self.config.heavy.as_ref()
-                {
-                    let (pending, dropped) = queue.push(
-                        self.root_id,
-                        plan.object_id,
-                        crate::heavy::HeavyKind::PhotoAnalyze,
-                        plan.path.clone(),
-                    );
-                    // Keep a durable pending row before the worker can
-                    // complete it. A dropped in-memory job stays recoverable
-                    // from the EngineState backlog on refill/restart.
+                if self.config.photo_heavy_async && !injected && self.config.heavy.is_some() {
+                    // KI-2026-11-01-08: only PLAN the queue push here. The
+                    // durable pending row must exist before the worker can
+                    // pop the job, so the push itself rides `flush` after the
+                    // state commit; pushing here let a fast worker finish
+                    // first, after which this batch re-wrote the pending row
+                    // and erased the completion marker (job resurrected).
                     heavy_state_rows.push((
                         crate::state::heavy_pending_key(self.root_id, plan.object_id),
                         crate::state::heavy_pending_encode_path(&plan.path),
                     ));
-                    if dropped.is_some() {
-                        self.mark_needs_reconcile();
-                    }
-                    tracing::debug!(
-                        path = %plan.path.display(),
-                        pending,
-                        "photo heavy job enqueued"
-                    );
+                    heavy_state_removes.push(crate::state::heavy_done_key(
+                        self.root_id,
+                        plan.object_id,
+                        crate::state::HEAVY_DONE_KIND_PHOTO,
+                    ));
+                    heavy_enqueues.push(PlannedHeavyEnqueue {
+                        root_id: self.root_id,
+                        object_id: plan.object_id,
+                        kind: crate::heavy::HeavyKind::PhotoAnalyze,
+                        path: plan.path.clone(),
+                    });
                 }
                 // ADR-HEAVY-001: the durable pending row is already written,
                 // so the worker's rescan will decode this image exactly once
@@ -3216,33 +3269,23 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     self.pipeline_bundle_for_job(&plan.path)
                 };
                 if deferred {
-                    let (pending, dropped) = self
-                        .config
-                        .heavy
-                        .as_ref()
-                        .expect("deferred requires a live heavy queue")
-                        .push(
-                            self.root_id,
-                            plan.object_id,
-                            crate::heavy::HeavyKind::VideoAnalyze,
-                            plan.path.clone(),
-                        );
-                    // Durable backlog row before the worker can complete it;
-                    // a dropped in-memory job stays recoverable on refill or
-                    // restart via the EngineState backlog (same journey as
-                    // `PhotoAnalyze`).
+                    // Same ordering contract as the photo lane: durable
+                    // pending row first, queue push after the state commit.
                     heavy_state_rows.push((
                         crate::state::heavy_pending_key(self.root_id, plan.object_id),
                         crate::state::heavy_pending_encode_path(&plan.path),
                     ));
-                    if dropped.is_some() {
-                        self.mark_needs_reconcile();
-                    }
-                    tracing::debug!(
-                        path = %plan.path.display(),
-                        pending,
-                        "video keyframe heavy job enqueued"
-                    );
+                    heavy_state_removes.push(crate::state::heavy_done_key(
+                        self.root_id,
+                        plan.object_id,
+                        crate::state::HEAVY_DONE_KIND_VIDEO,
+                    ));
+                    heavy_enqueues.push(PlannedHeavyEnqueue {
+                        root_id: self.root_id,
+                        object_id: plan.object_id,
+                        kind: crate::heavy::HeavyKind::VideoAnalyze,
+                        path: plan.path.clone(),
+                    });
                 }
                 // 4B-3: ONE bounded keyframe sample feeds BOTH the visual
                 // text lane (L1/L2 concepts — engaged only with those
@@ -4458,7 +4501,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
     }
 
-    /// Commit one indexed batch to all side planes. 8 lanes ride one flush
+    /// Commit one indexed batch to all side planes. 9 lanes ride one flush
     /// so they commit atomically per pass; the argument list is a fixed
     /// lane roster, not a growing signature.
     #[allow(clippy::too_many_arguments)]
@@ -4467,6 +4510,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         obj_ops: &mut Vec<IndexOp>,
         content_ops: &mut Vec<IndexOp>,
         state_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
+        state_removes: &mut Vec<Vec<u8>>,
+        heavy_enqueues: &mut Vec<PlannedHeavyEnqueue>,
         text_ops: &mut Vec<(ContentId, TextOutcome)>,
         timeline_ops: &mut Vec<(ContentId, TextOutcome)>,
         concept_rows: &mut Vec<(u64, Vec<ps_concepts::ConceptHit>)>,
@@ -4514,6 +4559,42 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 .put_batch(state_rows)
                 .map_err(|e| format!("engine state apply: {e}"))?;
         }
+        // Marker invalidations follow the pending-row commit (see the upsert
+        // loop): only a batch whose pending rows are already durable may
+        // clear a marker, otherwise the re-enqueued job would be lost.
+        if !state_removes.is_empty() {
+            self.state
+                .remove_batch(state_removes)
+                .map_err(|e| format!("engine state marker clear: {e}"))?;
+            state_removes.clear();
+        }
+        // KI-2026-11-01-08: heavy queue pushes happen ONLY here, after the
+        // batch's pending rows are durable and the stale completion markers
+        // cleared. A worker that pops the job now always sees the row it must
+        // clear, so a completed job cannot be resurrected by a later flush in
+        // this same batch. Dropped in-memory jobs stay recoverable from the
+        // durable backlog (refill/restart), so a drop only costs latency.
+        for planned in heavy_enqueues.drain(..) {
+            let Some(queue) = self.config.heavy.as_ref() else {
+                // Plan only exists when a queue was live; defensive no-op.
+                continue;
+            };
+            let (pending, dropped) = queue.push(
+                planned.root_id,
+                planned.object_id,
+                planned.kind,
+                planned.path,
+            );
+            if dropped.is_some() {
+                self.mark_needs_reconcile();
+            }
+            tracing::debug!(
+                object = planned.object_id,
+                kind = planned.kind.as_str(),
+                pending,
+                "heavy job enqueued after state commit"
+            );
+        }
         // Batch 2F: group membership follows a SUCCESSFUL state commit —
         // a failed flush leaves the old group memberships in place, and
         // the next pass's delta batch (re-derived from old identity) heals
@@ -4548,6 +4629,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         obj_ops.clear();
         content_ops.clear();
         state_rows.clear();
+        state_removes.clear();
         Ok(())
     }
 
@@ -4637,11 +4719,26 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     self.root_id,
                     plan.object_id,
                 ));
+                state_keys.push(crate::state::heavy_done_key(
+                    self.root_id,
+                    plan.object_id,
+                    crate::state::HEAVY_DONE_KIND_PHOTO,
+                ));
+                state_keys.push(crate::state::heavy_done_key(
+                    self.root_id,
+                    plan.object_id,
+                    crate::state::HEAVY_DONE_KIND_VIDEO,
+                ));
                 if let Some(queue) = self.config.heavy.as_ref() {
                     queue.remove(
                         self.root_id,
                         plan.object_id,
                         crate::heavy::HeavyKind::PhotoAnalyze,
+                    );
+                    queue.remove(
+                        self.root_id,
+                        plan.object_id,
+                        crate::heavy::HeavyKind::VideoAnalyze,
                     );
                 }
             }
@@ -4702,6 +4799,13 @@ where
             // sessions); a broken-artifact run parks in the worker.
             crate::heavy::HeavyKind::PhotoAnalyze => {
                 let Some(plane) = plane else {
+                    // Defensive path: the worker only drains after
+                    // `ensure_open()` returned true, and that contract means
+                    // `plane()` is Some. A sessions implementation that ever
+                    // breaks it must still reach the bounded failure tail:
+                    // returning here left the durable `b'h'` row alive while
+                    // the refill tick re-queued the same job forever.
+                    self.finish_heavy_job(job, Err("photo analysis plane unavailable".into()));
                     return;
                 };
                 let plane_guard = self.arm_heavy_plane(Some(Arc::clone(plane)));
@@ -4917,7 +5021,7 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn path_extension(path: &Path) -> String {
+pub(crate) fn path_extension(path: &Path) -> String {
     // Media gates (is_photo_ext/is_audio_ext/is_video_ext) and the
     // searchable Extension field match lowercase lists, while real-world
     // extensions carry case freely (DSLR: DSC00916.JPG; case-insensitive
@@ -5519,6 +5623,58 @@ mod tests {
             .get(&crate::state::heavy_pending_key(indexer.root_id, object_id))
             .expect("state read")
             .is_some()
+    }
+
+    fn heavy_done_exists(
+        indexer: &Indexer<ObjBackend, ContentBackend>,
+        object_id: u64,
+        kind: u8,
+    ) -> bool {
+        indexer
+            .state
+            .get(&crate::state::heavy_done_key(
+                indexer.root_id,
+                object_id,
+                kind,
+            ))
+            .expect("state read")
+            .is_some()
+    }
+
+    /// Fault-injection state wrapper: delegates to a real store but fails
+    /// `put_batch` on demand, so the marker-write branch of
+    /// `complete_heavy_job` is reachable without corrupting persistence.
+    struct FailPutStore {
+        inner: Box<dyn EngineStateStore>,
+        fail_put: std::sync::atomic::AtomicBool,
+    }
+
+    impl EngineStateStore for FailPutStore {
+        fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+            if self.fail_put.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ps_engine_state::StateError::Other(
+                    "injected put failure".into(),
+                ));
+            }
+            self.inner.put_batch(batch)
+        }
+        fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+            self.inner.remove_batch(keys)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            max_items: usize,
+        ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.scan_range(start, end, max_items)
+        }
+        fn entry_count(&self) -> ps_engine_state::Result<u64> {
+            self.inner.entry_count()
+        }
     }
 
     /// §22.3 commit-cadence probe: a real MemoryBackend wrapped in a commit
@@ -10374,14 +10530,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "queued heavy work must be durable in EngineState"
         );
         indexer
-            .complete_heavy_job(object_id)
+            .complete_heavy_job(object_id, crate::heavy::HeavyKind::PhotoAnalyze, true)
             .expect("clear pending");
         assert!(
             !heavy_pending_exists(&indexer, object_id),
             "worker completion must clear the durable pending row"
         );
         indexer
-            .complete_heavy_job(object_id)
+            .complete_heavy_job(object_id, crate::heavy::HeavyKind::PhotoAnalyze, true)
             .expect("second clear is idempotent");
     }
 
@@ -10420,6 +10576,257 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             queue.is_empty(),
             "deletion only clears state, not queued work"
         );
+    }
+
+    #[test]
+    fn heavy_completion_writes_kind_scoped_marker_and_clears_pending() {
+        let root = tmp_dir("heavy-marker", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-marker",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let photo = write_file(&root, "photo.jpg", b"not-a-decodable-photo");
+        indexer.reconcile().expect("reconcile");
+        let object_id = path_object_id(&photo);
+        assert!(heavy_pending_exists(&indexer, object_id));
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
+            "queued work is outstanding, not completed"
+        );
+
+        indexer
+            .complete_heavy_job(object_id, crate::heavy::HeavyKind::PhotoAnalyze, true)
+            .expect("complete photo job");
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "completion releases the durable pending row"
+        );
+        assert!(
+            heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
+            "successful completion must leave kind-scoped evidence"
+        );
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_VIDEO),
+            "a photo marker must not claim the video lane finished"
+        );
+
+        indexer
+            .complete_heavy_job(object_id, crate::heavy::HeavyKind::PhotoAnalyze, true)
+            .expect("second completion is idempotent");
+        assert!(heavy_done_exists(
+            &indexer,
+            object_id,
+            crate::state::HEAVY_DONE_KIND_PHOTO
+        ));
+    }
+
+    #[test]
+    fn heavy_abandonment_releases_pending_without_claiming_completion() {
+        let root = tmp_dir("heavy-abandon", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-abandon",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let photo = write_file(&root, "photo.jpg", b"not-a-decodable-photo");
+        indexer.reconcile().expect("reconcile");
+        let object_id = path_object_id(&photo);
+        indexer
+            .complete_heavy_job(object_id, crate::heavy::HeavyKind::PhotoAnalyze, false)
+            .expect("abandon photo job");
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "abandonment releases the row so a reconcile can re-arm the job"
+        );
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
+            "an unfinished job must never claim completion"
+        );
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_VIDEO),
+            "an unfinished photo job must not touch the video marker"
+        );
+    }
+
+    #[test]
+    fn popped_job_is_pending_and_unknown_not_completed() {
+        let root = tmp_dir("heavy-pop", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-pop",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let photo = write_file(&root, "photo.jpg", b"not-a-decodable-photo");
+        indexer.reconcile().expect("reconcile");
+        let object_id = path_object_id(&photo);
+        let jobs = queue.pop_batch(1);
+        assert_eq!(jobs.len(), 1, "worker must observe the planned job");
+        assert_eq!(jobs[0].object_id, object_id);
+        assert!(
+            heavy_pending_exists(&indexer, object_id),
+            "a drained job keeps its durable row until completion"
+        );
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
+            "in-flight is not completion"
+        );
+    }
+
+    #[test]
+    fn re_enqueue_clears_stale_completion_marker() {
+        let root = tmp_dir("heavy-reenq", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-reenq",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let photo = write_file(&root, "photo.jpg", b"not-a-decodable-photo");
+        indexer.reconcile().expect("first reconcile");
+        let object_id = path_object_id(&photo);
+        indexer
+            .complete_heavy_job(object_id, crate::heavy::HeavyKind::PhotoAnalyze, true)
+            .expect("complete photo job");
+        assert!(heavy_done_exists(
+            &indexer,
+            object_id,
+            crate::state::HEAVY_DONE_KIND_PHOTO
+        ));
+
+        std::fs::write(&photo, b"second-generation-photo").expect("rewrite photo");
+        indexer.reconcile().expect("second reconcile");
+        assert!(
+            heavy_pending_exists(&indexer, object_id),
+            "changed bytes must be queued again"
+        );
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
+            "a re-queued object must not keep the old completion marker"
+        );
+        assert!(
+            queue.state_for(indexer.root_id, object_id).pending_photo,
+            "the new job must be visible in the queue"
+        );
+    }
+
+    #[test]
+    fn object_removal_clears_both_completion_markers() {
+        let root = tmp_dir("heavy-remove-marker", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-remove-marker",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let photo = write_file(&root, "photo.jpg", b"not-a-decodable-photo");
+        indexer.reconcile().expect("first reconcile");
+        let object_id = path_object_id(&photo);
+        crate::state::heavy_done_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            object_id,
+            crate::state::HEAVY_DONE_KIND_PHOTO,
+        )
+        .expect("photo marker");
+        crate::state::heavy_done_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            object_id,
+            crate::state::HEAVY_DONE_KIND_VIDEO,
+        )
+        .expect("video marker");
+
+        std::fs::remove_file(&photo).expect("remove photo");
+        indexer.reconcile().expect("delete reconcile (deferred)");
+        indexer.reconcile().expect("delete reconcile (confirmed)");
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
+            "a deleted object cannot keep a photo completion marker"
+        );
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_VIDEO),
+            "a deleted object cannot keep a video completion marker"
+        );
+    }
+
+    #[test]
+    fn marker_write_failure_keeps_pending_row_for_retry() {
+        let root = tmp_dir("heavy-putfail", "root");
+        let dir = tmp_dir("ps-engine", "heavy-putfail-state");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
+        let wrapper = Arc::new(FailPutStore {
+            inner: store,
+            fail_put: std::sync::atomic::AtomicBool::new(false),
+        });
+        let state: Arc<dyn EngineStateStore> = wrapper.clone();
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with_state(
+            "heavy-putfail",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue),
+                ..IndexerConfig::default()
+            },
+            state,
+        );
+        let photo = write_file(&root, "photo.jpg", b"not-a-decodable-photo");
+        indexer.reconcile().expect("first reconcile");
+        let object_id = path_object_id(&photo);
+        assert!(heavy_pending_exists(&indexer, object_id));
+
+        wrapper
+            .fail_put
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = indexer
+            .complete_heavy_job(object_id, crate::heavy::HeavyKind::PhotoAnalyze, true)
+            .expect_err("marker write must surface the injected failure");
+        assert!(error.contains("heavy done marker write failed"), "{error}");
+        assert!(
+            heavy_pending_exists(&indexer, object_id),
+            "a failed marker write must keep the job recoverable"
+        );
+        assert!(!heavy_done_exists(
+            &indexer,
+            object_id,
+            crate::state::HEAVY_DONE_KIND_PHOTO
+        ));
     }
 
     // ---- B6: video keyframe heavy lane (ADR-HEAVY-001 extension) ----
@@ -11152,6 +11559,48 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     }
 
     #[test]
+    fn photo_heavy_job_without_plane_reaches_the_bounded_failure_tail() {
+        let root = tmp_dir("heavy-photo-no-plane", "root");
+        let indexer = make_indexer("heavy-photo-no-plane", &root);
+        let object_id = 21;
+        crate::state::heavy_pending_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            object_id,
+            Path::new("photo.jpg"),
+        )
+        .expect("pending put");
+        let job = crate::heavy::HeavyJob {
+            root_id: indexer.root_id,
+            object_id,
+            kind: crate::heavy::HeavyKind::PhotoAnalyze,
+            path: root.join("photo.jpg"),
+            revision: 1,
+        };
+
+        for attempt in 1..HEAVY_FAILURE_LIMIT {
+            crate::heavy::HeavyJobApplier::apply_heavy_job(&indexer, &job, None);
+            assert!(
+                heavy_pending_exists(&indexer, object_id),
+                "attempt {attempt} must keep the durable backlog for a retry"
+            );
+            assert!(
+                !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
+                "an unfinished job must not write a done marker"
+            );
+        }
+        crate::heavy::HeavyJobApplier::apply_heavy_job(&indexer, &job, None);
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "the retry limit must release the durable row instead of stranding it"
+        );
+        assert!(
+            !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
+            "abandonment must never claim the photo was analysed"
+        );
+    }
+
+    #[test]
     fn heavy_router_photo_without_plane_returns_early_and_keeps_pending() {
         let root = tmp_dir("vheavy-photo-idle", "root");
         let indexer = Arc::new(make_indexer("vheavy-photo-idle", &root));
@@ -11682,7 +12131,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         indexer.reconcile().expect("initial reconcile");
         let object_id = path_object_id(&path);
         indexer
-            .complete_heavy_job(object_id)
+            .complete_heavy_job(object_id, crate::heavy::HeavyKind::PhotoAnalyze, false)
             .expect("idempotent clear before routing");
         let job = crate::heavy::HeavyJob {
             root_id: indexer.root_id,
@@ -12199,5 +12648,30 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         drop(upsert);
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
         waiter.join().expect("upsert waiter joins");
+    }
+
+    #[test]
+    fn path_extension_lowercases_ascii_only() {
+        assert_eq!(path_extension(Path::new("DSC00916.JPG")), "jpg");
+        assert_eq!(path_extension(Path::new("clip.Mp4")), "mp4");
+        assert_eq!(path_extension(Path::new("archive.MKV")), "mkv");
+        assert_eq!(path_extension(Path::new("plain.jpg")), "jpg");
+        assert_eq!(path_extension(Path::new("noext")), "");
+        assert_eq!(path_extension(Path::new("trailing.")), "");
+        // Non-ASCII is left byte-for-byte: Unicode case folding would invent
+        // extensions the filesystem never stored (and can expand length).
+        assert_eq!(path_extension(Path::new("文件.图片")), "图片");
+        assert_eq!(path_extension(Path::new("x.İMG")), "İmg");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_extension_never_panics_on_non_utf8_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let ext = path_extension(Path::new(OsStr::from_bytes(b"clip.mp\xFF4")));
+        assert!(ext.starts_with("mp"), "lossy prefix kept: {ext:?}");
+        assert!(ext.contains('\u{FFFD}'), "unpaired byte is replaced");
     }
 }

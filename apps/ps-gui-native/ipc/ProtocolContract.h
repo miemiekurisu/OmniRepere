@@ -73,6 +73,13 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t SettingMessageType = 98;
 
+    // v23 added a per-object heavy-analysis state query (ADR-IPC-WIRE-007).  The
+    // GUI does not issue it yet, but the frame types are pinned here so the
+    // backend contract probe catches any future divergent numbering.
+    inline constexpr std::uint16_t ObjectStatusRequestMessageType = 100;
+
+    inline constexpr std::uint16_t ObjectStatusReplyMessageType = 101;
+
     inline constexpr std::uint16_t CancelSearchRequestMessageType = 53;
 
     inline constexpr std::uint16_t CapabilitiesRequestMessageType = 51;
@@ -324,6 +331,10 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint64_t RequestGetSetting = 65;
 
+    inline constexpr std::uint64_t RequestObjectStatus = 67;
+
+    inline constexpr std::uint64_t ResponseObjectStatus = 33;
+
     inline constexpr std::uint64_t ResponseAck = 18;
 
     inline constexpr std::uint64_t ResponseRootList = 19;
@@ -416,7 +427,7 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t ProtocolMajor = 0;
 
-    inline constexpr std::uint16_t ProtocolMinor = 22;
+    inline constexpr std::uint16_t ProtocolMinor = 23;
 
     inline constexpr std::size_t MaxStreamFrames = 16;
 }

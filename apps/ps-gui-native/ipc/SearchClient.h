@@ -184,6 +184,14 @@ namespace omni::ipc
         bool videoFrames{ true };
         std::uint64_t videoAsrSeconds{ 600 };
         bool concepts{ true };
+        // KI-2026-11-01-02: durable heavy-backlog census.  `heavyPending`
+        // counts rows that still exist, so a saturated census means "at least
+        // this many", never an exact depth.  `heavyEnabled` defaults to true
+        // so a status frame from a daemon that cannot answer never renders as
+        // "deep analysis disabled".
+        bool heavyPendingSaturated{};
+        std::uint64_t heavyInFlight{};
+        bool heavyEnabled{ true };
     };
 
     struct SearchRequest

@@ -500,6 +500,23 @@ mod tests {
                     video_frames: true,
                     video_asr_seconds: 600,
                     concepts: true,
+                    heavy_pending_saturated: false,
+                    heavy_in_flight: 0,
+                    heavy_enabled: true,
+                },
+            },
+            Request::ObjectStatus { root_id, object_id } => Response::ObjectStatus {
+                status: crate::messages::ObjectHeavyStatus {
+                    root_id,
+                    object_id,
+                    indexed: true,
+                    durable_pending: false,
+                    pending_photo: false,
+                    pending_video: false,
+                    in_flight_photo: false,
+                    in_flight_video: false,
+                    done_photo: true,
+                    done_video: false,
                 },
             },
             Request::Duplicates { .. } => Response::DuplicateList {

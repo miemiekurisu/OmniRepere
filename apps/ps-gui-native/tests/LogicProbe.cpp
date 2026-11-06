@@ -11,6 +11,7 @@
 #include "insights/KeyState.h"
 #include "insights/KindGlyph.h"
 #include "insights/LaunchStatus.h"
+#include "insights/Marquee.h"
 #include "insights/LauncherGeometry.h"
 #include "insights/LauncherLayout.h"
 #include "insights/Preferences.h"
@@ -18,6 +19,7 @@
 #include "insights/PreviewCache.h"
 #include "insights/PreviewDecode.h"
 #include "insights/ResultDedupe.h"
+#include "insights/ResultRowNavigation.h"
 #include "insights/RenderPacing.h"
 #include "insights/TypeFilter.h"
 #include "insights/Workspace.h"
@@ -440,47 +442,73 @@ namespace
         Check(total == std::numeric_limits<std::uint64_t>::max(),
             L"statusline.saturate_add_at_limit_stays");
 
-        Check(insights::ServiceProgressLine(false, false, 0u, 0u, 0u, 0u, 0u, false)
+        Check(insights::ServiceProgressLine(false, false, 0u, 0u, 0u, 0u, 0u, 0u, false, true, false)
             == L"后台索引服务未连接", L"statusline.disconnected");
-        Check(insights::ServiceProgressLine(false, true, 725u, 725u, 8u, 0u, 0u, true)
+        Check(insights::ServiceProgressLine(false, true, 725u, 725u, 8u, 0u, 0u, 0u, false, true, true)
             == L"后台索引服务未连接", L"statusline.disconnected_ignores_paused");
-        Check(insights::ServiceProgressLine(true, false, 0u, 0u, 0u, 0u, 0u, false)
+        Check(insights::ServiceProgressLine(true, false, 0u, 0u, 0u, 0u, 0u, 0u, false, true, false)
             == L"索引状态暂不可读", L"statusline.counts_unavailable");
 
-        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 0u, 0u, 0u, false)
+        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 0u, 0u, 0u, 0u, false, true, false)
             == L"已索引 12 · 正在扫描", L"statusline.no_census_scanning");
-        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 3u, 0u, 0u, false)
+        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 3u, 0u, 0u, 0u, false, true, false)
             == L"已索引 12 · 跳过 3 · 正在扫描", L"statusline.no_census_with_skips");
+        // Backlog evidence survives the missing denominator; hiding it until a
+        // census lands would report "still scanning" while deep work is stuck.
+        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 0u, 0u, 3u, 1u, true, true, false)
+            == L"已索引 12 · 正在扫描 · 重型任务 ≥3 · 进行中 1",
+            L"statusline.no_census_shows_backlog");
 
-        Check(insights::ServiceProgressLine(true, true, 717u, 725u, 8u, 0u, 0u, false)
+        Check(insights::ServiceProgressLine(true, true, 717u, 725u, 8u, 0u, 0u, 0u, false, true, false)
             == L"共 725 个文件 · 已索引 717 · 跳过 8 · 进度 100% · 已完成",
             L"statusline.complete_census");
-        Check(insights::ServiceProgressLine(true, true, 500u, 1000u, 0u, 12u, 3u, false)
+        Check(insights::ServiceProgressLine(true, true, 500u, 1000u, 0u, 12u, 3u, 0u, false, true, false)
             == L"共 1,000 个文件 · 已索引 500 · 进度 50% · 待处理 12 · 重型任务 3",
             L"statusline_in_progress_with_queues");
-        Check(insights::ServiceProgressLine(true, true, 500u, 1000u, 0u, 0u, 0u, true)
+        Check(insights::ServiceProgressLine(true, true, 500u, 1000u, 0u, 0u, 0u, 0u, false, true, true)
             == L"共 1,000 个文件 · 已索引 500 · 进度 50% · 已暂停",
             L"statusline_paused");
         // A skip is finished work: indexed + skipped reaching the census completes the line
         // even though the numerator saturates above the denominator.
-        Check(insights::ServiceProgressLine(true, true, 800u, 1000u, 300u, 0u, 0u, false)
+        Check(insights::ServiceProgressLine(true, true, 800u, 1000u, 300u, 0u, 0u, 0u, false, true, false)
             == L"共 1,000 个文件 · 已索引 800 · 跳过 300 · 进度 100% · 已完成",
             L"statusline_skips_count_as_completed");
         // A peer that sends u64::MAX must not wrap the line (AGENTS.md 4).
         Check(insights::ServiceProgressLine(true, true,
             std::numeric_limits<std::uint64_t>::max(),
             std::numeric_limits<std::uint64_t>::max(),
-            std::numeric_limits<std::uint64_t>::max(), 0u, 0u, false)
+            std::numeric_limits<std::uint64_t>::max(), 0u, 0u, 0u, false, true, false)
             == L"共 18,446,744,073,709,551,615 个文件 · 已索引 18,446,744,073,709,551,615"
                L" · 跳过 18,446,744,073,709,551,615 · 进度 100% · 已完成",
             L"statusline_u64_max_does_not_wrap");
         // Pending work past completion keeps "已完成" off the line.
-        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 4u, 0u, false)
-            == L"共 725 个文件 · 已索引 725 · 进度 100% · 待处理 4",
+        // KI-01: the census fraction is 100%, but the queues are not drained,
+        // so the line must cap at 99% rather than claim completion.
+        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 4u, 0u, 0u, false, true, false)
+            == L"共 725 个文件 · 已索引 725 · 进度 99% · 待处理 4",
             L"statusline_pending_blocks_complete_badge");
-        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 2u, false)
-            == L"共 725 个文件 · 已索引 725 · 进度 100% · 重型任务 2",
+        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 2u, 0u, false, true, false)
+            == L"共 725 个文件 · 已索引 725 · 进度 99% · 重型任务 2",
             L"statusline_heavy_blocks_complete_badge");
+        // The worker holding a job is not completion: its durable row is still
+        // there and the file is not analysed yet.
+        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 0u, 1u, false, true, false)
+            == L"共 725 个文件 · 已索引 725 · 进度 99% · 进行中 1",
+            L"statusline_heavy_in_flight_blocks_complete_badge");
+        // A truncated census is a lower bound, and it must never read as done.
+        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 4097u, 1u, true, true, false)
+            == L"共 725 个文件 · 已索引 725 · 进度 99% · 重型任务 ≥4,097 · 进行中 1",
+            L"statusline_saturated_backlog_is_lower_bound");
+        // Deep analysis off with a backlog: nothing will drain it, so say so
+        // and do not claim completion.
+        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 2u, 0u, false, false, false)
+            == L"共 725 个文件 · 已索引 725 · 进度 99% · 重型任务 2（未启用）",
+            L"statusline_heavy_disabled_with_backlog");
+        // Disabled with an empty backlog is legitimately complete: there is no
+        // outstanding work, only no further work to do.
+        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 0u, 0u, false, false, false)
+            == L"共 725 个文件 · 已索引 725 · 进度 100% · 已完成",
+            L"statusline_heavy_disabled_and_idle_is_complete");
 
         Check(insights::ServiceControlText(true, false, L"") == L"关闭服务",
             L"statusline.button_connected_closes");
@@ -3030,6 +3058,28 @@ namespace
             const FacetItem* other = findItem(capped[0], L"\u5176\u4ed6\u7c7b\u578b");
             Check(other != nullptr && other->count == 2u, L"workspace.facet_remainder_count");
             Check(other != nullptr && other->value.empty(), L"workspace.facet_remainder_is_not_a_value");
+        }
+
+        // A folder row is folded out of path-only matches, and the daemon's kind filter does not
+        // accept "folder": the type facet must count it into the remainder instead of offering a
+        // token that would be rejected on click.
+        std::vector<SearchResult> folded;
+        folded.push_back(facetHit(1, L"pdf", L"report.pdf", L"C:\\Work\\report.pdf", now));
+        folded.push_back(facetHit(2, L"folder", L"Work", L"C:\\Work\\", now));
+        std::vector<FacetGroup> const withFolder =
+            BuildFacets(folded, roots, now, FacetSelection{}, {});
+        if (withFolder.size() == MaxFacetGroups) {
+            Check(findItem(withFolder[0], L"folder") == nullptr,
+                L"workspace.facet_folder_is_not_a_clickable_kind");
+            const FacetItem* pdf = findItem(withFolder[0], L"pdf");
+            Check(pdf != nullptr && pdf->count == 1u,
+                L"workspace.facet_folder_keeps_the_file_kind");
+            const FacetItem* other = findItem(withFolder[0], L"其他类型");
+            Check(other != nullptr && other->count == 1u,
+                L"workspace.facet_folder_counts_into_remainder");
+            const FacetItem* work = findItem(withFolder[2], L"工作盘");
+            Check(work != nullptr && work->count == 2u,
+                L"workspace.facet_folder_is_still_counted_by_source");
         }
 
         // The key table is bounded, and the rows it cannot name still have to be counted.
@@ -8868,6 +8918,10 @@ namespace omni::diagnostics
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_NOTE_REPLY", wire::NoteReplyMessageType, consumed,
                 messageTypes);
+            CheckConstant(c, L"MSG_OBJECT_STATUS", wire::ObjectStatusRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_OBJECT_STATUS_REPLY", wire::ObjectStatusReplyMessageType,
+                consumed, messageTypes);
             CheckConstant(c, L"MSG_PHOTO_PREVIEW", wire::PhotoPreviewRequestMessageType,
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_PHOTO_PREVIEW_PATH", wire::PreviewPathMessageType, consumed,
@@ -8962,6 +9016,8 @@ namespace omni::diagnostics
                 wire::RequestGetFileTags, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"GetSetting",
                 wire::RequestGetSetting, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"ObjectStatus",
+                wire::RequestObjectStatus, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"HierarchyDirs",
                 wire::RequestHierarchyDirs, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"IndexControl",
@@ -9055,6 +9111,8 @@ namespace omni::diagnostics
                 wire::ResponseSearchFound, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"Setting",
                 wire::ResponseSetting, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"ObjectStatus",
+                wire::ResponseObjectStatus, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"SimilarList",
                 wire::ResponseSimilarList, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"SmartCollectionList",
@@ -9831,6 +9889,396 @@ namespace omni::diagnostics
             L"violations=" + std::to_wstring(badShape));
     }
 
+    // Marquee: the timing arithmetic behind the horizontal reveal on the selected row.
+    //
+    // The window owns the ScrollViewer and the dispatcher; this owns every decision that can be
+    // wrong without a running UI: what counts as an overflow, how long each phase lasts, and what a
+    // delayed or backwards clock does.  The bounds matter because the same number arrives from a
+    // layout measurement and from a steady_clock read.
+    void RunMarquee()
+    {
+        auto const almost = [](double actual, double expected)
+        {
+            return std::abs(actual - expected) <= 1.0e-9;
+        };
+        auto const timing = []
+        {
+            MarqueeTiming value{};
+            value.tickMs = 33;
+            value.startHoldMs = 100;
+            value.tailHoldMs = 2000;
+            value.minimumPixelsPerSecond = 0.0;
+            value.maximumPixelsPerSecond = 10000.0;
+            value.preferredTraverseMs = 1000;
+            value.minimumDistancePx = 1.0;
+            return value;
+        };
+
+        {
+            Marquee marquee{ timing() };
+            Check(!marquee.Start(std::numeric_limits<double>::quiet_NaN()),
+                L"marquee.nan_distance_does_not_start");
+            Check(!marquee.Start(std::numeric_limits<double>::infinity()),
+                L"marquee.infinity_distance_does_not_start");
+            Check(!marquee.Start(-std::numeric_limits<double>::infinity()),
+                L"marquee.negative_infinity_distance_does_not_start");
+            Check(!marquee.Start(-1.0), L"marquee.negative_distance_does_not_start");
+            Check(!marquee.Start(0.0), L"marquee.zero_distance_does_not_start");
+            Check(!marquee.Start(0.999), L"marquee.below_minimum_distance_does_not_start");
+            Check(!marquee.Running(), L"marquee.rejected_start_stays_idle");
+            Check(marquee.Start(1.0), L"marquee.minimum_distance_starts");
+            Check(almost(marquee.DistancePx(), 1.0), L"marquee.minimum_distance_is_kept");
+            Check(marquee.Phase() == MarqueePhase::StartHold,
+                L"marquee.start_enters_the_start_hold");
+        }
+        {
+            Marquee marquee{ timing() };
+            Check(marquee.Start(1000000.0), L"marquee.huge_distance_starts");
+            Check(almost(marquee.DistancePx(), MaxMarqueeDistancePx),
+                L"marquee.distance_is_clamped");
+            Check(marquee.Start(MaxMarqueeDistancePx), L"marquee.maximum_distance_starts");
+            Check(almost(marquee.DistancePx(), MaxMarqueeDistancePx),
+                L"marquee.maximum_distance_is_kept");
+        }
+        {
+            Marquee marquee{ timing() };
+            Check(marquee.Start(100.0), L"marquee.normal_distance_starts");
+            marquee.Advance(-1);
+            Check(almost(marquee.OffsetPx(), 0.0), L"marquee.negative_advance_is_noop");
+            marquee.Advance(0);
+            Check(almost(marquee.OffsetPx(), 0.0), L"marquee.zero_advance_is_noop");
+            marquee.Advance(50);
+            Check(almost(marquee.OffsetPx(), 0.0) && marquee.Phase() == MarqueePhase::StartHold,
+                L"marquee.start_holds_before_moving");
+            marquee.Advance(50);
+            Check(marquee.Phase() == MarqueePhase::Scroll,
+                L"marquee.start_hold_boundary_enters_scroll");
+            Check(almost(marquee.OffsetPx(), 0.0),
+                L"marquee.start_hold_boundary_does_not_scroll");
+            marquee.Advance(500);
+            Check(almost(marquee.OffsetPx(), 50.0), L"marquee.scroll_advances_by_elapsed_time");
+            marquee.Advance(500);
+            Check(marquee.Phase() == MarqueePhase::TailHold, L"marquee.scroll_reaches_tail");
+            Check(almost(marquee.OffsetPx(), 100.0), L"marquee.tail_is_flush_with_the_edge");
+            // One Advance call never consumes more than MaxMarqueeAdvanceMs, so the 2000 ms tail
+            // is observed across clamped ticks exactly as the UI timer would deliver it.
+            marquee.Advance(1000);
+            marquee.Advance(999);
+            Check(marquee.Phase() == MarqueePhase::TailHold, L"marquee.tail_holds_2000ms");
+            Check(almost(marquee.OffsetPx(), 100.0), L"marquee.tail_does_not_drift");
+            marquee.Advance(1);
+            Check(marquee.Phase() == MarqueePhase::StartHold,
+                L"marquee.snap_back_begins_the_next_hold");
+            Check(almost(marquee.OffsetPx(), 0.0), L"marquee.snap_back_returns_to_the_origin");
+        }
+        {
+            // A UI thread that stalled must not replay the whole traverse in one tick.
+            Marquee marquee{ timing() };
+            Check(marquee.Start(100.0), L"marquee.clamped_advance_starts");
+            marquee.Advance(100);
+            marquee.Advance(std::numeric_limits<int>::max());
+            Check(almost(marquee.OffsetPx(), 100.0),
+                L"marquee.huge_elapsed_is_clamped_to_one_traverse");
+            Check(marquee.Phase() == MarqueePhase::TailHold,
+                L"marquee.huge_elapsed_lands_on_the_tail");
+        }
+        {
+            MarqueeTiming noHold = timing();
+            noHold.startHoldMs = 0;
+            Marquee marquee{ noHold };
+            Check(marquee.Start(100.0), L"marquee.zero_start_hold_starts");
+            Check(marquee.Phase() == MarqueePhase::Scroll,
+                L"marquee.start_hold_zero_enters_scroll_immediately");
+            marquee.Advance(1000);
+            Check(marquee.Phase() == MarqueePhase::TailHold,
+                L"marquee.zero_start_hold_reaches_tail_in_one_tick");
+            Check(almost(marquee.OffsetPx(), 100.0),
+                L"marquee.zero_start_hold_tail_is_exact");
+        }
+        {
+            // A stalled UI tick must not skip the tail either: the clamp applies to every phase.
+            Marquee marquee{ timing() };
+            Check(marquee.Start(100.0), L"marquee.tail_clamp_starts");
+            marquee.Advance(100);
+            marquee.Advance(1000);
+            marquee.Advance(std::numeric_limits<int>::max());
+            Check(marquee.Phase() == MarqueePhase::TailHold && almost(marquee.OffsetPx(), 100.0),
+                L"marquee.tail_hold_survives_a_stalled_tick");
+            marquee.Advance(1000);
+            Check(marquee.Phase() == MarqueePhase::StartHold && almost(marquee.OffsetPx(), 0.0),
+                L"marquee.tail_clamp_then_snaps_back");
+        }
+        {
+            // A zero tail is legal: the same tick that ends the hold pays for the snap and spends
+            // whatever time is left on the next swing, rather than leaving the row parked at the
+            // tail until the timer fires again.
+            MarqueeTiming zeroTail = timing();
+            zeroTail.startHoldMs = 100;
+            zeroTail.tailHoldMs = 0;
+            Marquee marquee{ zeroTail };
+            Check(marquee.Start(100.0), L"marquee.zero_tail_hold_starts");
+            marquee.Advance(100);
+            marquee.Advance(1000);
+            Check(marquee.Phase() == MarqueePhase::TailHold,
+                L"marquee.zero_tail_hold_reaches_tail");
+            marquee.Advance(1000);
+            Check(marquee.Phase() == MarqueePhase::Scroll,
+                L"marquee.zero_tail_hold_snaps_back_and_reuses_the_tick");
+            Check(almost(marquee.OffsetPx(), 90.0),
+                L"marquee.zero_tail_hold_restarts_from_the_origin");
+        }
+        {
+            Marquee marquee{ timing() };
+            Check(marquee.Start(100.0), L"marquee.repeat_cycle_starts");
+            marquee.Advance(100);
+            marquee.Advance(1000);
+            marquee.Advance(1000);
+            marquee.Advance(1000);
+            Check(marquee.Phase() == MarqueePhase::StartHold && almost(marquee.OffsetPx(), 0.0),
+                L"marquee.repeated_cycles_return_to_start");
+            marquee.Advance(100);
+            marquee.Advance(1000);
+            Check(marquee.Phase() == MarqueePhase::TailHold && almost(marquee.OffsetPx(), 100.0),
+                L"marquee.repeated_cycles_reach_the_tail_again");
+            marquee.Advance(1000);
+            marquee.Advance(1000);
+            Check(marquee.Phase() == MarqueePhase::StartHold && almost(marquee.OffsetPx(), 0.0),
+                L"marquee.repeated_cycles_snap_back_again");
+        }
+        {
+            Marquee marquee{ timing() };
+            Check(marquee.Start(100.0), L"marquee.stop_starts");
+            marquee.Advance(100);
+            marquee.Advance(500);
+            Check(almost(marquee.OffsetPx(), 50.0), L"marquee.stop_offset_is_live");
+            marquee.Stop();
+            Check(!marquee.Running(), L"marquee.stop_leaves_idle");
+            Check(marquee.Phase() == MarqueePhase::Idle, L"marquee.stop_resets_phase");
+            Check(almost(marquee.OffsetPx(), 0.0), L"marquee.stop_resets_offset");
+            Check(almost(marquee.DistancePx(), 0.0), L"marquee.stop_resets_distance");
+            marquee.Advance(1000);
+            Check(marquee.Phase() == MarqueePhase::Idle && almost(marquee.OffsetPx(), 0.0),
+                L"marquee.advance_after_stop_is_noop");
+        }
+        {
+            MarqueeTiming noSpeed = timing();
+            noSpeed.minimumPixelsPerSecond = 0.0;
+            noSpeed.maximumPixelsPerSecond = 0.0;
+            Marquee marquee{ noSpeed };
+            Check(!marquee.Start(100.0), L"marquee.zero_speed_configuration_rejects_start");
+            Check(!marquee.Running(), L"marquee.zero_speed_configuration_stays_idle");
+        }
+        {
+            // The lower bound must win when the configured bounds are inverted; clamps are not
+            // allowed to be undefined or to silently produce a zero speed.
+            MarqueeTiming inverted = timing();
+            inverted.minimumPixelsPerSecond = 200.0;
+            inverted.maximumPixelsPerSecond = 50.0;
+            Marquee marquee{ inverted };
+            Check(marquee.Start(100.0), L"marquee.inverted_speed_bounds_start");
+            marquee.Advance(100);
+            marquee.Advance(1000);
+            Check(almost(marquee.OffsetPx(), 100.0),
+                L"marquee.inverted_speed_bounds_use_the_lower_bound");
+        }
+        {
+            MarqueeTiming negativeMinimum = timing();
+            negativeMinimum.minimumPixelsPerSecond = -100.0;
+            Marquee marquee{ negativeMinimum };
+            Check(marquee.Start(1.0), L"marquee.negative_minimum_speed_is_clamped_to_zero");
+        }
+        {
+            // A fresh Start replaces whatever was running: a row that changes hands must never
+            // inherit the old row's offset or phase.
+            Marquee marquee{ timing() };
+            Check(marquee.Start(100.0), L"marquee.restart_starts_first_cycle");
+            marquee.Advance(100);
+            marquee.Advance(500);
+            Check(almost(marquee.OffsetPx(), 50.0), L"marquee.restart_offset_is_live");
+            Check(marquee.Start(40.0), L"marquee.restart_with_shorter_distance");
+            Check(marquee.Phase() == MarqueePhase::StartHold && almost(marquee.OffsetPx(), 0.0),
+                L"marquee.restart_resets_the_cycle");
+            Check(almost(marquee.DistancePx(), 40.0), L"marquee.restart_takes_the_new_distance");
+        }
+    }
+
+    // The result list interleaves three kinds of positions: parent rows from the daemon batch,
+    // synthesised copy rows inside an open duplicate group, and rows that name no file at all -
+    // the duplicate overflow line plus the blank padding that keeps the preview page height.
+    // Clicking or arrowing onto such a row used to strand the selection, collapse the group and
+    // fall back to the main list, so every navigation helper must skip it.
+    void RunResultRowNavigation()
+    {
+        using insights::ResultRowSlot;
+
+        Check(insights::IsFileRowSlot(0, -1), L"rownavigation.parent_is_a_file_row");
+        Check(insights::IsFileRowSlot(-1, 0), L"rownavigation.copy_is_a_file_row");
+        Check(insights::IsFileRowSlot(0, 0), L"rownavigation.both_indices_is_a_file_row");
+        Check(!insights::IsFileRowSlot(-1, -1), L"rownavigation.no_file_slot_is_not_a_file_row");
+        Check(!insights::IsFileRowSlot(-2, -1), L"rownavigation.negative_listed_is_not_a_file_row");
+        Check(!insights::IsFileRowSlot(-1, -2), L"rownavigation.negative_copy_is_not_a_file_row");
+        Check(insights::IsNoFileRowSlot(-1, -1), L"rownavigation.no_file_slot_reports_no_file");
+        Check(!insights::IsNoFileRowSlot(0, -1), L"rownavigation.parent_reports_a_file");
+
+        std::vector<ResultRowSlot> const slots = {
+            { 0, -1 },   // parent
+            { -1, 0 },   // copy child
+            { -1, -1 },  // duplicate overflow line
+            { 1, -1 },   // parent
+            { -1, -1 },  // blank padding
+        };
+        const std::size_t full = slots.size();
+
+        {
+            std::vector<ResultRowSlot> const empty;
+            CheckCount(insights::ResultFileRowCount(empty, 0), 0u,
+                L"rownavigation.empty_list_counts_zero");
+            Check(insights::FirstResultFileRow(empty, 0) == -1,
+                L"rownavigation.empty_list_has_no_first_row");
+            Check(insights::LastResultFileRow(empty, 0) == -1,
+                L"rownavigation.empty_list_has_no_last_row");
+            Check(insights::NextResultFileRow(empty, 0, -1) == -1,
+                L"rownavigation.empty_list_has_no_next_row");
+            Check(insights::PreviousResultFileRow(empty, 0, 0) == -1,
+                L"rownavigation.empty_list_has_no_previous_row");
+            Check(insights::NearestResultFileRow(empty, 0, 0) == -1,
+                L"rownavigation.empty_list_has_no_nearest_row");
+        }
+        {
+            CheckCount(insights::ResultFileRowCount(slots, full), 3u,
+                L"rownavigation.count_skips_overflow_and_blanks");
+            CheckCount(insights::ResultFileRowCount(slots, 3), 2u,
+                L"rownavigation.count_respects_the_limit");
+            CheckCount(insights::ResultFileRowCount(slots, 100), 3u,
+                L"rownavigation.count_clamps_an_oversized_limit");
+            Check(insights::FirstResultFileRow(slots, full) == 0,
+                L"rownavigation.first_row_is_the_first_parent");
+            Check(insights::LastResultFileRow(slots, full) == 3,
+                L"rownavigation.last_row_skips_trailing_padding");
+            Check(insights::FirstResultFileRow(slots, 0) == -1,
+                L"rownavigation.zero_limit_has_no_first_row");
+            Check(insights::LastResultFileRow(slots, 0) == -1,
+                L"rownavigation.zero_limit_has_no_last_row");
+        }
+        {
+            Check(insights::NextResultFileRow(slots, full, 0) == 1,
+                L"rownavigation.next_visits_a_copy_row");
+            Check(insights::NextResultFileRow(slots, full, 1) == 3,
+                L"rownavigation.next_skips_the_overflow_line");
+            Check(insights::NextResultFileRow(slots, full, 3) == -1,
+                L"rownavigation.next_stops_at_the_end");
+            Check(insights::NextResultFileRow(slots, full, -1) == 0,
+                L"rownavigation.next_without_selection_returns_the_first_row");
+            Check(insights::NextResultFileRow(slots, full, 4) == -1,
+                L"rownavigation.next_after_padding_returns_nothing");
+            Check(insights::PreviousResultFileRow(slots, full, 3) == 1,
+                L"rownavigation.previous_skips_the_overflow_line");
+            Check(insights::PreviousResultFileRow(slots, full, 2) == 1,
+                L"rownavigation.previous_from_the_overflow_line_lands_on_a_file");
+            Check(insights::PreviousResultFileRow(slots, full, 1) == 0,
+                L"rownavigation.previous_walks_back_to_the_parent");
+            Check(insights::PreviousResultFileRow(slots, full, 0) == -1,
+                L"rownavigation.previous_at_the_top_returns_nothing");
+            Check(insights::PreviousResultFileRow(slots, full, -1) == -1,
+                L"rownavigation.previous_without_selection_returns_nothing");
+        }
+        {
+            Check(insights::PageResultFileRow(slots, full, -1, 1, true) == 0,
+                L"rownavigation.page_forward_without_selection_lands_on_the_first_file");
+            Check(insights::PageResultFileRow(slots, full, 0, 2, true) == 3,
+                L"rownavigation.page_forward_counts_file_rows_only");
+            Check(insights::PageResultFileRow(slots, full, 0, 1, true) == 1,
+                L"rownavigation.page_forward_one_step_lands_on_the_copy_row");
+            Check(insights::PageResultFileRow(slots, full, 3, 3, true) == -1,
+                L"rownavigation.page_forward_past_the_end_returns_nothing");
+            Check(insights::PageResultFileRow(slots, full, 3, 2, false) == 0,
+                L"rownavigation.page_backward_counts_file_rows_only");
+            Check(insights::PageResultFileRow(slots, full, 2, 1, false) == 1,
+                L"rownavigation.page_backward_from_the_overflow_line_lands_on_a_file");
+            Check(insights::PageResultFileRow(slots, full, 0, 1, false) == -1,
+                L"rownavigation.page_backward_at_the_top_returns_nothing");
+            Check(insights::PageResultFileRow(slots, full, -1, 1, false) == -1,
+                L"rownavigation.page_backward_without_selection_returns_nothing");
+            Check(insights::PageResultFileRow(slots, full, 0, 0, true) == -1,
+                L"rownavigation.page_with_zero_step_returns_nothing");
+            Check(insights::PageResultFileRow(slots, full, 0, -1, true) == -1,
+                L"rownavigation.page_with_negative_step_returns_nothing");
+            std::vector<ResultRowSlot> const noFiles = { { -1, -1 }, { -1, -1 } };
+            Check(insights::PageResultFileRow(noFiles, noFiles.size(), -1, 1, true) == -1,
+                L"rownavigation.page_over_padding_only_returns_nothing");
+        }
+        {
+            Check(insights::NearestResultFileRow(slots, full, 2) == 1,
+                L"rownavigation.nearest_prefers_the_file_before_the_row");
+            Check(insights::NearestResultFileRow(slots, full, -1) == 0,
+                L"rownavigation.nearest_without_anchor_returns_the_first_file");
+            Check(insights::NearestResultFileRow(slots, full, 4) == 3,
+                L"rownavigation.nearest_from_trailing_padding_walks_back");
+            std::vector<ResultRowSlot> const leadingPadding = {
+                { -1, -1 }, { -1, -1 }, { 5, -1 }, { -1, -1 } };
+            Check(insights::NearestResultFileRow(leadingPadding, leadingPadding.size(), 1) == 2,
+                L"rownavigation.nearest_falls_forward_when_nothing_precedes");
+            Check(insights::NearestResultFileRow(leadingPadding, leadingPadding.size(), 3) == 2,
+                L"rownavigation.nearest_walks_back_from_trailing_padding");
+            Check(insights::NearestResultFileRow(leadingPadding, leadingPadding.size(), 1000) == 2,
+                L"rownavigation.nearest_clamps_an_out_of_range_anchor");
+        }        {
+            // The count line belongs to the group directly above it: the parent plus its copies.
+            // A press on that line pins the group instead of folding it back into the answer.
+            Check(insights::OwningParentRowForSlot(slots, full, 2) == 0,
+                L"rownavigation.overflow_owner_is_the_parent_behind_its_copies");
+            std::vector<ResultRowSlot> const bareGroup = { { 7, -1 }, { -1, -1 }, { 8, -1 } };
+            Check(insights::OwningParentRowForSlot(bareGroup, bareGroup.size(), 1) == 0,
+                L"rownavigation.overflow_without_copies_still_finds_the_parent");
+            std::vector<ResultRowSlot> const twoGroups = {
+                { 1, -1 }, { -1, 0 }, { -1, -1 }, { 2, -1 }, { -1, 1 }, { -1, -1 } };
+            Check(insights::OwningParentRowForSlot(twoGroups, twoGroups.size(), 5) == 3,
+                L"rownavigation.second_count_line_owns_the_second_group");
+            Check(insights::OwningParentRowForSlot(twoGroups, twoGroups.size(), 2) == 0,
+                L"rownavigation.first_count_line_owns_the_first_group");
+            std::vector<ResultRowSlot> const leadingLine = { { -1, -1 }, { -1, -1 } };
+            Check(insights::OwningParentRowForSlot(leadingLine, leadingLine.size(), 1) == -1,
+                L"rownavigation.count_line_without_a_group_has_no_owner");
+            Check(insights::OwningParentRowForSlot(slots, full, 0) == -1,
+                L"rownavigation.parent_row_owns_no_count_line");
+            Check(insights::OwningParentRowForSlot(slots, full, 100) == -1,
+                L"rownavigation.owner_scan_clamps_an_out_of_range_slot");
+            std::vector<ResultRowSlot> const emptyRows;
+            Check(insights::OwningParentRowForSlot(emptyRows, 0, 0) == -1,
+                L"rownavigation.owner_scan_over_an_empty_list_returns_nothing");
+        }
+        {
+            std::vector<ResultRowSlot> const noFiles = { { -1, -1 }, { -1, -1 } };
+            CheckCount(insights::ResultFileRowCount(noFiles, noFiles.size()), 0u,
+                L"rownavigation.padding_only_list_counts_zero");
+            Check(insights::FirstResultFileRow(noFiles, noFiles.size()) == -1,
+                L"rownavigation.padding_only_list_has_no_first_row");
+            Check(insights::LastResultFileRow(noFiles, noFiles.size()) == -1,
+                L"rownavigation.padding_only_list_has_no_last_row");
+            Check(insights::NextResultFileRow(noFiles, noFiles.size(), -1) == -1,
+                L"rownavigation.padding_only_list_has_no_next_row");
+            Check(insights::NearestResultFileRow(noFiles, noFiles.size(), 0) == -1,
+                L"rownavigation.padding_only_list_has_no_nearest_row");
+        }
+        {
+            // The clamps guard the int conversion used by the list index, not only the scan.
+            Check(insights::MaxResultRowIndex
+                    == static_cast<std::size_t>(std::numeric_limits<int>::max()),
+                L"rownavigation.max_index_matches_the_int_limit");
+            std::vector<ResultRowSlot> const one = { { 0, -1 } };
+            Check(insights::BoundedResultRowLimit(one, 0) == 0u,
+                L"rownavigation.zero_limit_bounds_to_zero");
+            Check(insights::BoundedResultRowLimit(one, 1) == 1u,
+                L"rownavigation.exact_limit_is_kept");
+            Check(insights::BoundedResultRowLimit(one, 5) == 1u,
+                L"rownavigation.oversized_limit_bounds_to_the_slot_count");
+            Check(insights::FirstResultFileRow(one, 1) == 0,
+                L"rownavigation.single_file_row_is_found_first");
+            Check(insights::LastResultFileRow(one, 1) == 0,
+                L"rownavigation.single_file_row_is_found_last");
+        }
+    }
+
     int RunLogicProbe()
     {
         const ProbeArguments arguments = ParseArguments();
@@ -9887,6 +10335,8 @@ namespace omni::diagnostics
         matched = run(L"previewsurface", RunPreviewSurface) || matched;
         matched = run(L"previewcache", RunPreviewCache) || matched;
         matched = run(L"resultdedupe", RunResultDedupe) || matched;
+        matched = run(L"marquee", RunMarquee) || matched;
+        matched = run(L"rownavigation", RunResultRowNavigation) || matched;
         if (arguments.caseName == L"all") {
             RunBreadcrumb();
             TestSearchCancellationLogic();
@@ -9928,6 +10378,8 @@ namespace omni::diagnostics
             RunPreviewSurface();
             RunPreviewCache();
             RunResultDedupe();
+            RunMarquee();
+            RunResultRowNavigation();
             matched = true;
         }
         if (!matched) {

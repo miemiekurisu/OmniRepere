@@ -35,3 +35,24 @@ heavy_pending: u64
   通过 `EngineState` 的 `b'h'` pending key 和 refill/reconcile 保证不丢失
   （ADR-HEAVY-001）。
 - UAT 可把 `heavy_pending > 0` 作为“重模型收敛中”的诊断信号。
+
+## Revision 2026-11-05（v23 minor bump）
+
+原 Decision 中的“最多返回 `HEAVY_QUEUE_CAP + 1`”已作废：该上限让深度永远停在
+4097，无法判断真实剩余量（KI-2026-11-01-02）。v23 保留 `heavy_pending` 字段名，
+改变其计算方式并追加三个 **trailing** 字段：
+
+```text
+heavy_pending: u64              // 分页普查，最多 262,144 行
+heavy_pending_saturated: bool   // true 时上一字段是下界（>= 262,144）
+heavy_in_flight: u64            // live queue 当前在飞任务数
+heavy_enabled: bool             // heavy lane 是否启用
+```
+
+- `HEAVY_QUEUE_CAP = 4096` 仍然只表示内存队列窗口，不再截断状态查询。
+- 状态普查由 `count_heavy_pending_paged(state, page=1024, max_pages=256)` 完成；
+  超预算后用 1 行 probe 设置 `heavy_pending_saturated = true`。
+- `durable_heavy_pending()` 带 2 秒单槽缓存；锁只覆盖快照读写，不在锁内做 IO。
+- postcard 非自描述，新字段只能追加在尾部。三个字段缺失时 GUI 在 `reader.AtEnd()`
+  提前返回，旧 daemon 仍可被新 GUI 读取。
+- `PROTOCOL_MINOR` 从 22 bump 到 23；帧头布局与既有 message code 不变。

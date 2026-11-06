@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::{
-    HeavyJob, HeavyKind, HeavyPolicy, HeavyQueue, HeavySessions, HeavySink, HeavyWorkerOptions,
-    run_heavy_worker,
+    HeavyJob, HeavyKind, HeavyObjectState, HeavyPolicy, HeavyQueue, HeavySessions, HeavySink,
+    HeavyWorkerOptions, run_heavy_worker,
 };
 use crate::timed_test;
 use ps_exec::governor::Decision;
@@ -90,6 +90,40 @@ fn remove_cancels_only_matching_key_and_reports_result() {
     let jobs = queue.pop_batch(10);
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].object_id, 8);
+}
+
+#[test]
+fn state_for_reports_exact_object_and_kind_state() {
+    let queue = HeavyQueue::new(8);
+    assert_eq!(queue.state_for(1, 7), HeavyObjectState::default());
+
+    queue.push(1, 7, HeavyKind::PhotoAnalyze, std::path::PathBuf::new());
+    let photo = queue.state_for(1, 7);
+    assert!(photo.pending_photo);
+    assert!(!photo.pending_video);
+    assert!(!photo.in_flight_photo && !photo.in_flight_video);
+    // Other objects and roots must not see this job.
+    assert_eq!(queue.state_for(1, 8), HeavyObjectState::default());
+    assert_eq!(queue.state_for(2, 7), HeavyObjectState::default());
+
+    queue.push(1, 7, HeavyKind::VideoAnalyze, std::path::PathBuf::new());
+    let both = queue.state_for(1, 7);
+    assert!(both.pending_photo && both.pending_video);
+
+    assert!(queue.remove(1, 7, HeavyKind::PhotoAnalyze));
+    let video_only = queue.state_for(1, 7);
+    assert!(!video_only.pending_photo);
+    assert!(video_only.pending_video);
+
+    let jobs = queue.pop_batch(8);
+    assert_eq!(jobs.len(), 1);
+    let flight = queue.state_for(1, 7);
+    assert!(!flight.pending_video, "popped jobs leave the pending set");
+    assert!(flight.in_flight_video);
+    assert!(!flight.in_flight_photo);
+
+    queue.release_in_flight(&jobs);
+    assert_eq!(queue.state_for(1, 7), HeavyObjectState::default());
 }
 
 #[test]

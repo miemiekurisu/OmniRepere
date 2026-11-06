@@ -40,7 +40,11 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v22: adds `Request::SearchPageOptions` (same page shape, plus the
 /// caller's explicit fuzzy/semantic options; ADR-IPC-WIRE-006). The v21
 /// `SearchPage` frame stays byte-identical.
-pub const PROTOCOL_MINOR: u16 = 22;
+/// v23: adds trailing `IndexStatus` heavy-backlog evidence
+/// (`heavy_pending_saturated` / `heavy_in_flight` / `heavy_enabled`) and the
+/// per-object `Request::ObjectStatus` family (ADR-IPC-WIRE-007). Both are
+/// additive: older peers decode the prefix and ignore the tail.
+pub const PROTOCOL_MINOR: u16 = 23;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -292,7 +296,8 @@ mod tests {
     // SearchHit metadata, v16 Smart Collection full-state snapshots, v17
     // runtime analysis-lane control/status, v18 filtered streaming, v19 GUI
     // preference reads, v20 the root census denominator and v21 the additive
-    // `SearchPageFound.total` field. v22 adds `Request::SearchPageOptions`.
+    // `SearchPageFound.total` field. v22 adds `Request::SearchPageOptions`;
+    // v23 adds the heavy-backlog status tail and `Request::ObjectStatus`.
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -304,7 +309,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x16, 0x00, // protocol_minor = 22 (v22: paged-search options), LE
+                0x17, 0x00, // protocol_minor = 23 (v23: heavy status + object status), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

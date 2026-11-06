@@ -7,6 +7,7 @@
 //! file:  b'o' + u64_be(root_id) + u64_be(object_id) -> FileRecord
 //! root:  b'r' + u64_be(root_id)                     -> RootState
 //! cursor: b'c' + u64_be(root_id)                    -> 32-byte USN journal cursor
+//! heavy done: b'D' + u64_be(root_id) + u64_be(object_id) + kind -> [1]
 //! ```
 //!
 //! `scan_range.prefix` scans are derived from these key bounds, so a root's
@@ -638,6 +639,66 @@ pub fn heavy_pending_remove(
     store.remove_batch(&[heavy_pending_key(root_id, object_id)])
 }
 
+/// Presence of the shared durable heavy-pending row. The row carries no
+/// kind, so `true` means "some heavy lane still owns this object".
+pub fn heavy_pending_exists(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+) -> StateResult<bool> {
+    Ok(store.get(&heavy_pending_key(root_id, object_id))?.is_some())
+}
+
+/// Heavy-lane kind byte stored in the completion marker. The values are
+/// wire-independent (local state only); they mirror `heavy::HeavyKind`.
+pub const HEAVY_DONE_KIND_PHOTO: u8 = 0;
+pub const HEAVY_DONE_KIND_VIDEO: u8 = 1;
+
+/// Durable completion marker: `b'D' + be(root) + be(obj) + kind`.
+///
+/// KI-2026-11-01-08: the pending row proves work is outstanding, but its
+/// absence used to be ambiguous ("never queued" vs "finished"). The marker
+/// makes "finished" observable without rescanning the object. `b'D'` sorts
+/// below the `b'h'` pending range, so backlog scans never see these rows.
+#[must_use]
+pub fn heavy_done_key(root_id: u64, object_id: u64, kind: u8) -> Vec<u8> {
+    let mut key = Vec::with_capacity(18);
+    key.push(b'D');
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key.extend_from_slice(&object_id.to_be_bytes());
+    key.push(kind);
+    key
+}
+
+pub fn heavy_done_put(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+    kind: u8,
+) -> StateResult<()> {
+    store.put_batch(&[(heavy_done_key(root_id, object_id, kind), vec![1])])
+}
+
+pub fn heavy_done_remove(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+    kind: u8,
+) -> StateResult<()> {
+    store.remove_batch(&[heavy_done_key(root_id, object_id, kind)])
+}
+
+pub fn heavy_done_exists(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+    kind: u8,
+) -> StateResult<bool> {
+    Ok(store
+        .get(&heavy_done_key(root_id, object_id, kind))?
+        .is_some())
+}
+
 pub fn state_get(
     store: &dyn EngineStateStore,
     root_id: u64,
@@ -850,6 +911,52 @@ mod tests {
         heavy_pending_remove(store.as_ref(), 4, 17).unwrap();
         assert!(store.get(&key).unwrap().is_none());
         heavy_pending_remove(store.as_ref(), 4, 17).unwrap();
+    });
+
+    timed_test!(heavy_done_marker_key_and_kind_isolation, 30, {
+        let store = open_state_store(StateBackend::Redb, &tmp_dir("heavy-done")).unwrap();
+        let key = heavy_done_key(7, 99, HEAVY_DONE_KIND_PHOTO);
+        assert_eq!(key.len(), 18);
+        assert_eq!(key[0], b'D');
+        assert!(
+            key.as_slice() < heavy_pending_scan_start(),
+            "completion markers must sort below the backlog range"
+        );
+        assert!(
+            !(heavy_pending_scan_start() <= key.as_slice()
+                && key.as_slice() < heavy_pending_scan_end()),
+            "a marker must never be counted as backlog"
+        );
+        assert_ne!(
+            heavy_done_key(7, 99, HEAVY_DONE_KIND_PHOTO),
+            heavy_done_key(7, 99, HEAVY_DONE_KIND_VIDEO)
+        );
+        assert_ne!(
+            heavy_done_key(7, 99, HEAVY_DONE_KIND_PHOTO),
+            heavy_done_key(7, 98, HEAVY_DONE_KIND_PHOTO)
+        );
+        assert_eq!(heavy_done_key(u64::MAX, u64::MAX, u8::MAX).len(), 18);
+
+        assert!(
+            !heavy_done_exists(store.as_ref(), 7, 99, HEAVY_DONE_KIND_PHOTO).unwrap(),
+            "absent marker is not proof either way"
+        );
+        heavy_done_put(store.as_ref(), 7, 99, HEAVY_DONE_KIND_PHOTO).unwrap();
+        assert!(heavy_done_exists(store.as_ref(), 7, 99, HEAVY_DONE_KIND_PHOTO).unwrap());
+        assert!(
+            !heavy_done_exists(store.as_ref(), 7, 99, HEAVY_DONE_KIND_VIDEO).unwrap(),
+            "photo completion must not imply video"
+        );
+        assert!(!heavy_done_exists(store.as_ref(), 7, 98, HEAVY_DONE_KIND_PHOTO).unwrap());
+        assert!(!heavy_done_exists(store.as_ref(), 8, 99, HEAVY_DONE_KIND_PHOTO).unwrap());
+
+        heavy_done_put(store.as_ref(), 7, 99, HEAVY_DONE_KIND_VIDEO).unwrap();
+        heavy_done_remove(store.as_ref(), 7, 99, HEAVY_DONE_KIND_PHOTO).unwrap();
+        assert!(!heavy_done_exists(store.as_ref(), 7, 99, HEAVY_DONE_KIND_PHOTO).unwrap());
+        assert!(heavy_done_exists(store.as_ref(), 7, 99, HEAVY_DONE_KIND_VIDEO).unwrap());
+        heavy_done_remove(store.as_ref(), 7, 99, HEAVY_DONE_KIND_VIDEO).unwrap();
+        heavy_done_remove(store.as_ref(), 7, 99, HEAVY_DONE_KIND_VIDEO).unwrap();
+        assert!(!heavy_done_exists(store.as_ref(), 7, 99, HEAVY_DONE_KIND_VIDEO).unwrap());
     });
 
     timed_test!(bool_policy_codec_covers_all_byte_boundaries, 30, {

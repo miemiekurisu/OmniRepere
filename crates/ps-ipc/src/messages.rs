@@ -152,6 +152,11 @@ pub const MSG_FILE_TAGS_REPLY: u16 = 95;
 // client that turned semantic fusion off keeps that choice across pages.
 // The v21 `SearchPage` frame stays byte-identical for older clients.
 pub const MSG_SEARCH_PAGE_OPTIONS: u16 = 99;
+// v23: per-object deep-analysis state (KI-2026-11-01-08). A dedicated request
+// is required because neither the durable pending row nor the queue alone can
+// distinguish "never queued" from "finished".
+pub const MSG_OBJECT_STATUS: u16 = 100;
+pub const MSG_OBJECT_STATUS_REPLY: u16 = 101;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -439,6 +444,10 @@ pub mod evidence_kind {
     pub const OCR: &str = "ocr";
     /// Semantic-recall row (vector plane) without lexical evidence.
     pub const SEMANTIC: &str = "semantic";
+    /// Folder row folded from path-only matches (see `ps_engine::folder_fold`):
+    /// the query matched an ancestor directory name, not the file itself, so
+    /// the row stands for the directory and is rendered with a folder icon.
+    pub const FOLDER: &str = "folder";
 }
 
 /// One bounded piece of match evidence: the single most explanatory matched
@@ -598,7 +607,13 @@ pub struct RootStatus {
     pub skipped_files: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Older daemons cannot report [`IndexStatus::heavy_enabled`]; absence must
+/// never read as "deep analysis disabled".
+const fn default_heavy_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexStatus {
     pub roots: Vec<RootStatus>,
     pub object_docs: u64,
@@ -649,6 +664,50 @@ pub struct IndexStatus {
     pub video_asr_seconds: u64,
     #[serde(default)]
     pub concepts: bool,
+    /// KI-2026-11-01-02: `true` when the backlog census hit its page budget,
+    /// so `heavy_pending` is a lower bound ("at least N") rather than an
+    /// exact depth. Trailing additive field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub heavy_pending_saturated: bool,
+    /// Jobs the heavy worker has popped but not finished. They still hold
+    /// their durable pending row, so this is a liveness signal layered on
+    /// top of `heavy_pending`, not a part of it. Trailing additive field.
+    #[serde(default)]
+    pub heavy_in_flight: u64,
+    /// Whether this plane can run deep analysis at all. Defaults to `true`
+    /// for older daemons that cannot answer. Trailing additive field.
+    #[serde(default = "default_heavy_enabled")]
+    pub heavy_enabled: bool,
+}
+
+/// `heavy_enabled` defaults to `true`: an all-zero status must never read as
+/// "deep analysis disabled" (KI-2026-11-01-02).
+impl Default for IndexStatus {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            object_docs: 0,
+            content_docs: 0,
+            pending_changes: 0,
+            paused: false,
+            heavy_pending: 0,
+            object_generation: 0,
+            content_generation: 0,
+            include_hidden: false,
+            exclude_dirs: Vec::new(),
+            index_mode: IndexMode::default(),
+            on_battery: None,
+            user_uninterruptible: None,
+            l2: false,
+            l2_clip: false,
+            video_frames: false,
+            video_asr_seconds: 0,
+            concepts: false,
+            heavy_pending_saturated: false,
+            heavy_in_flight: 0,
+            heavy_enabled: true,
+        }
+    }
 }
 
 /// One model lane's honest availability. `ready` means the daemon can use
@@ -1021,6 +1080,41 @@ pub enum Request {
         cursor: u64,
         options: SearchOptions,
     },
+    /// KI-2026-11-01-08: read the heavy-lane state of one indexed object.
+    /// Answers [`Response::ObjectStatus`]. Owned by ingest: the durable
+    /// pending row and the completion markers live in the writer's state
+    /// store, which the read-only mirror does not carry.
+    ObjectStatus {
+        root_id: u64,
+        object_id: u64,
+    },
+}
+
+/// Point-in-time heavy-lane evidence for one `(root, object)` pair.
+///
+/// `indexed` is the authoritative "the file has a FileRecord". The remaining
+/// flags are lane evidence:
+///
+/// - `durable_pending` is the shared `b'h'` backlog row. It covers work that
+///   is queued in memory, dropped by the bounded queue, or held in flight;
+///   it cannot distinguish photo from video because the row carries no kind.
+/// - `pending_*` / `in_flight_*` come from the live bounded queue.
+/// - `done_*` are durable completion markers written only on success. Their
+///   absence is NOT proof of failure: objects analysed before v23 have no
+///   marker, so a caller must treat "no pending, no marker" as unknown rather
+///   than as "never analysed".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectHeavyStatus {
+    pub root_id: u64,
+    pub object_id: u64,
+    pub indexed: bool,
+    pub durable_pending: bool,
+    pub pending_photo: bool,
+    pub pending_video: bool,
+    pub in_flight_photo: bool,
+    pub in_flight_video: bool,
+    pub done_photo: bool,
+    pub done_video: bool,
 }
 
 /// One directory row of [`Response::HierarchyDirList`]: the strongest child
@@ -1272,6 +1366,10 @@ pub enum Response {
         key: String,
         value: Option<String>,
     },
+    /// Heavy-lane state for [`Request::ObjectStatus`].
+    ObjectStatus {
+        status: ObjectHeavyStatus,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1375,6 +1473,14 @@ impl Request {
             }
             Request::DeleteNote { .. } | Request::DeleteBookmark { .. } => Ok(()),
             Request::ClearNotes | Request::ClearBookmarks | Request::ModelStatus => Ok(()),
+            // Object ids start at 1; zero is not a real identity and would
+            // make a typo look like a valid "not indexed" answer.
+            Request::ObjectStatus { object_id, .. } => {
+                if *object_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+                Ok(())
+            }
             Request::PutFileNote { path, title, body } => {
                 validate_path(path)?;
                 if title.is_empty() {
@@ -1962,6 +2068,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::ClearPreviewCache => MSG_CLEAR_PREVIEW_CACHE,
         Request::ClearNotes => MSG_CLEAR_NOTES,
         Request::ClearBookmarks => MSG_CLEAR_BOOKMARKS,
+        Request::ObjectStatus { .. } => MSG_OBJECT_STATUS,
     }
 }
 
@@ -2000,6 +2107,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::HierarchyDirList { .. } => MSG_HIERARCHY_DIR_LIST,
         Response::ModelStatus { .. } => MSG_MODEL_STATUS_REPLY,
         Response::Setting { .. } => MSG_SETTING,
+        Response::ObjectStatus { .. } => MSG_OBJECT_STATUS_REPLY,
     }
 }
 
@@ -2061,6 +2169,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::ClearPreviewCache => MSG_ACK,
         Request::ClearNotes | Request::ClearBookmarks => MSG_ACK,
         Request::ModelStatus => MSG_MODEL_STATUS_REPLY,
+        Request::ObjectStatus { .. } => MSG_OBJECT_STATUS_REPLY,
         Request::ListSchedule => MSG_SCHEDULE_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
@@ -3628,6 +3737,9 @@ mod tests {
                 video_frames: true,
                 video_asr_seconds: 600,
                 concepts: true,
+                heavy_pending_saturated: false,
+                heavy_in_flight: 1,
+                heavy_enabled: true,
             },
         };
         let resp_back: Response =
@@ -3670,6 +3782,9 @@ mod tests {
             video_frames: false,
             video_asr_seconds: 10,
             concepts: false,
+            heavy_pending_saturated: true,
+            heavy_in_flight: 9,
+            heavy_enabled: false,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);
@@ -4831,5 +4946,68 @@ mod tests {
             evidence: vec![],
         };
         postcard::to_allocvec(&resp).unwrap()[0] as usize
+    }
+
+    #[test]
+    fn object_status_request_validates_and_maps_to_one_reply() {
+        let request = Request::ObjectStatus {
+            root_id: 3,
+            object_id: 9,
+        };
+        assert_eq!(request.validate(), Ok(()));
+        assert_eq!(message_type_of_request(&request), MSG_OBJECT_STATUS);
+        assert_eq!(expected_response_type(&request), MSG_OBJECT_STATUS_REPLY);
+
+        // Object ids start at 1; zero would look like a valid "not indexed".
+        assert_eq!(
+            Request::ObjectStatus {
+                root_id: 3,
+                object_id: 0,
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+
+        let status = ObjectHeavyStatus {
+            root_id: 3,
+            object_id: 9,
+            indexed: true,
+            durable_pending: true,
+            pending_photo: false,
+            pending_video: true,
+            in_flight_photo: false,
+            in_flight_video: true,
+            done_photo: true,
+            done_video: false,
+        };
+        let response = Response::ObjectStatus {
+            status: status.clone(),
+        };
+        assert_eq!(message_type_of_response(&response), MSG_OBJECT_STATUS_REPLY);
+        let bytes = postcard::to_allocvec(&response).expect("encode object status");
+        assert_eq!(
+            postcard::from_bytes::<Response>(&bytes).expect("decode object status"),
+            response
+        );
+        // Every flag is independent: an all-false snapshot survives the wire
+        // as false, never as a defaulted true.
+        let empty = ObjectHeavyStatus {
+            root_id: 3,
+            object_id: 9,
+            indexed: false,
+            durable_pending: false,
+            pending_photo: false,
+            pending_video: false,
+            in_flight_photo: false,
+            in_flight_video: false,
+            done_photo: false,
+            done_video: false,
+        };
+        let empty_response = Response::ObjectStatus { status: empty };
+        let bytes = postcard::to_allocvec(&empty_response).expect("encode empty status");
+        assert_eq!(
+            postcard::from_bytes::<Response>(&bytes).expect("decode empty status"),
+            empty_response
+        );
     }
 }

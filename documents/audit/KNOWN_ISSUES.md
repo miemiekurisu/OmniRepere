@@ -16,14 +16,14 @@
 
 | 编号 | 标题 | 严重性 | 状态 |
 |---|---|---|---|
-| KI-2026-11-01-01 | 设置页"进度 100%"混用文件普查分母与 heavy 深度分析 | P1 | 已记录（未修改） |
-| KI-2026-11-01-02 | heavy backlog 深度被截断为 4097，真实剩余量不可观测 | P1 | 已记录（未修改） |
-| KI-2026-11-01-03 | 大写扩展名导致 heavy 误路由为 PhotoAnalyze | P1 | 已记录（未修改） |
-| KI-2026-11-01-04 | PhotoAnalyze 且 plane == None 时 durable 行永不结束 | P1 | 已记录（未独立复核） |
+| KI-2026-11-01-01 | 设置页"进度 100%"混用文件普查分母与 heavy 深度分析 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
+| KI-2026-11-01-02 | heavy backlog 深度被截断为 4097，真实剩余量不可观测 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
+| KI-2026-11-01-03 | 大写扩展名导致 heavy 误路由为 PhotoAnalyze | P1 | 已修复（2026-11-05，见同节「实施记录」） |
+| KI-2026-11-01-04 | PhotoAnalyze 且 plane == None 时 durable 行永不结束 | P1 | 已复核并修复（2026-11-05） |
 | KI-2026-11-01-05 | 超过 64 MiB 的媒体文件不参与精确内容去重且用户侧静默 | P1 | 已记录（待统一修改，见 KI-13） |
 | KI-2026-11-01-06 | 视频关键帧 lane 每部视频跑 8 次完整 photo pipeline，VLM 时间约 80% 落在视频上 | P2 | 已记录（未修改） |
 | KI-2026-11-01-07 | `indexd.log` 每 1 MB 轮转，索引累计进度无法回溯 | P2 | 已记录（未修改） |
-| KI-2026-11-01-08 | heavy 队列无按对象状态查询，且深度被截断，"该文件是否已分析"不可判定 | P1 | 已记录（未修改） |
+| KI-2026-11-01-08 | heavy 队列无按对象状态查询，且深度被截断，"该文件是否已分析"不可判定 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-09 | `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出 | P3 | 已记录（未修改） |
 | KI-2026-11-01-10 | heavy 队列饱和期间 `refill_heavy_backlog` 永不触发，且丢弃计数不可观测 | P1 | 已记录（未修改） |
 | KI-2026-11-01-11 | `search` 的尺寸/时间过滤无条件返回空结果 | P1 | 已记录（未修改） |
@@ -38,7 +38,9 @@
 
 - 严重性：P1（用户可见状态误导）
 - 发现时间：2026-11-01 10:26 CST
-- 状态：**已记录，未修改**。用户 2026-11-01 明确要求：现在不要改，统一延后修改。
+- 状态：**已修复（2026-11-05，见本节「实施记录」）**。
+- 修复范围说明：本次实施的是**路线 A（收敛口径修正）+ 部分路线 B（暴露 in-flight 与禁用状态）**。
+  真正的 S0/S1/S2/S3 独立百分比剥离仍按用户原决定延后，不在本次范围内。
 - 独立报告：`documents/audit/reports/OmniRepere_Index_Progress_Semantics_2026-11-01.md`
 
 ### 用户复核（2026-11-01 11:23 CST）
@@ -108,6 +110,33 @@
   「剩余 ≈11,061 项 / ETA ≈34 h」已在报告 §17.21 正式作废。
 - 修复建议追加：`IndexStatus` 必须同时暴露 **heavy 分类总数、去重后已完成数、去重后剩余数**，
   以及每个阶段（S0/S1/S2/S3）的独立计数；否则即使修好百分比显示，也无法验证收敛与估算 ETA。
+
+### 实施记录（2026-11-05）
+
+**协议层（v23，向后兼容）**
+
+- `IndexStatus` 尾部追加三个字段：`heavy_pending_saturated`（backlog 是否为下界）、
+  `heavy_in_flight`（当前在飞任务数）、`heavy_enabled`（heavy lane 是否启用）。
+- postcard 非自描述，因此只能追加；GUI 解码器在 `reader.AtEnd()` 时提前返回，旧 daemon 的三字段缺失
+  不影响其余状态读取。
+
+**GUI 收敛口径（`apps/ps-gui-native/insights/ServiceStatusLine.h`）**
+
+- `ServiceProgressLine` 增加 `heavyInFlight`、`heavyPendingSaturated`、`heavyEnabled` 三个入参。
+- `converged = completed >= expectedFiles && pendingChanges == 0 && heavyPending == 0
+  && heavyInFlight == 0 && !heavyPendingSaturated`。
+- 未收敛且 `percent >= 100` 时百分比**封顶 99**，杜绝"100% 但仍在跑"。
+- backlog 显示 `重型任务 N`；饱和时显示 `重型任务 ≥N`（下界语义）。
+- `heavyInFlight > 0` 追加 `进行中 N`；`heavyEnabled == false` 追加 `（未启用）`；
+  只有全部收敛才显示 `已完成`。
+- 百分比分母仍是文件普查口径，本次只保证"100% 不再与未收敛并存"，并未改成 heavy 工作量分母。
+
+**测试**
+
+- `LogicProbe` 新增 5 个用例：`no_census_shows_backlog`、`in_flight_blocks_complete`、
+  `saturated_backlog_is_lower_bound`、`heavy_disabled_with_backlog`、
+  `heavy_disabled_and_idle_is_complete`。
+- 全量 probe：`LOGICPROBE_RESULT case=all passed=3804 failed=0`。
 ### 代码参考
 
 - `apps/ps-gui-native/insights/ServiceStatusLine.h:39-51`（ProgressPercent）
@@ -124,7 +153,7 @@
 
 - 严重性：P1（无法给出可信 ETA，也无法判断收敛）
 - 发现时间：2026-11-01 10:26 CST
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-05，见本节「实施记录」）**
 
 ### 现象
 
@@ -163,13 +192,48 @@
   与 KI-2026-11-01-01（进度 100% 口径）叠加后，用户会看到"100% 但还要跑一天多"。
 - 该估算只对"已进入 heavy 队列的 root"成立；多 root 时需按 root 分别计时。
 
+### 实施记录（2026-11-05）
+
+**队列窗口与状态普查分离**
+
+- `HEAVY_QUEUE_CAP = 4096` 仍然只表示内存队列窗口，不再作为状态查询的截断上限。
+- 新增 `HEAVY_STATUS_PAGE = 1024`、`HEAVY_STATUS_MAX_PAGES = 256`，单次状态普查最多
+  262,144 行，超预算时用 1 行 probe 判定是否还有剩余。
+- `count_heavy_pending_paged(state, page, max_pages)`：
+  - 分页 cursor 为 `last_key + 0x00`，安全跳过当前 exact key（key 后缀不会出现空字节）；
+  - 损坏行不计入 count，但游标继续推进，不会 stall；
+  - `page_size == 0 || max_pages == 0` 退化为单行 probe；
+  - 预算耗尽后仍有剩余 → `saturated = true`。
+
+**状态读取路径**
+
+- `durable_heavy_pending()` 增加 2 秒单槽缓存 `HeavyPendingSnapshot { at, count, saturated }`，
+  锁只包住快照读写，IO 不在锁内执行。
+- `index_status()` 顺序调整为**先普查 backlog，再取 `indexers` 锁**，避免锁序反转。
+- `IndexStatus.heavy_pending_saturated` 语义写死：
+  - `false`：`heavy_pending` 是精确计数；
+  - `true`：`heavy_pending` 是下界（≥ 262,144）。
+- 同时新增 `heavy_in_flight`（live queue 在飞数）与 `heavy_enabled`（lane 是否启用）；
+  ingest 侧取 `heavy_available`，query mirror 恒为 `true`。
+
+**性能与残留**
+
+- 状态查询上限 262,144 行 / 2 秒；缓存保证高频 GUI/doctor 轮询不会重复全量扫描。
+- 尚未实现独立单调计数器，`heavy_total` / `heavy_done` / `last_activity_at` 仍缺失，
+  属于路线 B 的后续工作；当前 `heavy_pending` 已可精确判定收敛，但无法直接给出 ETA。
+
+**测试**
+
+- `crates/ps-engine/src/heavy/tests.rs` 与 `lib.rs` 单元测试覆盖分页、饱和、缓存与损坏行。
+- 后端回归：`ps-engine` 712 passed；`ps-ipc` 全套通过；`ps-queryd` 19 passed。
+
 ---
 
 ## KI-2026-11-01-03 — 大写扩展名导致 heavy 误路由为 PhotoAnalyze
 
 - 严重性：P1（性能与正确性：视频被当作图片重扫，包含冗余 ASR upsert）
 - 发现时间：2026-11-01（来源：`_tmp/e2e-measure/E2E-SUMMARY-2026-11-01.md` §11.1）
-- 状态：**已记录，未修改**；本轮未重新复核
+- 状态：**已修复（2026-11-05，见本节「实施记录」）**
 
 ### 现象与根因
 
@@ -183,21 +247,78 @@ durable 队列重载时使用 `path.extension()` 未做 `to_ascii_lowercase()`�
 
 统一使用 `indexer.rs:4920-4930` 的 `path_extension`（已小写化）口径。
 
+### 实施记录（2026-11-05）
+
+**根因复核**：唯一的生产侧漏点确实是 durable backlog 重载
+`Engine::load_heavy_pending_with_cap`（`crates/ps-engine/src/lib.rs`）。它直接使用
+`path.extension()` 并把原始大小写传给 `ps_media::video::is_video_ext`，而该函数是
+小写精确匹配表，因此 `.MP4` / `.AVI` / `.MKV` 一律落到 `PhotoAnalyze` 分支，
+进而 `force_rescan(&job.path)` 把整部视频当作图片重跑（OCR/L1/CLIP/VLM，含冗余 ASR upsert）。
+
+其余生产侧调用点（`indexer.rs` 的 15 处媒体 gate、`preview.rs`、
+`extension_filters`）均已走 ASCII 小写归一化，复核未发现第二个漏点。
+
+**修改**：
+
+- `indexer.rs::path_extension` 提升为 `pub(crate)`，作为扩展名归一化的唯一入口；
+- `lib.rs::load_heavy_pending_with_cap` 改为调用 `crate::indexer::path_extension(&path)`；
+- 归一化只影响 **kind 判定**，durable 行中的 `path` 原样保留，
+  因此 Linux/macOS 大小写敏感卷上 `a.mp4` 与 `a.MP4` 仍是两个不同对象（身份不合并）。
+
+**大小写与平台语义**：
+
+| 平台 | 文件系统语义 | 分类行为 | 身份行为 |
+|---|---|---|---|
+| Windows | NTFS 默认不敏感、保留大小写 | `.JPG`/`.jpg` 均按图片，`.MP4` 均按视频 | 路径原始字节保留 |
+| Linux | ext4 默认敏感 | 同上（分类不敏感） | `a.mp4` 与 `a.MP4` 是两条独立记录 |
+| macOS | APFS 默认不敏感，可建敏感卷 | 同上 | 路径原始字节保留 |
+
+归一化使用 `to_ascii_lowercase`（仅 ASCII），不做 Unicode 折叠：避免土耳其无点 i 等
+区域差异，也避免把文件系统从未存过的扩展名“发明”出来。非 UTF-8 扩展名
+（Unix）经 `to_string_lossy` 得到 U+FFFD，不 panic，仅影响分类。
+
+**测试证据**：
+
+- `indexer::tests::path_extension_lowercases_ascii_only`
+  （`DSC00916.JPG`→`jpg`、`clip.Mp4`→`mp4`、`archive.MKV`→`mkv`、空/尾点、
+  Unicode 保持原样）。
+- `indexer::tests::path_extension_never_panics_on_non_utf8_bytes`（仅 Unix 编译）。
+- `tests::heavy_backlog_recovery_normalizes_uppercase_extensions`
+  （`CLIP.MP4`/`footage.MKV`/`clip.MoV` → VideoAnalyze；`DSC00916.JPG`/`scan.JpG`/
+  `notes.TXT`/`no_extension` → PhotoAnalyze；并断言路径大小写原样保留）。
+- 全量：`cargo test -p ps-engine` → 714 passed；`cargo clippy -p ps-engine --all-targets -- -D warnings` 通过；
+  `cargo fmt --all -- --check` 通过。
+
+**遗留/延后**：
+
+- `ps-media` 的三个 gate 仍按契约只接受小写；本轮不改成大小写不敏感，以免掩盖
+  未来调用方的归一化遗漏。若后续出现同类漏点，应继续修调用方而非放宽 gate。
+- 修复前已入队的历史重复工作不会被回溯取消；下次重载时 durable 行会按正确 kind 路由。
+
 ---
 
 ## KI-2026-11-01-04 — PhotoAnalyze 且 plane == None 时 durable 行永不结束
 
 - 严重性：P1（对象无限重入队，可能贡献 4097 饱和）
 - 发现时间：2026-11-01（来源：`_tmp/e2e-measure/E2E-SUMMARY-2026-11-01.md` §11.2）
-- 状态：**已记录，未独立复核**（仅静态阅读，未构造最小复现）
+- 状态：**已复核并修复（2026-11-05）**
 
-### 现象与根因
+### 现象与根因（2026-11-05 复核）
 
-`crates/ps-engine/src/indexer.rs:4703-4706` 在 `finish_heavy_job` 之前提前 return，durable 行不被清除，导致同一对象反复入队。
+`apply_heavy_job` 的 `PhotoAnalyze` 分支在 `plane == None` 时提前 `return`，没有进入 `finish_heavy_job`。
+worker 已经把该作业从内存队列 `pop` 出来并释放 in-flight 标记，但 durable `b'h'` 行仍然存在；
+服务 tick 的 `refill_heavy_backlog` 在队列空且 in-flight 为 0 时会把同一行重新装入队列，
+于是形成“取出 → 静默返回 → 下个 tick 重新装入”的循环，durable 行永远不会结束。
+
+复核同时确认：生产路径中 `run_heavy_worker` 只有在 `HeavySessions::ensure_open()` 返回 `true` 后才读取
+`plane()`，而 `HeavyPlaneHolder::ensure_open()` 返回 `true` 的所有分支都保证 `self.plane` 为 `Some`，
+因此该提前返回在当前生产实现中**不可达**，属于防御性缺陷；但任何未来的 sessions 实现或测试替身都可能触发。
 
 ### 修复方向
 
-提前 return 路径必须走统一的 finish/fail 收尾，保证 durable 行原子清除；并加回归测试：给定 plane == None 的 PhotoAnalyze 作业，重入次数必须为 1。
+提前 return 路径已改为调用 `finish_heavy_job(job, Err(...))`，使 durable 行进入统一的有界失败收尾：
+前 `HEAVY_FAILURE_LIMIT - 1` 次保留待重试，达到上限后原子清除 pending，且**不**写 `b'D'` 完成标记。
+新增回归测试 `photo_heavy_job_without_plane_reaches_the_bounded_failure_tail`，验证不残留 pending、不伪造完成标记。
 
 ---
 
@@ -600,7 +721,7 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
 
 - 严重性：P1（用户与开发者都无法判断"某文件分析完了没有"）
 - 发现时间：2026-11-01 16:40 CST
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-05，见本节「实施记录」）**
 
 ### 现象
 
@@ -626,6 +747,63 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
    耗时、产物是否存在；
 2. `index-status` 增加真实 `heavy_pending`（而不是截断值）与 `heavy_done`；
 3. UI 结果行显示"深度分析中/已完成/失败"标记。
+
+### 实施记录（2026-11-05）
+
+**持久化完成标记（`crates/ps-engine/src/state.rs`）**
+
+- 新增 `heavy_done_key`：18 字节（`root_id + object_id + kind`），前缀 `b'D'`（0x44）。
+- 前缀 0x44 小于 backlog 扫描区间 `[b'h', b'i')` 的下界 0x68，因此完成标记不会被计入 pending 普查。
+- `heavy_done_put / heavy_done_remove / heavy_done_exists`；kind 取值
+  `HEAVY_DONE_KIND_PHOTO = 0`、`HEAVY_DONE_KIND_VIDEO = 1`。
+- 完成路径（`indexer.rs::complete_heavy_job`）：**成功时先写 marker 再删 pending**；
+  失败不写 marker，保证"marker 存在 ⇔ 至少成功完成过一次"。
+- 删除/重扫路径 `apply_removes` 同步清理 pending 行、两个 done marker 以及 live queue 的两个 kind。
+
+**内存队列按对象查询（`crates/ps-engine/src/heavy.rs`）**
+
+- 新增 `HeavyObjectState { pending_photo, pending_video, in_flight_photo, in_flight_video }`。
+- `HeavyQueue::state_for(root, object)` 在**单次加锁**内完成查询，不做全队列扫描。
+
+**引擎 API（`crates/ps-engine/src/lib.rs`）**
+
+- 新增 `object_status()`：不取 registry 锁，返回 `ObjectHeavyStatus` 十字段：
+  `root_id`、`object_id`、`indexed`、`durable_pending`、`pending_photo`、`pending_video`、
+  `in_flight_photo`、`in_flight_video`、`done_photo`、`done_video`。
+- `indexed` 是权威字段（是否存在 FileRecord）。
+- `durable_pending` 覆盖内存队列、饱和丢弃以及 in-flight 的全部待办；pending 行不带 kind（17 字节），
+  因此 `pending_photo/video` 只能来自 live queue。
+- `done_*` 缺失**不等于失败**：协议 v23 之前的对象没有 marker，调用方必须把
+  "无 pending、无 marker"视为 `unknown`，而不是"从未分析"。
+
+**线协议（v23）**
+
+- `MSG_OBJECT_STATUS = 100`、`MSG_OBJECT_STATUS_REPLY = 101`；
+  `Request::ObjectStatus` variant `67`、`Response::ObjectStatus` variant `33`。
+- `object_id == 0` 在 `validate` 阶段返回 `InvalidId(0)`，避免 typo 被当作"未索引"。
+- GUI 侧 `ProtocolContract.h` 同步常量与 `ProtocolMinor = 23`。
+
+**CLI（`apps/ps-cli/src/main.rs`）**
+
+- 新增 `ps object <ROOT_ID> <OBJECT_ID>`，object id 支持十进制、`0x…`、`#…`。
+- 单行输出，便于 grep：
+  `object root=… id=… indexed=… pending=… pending_photo=… pending_video=… in_flight_photo=… in_flight_video=… done_photo=… done_video=… analysis=…`
+- `analysis` 取值：
+  - `none`：对象未索引；
+  - `pending`：任意 pending / in-flight 标志为真；
+  - `done`：无待办且至少一个 done marker；
+  - `unknown`：已索引、无待办、无 marker（v23 前对象，不能判定）。
+
+**未完成项**
+
+- GUI 结果行"深度分析中/已完成/失败"标记未做，属于 KI-01 路线 B（S2 阶段可见）的后续工作。
+
+**测试**
+
+- `ps-cli`：28 passed，含 `object_command_parses_root_and_object_id`、
+  `format_object_status_collapses_lane_flags`（覆盖 none/pending/in-flight/done/unknown）。
+- `ps-engine`：712 passed；`ps-ipc` 全套通过；`ps-queryd` 19 passed。
+- GUI LogicProbe：3804 passed / 0 failed。
 
 ## KI-2026-11-01-09 — `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出
 
