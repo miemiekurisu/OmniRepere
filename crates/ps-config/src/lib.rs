@@ -148,6 +148,12 @@ pub struct IndexConfig {
 
 /// Query ranking policy (authority doc appendix B.2). The defaults are the
 /// calibrated v1 constants; queryd passes this profile to the engine.
+/// Semantic floors tightened 2026-11-07 after the UAT report that semantic
+/// rows were too numerous: BGE 0.45 -> 0.50, CLIP 0.25 -> 0.30. The engine
+/// still applies max(floor, 0.85 * best) on top, so the effective interval is
+/// [0.50, 0.85] for BGE and [0.30, 0.85] for CLIP in similarity units.
+/// BGE 0.50 is the measured ceiling for keeping a legitimate paraphrase
+/// (2026-11-07 calibration pair scored 0.527); 0.60 silently dropped it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SearchConfig {
     /// Reciprocal Rank Fusion rank divisor (doc A.5.2).
@@ -175,8 +181,8 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             rrf_k: 60.0,
-            vector_min_similarity: 0.45,
-            clip_min_similarity: 0.25,
+            vector_min_similarity: 0.50,
+            clip_min_similarity: 0.30,
             object_name_boost: 5.0,
             object_path_boost: 2.0,
             content_name_boost: 1.0,

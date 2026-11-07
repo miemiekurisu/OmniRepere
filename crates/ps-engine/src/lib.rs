@@ -3839,7 +3839,7 @@ impl Engine {
             // a path separator -- makes the whole query a token lookup rather
             // than a description. Measured 2026-10-30 on the 717-row photo
             // index: `DSC IMG` and `DSC00894 IMG_0160` had zero lexical rows,
-            // yet the CLIP AND-set lane (clip_min_similarity 0.25 per leaf)
+            // yet the CLIP AND-set lane (clip_min_similarity 0.30 per leaf)
             // answered two unrelated photos as "语义相关". Everything and
             // Listary return nothing for those queries, and so must we.
             if Self::query_term_is_filename_like(term) {
@@ -11039,6 +11039,69 @@ mod tests {
                 "{query:?} must keep semantic recall"
             );
         }
+    }
+
+    fn vector_hits(sims: &[f32]) -> Vec<ps_vectors::VectorHit> {
+        sims.iter()
+            .enumerate()
+            .map(|(index, similarity)| ps_vectors::VectorHit {
+                object_id: u64::try_from(index + 1).unwrap_or(u64::MAX),
+                similarity: *similarity,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn admit_semantic_hits_empty_input_drops_nothing() {
+        let mut hits = Vec::new();
+        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 0);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn admit_semantic_hits_all_below_floor_are_dropped() {
+        let mut hits = vector_hits(&[0.59, 0.58]);
+        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 2);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn admit_semantic_hits_relative_gate_keeps_boundary() {
+        // The relative term is stricter than the floor here, and a hit that
+        // lands exactly on the gate must survive (`>=`, not `>`).
+        let best = 0.90f32;
+        let gate = best * SEMANTIC_RELATIVE_RATIO;
+        assert!(gate > 0.60);
+        let mut hits = vector_hits(&[best, gate, gate - 0.001]);
+        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 1);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].similarity, gate);
+    }
+
+    #[test]
+    fn admit_semantic_hits_floor_wins_when_relative_gate_is_lower() {
+        // best * 0.85 is below the floor, so the absolute floor must decide.
+        let mut hits = vector_hits(&[0.65, 0.60, 0.5999]);
+        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 1);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].similarity, 0.60);
+    }
+
+    #[test]
+    fn admit_semantic_hits_non_finite_best_falls_back_to_floor() {
+        let mut hits = vector_hits(&[f32::NAN, 0.70, 0.59]);
+        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 2);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].similarity, 0.70);
+    }
+
+    #[test]
+    fn admit_semantic_hits_zero_best_uses_floor_verbatim() {
+        // A non-positive best cannot form a meaningful relative gate.
+        let mut hits = vector_hits(&[0.0, -0.1]);
+        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.0), 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].similarity, 0.0);
     }
 
     #[test]

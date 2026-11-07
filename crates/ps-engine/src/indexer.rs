@@ -415,7 +415,7 @@ pub struct IndexerConfig {
     /// every photo (and video keyframe) writes ONE aligned 512-dim row to
     /// the SECOND vector store (`image-vectors.bin` — never shares the BGE
     /// file/space). Off by default until the similarity gate is calibrated
-    /// on real corpora (the 0.45 BGE floor does not port across families);
+    /// on real corpora (the 0.50 BGE floor does not port across families);
     /// effective only with a live ModelPlane clip plane + `PS_L2_CLIP!=0`.
     pub l2_clip: bool,
     /// 4B-1 subtitle lane (doc §72 "subtitle first"): sidecar + embedded
