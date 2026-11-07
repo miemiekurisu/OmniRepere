@@ -13154,7 +13154,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
         assert_eq!(indexer.backfill_samples().unwrap(), 1);
         let rec = identity_of(&indexer, &big).unwrap();
-        let sample = rec.sample.clone().expect("sample written");
+        let sample = rec.sample.expect("sample written");
         assert_eq!(sample.version, crate::identity::SAMPLE_VERSION);
         assert_eq!(sample.size, size);
         assert_eq!(

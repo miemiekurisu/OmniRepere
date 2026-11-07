@@ -153,6 +153,83 @@ fn data_dir(name: &str) -> PathBuf {
     tmp_dir("ps-engine-dupplane", name)
 }
 
+/// Runs `body` with a DEBUG-level sink installed so `tracing` field
+/// expressions are evaluated (a no-op subscriber never touches them).
+fn with_trace_sink<T>(body: impl FnOnce() -> T) -> T {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(std::io::sink)
+        .finish();
+    tracing::subscriber::with_default(subscriber, body)
+}
+
+/// Store whose `scan_range` always replays the same page, whatever the cursor
+/// asks for — the shape a buggy or non-monotonic plane would produce.
+struct ReplayingStore {
+    page: Vec<(Vec<u8>, Vec<u8>)>,
+    rows: HashMap<Vec<u8>, Vec<u8>>,
+    scans: AtomicUsize,
+}
+
+impl ReplayingStore {
+    fn scans_replayed(&self) -> usize {
+        self.scans.load(Ordering::Relaxed)
+    }
+}
+
+impl EngineStateStore for ReplayingStore {
+    fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+        Ok(self.rows.get(key).cloned())
+    }
+
+    fn put_batch(&self, _batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+        Ok(())
+    }
+
+    fn remove_batch(&self, _keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+        Ok(())
+    }
+
+    fn scan_range(
+        &self,
+        _start: &[u8],
+        _end: &[u8],
+        max_items: usize,
+    ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
+        Ok(self.page.iter().take(max_items).cloned().collect())
+    }
+
+    fn entry_count(&self) -> ps_engine_state::Result<u64> {
+        Ok(self.rows.len() as u64)
+    }
+}
+
+/// One published two-member group whose scan page never moves forward.
+fn replaying_store_with_group(token: Hash) -> ReplayingStore {
+    let members = [(1u64, 10u64), (1u64, 11u64)];
+    let mut rows = HashMap::new();
+    for (index, &(root, object)) in members.iter().enumerate() {
+        rows.insert(
+            state_plane::file_key(root, object),
+            state_bytes(1_000 + index as u64),
+        );
+        rows.insert(
+            identity::identity_key(root, object),
+            identity_bytes(format!("C:/dup/{object}.txt").as_bytes()),
+        );
+    }
+    ReplayingStore {
+        page: vec![(
+            content_group::content_group_key(&token),
+            group_bytes(&members, false),
+        )],
+        rows,
+        scans: AtomicUsize::new(0),
+    }
+}
+
 fn snapshot_one_group() -> DupPlaneSnapshot {
     let token = hash_of(1);
     let mut groups = HashMap::new();
@@ -753,6 +830,46 @@ fn publish_pages_through_every_group_exactly_once() {
 }
 
 #[test]
+fn publish_stops_when_a_replayed_page_cannot_advance_the_cursor() {
+    let dir = data_dir("publish-stuck-cursor");
+    let store = replaying_store_with_group(hash_of(1));
+    let report = publish_bounded(&dir, &store, 5, 1, 1_000).expect("publish");
+    // First page advances the cursor; the replay yields a cursor that cannot
+    // move forward, so the walk must break instead of spinning forever.
+    assert_eq!(store.scans_replayed(), 2);
+    assert_eq!(report.groups, 1);
+    assert_eq!(report.metas, 2);
+    assert!(!report.scan_truncated);
+    assert_eq!(load_current(&dir).expect("load").revision(), 5);
+}
+
+#[test]
+fn publish_reports_a_snapshot_temp_it_cannot_create() {
+    let dir = data_dir("publish-snapshot-temp-fail");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    let mirror = dir.join(DUP_MIRROR_DIR);
+    std::fs::create_dir_all(mirror.join("psdup-4.bin.tmp")).expect("blocking dir");
+    let error = publish_bounded(&dir, &store, 4, 64, 64).expect_err("snapshot temp open fails");
+    assert!(error.contains("dup plane temp open failed"), "got {error}");
+    assert!(!mirror.join("psdup-4.bin").exists());
+    assert!(!mirror.join(DUP_MIRROR_CURRENT).exists());
+}
+
+#[test]
+fn publish_reports_a_pointer_temp_it_cannot_create_and_stays_fail_closed() {
+    let dir = data_dir("publish-pointer-temp-fail");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    let mirror = dir.join(DUP_MIRROR_DIR);
+    std::fs::create_dir_all(mirror.join(format!("{DUP_MIRROR_CURRENT}.tmp")))
+        .expect("blocking dir");
+    let error = publish_bounded(&dir, &store, 4, 64, 64).expect_err("pointer temp open fails");
+    assert!(error.contains("dup plane temp open failed"), "got {error}");
+    // The data file landed, but nothing points at it: readers keep the old plane.
+    assert!(mirror.join("psdup-4.bin").exists());
+    assert!(load_current(&dir).is_none());
+}
+
+#[test]
 fn publish_rejects_a_group_key_that_is_not_a_hash() {
     let dir = data_dir("publish-bad-key");
     let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
@@ -987,15 +1104,17 @@ fn load_current_refuses_pointers_that_name_anything_but_our_own_snapshots() {
 
 #[test]
 fn load_current_refuses_a_snapshot_larger_than_the_reader_cap() {
-    let dir = data_dir("load-oversize");
-    write_pointer(&dir, 9, "psdup-9.bin");
-    let file = dir.join(DUP_MIRROR_DIR).join("psdup-9.bin");
-    let handle = std::fs::File::create(&file).expect("sparse file");
-    handle
-        .set_len(MAX_MIRROR_FILE_BYTES + 1)
-        .expect("extend beyond cap");
-    drop(handle);
-    assert!(load_current(&dir).is_none());
+    with_trace_sink(|| {
+        let dir = data_dir("load-oversize");
+        write_pointer(&dir, 9, "psdup-9.bin");
+        let file = dir.join(DUP_MIRROR_DIR).join("psdup-9.bin");
+        let handle = std::fs::File::create(&file).expect("sparse file");
+        handle
+            .set_len(MAX_MIRROR_FILE_BYTES + 1)
+            .expect("extend beyond cap");
+        drop(handle);
+        assert!(load_current(&dir).is_none());
+    });
 }
 
 #[test]
@@ -1104,6 +1223,53 @@ fn refresh_due_allows_exactly_one_probe_per_interval() {
         !refresh_due(&clock),
         "and the probe itself resets the clock"
     );
+}
+
+#[test]
+fn refresh_due_recovers_from_a_poisoned_clock() {
+    let clock = Arc::new(Mutex::new(
+        Instant::now() - Duration::from_millis(MIRROR_REFRESH_MS + 500),
+    ));
+    let poisoned = Arc::clone(&clock);
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned.lock().expect("clock");
+        panic!("poison the refresh clock");
+    })
+    .join();
+    assert!(clock.lock().is_err(), "clock must be poisoned");
+    assert!(refresh_due(&clock), "a poisoned clock still reports due");
+    assert!(!refresh_due(&clock), "and still throttles after the probe");
+}
+
+#[test]
+fn mirror_advances_through_poisoned_locks_and_logs_the_new_revision() {
+    let dir = data_dir("mirror-poisoned");
+    let source = Arc::new(MirrorSource::new(&dir));
+    let poisoned = Arc::clone(&source);
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned.current.write().expect("mirror write");
+        panic!("poison the mirror lock");
+    })
+    .join();
+    assert!(
+        source.current.read().is_err(),
+        "mirror lock must be poisoned"
+    );
+
+    let snapshot = snapshot_one_group();
+    std::fs::create_dir_all(dir.join(DUP_MIRROR_DIR)).expect("mirror dir");
+    std::fs::write(
+        dir.join(DUP_MIRROR_DIR).join("psdup-7.bin"),
+        snapshot.encode().expect("encode"),
+    )
+    .expect("snapshot");
+    write_pointer(&dir, 7, "psdup-7.bin");
+    age_mirror_clock(&source);
+
+    let advanced = with_trace_sink(|| source.snapshot());
+    assert_eq!(advanced.revision(), 7);
+    assert_eq!(advanced.group_count(), 1);
+    assert_eq!(source.snapshot().revision(), 7);
 }
 
 // ---------------------------------------------------------------- fold views

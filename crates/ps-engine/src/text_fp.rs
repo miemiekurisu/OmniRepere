@@ -379,6 +379,7 @@ mod tests {
                     }
                     format!("{base}{tail}")
                 }
+                VARIANTS => String::new(),
                 _ => format!("{base} v{v}"),
             }
         };
@@ -392,18 +393,16 @@ mod tests {
             let seed = 0xabc1_0000 + (fam as u64).wrapping_mul(0x517c_c1b7);
             let base = family_body(seed);
             let base_hash = simhash(&base);
-            for v in 0..VARIANTS {
+            for v in 0..=VARIANTS {
                 let variant = variant_body(seed.wrapping_add(v as u64), &base, v);
                 let var_hash = simhash(&variant);
                 if let Some(dist) = base_hash.hamming(var_hash) {
                     total_variant += 1;
                     if dist <= SIMHASH_HAMMING_MAX {
                         hits_variant += 1;
-                    } else if fam == 0x10 {
-                        // family-0 self-check below catches; keep silent
-                    } else {
-                        // no-op: metric accumulation only
                     }
+                } else {
+                    assert_eq!(v, VARIANTS, "only the empty-body probe may carry no digest");
                 }
             }
             assert!(base_hash.0.is_some(), "family {fam} must fingerprint");
@@ -429,12 +428,40 @@ mod tests {
             }
         }
         let _ = family_body(0x8_0000_0000);
-        if unrelated_pairs > 0 {
-            assert!(
-                unrelated_min > SIMHASH_HAMMING_MAX,
-                "unrelated pair hamming {unrelated_min} must exceed threshold"
-            );
-        }
+        assert!(unrelated_pairs > 0, "corpus must produce comparable pairs");
+        assert!(
+            unrelated_min > SIMHASH_HAMMING_MAX,
+            "unrelated pair hamming {unrelated_min} must exceed threshold"
+        );
         let _ = anchor_a;
+    }
+
+    #[test]
+    fn is_cjk_accepts_every_supported_block_and_rejects_neighbours() {
+        // Every block boundary: first and last scalar are in, outside is out.
+        let cases = [
+            ('\u{3400}', true),
+            ('\u{4DBF}', true),
+            ('\u{4DC0}', false),
+            ('\u{33FF}', false),
+            ('\u{4E00}', true),
+            ('\u{9FFF}', true),
+            ('\u{A000}', false),
+            ('\u{9FFE}', true),
+            ('\u{F8FF}', false),
+            ('\u{F900}', true),
+            ('\u{FAFF}', true),
+            ('\u{FB00}', false),
+            ('\u{303F}', false),
+            ('\u{3040}', true),
+            ('\u{30FF}', true),
+            ('\u{3100}', false),
+            ('a', false),
+            ('中', true),
+            ('\u{0}', false),
+        ];
+        for (scalar, expected) in cases {
+            assert_eq!(is_cjk(scalar), expected, "U+{:04X}", u32::from(scalar));
+        }
     }
 }

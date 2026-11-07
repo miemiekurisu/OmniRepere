@@ -2198,6 +2198,7 @@ dependencies = [
  "quick-xml",
  "thiserror 2.0.20",
  "tracing",
+ "tracing-subscriber",
  "xxhash-rust",
 ]
 
