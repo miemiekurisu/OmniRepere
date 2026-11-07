@@ -149,11 +149,21 @@ pub struct IndexConfig {
 /// Query ranking policy (authority doc appendix B.2). The defaults are the
 /// calibrated v1 constants; queryd passes this profile to the engine.
 /// Semantic floors tightened 2026-11-07 after the UAT report that semantic
-/// rows were too numerous: BGE 0.45 -> 0.50, CLIP 0.25 -> 0.30. The engine
-/// still applies max(floor, 0.85 * best) on top, so the effective interval is
-/// [0.50, 0.85] for BGE and [0.30, 0.85] for CLIP in similarity units.
-/// BGE 0.50 is the measured ceiling for keeping a legitimate paraphrase
-/// (2026-11-07 calibration pair scored 0.527); 0.60 silently dropped it.
+/// rows were too numerous: BGE 0.45 -> 0.50 -> 0.60, CLIP 0.25 -> 0.30. The
+/// engine still applies max(floor, 0.85 * best) on top, so the effective
+/// admission interval is `max(floor, 0.85 * top1) ..= 1.0`: a row must clear
+/// the absolute floor AND reach 85% of the best similarity for that query.
+///
+/// Measured BGE-small-zh-v1.5 INT8 cosines (2026-11-07, instruction-prefixed
+/// query, document text = `title\nbody`):
+/// - `我要找一本讲打败恶魔的故事` vs
+///   `少年冒险记\n主角历经磨难击败了魔王，拯救了村庄。` = 0.5307 — rejected.
+/// - `帮我找一张海边日落风景的旅游照片` vs
+///   `旅行日记\n旅行时拍下的黄昏海岸风光照` = 0.6303 — admitted.
+/// - `我想看海边黄昏的风景照` vs the same document = 0.6295 — admitted.
+///
+/// So 0.60 is a precision-first floor: it keeps rewrites with some lexical
+/// grounding and drops zero-overlap paraphrases. Re-calibrate before changing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SearchConfig {
     /// Reciprocal Rank Fusion rank divisor (doc A.5.2).
@@ -181,7 +191,7 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             rrf_k: 60.0,
-            vector_min_similarity: 0.50,
+            vector_min_similarity: 0.60,
             clip_min_similarity: 0.30,
             object_name_boost: 5.0,
             object_path_boost: 2.0,

@@ -54,6 +54,9 @@ lopdf = { version = "0.45", default-features = false }
 quick-xml = { version = "0.41", default-features = false }
 crc32fast = { version = "1.5", default-features = false, features = ["std"] }
 blake3 = "1.8.7"
+# Bounded head/tail content probe for oversized-file dedupe (BSL-1.0,
+# pure-Rust, no transitive deps): XXH3-128 at ~10 GB/s per core.
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 serde_json = "1"
 symphonia = { version = "0.6.1", default-features = false, features = ["opt-simd", "all-meta", "flac", "mkv", "ogg", "pcm", "vorbis", "wav", "isomp4", "aac", "alac", "mpa", "aiff", "caf", "adpcm"] }
 

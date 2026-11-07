@@ -7870,7 +7870,7 @@ raw `score` 排序，靠手调 boost（Name×5 / Path×2）与 parent-fold `×0.
 
 ### A.5.5 查询精度评测口径（前置基础设施 · 精度 gate）
 
-`VECTOR_MIN_SIMILARITY = 0.50`（2026-11-07 校准；实测合法改写 0.527，0.60 会误删；CLIP 准入下限 0.30）、平面 boost `5 / 2 / 1`、`VECTOR_FUSE = 0.99`、`fold_fetch_k = 4×`
+`VECTOR_MIN_SIMILARITY = 0.60`（2026-11-07 二次校准，precision-first；BGE 带检索指令前缀实测：零字面重叠的纯改写最高 0.5887 会被拒，带词面锚点的改写 0.63–0.71 通过；CLIP 准入下限 0.30。引擎另叠加 `max(floor, 0.85 × top1)` 相对门槛，实际准入区间为 `[max(floor, 0.85·top1), 1.0]`）、平面 boost `5 / 2 / 1`、`VECTOR_FUSE = 0.99`、`fold_fetch_k = 4×`
 皆为**未经判定集验证的常量**。
 
 - **方案**：小而确定、可再生的**判定集**（fixture 语料 + `query → relevant object_ids`），计

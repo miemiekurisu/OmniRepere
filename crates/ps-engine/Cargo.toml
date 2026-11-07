@@ -21,6 +21,7 @@ lopdf.workspace = true
 quick-xml.workspace = true
 crc32fast.workspace = true
 blake3.workspace = true
+xxhash-rust.workspace = true
 ps-media.workspace = true
 ps-asr = { path = "../ps-asr" }
 ps-concepts = { path = "../ps-concepts" }

@@ -36,14 +36,24 @@
 
 在 L0（元数据层）为**所有**文件计算一个"采样内容哈希"，不受 64 MiB 上限影响：
 
-```
-sample_hash = BLAKE3( LE64(size) || LE64(sample_len) || head || middle || tail )
-head    = 文件前 SAMPLE_BYTES
-middle  = 文件 [size/2 - SAMPLE_BYTES/2, size/2 + SAMPLE_BYTES/2)
-tail    = 文件最后 SAMPLE_BYTES
-```
+> **2026-11-07 实施修订（最终落地版本）**：计划中的 BLAKE3 三段采样未采用。
+> 实际实现为 **XXH3-128，头部 64 KiB + 尾部 64 KiB**，`SAMPLE_VERSION = 2`：
+>
+> ```
+> sample_digest = XXH3_128( "ps-sample-v2\0" || u8(version) || LE64(size)
+>                           || LE64(window) || head || tail )
+> head = 文件前 64 KiB            (window = 64 KiB)
+> tail = 文件最后 64 KiB
+> ```
+>
+> - 组键仍强制包含 `size`；头尾一致且大小一致才进入同一重复组。
+> - `size <= 2 * window` 时退化为整文件顺序读取。
+> - 文件名与文本 SimHash 保留为 identity 元数据/辅助信号，**不进入最终组键**：
+>   否则改名后的同内容大文件不会合并，与 ≤64 MiB 的纯内容去重语义不一致。
+> - 旧 `SAMPLE_VERSION = 1` 行仍可解码；stat-identical 重扫描时强制重算并迁移到 v2。
+> - 中间 64 KiB 之外的字节变化不影响采样摘要，这是大文件采样的已知取舍。
 
-- `SAMPLE_BYTES` 建议 256 KiB（3 段合计 768 KiB/文件）。
+- 历史计划参数：`SAMPLE_BYTES` 建议 256 KiB（3 段合计 768 KiB/文件）。
 - 小于 3×`SAMPLE_BYTES` 的文件退化为"全量读取"，此时 `sample_hash` 即完整哈希。
 - 采样段用 `seek + read_exact`，不使用 `read_to_end`；读取错误按 `TransientIo` 重试一次，
   仍失败则 `sample_hash = None` 并记录原因（不阻塞入库）。

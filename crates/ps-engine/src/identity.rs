@@ -21,8 +21,11 @@
 //!   so a stored digest is always a confirmed identity, not a hint;
 //! - zero-byte files skip hashing (their content is fully described by
 //!   size); oversized files above the full-hash cap get a bounded
-//!   head/middle/tail BLAKE3 sample instead of a full read, which is what
+//!   head/tail 64 KiB XXH3-128 sample instead of a full read, which is what
 //!   lets copies of multi-GB media collapse into one content group;
+//! - the sample is a size + prefix/suffix probe (the fclones shape): byte
+//!   size is mandatory and the head/tail digest must match, while filename
+//!   and text SimHash stay auxiliary signals so a renamed copy still groups;
 //! - the raw `io::copy` path is avoided because its 8 KiB intermediate
 //!   buffer cannot fill BLAKE3's SIMD lanes; we hash through a
 //!   caller-provided scratch buffer (one allocation per apply pass).
@@ -33,6 +36,7 @@ use std::path::Path;
 
 use blake3::Hasher;
 use ps_engine_state::{EngineStateStore, Result as StateResult, StateError};
+use xxhash_rust::xxh3::Xxh3;
 
 pub type Hash = [u8; 32];
 
@@ -49,17 +53,23 @@ pub const HASH_CAP_DEFAULT: u64 = 64 * 1024 * 1024;
 /// is reused across every upsert in the pass.
 const HASH_BUF_LEN: usize = 256 * 1024;
 
-/// Partial-hash window for oversized files: head, middle and tail windows of
-/// this size are sampled (fclones-style prefilter). Two copies of a large
-/// media file keep distinct physical identities, so size alone is not enough
-/// and a full read is not affordable; 3 × 128 KiB is a strong, bounded probe
-/// and keeps the false-positive surface far below file-name/size heuristics.
-pub const SAMPLE_WINDOW_BYTES: usize = 128 * 1024;
-/// Number of disjoint windows sampled from a large file.
-pub const SAMPLE_WINDOWS: usize = 3;
-/// Version of the sample hash layout and domain string. A stored sample whose
+/// Partial-hash window for oversized files: the first and the last window of
+/// this size are sampled (fclones-style prefix/suffix probe). Two copies of a
+/// large media file keep distinct physical identities, so size alone is not
+/// enough and a full read is not affordable; 2 × 64 KiB is a strong, bounded
+/// probe and keeps the false-positive surface far below file-name/size
+/// heuristics while costing at most 128 KiB of reads per file.
+pub const SAMPLE_WINDOW_BYTES: usize = 64 * 1024;
+/// Number of disjoint windows sampled from a large file (head + tail).
+pub const SAMPLE_WINDOWS: usize = 2;
+/// Version of the sample hash layout and algorithm. A stored sample whose
 /// version does not match is recomputed instead of compared across methods.
-pub const SAMPLE_VERSION: u8 = 1;
+/// v1 = BLAKE3 over head/middle/tail 128 KiB windows (legacy rows).
+/// v2 = XXH3-128 over head/tail 64 KiB windows (current).
+pub const SAMPLE_VERSION: u8 = 2;
+/// Legacy sample layout still accepted by the record decoder so that an
+/// existing index keeps decoding; the indexer recomputes it lazily.
+pub const SAMPLE_VERSION_LEGACY: u8 = 1;
 /// Oversized files at or below this size are excluded from sampling; the
 /// full-hash cap already covers them at the default configuration, and below
 /// this bound a full BLAKE3 read is cheap enough to prefer.
@@ -305,11 +315,11 @@ impl IdentityRecord {
 /// Fixed payload width of the sample tail (version1 + size8 + digest32).
 const SAMPLE_TAIL_BYTES: usize = 1 + 8 + 32;
 
-/// Bounded content probe for files above the full-hash cap: byte size plus a
-/// BLAKE3 digest over the versioned domain, size, sample window and the
-/// head/middle/tail windows. Size travels with the digest because a digest
-/// without its size cannot be compared, and the same window content in two
-/// differently-sized files must not group.
+/// Bounded content probe for files above the full-hash cap: byte size plus an
+/// XXH3-128 digest over the versioned domain, size, sample window and the
+/// head/tail windows (`digest[16..]` is reserved and stays zero). Size travels
+/// with the digest because a digest without its size cannot be compared, and
+/// the same window content in two differently-sized files must not group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TailSample {
     pub version: u8,
@@ -338,13 +348,15 @@ impl TailSample {
     }
 
     /// Decodes the fixed payload. `None` on a wrong width keeps the record
-    /// decoder honest instead of panicking on a corrupt row.
+    /// decoder honest instead of panicking on a corrupt row. The legacy v1
+    /// layout is the same width, so it decodes too: old index rows stay
+    /// readable and the indexer upgrades them when it next re-samples.
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != SAMPLE_TAIL_BYTES {
             return None;
         }
-        if bytes[0] != SAMPLE_VERSION {
+        if bytes[0] != SAMPLE_VERSION && bytes[0] != SAMPLE_VERSION_LEGACY {
             return None;
         }
         let mut size = [0u8; 8];
@@ -981,6 +993,12 @@ pub fn should_sample(size: u64, cap: u64) -> bool {
 /// Domain-separated 32-byte group token for a sampled file. The versioned
 /// domain string keeps sample groups disjoint from full-hash groups, and the
 /// digest width matches the existing content-group key exactly.
+///
+/// The domain string is deliberately NOT bumped between sample layouts: the
+/// layout version byte already separates v1 and v2 tokens, and keeping the
+/// namespace stable means a legacy v1 row still maps to the group key it was
+/// originally written under, so the upgrade emits a matching `Leave` delta
+/// instead of orphaning the old group entry.
 #[must_use]
 pub fn sample_token(sample: &TailSample) -> Hash {
     let mut hasher = Hasher::new();
@@ -1035,13 +1053,14 @@ pub fn content_hash(path: &Path) -> Result<Hash, HashError> {
     content_hash_into(path, &mut buf)
 }
 
-/// BLAKE3 over the head, middle and tail windows of a file.
+/// XXH3-128 over the head and tail windows of a file.
 ///
-/// For files longer than `SAMPLE_WINDOWS × window_bytes` the three windows are
-/// disjoint and each is read exactly once. Shorter files degrade to one
-/// sequential full read, so the sample then covers the whole file. A file that
-/// shrinks between stat and read is an error — a short sample must not claim
-/// equality from fewer bytes than its recorded size.
+/// For files longer than `SAMPLE_WINDOWS × window_bytes` the two windows are
+/// disjoint (head and tail) and each is read exactly once, so the cost is
+/// bounded at `2 × window_bytes` regardless of file size. Shorter files
+/// degrade to one sequential full read, so the sample then covers the whole
+/// file. A file that shrinks between stat and read is an error — a short
+/// sample must not claim equality from fewer bytes than its recorded size.
 pub fn sample_hash_into(
     path: &Path,
     size: u64,
@@ -1054,13 +1073,13 @@ pub fn sample_hash_into(
         size,
         digest: [0u8; 32],
     };
-    let mut hasher = Hasher::new();
-    hasher.update(b"ps-sample-v1\0");
+    let mut hasher = Xxh3::new();
+    hasher.update(b"ps-sample-v2\0");
     hasher.update(&[SAMPLE_VERSION]);
     hasher.update(&size.to_le_bytes());
     hasher.update(&window.to_le_bytes());
     if window == 0 || size == 0 {
-        sample.digest = *hasher.finalize().as_bytes();
+        sample.digest = xxh3_sample_digest(&hasher);
         return Ok(sample);
     }
     let mut file = File::open(path).map_err(HashError::Open)?;
@@ -1069,32 +1088,36 @@ pub fn sample_hash_into(
     }
     let covered = window.saturating_mul(u64::try_from(SAMPLE_WINDOWS).unwrap_or(u64::MAX));
     if size <= covered {
-        // Shorter than three disjoint windows: one sequential read covers the
+        // Shorter than two disjoint windows: one sequential read covers the
         // whole file exactly once, and no seek or overlap is needed.
-        hash_exact_chunks(&mut file, size, &mut hasher, buf)?;
+        hash_exact_chunks(&mut file, size, buf, |chunk| hasher.update(chunk))?;
     } else {
-        hash_exact_chunks(&mut file, window, &mut hasher, buf)?;
-        // size > 3 × window guarantees `middle_start > window` and
-        // `middle_start + window < size - window`, so the three windows are
-        // disjoint and stay inside the file.
-        let middle_start = size / 2 - window / 2;
-        file.seek(SeekFrom::Start(middle_start))
-            .map_err(HashError::Read)?;
-        hash_exact_chunks(&mut file, window, &mut hasher, buf)?;
+        hash_exact_chunks(&mut file, window, buf, |chunk| hasher.update(chunk))?;
+        // size > 2 × window guarantees `size - window > window`, so the head
+        // and tail windows are disjoint and both stay inside the file.
         file.seek(SeekFrom::Start(size - window))
             .map_err(HashError::Read)?;
-        hash_exact_chunks(&mut file, window, &mut hasher, buf)?;
+        hash_exact_chunks(&mut file, window, buf, |chunk| hasher.update(chunk))?;
     }
-    sample.digest = *hasher.finalize().as_bytes();
+    sample.digest = xxh3_sample_digest(&hasher);
     Ok(sample)
 }
 
-/// Streams exactly `remaining` bytes into `hasher` through `buf`.
+/// Packs the 128-bit XXH3 result into the fixed 32-byte digest slot. The upper
+/// half is reserved and stays zero; the sample token is domain-separated, so a
+/// zero tail cannot collide with a full BLAKE3 digest.
+fn xxh3_sample_digest(hasher: &Xxh3) -> [u8; 32] {
+    let mut digest = [0u8; 32];
+    digest[..16].copy_from_slice(&hasher.digest128().to_le_bytes());
+    digest
+}
+
+/// Streams exactly `remaining` bytes through `update`, reading via `buf`.
 fn hash_exact_chunks(
     file: &mut File,
     mut remaining: u64,
-    hasher: &mut Hasher,
     buf: &mut [u8],
+    mut update: impl FnMut(&[u8]),
 ) -> Result<(), HashError> {
     debug_assert!(!buf.is_empty(), "scratch buffer is sized by the caller");
     while remaining > 0 {
@@ -1108,7 +1131,7 @@ fn hash_exact_chunks(
                 "file shrank while sampling",
             )));
         }
-        hasher.update(&buf[..n]);
+        update(&buf[..n]);
         remaining -= u64::try_from(n).unwrap_or(remaining);
     }
     Ok(())
@@ -1268,7 +1291,7 @@ impl<'a> IdentityScan<'a> {
 /// to claim duplicate identity, and an unknown dev (0) degrades to
 /// content-only matching. The compared evidence is [`IdentityRecord::dedupe_token`]:
 /// a confirmed BLAKE3 digest when the file was fully hashed, otherwise the
-/// head/tail sample token for oversized files.
+/// token derived from `size + XXH3-128(head ‖ tail)` for oversized files.
 pub fn duplicates_of(
     store: &dyn EngineStateStore,
     root_id: u64,
@@ -1808,8 +1831,23 @@ mod tests {
             None,
             "version 0 is not a valid sample layout"
         );
+        // The legacy v1 layout is the same width and must stay decodable so an
+        // existing index keeps loading; it is upgraded lazily by the indexer.
+        let mut legacy = bytes;
+        legacy[0] = SAMPLE_VERSION_LEGACY;
+        let decoded_legacy = TailSample::decode(&legacy).expect("v1 rows stay readable");
+        assert_eq!(decoded_legacy.version, SAMPLE_VERSION_LEGACY);
+        assert_eq!(decoded_legacy.size, u64::MAX);
+        assert_eq!(decoded_legacy.digest, [0xAB; 32]);
+        assert_ne!(
+            sample_token(&decoded_legacy),
+            sample_token(&sample),
+            "a v1 token must never collide with a v2 token"
+        );
+        let unknown_version = SAMPLE_VERSION.wrapping_add(1);
+        assert!(unknown_version != SAMPLE_VERSION_LEGACY);
         let mut wrong_version = bytes;
-        wrong_version[0] = SAMPLE_VERSION.wrapping_add(1);
+        wrong_version[0] = unknown_version;
         assert_eq!(TailSample::decode(&wrong_version), None);
     });
 
@@ -1832,6 +1870,15 @@ mod tests {
 
             let legacy = IdentityRecord::decode(&make(3, 7, None, b"big.mkv").encode()).unwrap();
             assert_eq!(legacy.sample, None, "pre-sample rows decode as no sample");
+
+            // A v1 sample row must still decode so an existing index loads.
+            let mut v1 = rec.encode();
+            v1[16 + 1 + 2 + 7 + 1] = SAMPLE_VERSION_LEGACY;
+            let v1_rec = IdentityRecord::decode(&v1).unwrap();
+            assert_eq!(
+                v1_rec.sample.map(|s| s.version),
+                Some(SAMPLE_VERSION_LEGACY)
+            );
 
             // truncated tail
             let mut short = rec.encode();
@@ -1897,25 +1944,42 @@ mod tests {
         );
     });
 
-    timed_test!(sample_hash_into_detects_changes_in_every_window, 30, {
+    timed_test!(sample_hash_into_probes_head_and_tail_only, 30, {
         let dir = tmp_dir("sample-windows");
         let path = dir.join("media.bin");
         let window = 64usize;
-        let size = window * SAMPLE_WINDOWS + 100; // > 3 windows, so seek path
+        let size = window * SAMPLE_WINDOWS + 100; // > 2 windows, so seek path
         std::fs::write(&path, vec![7u8; size]).unwrap();
 
         let base = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
         assert_eq!(base.size, size as u64);
         assert_eq!(base.version, SAMPLE_VERSION);
+        // XXH3-128 occupies the first 16 bytes; the reserved upper half stays
+        // zero so the fixed 32-byte slot is deterministic.
+        assert_eq!(&base.digest[16..], &[0u8; 16]);
 
-        for offset in [0usize, size / 2, size - 1] {
+        // Head and tail are the probe: any byte inside either window changes it.
+        for offset in [0usize, window - 1, size - window, size - 1] {
             let mut bytes = vec![7u8; size];
             bytes[offset] = 8;
             std::fs::write(&path, &bytes).unwrap();
             let changed = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
             assert_ne!(
                 changed.digest, base.digest,
-                "byte {offset} must change the sampled digest"
+                "byte {offset} is inside a sampled window and must change the digest"
+            );
+        }
+
+        // The middle is intentionally out of scope: large media that differs
+        // only in the middle still groups (the user-approved fclones shape).
+        for offset in [window, size / 2, size - window - 1] {
+            let mut bytes = vec![7u8; size];
+            bytes[offset] = 9;
+            std::fs::write(&path, &bytes).unwrap();
+            let unchanged = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
+            assert_eq!(
+                unchanged.digest, base.digest,
+                "byte {offset} is outside head/tail and must not affect the digest"
             );
         }
 
@@ -1923,6 +1987,12 @@ mod tests {
         std::fs::write(&path, vec![7u8; size]).unwrap();
         let again = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
         assert_eq!(again.digest, base.digest);
+
+        // Domain separation still includes the size: equal windows in a
+        // different-sized file must not produce the same sample.
+        std::fs::write(&path, vec![7u8; size + 1]).unwrap();
+        let bigger = sample_hash_into(&path, (size + 1) as u64, window, &mut Vec::new()).unwrap();
+        assert_ne!(bigger.digest, base.digest);
     });
 
     timed_test!(sample_hash_into_short_file_covers_whole_file, 30, {

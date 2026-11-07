@@ -23,7 +23,7 @@ Workspace in-code third-party dependency inventory.
 | Apache-2.0 WITH LLVM-exception (6) | blake3 1.8.7 registry, linux-raw-sys 0.12.1 registry, rustix 1.1.4 registry, wasi 0.11.1+wasi-snapshot-preview1 registry, wasip2 1.0.4+wasi-0.2.12 registry, wit-bindgen 0.57.1 registry |
 | BSD-2-Clause (2) | mach2 0.4.3 registry, zerocopy 0.8.56 registry |
 | BSD-3-Clause (10) | alloc-no-stdlib 2.0.4 registry, alloc-stdlib 0.2.4 registry, brotli-decompressor 5.0.3 registry, encoding_rs 0.8.41 registry, moxcms 0.8.1 registry, pxfm 0.1.30 registry, rust-stemmers 1.2.0 registry, subtle 2.6.1 registry, zstd-safe 7.3.0 registry, zstd-sys 2.1.0+zstd.1.5.7 registry |
-| BSL-1.0 (1) | ryu 1.0.23 registry |
+| BSL-1.0 (2) | ryu 1.0.23 registry, xxhash-rust 0.8.19 registry |
 | CC0-1.0 (3) | blake3 1.8.7 registry, constant_time_eq 0.4.2 registry, notify 8.2.0 registry |
 | CDLA-Permissive-2.0 (1) | webpki-roots 1.0.9 registry |
 | GPL-3.0-or-later (25) | ps-asr 0.1.0 path, ps-bench 0.1.0 path, ps-business 0.1.0 path, ps-cli 0.1.0 path, ps-concepts 0.1.0 path, ps-config 0.1.0 path, ps-daemon 0.1.0 path, ps-domain 0.1.0 path, ps-engine 0.1.0 path, ps-engine-state 0.1.0 path, ps-eval 0.1.0 path, ps-exec 0.1.0 path, ps-fs 0.1.0 path, ps-indexd 0.1.0 path, ps-ipc 0.1.0 path, ps-log 0.1.0 path, ps-media 0.1.0 path, ps-model 0.1.0 path, ps-ocr-bench 0.1.0 path, ps-queryd 0.1.0 path, ps-search 0.1.0 path, ps-uat 0.1.0 path, ps-vectors 0.1.0 path, ps-vectors-bench 0.1.0 path, xtask 0.1.0 path |

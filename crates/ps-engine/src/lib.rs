@@ -16543,15 +16543,17 @@ mod tests {
             };
             let engine = make_engine("filtered-stream-semantic");
             let note_id = match engine.handle(Request::PutNote {
-                title: "少年冒险记".into(),
-                body: "主角历经磨难击败了魔王，拯救了村庄。".into(),
+                title: "旅行日记".into(),
+                body: "旅行时拍下的黄昏海岸风光照".into(),
             }) {
                 Response::NoteStored { id } => id,
                 other => panic!("put_note failed: {other:?}"),
             };
             let object_id = note_object_id(note_id);
-            // No shared token with the note: the answer lives ONLY in the vectors.
-            let query = "我要找一本讲打败恶魔的故事";
+            // No shared bigram with title or body: the answer lives ONLY in
+            // the vectors. Measured cosine (BGE-small-zh INT8, instruction
+            // prefixed query, 2026-11-07) = 0.6303, above the 0.60 floor.
+            let query = "帮我找一张海边日落风景的旅游照片";
             let frames = engine.handle_stream(Request::StreamSearchFilteredOptions {
                 query: query.into(),
                 top_k: 10,
@@ -16661,15 +16663,38 @@ mod tests {
             };
             let engine = make_engine("filtered-stream-semantic-prune");
             let note_id = match engine.handle(Request::PutNote {
-                title: "少年冒险记".into(),
-                body: "主角历经磨难击败了魔王，拯救了村庄。".into(),
+                title: "旅行日记".into(),
+                body: "旅行时拍下的黄昏海岸风光照".into(),
             }) {
                 Response::NoteStored { id } => id,
                 other => panic!("put_note failed: {other:?}"),
             };
             let object_id = note_object_id(note_id);
+            // Control: the pair scores 0.6303 (BGE-small-zh INT8, instruction
+            // prefixed, 2026-11-07), so the unfiltered stream MUST surface the
+            // row. Without this the kind filter assertion could pass vacuously
+            // whenever the semantic floor moved above the fixture score.
+            let query = "帮我找一张海边日落风景的旅游照片";
+            let unfiltered = engine.handle_stream(Request::StreamSearchFilteredOptions {
+                query: query.into(),
+                top_k: 10,
+                filters: vec![],
+                options: ps_ipc::SearchOptions {
+                    fuzzy: true,
+                    semantic: true,
+                },
+            });
+            assert!(
+                unfiltered[1..].iter().any(|frame| {
+                    let Response::StreamBatch { hits, .. } = frame else {
+                        return false;
+                    };
+                    hits.iter().any(|hit| hit.object_id == object_id)
+                }),
+                "control row must exist before the kind filter: {unfiltered:?}"
+            );
             let frames = engine.handle_stream(Request::StreamSearchFilteredOptions {
-                query: "我要找一本讲打败恶魔的故事".into(),
+                query: query.into(),
                 top_k: 10,
                 filters: vec![SearchFilter::Kind("file".into())],
                 options: ps_ipc::SearchOptions {
@@ -18971,16 +18996,16 @@ mod tests {
         let data_dir = tmp_dir("ps-engine", "vector-semantic");
         let engine = Engine::open(&data_dir).expect("engine with model");
         let note_id = match engine.handle(Request::PutNote {
-            title: "少年冒险记".into(),
-            body: "主角历经磨难击败了魔王，拯救了村庄。".into(),
+            title: "旅行日记".into(),
+            body: "旅行时拍下的黄昏海岸风光照".into(),
         }) {
             Response::NoteStored { id } => id,
             other => panic!("put_note failed: {other:?}"),
         };
-        // Semantic query (no lexical token overlap with note tokens in
-        // general) — the query text picks up the retrieval instruction.
+        // Semantic query (no shared bigram with the note) — the query text
+        // picks up the retrieval instruction; measured cosine 0.6303.
         let hits = expect_hits(engine.handle(Request::Search {
-            query: "我要找一本讲打败恶魔的故事".into(),
+            query: "帮我找一张海边日落风景的旅游照片".into(),
             top_k: 10,
         }));
         let note_prefix = note_object_id(note_id);
@@ -18998,7 +19023,7 @@ mod tests {
         drop(engine);
         let engine = Engine::open(&data_dir).expect("engine reopen");
         let hits = expect_hits(engine.handle(Request::Search {
-            query: "帮我找打败魔王拯救世界的故事".into(),
+            query: "帮我找黄昏时分海岸边拍摄的风景照".into(),
             top_k: 10,
         }));
         assert!(
@@ -19011,7 +19036,7 @@ mod tests {
             other => panic!("delete_note failed: {other:?}"),
         }
         let hits = expect_hits(engine.handle(Request::Search {
-            query: "帮我找打败魔王拯救世界的故事".into(),
+            query: "帮我找黄昏时分海岸边拍摄的风景照".into(),
             top_k: 10,
         }));
         assert!(

@@ -2451,13 +2451,19 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
             }
         } else if crate::identity::should_sample(plan.size, cap) {
-            // Oversized file: 128 KiB head + 128 KiB middle + 128 KiB tail
-            // instead of a full read. The stat/path-identical gate reuses the
-            // stored sample, so an untouched re-upsert costs no disk read.
+            // Oversized file: 64 KiB head + 64 KiB tail XXH3-128 instead of a
+            // full read. The stat/path-identical gate reuses the stored sample,
+            // so an untouched re-upsert costs no disk read — but only when the
+            // stored sample was produced by the CURRENT layout. A legacy v1
+            // row must be re-sampled even if stat-identical, otherwise old
+            // BLAKE3 head/middle/tail tokens would never leave their groups.
             let reusable = stat_identical
-                && old_identity
-                    .as_ref()
-                    .is_some_and(|stored| stored.sample.is_some());
+                && old_identity.as_ref().is_some_and(|stored| {
+                    stored
+                        .sample
+                        .as_ref()
+                        .is_some_and(|s| s.version == crate::identity::SAMPLE_VERSION)
+                });
             if reusable
                 && let Some(stored) = old_identity.as_ref()
                 && let Some(sample) = stored.sample
@@ -7219,6 +7225,69 @@ mod tests {
             .expect("sample");
         assert_ne!(recomputed, first, "changed content + mtime re-samples");
     });
+
+    timed_test!(
+        identity_legacy_sample_is_recomputed_under_current_layout,
+        60,
+        {
+            let root = tmp_dir("identity-sample-legacy", "root");
+            let path = root.join("large-media.bin");
+            let size = crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1;
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(size).unwrap();
+            drop(file);
+            let indexer = make_indexer("identity-sample-legacy", &root);
+            indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+            wait_quiet();
+            assert_eq!(indexer.process_pending().unwrap(), 1);
+            let first = identity_of(&indexer, &path)
+                .and_then(|rec| rec.sample)
+                .expect("current sample");
+            assert_eq!(first.version, crate::identity::SAMPLE_VERSION);
+
+            // Downgrade the stored row to the legacy layout while keeping the
+            // stat gate happy (same size+mtime). A stat-identical re-upsert must
+            // NOT reuse it: the token would otherwise never migrate.
+            let mut legacy_row = identity_of(&indexer, &path).expect("identity row");
+            legacy_row.sample = Some(crate::identity::TailSample {
+                version: crate::identity::SAMPLE_VERSION_LEGACY,
+                size,
+                digest: first.digest,
+            });
+            indexer
+                .state
+                .put_batch(&[(
+                    crate::identity::identity_key(indexer.root_id(), path_object_id(&path)),
+                    legacy_row.encode(),
+                )])
+                .unwrap();
+            let mut forged = state_get(
+                indexer.state.as_ref(),
+                indexer.root_id(),
+                path_object_id(&path),
+            )
+            .unwrap()
+            .unwrap();
+            forged.parser_ver = crate::content::PARSER_VERSION + 1;
+            indexer
+                .state
+                .put_batch(&[(
+                    file_key(indexer.root_id(), path_object_id(&path)),
+                    forged.encode().to_vec(),
+                )])
+                .unwrap();
+
+            indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+            wait_quiet();
+            assert_eq!(indexer.process_pending().unwrap(), 1);
+            let upgraded = identity_of(&indexer, &path).and_then(|rec| rec.sample);
+            assert_eq!(
+                upgraded.map(|s| s.version),
+                Some(crate::identity::SAMPLE_VERSION),
+                "a legacy sample must be re-derived under the current layout"
+            );
+        }
+    );
 
     timed_test!(identity_sample_read_failure_leaves_sample_none, 30, {
         let root = tmp_dir("identity-sample-fail", "root");

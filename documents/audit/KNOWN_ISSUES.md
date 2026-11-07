@@ -326,10 +326,12 @@ worker 已经把该作业从内存队列 `pop` 出来并释放 in-flight 标记�
 
 - 严重性：P1（用户可见功能缺失 + 状态误导：系统"没有重复"的结论是错的）
 - 发现时间：2026-11-01 11:52 CST
-- 状态：**已修复（2026-11-07）**。超过 64 MiB 的文件现在计算头/中/尾各
-  128 KiB 的 BLAKE3 采样（`identity::sample_hash_into`），采样 token 作为
-  ContentIdentity 组键参与 `fold_content_hits` 折叠；重 upsert 在
-  dev/ino/路径/size/mtime 全同时复用已存采样，不重新读盘。
+- 状态：**已修复（2026-11-07，第二次修订）**。超过 64 MiB 的文件计算
+  **头部 64 KiB + 尾部 64 KiB** 的 **XXH3-128** 采样
+  （`identity::sample_hash_into`，`SAMPLE_VERSION = 2`），文件大小是强制
+  条件；采样 token 作为 ContentIdentity 组键参与 `fold_content_hits` 折叠；
+  重 upsert 仅在 dev/ino/路径/size/mtime 全同时且**采样版本为 v2**才复用
+  已存采样，旧 v1 记录会懒重算一次。
 - 独立报告：`documents/audit/reports/OmniRepere_Media_Dedup_Coverage_2026-11-01.md`
 
 ### 现象
@@ -1048,19 +1050,26 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
 
 ### 实施记录（2026-11-07，与上方计划不同的部分必须以此为准）
 
-- 采样实现：`crates/ps-engine/src/identity.rs` 的 `TailSample` +
-  `sample_hash_into`；窗口为**头/中/尾各 128 KiB**（不是计划中的 256 KiB），
-  哈希为 BLAKE3，域字符串 `ps-sample-v1\0`，记录版本号 `SAMPLE_VERSION = 1`。
+- 采样实现（2026-11-07 修订为 v2）：`crates/ps-engine/src/identity.rs` 的
+  `TailSample` + `sample_hash_into`；窗口为**头 64 KiB + 尾 64 KiB**
+  （`SAMPLE_WINDOW_BYTES = 64 KiB`、`SAMPLE_WINDOWS = 2`），哈希为
+  **XXH3-128**（`xxhash-rust`），域字符串 `ps-sample-v2\0`，记录版本号
+  `SAMPLE_VERSION = 2`。`size <= 2 × 窗口` 时退化为整文件顺序读取，否则
+  seek 到 `size - 64 KiB` 只读两端。
+- 语义边界：中间内容变化不影响 digest；头或尾任一端变化则改变 digest，
+  落入不同组。文件名与文本 SimHash 保留为 identity 辅助信号、**不进入组键**，
+  因此改名后的同内容文件仍会合并，与 ≤64 MiB 全量哈希路径一致。
 - 触发条件：`should_sample(size, cap)` = `size > 64 MiB` 且未被全量哈希覆盖；
   默认 cap 为 64 MiB，因此默认对 >64 MiB 文件采样。
 - 组键：`IdentityRecord::dedupe_token()` 优先使用已确认的全量 BLAKE3，
   否则使用域分离的采样 token；采样组与全量哈希组不会误合并。
 - 持久化：`IdentityRecord` 新增可选 tail `TAIL_SAMPLE = 7`，固定 41 字节
-  （version 1 + size 8 + digest 32）；旧记录无该 tail，解码为 `sample = None`，
+  （version 1/2 + size 8 + digest 32；XXH3-128 占前 16 字节，高 16 字节为 0）。
+  解码同时接受 v1 与 v2，未知版本拒绝；旧记录无该 tail，解码为 `sample = None`，
   格式向后兼容。
-- 未实施：计划中的"后台全量 BLAKE3 二次确认"未落地，因此采样命中属于
-  概率性精确匹配（3 × 128 KiB，SHA/BLAKE3 级碰撞概率可忽略）；若后续要求
-  "确认后才折叠"，需补 verify lane，且必须重新评估折叠延迟。
+- 未实施：计划中的"后台全量哈希二次确认"未落地，因此采样命中属于概率性
+  精确匹配（2 × 64 KiB，XXH3-128 碰撞概率可忽略）；若后续要求"确认后才折叠"，
+  需补 verify lane，且必须重新评估折叠延迟。
 - 未实施：`config.toml` 的 `sample_hash_bytes` / `verify_duplicates` 字段；
   当前采样窗口是编译期常量，不暴露给用户。
 

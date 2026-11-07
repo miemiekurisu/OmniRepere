@@ -264,3 +264,10 @@ cd _tmp\staging\OmniRepere\Release
 .\ps.exe config.toml search "仙女棒被操射了"
 # 影响面与读速：PowerShell 枚举 + 定时顺序读（见 §5、§6）
 ```
+
+## Postscript 2026-11-07
+
+本报告是 v1（大文件不采样、仅 ≤64 MiB 全量哈希）的取证记录，保留作为问题证据。
+此后已由 `SAMPLE_VERSION = 2` 修复：大文件使用 XXH3-128 头/尾 64 KiB 采样，
+组键强制包含 size；v1 行可解码并在重扫描时迁移。详见
+`OmniRepere_Media_Dedup_Fix_Plan_2026-11-01.md` 的 2026-11-07 修订段。
