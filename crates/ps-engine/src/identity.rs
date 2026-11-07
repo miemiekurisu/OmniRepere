@@ -14,20 +14,21 @@
 //! ```
 //!
 //! Design notes (evidence: size-first partitioning then full-hash
-//! confirmation is the production dedup pipeline shape; head/tail
+//! confirmation is the production dedup pipeline shape; head/middle/tail
 //! prehashing only pays off when a bulk scanner must avoid full reads,
 //! which our upsert already does):
 //! - files at or below the configured cap are FULLY hashed at upsert time,
 //!   so a stored digest is always a confirmed identity, not a hint;
-//! - oversized and zero-byte files skip hashing (zero-byte content is
-//!   fully described by its size; oversized files keep size+mtime identity
-//!   until batch 2C/2E attach cheaper media features);
+//! - zero-byte files skip hashing (their content is fully described by
+//!   size); oversized files above the full-hash cap get a bounded
+//!   head/middle/tail BLAKE3 sample instead of a full read, which is what
+//!   lets copies of multi-GB media collapse into one content group;
 //! - the raw `io::copy` path is avoided because its 8 KiB intermediate
 //!   buffer cannot fill BLAKE3's SIMD lanes; we hash through a
 //!   caller-provided scratch buffer (one allocation per apply pass).
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use blake3::Hasher;
@@ -48,6 +49,22 @@ pub const HASH_CAP_DEFAULT: u64 = 64 * 1024 * 1024;
 /// is reused across every upsert in the pass.
 const HASH_BUF_LEN: usize = 256 * 1024;
 
+/// Partial-hash window for oversized files: head, middle and tail windows of
+/// this size are sampled (fclones-style prefilter). Two copies of a large
+/// media file keep distinct physical identities, so size alone is not enough
+/// and a full read is not affordable; 3 × 128 KiB is a strong, bounded probe
+/// and keeps the false-positive surface far below file-name/size heuristics.
+pub const SAMPLE_WINDOW_BYTES: usize = 128 * 1024;
+/// Number of disjoint windows sampled from a large file.
+pub const SAMPLE_WINDOWS: usize = 3;
+/// Version of the sample hash layout and domain string. A stored sample whose
+/// version does not match is recomputed instead of compared across methods.
+pub const SAMPLE_VERSION: u8 = 1;
+/// Oversized files at or below this size are excluded from sampling; the
+/// full-hash cap already covers them at the default configuration, and below
+/// this bound a full BLAKE3 read is cheap enough to prefer.
+pub const SAMPLE_DEDUPE_MIN_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Hash-presence flag bit (flags byte).
 const FLAG_HASH: u8 = 1;
 /// Simhash-tail presence byte value (batch 2B backward-compatible tail).
@@ -58,6 +75,8 @@ const TAIL_PHOTO: u8 = 3;
 const TAIL_PHOTO2: u8 = 6;
 const TAIL_AUDIO: u8 = 4;
 const TAIL_VIDEO: u8 = 5;
+/// Head/tail sample tail presence byte (oversized-file dedupe).
+const TAIL_SAMPLE: u8 = 7;
 
 /// One file's physical + content identity.
 ///
@@ -88,6 +107,10 @@ pub struct IdentityRecord {
     pub audio: Option<TailAudio>,
     /// Batch 2E video facts tail (mask-coded, fixed + variable parts).
     pub video: Option<TailVideo>,
+    /// Head/middle/tail sample for files above the full-hash cap; None for files
+    /// inside the cap (their BLAKE3 digest is authoritative) or when the
+    /// sample read failed.
+    pub sample: Option<TailSample>,
 }
 
 impl IdentityRecord {
@@ -101,6 +124,7 @@ impl IdentityRecord {
         photo: None,
         audio: None,
         video: None,
+        sample: None,
     };
 
     pub fn encode(&self) -> Vec<u8> {
@@ -138,6 +162,10 @@ impl IdentityRecord {
             out.extend_from_slice(&u16::try_from(payload.len()).unwrap_or(0).to_le_bytes());
             out.extend_from_slice(&payload);
         }
+        if let Some(sample) = self.sample {
+            out.push(TAIL_SAMPLE);
+            out.extend_from_slice(&sample.encode());
+        }
         out
     }
 
@@ -174,6 +202,7 @@ impl IdentityRecord {
         let mut photo = None;
         let mut audio = None;
         let mut video = None;
+        let mut sample = None;
         while !rest.is_empty() {
             match rest.first().copied() {
                 Some(TAIL_SIMHASH) => {
@@ -231,6 +260,17 @@ impl IdentityRecord {
                     video = Some(TailVideo::decode(&rest[3..block]));
                     rest = &rest[block..];
                 }
+                Some(TAIL_SAMPLE) => {
+                    if sample.is_some() || rest.len() < 1 + SAMPLE_TAIL_BYTES {
+                        return Err(StateError::Corrupt("identity sample tail truncated".into()));
+                    }
+                    sample = Some(
+                        TailSample::decode(&rest[1..1 + SAMPLE_TAIL_BYTES]).ok_or_else(|| {
+                            StateError::Corrupt("identity sample tail bad".into())
+                        })?,
+                    );
+                    rest = &rest[1 + SAMPLE_TAIL_BYTES..];
+                }
                 Some(_) => {
                     return Err(StateError::Corrupt("unknown identity tail".into()));
                 }
@@ -246,6 +286,75 @@ impl IdentityRecord {
             photo,
             audio: audio.transpose()?,
             video: video.transpose()?,
+            sample,
+        })
+    }
+
+    /// Content-group token for this record. The confirmed BLAKE3 digest wins
+    /// when present; oversized files that skipped the full read fall back to
+    /// the domain-separated sample token. `None` means "no content evidence".
+    #[must_use]
+    pub fn dedupe_token(&self) -> Option<Hash> {
+        match self.hash {
+            Some(hash) => Some(hash),
+            None => self.sample.as_ref().map(sample_token),
+        }
+    }
+}
+
+/// Fixed payload width of the sample tail (version1 + size8 + digest32).
+const SAMPLE_TAIL_BYTES: usize = 1 + 8 + 32;
+
+/// Bounded content probe for files above the full-hash cap: byte size plus a
+/// BLAKE3 digest over the versioned domain, size, sample window and the
+/// head/middle/tail windows. Size travels with the digest because a digest
+/// without its size cannot be compared, and the same window content in two
+/// differently-sized files must not group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailSample {
+    pub version: u8,
+    pub size: u64,
+    pub digest: [u8; 32],
+}
+
+impl Default for TailSample {
+    fn default() -> Self {
+        Self {
+            version: SAMPLE_VERSION,
+            size: 0,
+            digest: [0u8; 32],
+        }
+    }
+}
+
+impl TailSample {
+    #[must_use]
+    pub fn encode(&self) -> [u8; SAMPLE_TAIL_BYTES] {
+        let mut out = [0u8; SAMPLE_TAIL_BYTES];
+        out[0] = self.version;
+        out[1..9].copy_from_slice(&self.size.to_le_bytes());
+        out[9..].copy_from_slice(&self.digest);
+        out
+    }
+
+    /// Decodes the fixed payload. `None` on a wrong width keeps the record
+    /// decoder honest instead of panicking on a corrupt row.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != SAMPLE_TAIL_BYTES {
+            return None;
+        }
+        if bytes[0] != SAMPLE_VERSION {
+            return None;
+        }
+        let mut size = [0u8; 8];
+        size.copy_from_slice(&bytes[1..9]);
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&bytes[9..]);
+        Some(Self {
+            version: bytes[0],
+            size: u64::from_le_bytes(size),
+            digest,
         })
     }
 }
@@ -859,6 +968,29 @@ pub fn should_hash(size: u64, cap: u64) -> bool {
     cap > 0 && size > 0 && size <= cap
 }
 
+/// Sampling policy: only files above BOTH the fixed floor and the full-hash
+/// cap are sampled. Files inside the cap keep BLAKE3 as their authority, and
+/// nothing below the floor needs a partial read. `cap == 0` disables every
+/// content read (same contract as [`should_hash`]), so sampling is off too;
+/// production callers pass a cap already clamped by [`hash_cap_clamped`].
+#[must_use]
+pub fn should_sample(size: u64, cap: u64) -> bool {
+    cap > 0 && size > SAMPLE_DEDUPE_MIN_BYTES && !should_hash(size, cap)
+}
+
+/// Domain-separated 32-byte group token for a sampled file. The versioned
+/// domain string keeps sample groups disjoint from full-hash groups, and the
+/// digest width matches the existing content-group key exactly.
+#[must_use]
+pub fn sample_token(sample: &TailSample) -> Hash {
+    let mut hasher = Hasher::new();
+    hasher.update(b"ps-sample-token-v1\0");
+    hasher.update(&[sample.version]);
+    hasher.update(&sample.size.to_le_bytes());
+    hasher.update(&sample.digest);
+    *hasher.finalize().as_bytes()
+}
+
 #[derive(Debug)]
 pub enum HashError {
     Open(std::io::Error),
@@ -901,6 +1033,85 @@ pub fn content_hash_into(path: &Path, buf: &mut Vec<u8>) -> Result<Hash, HashErr
 pub fn content_hash(path: &Path) -> Result<Hash, HashError> {
     let mut buf = Vec::with_capacity(HASH_BUF_LEN);
     content_hash_into(path, &mut buf)
+}
+
+/// BLAKE3 over the head, middle and tail windows of a file.
+///
+/// For files longer than `SAMPLE_WINDOWS × window_bytes` the three windows are
+/// disjoint and each is read exactly once. Shorter files degrade to one
+/// sequential full read, so the sample then covers the whole file. A file that
+/// shrinks between stat and read is an error — a short sample must not claim
+/// equality from fewer bytes than its recorded size.
+pub fn sample_hash_into(
+    path: &Path,
+    size: u64,
+    window_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> Result<TailSample, HashError> {
+    let window = u64::try_from(window_bytes).unwrap_or(u64::MAX);
+    let mut sample = TailSample {
+        version: SAMPLE_VERSION,
+        size,
+        digest: [0u8; 32],
+    };
+    let mut hasher = Hasher::new();
+    hasher.update(b"ps-sample-v1\0");
+    hasher.update(&[SAMPLE_VERSION]);
+    hasher.update(&size.to_le_bytes());
+    hasher.update(&window.to_le_bytes());
+    if window == 0 || size == 0 {
+        sample.digest = *hasher.finalize().as_bytes();
+        return Ok(sample);
+    }
+    let mut file = File::open(path).map_err(HashError::Open)?;
+    if buf.is_empty() {
+        buf.resize(HASH_BUF_LEN, 0);
+    }
+    let covered = window.saturating_mul(u64::try_from(SAMPLE_WINDOWS).unwrap_or(u64::MAX));
+    if size <= covered {
+        // Shorter than three disjoint windows: one sequential read covers the
+        // whole file exactly once, and no seek or overlap is needed.
+        hash_exact_chunks(&mut file, size, &mut hasher, buf)?;
+    } else {
+        hash_exact_chunks(&mut file, window, &mut hasher, buf)?;
+        // size > 3 × window guarantees `middle_start > window` and
+        // `middle_start + window < size - window`, so the three windows are
+        // disjoint and stay inside the file.
+        let middle_start = size / 2 - window / 2;
+        file.seek(SeekFrom::Start(middle_start))
+            .map_err(HashError::Read)?;
+        hash_exact_chunks(&mut file, window, &mut hasher, buf)?;
+        file.seek(SeekFrom::Start(size - window))
+            .map_err(HashError::Read)?;
+        hash_exact_chunks(&mut file, window, &mut hasher, buf)?;
+    }
+    sample.digest = *hasher.finalize().as_bytes();
+    Ok(sample)
+}
+
+/// Streams exactly `remaining` bytes into `hasher` through `buf`.
+fn hash_exact_chunks(
+    file: &mut File,
+    mut remaining: u64,
+    hasher: &mut Hasher,
+    buf: &mut [u8],
+) -> Result<(), HashError> {
+    debug_assert!(!buf.is_empty(), "scratch buffer is sized by the caller");
+    while remaining > 0 {
+        // `min` bounds the value by `buf.len()`, so the conversion is exact.
+        let scratch = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let want = usize::try_from(remaining.min(scratch)).unwrap_or(buf.len());
+        let n = file.read(&mut buf[..want]).map_err(HashError::Read)?;
+        if n == 0 {
+            return Err(HashError::Read(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "file shrank while sampling",
+            )));
+        }
+        hasher.update(&buf[..n]);
+        remaining -= u64::try_from(n).unwrap_or(remaining);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1055,7 +1266,9 @@ impl<'a> IdentityScan<'a> {
 /// grouping on top). Cross-volume content matches are a batch-2F
 /// question; when dev is known on both sides they must share the volume
 /// to claim duplicate identity, and an unknown dev (0) degrades to
-/// hash-only matching.
+/// content-only matching. The compared evidence is [`IdentityRecord::dedupe_token`]:
+/// a confirmed BLAKE3 digest when the file was fully hashed, otherwise the
+/// head/tail sample token for oversized files.
 pub fn duplicates_of(
     store: &dyn EngineStateStore,
     root_id: u64,
@@ -1066,14 +1279,13 @@ pub fn duplicates_of(
     if top_k == 0 {
         return Ok(Vec::new());
     }
-    let Some(IdentityRecord {
-        dev: mine_dev,
-        hash: Some(mine_hash),
-        ..
-    }) = identity_get(store, root_id, object_id)?
-    else {
+    let Some(mine) = identity_get(store, root_id, object_id)? else {
         return Ok(Vec::new());
     };
+    let Some(mine_token) = mine.dedupe_token() else {
+        return Ok(Vec::new());
+    };
+    let mine_dev = mine.dev;
     let mut found = Vec::new();
     let mut scan = IdentityScan::new(store, root_id, chunk);
     while found.len() < top_k {
@@ -1086,7 +1298,7 @@ pub fn duplicates_of(
         if rec.dev != 0 && mine_dev != 0 && rec.dev != mine_dev {
             continue;
         }
-        if rec.hash.as_ref().is_some_and(|h| *h == mine_hash) {
+        if rec.dedupe_token() == Some(mine_token) {
             found.push((obj, rec.ino, rec.path));
         }
     }
@@ -1121,6 +1333,7 @@ mod tests {
             photo: None,
             audio: None,
             video: None,
+            sample: None,
         }
     }
 
@@ -1134,6 +1347,7 @@ mod tests {
             photo: None,
             audio: None,
             video: None,
+            sample: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 16 + 1 + 32 + 2 + 5 + 9);
@@ -1184,6 +1398,7 @@ mod tests {
                 }),
                 audio: None,
                 video: None,
+                sample: None,
             };
             let bytes = rec.encode();
             assert_eq!(
@@ -1217,6 +1432,7 @@ mod tests {
             photo: None,
             audio: None,
             video: None,
+            sample: None,
         };
         let mut bytes = base.encode();
         bytes.push(TAIL_PHOTO);
@@ -1249,6 +1465,7 @@ mod tests {
             photo: None,
             audio: None,
             video: None,
+            sample: None,
         };
         let mut unknown = rec.encode();
         unknown.push(0x9F);
@@ -1294,6 +1511,7 @@ mod tests {
                     phashes: vec![0x0102_0304_0506_0708, 0x1122_3344_5566_7788],
                     ..TailVideo::default()
                 }),
+                sample: None,
             };
             let bytes = rec.encode();
             let decoded = IdentityRecord::decode(&bytes).unwrap();
@@ -1321,6 +1539,7 @@ mod tests {
                     photo: None,
                     audio: None,
                     video: Some(overcap),
+                    sample: None,
                 }
                 .encode(),
             )
@@ -1359,6 +1578,7 @@ mod tests {
             photo: None,
             audio: None,
             video: None,
+            sample: None,
         };
         let bytes = rec.encode();
         assert_eq!(bytes.len(), 53);
@@ -1548,6 +1768,221 @@ mod tests {
         );
         let dups2 = duplicates_of(store.as_ref(), 2, 200, 10, 16).unwrap();
         assert_eq!(dups2, vec![(201u64, 6u64, b"/b-link".to_vec())]);
+    });
+
+    fn sampled(path: &[u8], size: u64, digest: [u8; 32]) -> IdentityRecord {
+        IdentityRecord {
+            sample: Some(TailSample {
+                version: SAMPLE_VERSION,
+                size,
+                digest,
+            }),
+            ..make(5, 0, None, path)
+        }
+    }
+
+    timed_test!(tail_sample_codec_roundtrip_and_rejections, 30, {
+        let sample = TailSample {
+            version: SAMPLE_VERSION,
+            size: u64::MAX,
+            digest: [0xAB; 32],
+        };
+        let bytes = sample.encode();
+        assert_eq!(bytes.len(), SAMPLE_TAIL_BYTES);
+        assert_eq!(TailSample::decode(&bytes), Some(sample));
+
+        let default = TailSample::default();
+        assert_eq!(default.version, SAMPLE_VERSION);
+        assert_eq!(default.size, 0);
+        assert_eq!(default.digest, [0u8; 32]);
+
+        // width -1 / +1 and an empty slice are rejected, not panicked on.
+        for len in [0usize, SAMPLE_TAIL_BYTES - 1] {
+            assert_eq!(TailSample::decode(&bytes[..len]), None);
+        }
+        let mut oversized = [0u8; SAMPLE_TAIL_BYTES + 1];
+        oversized[..SAMPLE_TAIL_BYTES].copy_from_slice(&bytes);
+        assert_eq!(TailSample::decode(&oversized), None);
+        assert_eq!(
+            TailSample::decode(&[0u8; SAMPLE_TAIL_BYTES]),
+            None,
+            "version 0 is not a valid sample layout"
+        );
+        let mut wrong_version = bytes;
+        wrong_version[0] = SAMPLE_VERSION.wrapping_add(1);
+        assert_eq!(TailSample::decode(&wrong_version), None);
+    });
+
+    timed_test!(
+        record_with_sample_tail_roundtrips_and_legacy_decodes_none,
+        30,
+        {
+            let rec = IdentityRecord {
+                sample: Some(TailSample {
+                    version: SAMPLE_VERSION,
+                    size: 8 * 1024 * 1024 * 1024,
+                    digest: [4u8; 32],
+                }),
+                ..make(3, 7, None, b"big.mkv")
+            };
+            let bytes = rec.encode();
+            // 16 dev/ino + 1 flags + 2 path length + 7 path + 1 tail marker + 41 payload
+            assert_eq!(bytes.len(), 16 + 1 + 2 + 7 + 1 + SAMPLE_TAIL_BYTES);
+            assert_eq!(IdentityRecord::decode(&bytes).unwrap(), rec);
+
+            let legacy = IdentityRecord::decode(&make(3, 7, None, b"big.mkv").encode()).unwrap();
+            assert_eq!(legacy.sample, None, "pre-sample rows decode as no sample");
+
+            // truncated tail
+            let mut short = rec.encode();
+            short.pop();
+            assert!(IdentityRecord::decode(&short).is_err());
+            // duplicate tail must be rejected rather than silently overwriting.
+            let mut duplicate = rec.encode();
+            duplicate.push(TAIL_SAMPLE);
+            duplicate.extend_from_slice(&rec.sample.unwrap().encode());
+            assert!(IdentityRecord::decode(&duplicate).is_err());
+        }
+    );
+
+    timed_test!(dedupe_token_prefers_hash_then_sample, 30, {
+        let mut with_both = sampled(b"both", 1, [0x11; 32]);
+        with_both.hash = Some([0x22; 32]);
+        assert_eq!(with_both.dedupe_token(), Some([0x22; 32]));
+
+        let only_sample = sampled(b"sample", 1, [0x33; 32]);
+        let expected = sample_token(only_sample.sample.as_ref().unwrap());
+        assert_eq!(only_sample.dedupe_token(), Some(expected));
+
+        assert_eq!(make(1, 1, None, b"nothing").dedupe_token(), None);
+
+        // The same 32 bytes used as a full digest and as a sample digest must
+        // not collide: the sample token is domain-separated.
+        let plain = make(1, 1, Some([0x44; 32]), b"plain");
+        let same_bytes = sampled(b"plain", 1, [0x44; 32]);
+        assert_ne!(plain.dedupe_token(), same_bytes.dedupe_token());
+    });
+
+    timed_test!(duplicates_of_groups_oversized_sample_copies, 30, {
+        let dir = tmp_dir("dup-sample");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        put(
+            store.as_ref(),
+            1,
+            100,
+            &sampled(b"/movie.mkv", 5_000_000_000, [0x55; 32]),
+        );
+        put(
+            store.as_ref(),
+            1,
+            101,
+            &sampled(b"/copy.mkv", 5_000_000_000, [0x55; 32]),
+        );
+        put(
+            store.as_ref(),
+            1,
+            102,
+            &sampled(b"/other.mkv", 5_000_000_000, [0x56; 32]),
+        );
+        let mut other_volume = sampled(b"/same-size-diff-volume.mkv", 5_000_000_000, [0x55; 32]);
+        other_volume.dev = 7;
+        put(store.as_ref(), 1, 103, &other_volume);
+
+        let dups = duplicates_of(store.as_ref(), 1, 100, 10, 2).unwrap();
+        assert_eq!(dups, vec![(101u64, 0u64, b"/copy.mkv".to_vec())]);
+        assert!(
+            duplicates_of(store.as_ref(), 1, 103, 10, 2)
+                .unwrap()
+                .is_empty()
+        );
+    });
+
+    timed_test!(sample_hash_into_detects_changes_in_every_window, 30, {
+        let dir = tmp_dir("sample-windows");
+        let path = dir.join("media.bin");
+        let window = 64usize;
+        let size = window * SAMPLE_WINDOWS + 100; // > 3 windows, so seek path
+        std::fs::write(&path, vec![7u8; size]).unwrap();
+
+        let base = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
+        assert_eq!(base.size, size as u64);
+        assert_eq!(base.version, SAMPLE_VERSION);
+
+        for offset in [0usize, size / 2, size - 1] {
+            let mut bytes = vec![7u8; size];
+            bytes[offset] = 8;
+            std::fs::write(&path, &bytes).unwrap();
+            let changed = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
+            assert_ne!(
+                changed.digest, base.digest,
+                "byte {offset} must change the sampled digest"
+            );
+        }
+
+        // Rewriting the same content reproduces the digest exactly.
+        std::fs::write(&path, vec![7u8; size]).unwrap();
+        let again = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
+        assert_eq!(again.digest, base.digest);
+    });
+
+    timed_test!(sample_hash_into_short_file_covers_whole_file, 30, {
+        let dir = tmp_dir("sample-short");
+        let path = dir.join("short.bin");
+        let window = 64usize;
+        let size = window * SAMPLE_WINDOWS;
+        std::fs::write(&path, vec![1u8; size]).unwrap();
+        let base = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
+
+        let mut bytes = vec![1u8; size];
+        bytes[size - 1] = 2;
+        std::fs::write(&path, &bytes).unwrap();
+        let changed = sample_hash_into(&path, size as u64, window, &mut Vec::new()).unwrap();
+        assert_ne!(changed.digest, base.digest);
+
+        // boundary-1 / boundary / boundary+1 all sample successfully and keep
+        // the declared size in the record.
+        for edge in [window - 1, window, window + 1, size - 1, size, size + 1] {
+            std::fs::write(&path, vec![0u8; edge]).unwrap();
+            let sample = sample_hash_into(&path, edge as u64, window, &mut Vec::new()).unwrap();
+            assert_eq!(sample.size, edge as u64);
+        }
+    });
+
+    timed_test!(sample_hash_into_zero_and_shrink_edges, 30, {
+        let dir = tmp_dir("sample-edges");
+        let missing = dir.join("missing.bin");
+        // size 0 and window 0 short-circuit before opening the file.
+        let zero = sample_hash_into(&missing, 0, 128, &mut Vec::new()).unwrap();
+        assert_eq!(zero.size, 0);
+        let zero_window = sample_hash_into(&missing, 10, 0, &mut Vec::new()).unwrap();
+        assert_eq!(zero_window.size, 10);
+
+        let path = dir.join("shrinking.bin");
+        std::fs::write(&path, vec![3u8; 100]).unwrap();
+        let err = sample_hash_into(&path, 200, 32, &mut Vec::new()).unwrap_err();
+        match err {
+            HashError::Read(e) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
+            HashError::Open(e) => panic!("unexpected open error: {e}"),
+        }
+        assert!(matches!(
+            sample_hash_into(&path, 200, 32, &mut Vec::new()),
+            Err(HashError::Read(_))
+        ));
+    });
+
+    timed_test!(should_sample_policy_edges, 30, {
+        assert!(!should_sample(0, HASH_CAP_DEFAULT));
+        assert!(!should_sample(SAMPLE_DEDUPE_MIN_BYTES, HASH_CAP_DEFAULT));
+        assert!(should_sample(SAMPLE_DEDUPE_MIN_BYTES + 1, HASH_CAP_DEFAULT));
+        // Inside the configured cap the full digest wins, however large the floor.
+        assert!(!should_sample(SAMPLE_DEDUPE_MIN_BYTES + 1, HASH_CAP_MAX));
+        // Above the cap, sampling takes over even with the smallest cap.
+        assert!(should_sample(SAMPLE_DEDUPE_MIN_BYTES + 1, HASH_CAP_MIN));
+        assert!(!should_sample(SAMPLE_DEDUPE_MIN_BYTES - 1, HASH_CAP_MIN));
+        assert!(should_sample(HASH_CAP_MAX + 1, HASH_CAP_MAX));
+        // A zero cap disables content reads entirely, sampling included.
+        assert!(!should_sample(SAMPLE_DEDUPE_MIN_BYTES + 1, 0));
+        assert!(!should_sample(u64::MAX, 0));
     });
 
     timed_test!(remove_root_sweep_hits_only_that_root, 30, {

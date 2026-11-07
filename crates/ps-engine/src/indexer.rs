@@ -2369,7 +2369,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         photo_frame: Option<ps_media::photo::PhotoFrame>,
         video_phashes: Option<&[u64]>,
         photo_metrics_allowed: bool,
-    ) -> (Vec<u8>, Vec<u8>) {
+    ) -> (Vec<u8>, Vec<u8>, Option<crate::identity::Hash>) {
         let _phase = crate::index_timing::start("light.identity").object(plan.object_id);
         let cap = crate::identity::hash_cap_clamped(self.config.hash_max_file_bytes);
         let path_bytes = plan.path.as_os_str().as_encoded_bytes().to_vec();
@@ -2382,6 +2382,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             photo: None,
             audio: None,
             video: None,
+            sample: None,
         };
         if let Some((dev, ino)) = crate::identity::physical_identity_of_path(&plan.path) {
             record.dev = dev;
@@ -2391,58 +2392,52 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // identity (dev/ino), same trust set as the digest-reuse gate.
         let meta_key =
             crate::decoded_meta::MetaKey::of(record.dev, record.ino, plan.size, plan.mtime_ms);
+        // One identity read per upsert feeds both reuse paths and the group
+        // delta the caller builds. A store error degrades to "no reuse"
+        // (recompute) and never fails the file.
+        let old_identity = match crate::identity::identity_get(
+            self.state.as_ref(),
+            self.root_id,
+            plan.object_id,
+        ) {
+            Ok(row) => row,
+            Err(e) => {
+                tracing::debug!(root = self.root_id, error = %e, "identity reuse read skipped");
+                None
+            }
+        };
+        let old_token = old_identity.as_ref().and_then(|i| i.dedupe_token());
+        // Reuse gate shared by the full digest and the head/tail sample:
+        // same physical identity, same path, unchanged size+mtime.
+        let stat_identical = old.is_some_and(|old_record| {
+            old_record.size == plan.size
+                && old_record.mtime_ms == plan.mtime_ms
+                && old_identity.as_ref().is_some_and(|stored| {
+                    stored.dev != 0
+                        && stored.dev == record.dev
+                        && stored.ino == record.ino
+                        && stored.path == path_bytes
+                })
+        });
         if crate::identity::should_hash(plan.size, cap) {
-            let reuse = match crate::identity::identity_get(
-                self.state.as_ref(),
-                self.root_id,
-                plan.object_id,
-            ) {
-                Ok(old_identity) => match (old_identity, old) {
-                    (
-                        Some(crate::identity::IdentityRecord {
-                            dev,
-                            ino,
-                            hash: Some(stored),
-                            path,
-                            sim_hash: stored_sim,
-                            photo: stored_photo,
-                            audio: stored_audio,
-                            video: stored_video,
-                        }),
-                        Some(old_record),
-                    ) => {
-                        dev != 0
-                            && dev == record.dev
-                            && ino == record.ino
-                            && *path == path_bytes
-                            && old_record.size == plan.size
-                            && old_record.mtime_ms == plan.mtime_ms
-                            // metrics-method gate: legacy/pre-v2 photo tails
-                            // must recompute under the current method
-                            && stored_photo
-                                .as_ref()
-                                .is_none_or(|p| {
-                                    p.metrics_ver == crate::identity::TailPhoto::METRICS_VERSION
-                                })
-                            && {
-                                record.hash = Some(stored);
-                                record.sim_hash = stored_sim;
-                                record.photo = stored_photo;
-                                record.audio = stored_audio;
-                                record.video = stored_video;
-                                self.hash_reuses
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                true
-                            }
-                    }
-                    _ => false,
-                },
-                Err(e) => {
-                    tracing::debug!(root = self.root_id, error = %e, "identity reuse read skipped");
-                    false
-                }
-            };
-            if !reuse {
+            // metrics-method gate: legacy/pre-v2 photo tails must recompute
+            // under the current method.
+            let reusable = stat_identical
+                && old_identity.as_ref().is_some_and(|stored| {
+                    stored.hash.is_some()
+                        && stored.photo.as_ref().is_none_or(|p| {
+                            p.metrics_ver == crate::identity::TailPhoto::METRICS_VERSION
+                        })
+                });
+            if reusable && let Some(stored) = old_identity.as_ref() {
+                record.hash = stored.hash;
+                record.sim_hash = stored.sim_hash;
+                record.photo = stored.photo;
+                record.audio = stored.audio.clone();
+                record.video = stored.video.clone();
+                self.hash_reuses
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
                 let mut buf = self.hash_buf.lock().unwrap_or_else(|e| e.into_inner());
                 match crate::identity::content_hash_into(&plan.path, &mut buf) {
                     Ok(digest) => {
@@ -2452,6 +2447,40 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                     Err(e) => {
                         tracing::debug!(path = %plan.path.display(), error = %e, "hash skipped");
+                    }
+                }
+            }
+        } else if crate::identity::should_sample(plan.size, cap) {
+            // Oversized file: 128 KiB head + 128 KiB middle + 128 KiB tail
+            // instead of a full read. The stat/path-identical gate reuses the
+            // stored sample, so an untouched re-upsert costs no disk read.
+            let reusable = stat_identical
+                && old_identity
+                    .as_ref()
+                    .is_some_and(|stored| stored.sample.is_some());
+            if reusable
+                && let Some(stored) = old_identity.as_ref()
+                && let Some(sample) = stored.sample
+            {
+                record.sample = Some(sample);
+                // Same stat-identical contract as the full-hash branch: carry
+                // the decoded metadata tails forward so a deferred-heavy
+                // re-upsert cannot drop them.
+                record.sim_hash = stored.sim_hash;
+                record.photo = stored.photo;
+                record.audio = stored.audio.clone();
+                record.video = stored.video.clone();
+            } else {
+                let mut buf = self.hash_buf.lock().unwrap_or_else(|e| e.into_inner());
+                match crate::identity::sample_hash_into(
+                    &plan.path,
+                    plan.size,
+                    crate::identity::SAMPLE_WINDOW_BYTES,
+                    &mut buf,
+                ) {
+                    Ok(sample) => record.sample = Some(sample),
+                    Err(e) => {
+                        tracing::debug!(path = %plan.path.display(), error = %e, "sample skipped");
                     }
                 }
             }
@@ -2655,6 +2684,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         (
             crate::identity::identity_key(self.root_id, plan.object_id),
             record.encode(),
+            old_token,
         )
     }
 
@@ -2844,15 +2874,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 record.encode().to_vec(),
             ));
             // Batch 2F: membership follows the confirmed digest. The old
-            // identity is re-read (the row builder only reads it on the
-            // reuse path) so a re-hash moves the file out of the old group
-            // and into the new one in the same delta batch.
-            let old_hash =
-                crate::identity::identity_get(self.state.as_ref(), self.root_id, plan.object_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|identity| identity.hash);
-            let (id_key, id_record) = self.identity_row(
+            // token comes from the row builder's single identity read, so a
+            // re-hash (or a newly available head/tail sample) moves the file
+            // out of the old group and into the new one in the same delta
+            // batch.
+            let (id_key, id_record, old_token) = self.identity_row(
                 &plan,
                 plan.old.as_ref(),
                 body.as_deref(),
@@ -2860,11 +2886,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 video_phashes.as_deref(),
                 !self.photo_light_defers_heavy(),
             );
-            let new_hash = crate::identity::IdentityRecord::decode(&id_record)
+            let new_token = crate::identity::IdentityRecord::decode(&id_record)
                 .ok()
-                .and_then(|identity| identity.hash);
+                .and_then(|identity| identity.dedupe_token());
             state_rows.push((id_key, id_record));
-            match (old_hash, new_hash) {
+            match (old_token, new_token) {
                 (Some(old), Some(new)) if old != new => {
                     group_deltas.push(crate::content_group::GroupDelta::Leave {
                         hash: old,
@@ -4707,7 +4733,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         self.root_id,
                         plan.object_id,
                     )
-                    && let Some(hash) = identity.hash
+                    && let Some(hash) = identity.dedupe_token()
                 {
                     group_deltas.push(crate::content_group::GroupDelta::Leave {
                         hash,
@@ -5659,6 +5685,42 @@ mod tests {
                     "injected put failure".into(),
                 ));
             }
+            self.inner.put_batch(batch)
+        }
+        fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+            self.inner.remove_batch(keys)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            max_items: usize,
+        ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.scan_range(start, end, max_items)
+        }
+        fn entry_count(&self) -> ps_engine_state::Result<u64> {
+            self.inner.entry_count()
+        }
+    }
+
+    /// Fault-injection state wrapper: delegates to a real store but fails
+    /// `get` on demand, so the identity-reuse read error path is reachable
+    /// without corrupting persistence.
+    struct FailGetStore {
+        inner: Box<dyn EngineStateStore>,
+        fail_get: std::sync::atomic::AtomicBool,
+    }
+
+    impl EngineStateStore for FailGetStore {
+        fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+            if self.fail_get.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ps_engine_state::StateError::Other(
+                    "injected get failure".into(),
+                ));
+            }
+            self.inner.get(key)
+        }
+        fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
             self.inner.put_batch(batch)
         }
         fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
@@ -7073,6 +7135,146 @@ mod tests {
             second.hash,
             Some(crate::identity::content_hash(&path).unwrap()),
             "digest matches new content"
+        );
+    });
+
+    timed_test!(identity_sample_reused_for_stat_identical_upsert, 60, {
+        use std::io::{Seek, SeekFrom, Write};
+        let root = tmp_dir("identity-sample-reuse", "root");
+        let path = root.join("large-media.bin");
+        let size = crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1;
+        let file = std::fs::File::create(&path).unwrap();
+        // Sparse allocation: the sample windows read zeros, but the test
+        // never pays for writing 64 MiB of real payload.
+        file.set_len(size).unwrap();
+        drop(file);
+        let indexer = make_indexer("identity-sample-reuse", &root);
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let first_rec = identity_of(&indexer, &path).expect("identity row");
+        assert_eq!(first_rec.hash, None, "oversized file is not full-hashed");
+        let first = first_rec.sample.expect("head/middle/tail sample");
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Rewrite the head window but restore size+mtime: the stat-identical
+        // gate must reuse the stored sample without touching the file again.
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&[0xFF]).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        drop(f);
+        let mut forged = state_get(
+            indexer.state.as_ref(),
+            indexer.root_id(),
+            path_object_id(&path),
+        )
+        .unwrap()
+        .unwrap();
+        forged.parser_ver = crate::content::PARSER_VERSION + 1;
+        indexer
+            .state
+            .put_batch(&[(
+                file_key(indexer.root_id(), path_object_id(&path)),
+                forged.encode().to_vec(),
+            )])
+            .unwrap();
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        assert_eq!(
+            identity_of(&indexer, &path).unwrap().sample,
+            Some(first),
+            "stat-identical re-upsert reuses the stored sample"
+        );
+
+        // A moved mtime breaks the stat gate: the sample is recomputed from
+        // the new bytes, so the digest must differ from the reused one.
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&[0xAA]).unwrap();
+        drop(f);
+        let mut forged = state_get(
+            indexer.state.as_ref(),
+            indexer.root_id(),
+            path_object_id(&path),
+        )
+        .unwrap()
+        .unwrap();
+        forged.parser_ver = crate::content::PARSER_VERSION + 1;
+        indexer
+            .state
+            .put_batch(&[(
+                file_key(indexer.root_id(), path_object_id(&path)),
+                forged.encode().to_vec(),
+            )])
+            .unwrap();
+        indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
+        wait_quiet();
+        assert_eq!(indexer.process_pending().unwrap(), 1);
+        let recomputed = identity_of(&indexer, &path)
+            .unwrap()
+            .sample
+            .expect("sample");
+        assert_ne!(recomputed, first, "changed content + mtime re-samples");
+    });
+
+    timed_test!(identity_sample_read_failure_leaves_sample_none, 30, {
+        let root = tmp_dir("identity-sample-fail", "root");
+        let indexer = make_indexer("identity-sample-fail", &root);
+        let plan = PlanUpsert {
+            path: root.join("vanished.bin"),
+            object_id: 9002,
+            size: crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1,
+            mtime_ms: 1,
+            old: None,
+        };
+        let (_, encoded, token) = indexer.identity_row(&plan, None, None, None, None, false);
+        assert!(token.is_none());
+        let rec = crate::identity::IdentityRecord::decode(&encoded).unwrap();
+        assert!(rec.hash.is_none());
+        assert!(
+            rec.sample.is_none(),
+            "a failed window read must never fabricate a sample"
+        );
+    });
+
+    timed_test!(identity_row_survives_state_read_error, 30, {
+        let root = tmp_dir("identity-get-fail", "root");
+        let path = write_file(&root, "ok.txt", "payload");
+        let store = open_state_store(
+            StateBackend::Redb,
+            &tmp_dir("ps-engine", "identity-get-fail-state"),
+        )
+        .expect("state store opens");
+        let wrapper = std::sync::Arc::new(FailGetStore {
+            inner: store,
+            fail_get: std::sync::atomic::AtomicBool::new(true),
+        });
+        let indexer = make_indexer_with_state(
+            "identity-get-fail",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                ..IndexerConfig::default()
+            },
+            wrapper,
+        );
+        let plan = PlanUpsert {
+            path: path.clone(),
+            object_id: path_object_id(&path),
+            size: 7,
+            mtime_ms: 0,
+            old: None,
+        };
+        let (_, encoded, token) = indexer.identity_row(&plan, None, None, None, None, false);
+        assert!(token.is_none(), "failed reuse read yields no old token");
+        let rec = crate::identity::IdentityRecord::decode(&encoded).unwrap();
+        assert!(
+            rec.hash.is_some(),
+            "the fallback path still confirms the digest"
         );
     });
 

@@ -15256,6 +15256,7 @@ mod tests {
             photo: None,
             audio: None,
             video: None,
+            sample: None,
         };
         let row = crate::state::FileRecord {
             size,
@@ -17989,6 +17990,7 @@ mod tests {
             photo,
             audio: None,
             video: None,
+            sample: None,
         };
         state
             .put_batch(&[(identity::identity_key(root_id, object_id), record.encode())])
@@ -18016,6 +18018,7 @@ mod tests {
                 phashes,
                 ..identity::TailVideo::default()
             }),
+            sample: None,
         };
         state
             .put_batch(&[(identity::identity_key(root_id, object_id), record.encode())])
@@ -18111,6 +18114,7 @@ mod tests {
                         phashes: vec![scene_a, (scene_a << 3) | 1],
                         ..identity::TailVideo::default()
                     }),
+                    sample: None,
                 };
                 rows.push((identity::identity_key(1, id), record.encode()));
             }

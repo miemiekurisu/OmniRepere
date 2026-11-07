@@ -123,6 +123,7 @@ fn identity_bytes(path: &[u8]) -> Vec<u8> {
         photo: None,
         audio: None,
         video: None,
+        sample: None,
     }
     .encode()
 }
