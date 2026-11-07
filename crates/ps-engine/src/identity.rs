@@ -1178,13 +1178,19 @@ impl core::fmt::Display for HashError {
 /// error; a file rewritten mid-read yields whatever bytes arrived, and the
 /// next reconcile recomputes because mtime moved.
 pub fn content_hash_into(path: &Path, buf: &mut Vec<u8>) -> Result<Hash, HashError> {
-    let mut file = File::open(path).map_err(HashError::Open)?;
+    content_hash_reader(File::open(path).map_err(HashError::Open)?, buf)
+}
+
+/// Reader seam: production opens the file and hands the handle here. Tests
+/// inject failing readers so the IO error branches are reachable without
+/// depending on OS-level fault injection.
+fn content_hash_reader<R: Read>(mut reader: R, buf: &mut Vec<u8>) -> Result<Hash, HashError> {
     if buf.is_empty() {
         buf.resize(HASH_BUF_LEN, 0);
     }
     let mut hasher = Hasher::new();
     loop {
-        let n = file.read(buf).map_err(HashError::Read)?;
+        let n = reader.read(buf).map_err(HashError::Read)?;
         if n == 0 {
             break;
         }
@@ -1215,6 +1221,26 @@ pub fn sample_hash_into(
     window_bytes: usize,
     buf: &mut Vec<u8>,
 ) -> Result<TailSample, HashError> {
+    // Zero work never touches the filesystem: a caller may probe a path that
+    // vanished between stat and open and still get a well-formed empty sample.
+    if window_bytes == 0 || size == 0 {
+        return sample_hash_reader(std::io::Cursor::new(Vec::new()), size, window_bytes, buf);
+    }
+    sample_hash_reader(
+        File::open(path).map_err(HashError::Open)?,
+        size,
+        window_bytes,
+        buf,
+    )
+}
+
+/// Reader seam for [`sample_hash_into`]; see `content_hash_reader`.
+fn sample_hash_reader<R: Read + Seek>(
+    mut reader: R,
+    size: u64,
+    window_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> Result<TailSample, HashError> {
     let window = u64::try_from(window_bytes).unwrap_or(u64::MAX);
     let mut sample = TailSample {
         version: SAMPLE_VERSION,
@@ -1230,7 +1256,6 @@ pub fn sample_hash_into(
         sample.digest = xxh3_sample_digest(&hasher);
         return Ok(sample);
     }
-    let mut file = File::open(path).map_err(HashError::Open)?;
     if buf.is_empty() {
         buf.resize(HASH_BUF_LEN, 0);
     }
@@ -1238,14 +1263,15 @@ pub fn sample_hash_into(
     if size <= covered {
         // Shorter than two disjoint windows: one sequential read covers the
         // whole file exactly once, and no seek or overlap is needed.
-        hash_exact_chunks(&mut file, size, buf, |chunk| hasher.update(chunk))?;
+        hash_exact_chunks(&mut reader, size, buf, |chunk| hasher.update(chunk))?;
     } else {
-        hash_exact_chunks(&mut file, window, buf, |chunk| hasher.update(chunk))?;
+        hash_exact_chunks(&mut reader, window, buf, |chunk| hasher.update(chunk))?;
         // size > 2 × window guarantees `size - window > window`, so the head
         // and tail windows are disjoint and both stay inside the file.
-        file.seek(SeekFrom::Start(size - window))
+        reader
+            .seek(SeekFrom::Start(size - window))
             .map_err(HashError::Read)?;
-        hash_exact_chunks(&mut file, window, buf, |chunk| hasher.update(chunk))?;
+        hash_exact_chunks(&mut reader, window, buf, |chunk| hasher.update(chunk))?;
     }
     sample.digest = xxh3_sample_digest(&hasher);
     Ok(sample)
@@ -1261,8 +1287,8 @@ fn xxh3_sample_digest(hasher: &Xxh3) -> [u8; 32] {
 }
 
 /// Streams exactly `remaining` bytes through `update`, reading via `buf`.
-fn hash_exact_chunks(
-    file: &mut File,
+fn hash_exact_chunks<R: Read>(
+    reader: &mut R,
     mut remaining: u64,
     buf: &mut [u8],
     mut update: impl FnMut(&[u8]),
@@ -1272,7 +1298,7 @@ fn hash_exact_chunks(
         // `min` bounds the value by `buf.len()`, so the conversion is exact.
         let scratch = u64::try_from(buf.len()).unwrap_or(u64::MAX);
         let want = usize::try_from(remaining.min(scratch)).unwrap_or(buf.len());
-        let n = file.read(&mut buf[..want]).map_err(HashError::Read)?;
+        let n = reader.read(&mut buf[..want]).map_err(HashError::Read)?;
         if n == 0 {
             return Err(HashError::Read(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -2629,5 +2655,349 @@ mod tests {
         assert_eq!(capacity_next(&[1, 2]), vec![1, 3]);
         assert_eq!(capacity_next(&[1, u8::MAX]), vec![2, 0]);
         assert_eq!(capacity_next(&[u8::MAX]), vec![0, 0]);
+    });
+
+    /// Scripted IO source: each `read` consumes the next scripted outcome and
+    /// `seek` fails on demand, so the hash IO error branches are reachable
+    /// without OS-level fault injection.
+    struct ScriptedIo {
+        chunks: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+        fail_seek: bool,
+    }
+
+    impl ScriptedIo {
+        fn new(chunks: Vec<std::io::Result<Vec<u8>>>) -> Self {
+            Self {
+                chunks: chunks.into(),
+                fail_seek: false,
+            }
+        }
+    }
+
+    impl std::io::Read for ScriptedIo {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.chunks.pop_front() {
+                None => Ok(0),
+                Some(Err(err)) => Err(err),
+                Some(Ok(data)) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok(n)
+                }
+            }
+        }
+    }
+
+    impl std::io::Seek for ScriptedIo {
+        fn seek(&mut self, _from: std::io::SeekFrom) -> std::io::Result<u64> {
+            if self.fail_seek {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "injected seek failure",
+                ));
+            }
+            Ok(0)
+        }
+    }
+
+    timed_test!(content_hash_reports_open_and_read_failures, 30, {
+        let dir = tmp_dir("hash-faults");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut buf = Vec::new();
+        // Missing path: open error before any read.
+        let err = content_hash_into(&dir.join("absent.bin"), &mut buf).unwrap_err();
+        assert!(matches!(err, HashError::Open(_)));
+
+        // Reader error after a successful open.
+        let mut buf = Vec::new();
+        let err = content_hash_reader(
+            ScriptedIo::new(vec![Err(std::io::Error::other("injected read failure"))]),
+            &mut buf,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HashError::Read(_)));
+    });
+
+    timed_test!(sample_hash_reports_read_and_seek_failures, 30, {
+        let window = SAMPLE_WINDOW_BYTES;
+        let covered = u64::try_from(window * SAMPLE_WINDOWS).unwrap();
+
+        // Short-file branch: the read error propagates out of hash_exact_chunks.
+        let mut buf = Vec::new();
+        let err = sample_hash_reader(
+            ScriptedIo::new(vec![Err(std::io::Error::other("injected head read"))]),
+            64,
+            window,
+            &mut buf,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HashError::Read(_)));
+
+        // Oversized branch: a head read failure also propagates.
+        let mut buf = Vec::new();
+        let err = sample_hash_reader(
+            ScriptedIo::new(vec![Err(std::io::Error::other(
+                "injected oversized head read",
+            ))]),
+            covered + 1,
+            window,
+            &mut buf,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HashError::Read(_)));
+
+        // Oversized branch: head window reads, then the tail seek fails.
+        let mut buf = Vec::new();
+        let mut oversized = ScriptedIo::new(vec![Ok(vec![0u8; window])]);
+        oversized.fail_seek = true;
+        let err = sample_hash_reader(oversized, covered + 1, window, &mut buf).unwrap_err();
+        assert!(matches!(err, HashError::Read(_)));
+
+        // A zero-byte read mid-stream means the file shrank: never a success.
+        let mut buf = Vec::new();
+        let err = sample_hash_reader(ScriptedIo::new(vec![Ok(Vec::new())]), 100, window, &mut buf)
+            .unwrap_err();
+        assert!(matches!(err, HashError::Read(_)));
+    });
+
+    timed_test!(sample_hash_zero_work_skips_filesystem, 30, {
+        let dir = tmp_dir("sample-zero");
+        let missing = dir.join("absent.bin");
+        let mut buf = Vec::new();
+        // size == 0 and window == 0 return a well-formed sample without open.
+        let sample = sample_hash_into(&missing, 0, SAMPLE_WINDOW_BYTES, &mut buf).unwrap();
+        assert_eq!(sample.size, 0);
+        assert_eq!(sample.version, SAMPLE_VERSION);
+        let sample = sample_hash_into(&missing, 123, 0, &mut buf).unwrap();
+        assert_eq!(sample.size, 123);
+
+        // Real work on a missing path is an open error.
+        let err = sample_hash_into(&missing, 100, SAMPLE_WINDOW_BYTES, &mut buf).unwrap_err();
+        assert!(matches!(err, HashError::Open(_)));
+    });
+
+    timed_test!(
+        identity_decode_propagates_audio_and_video_tail_errors,
+        30,
+        {
+            let base = make(1, 2, None, b"x").encode();
+
+            // Audio payload satisfies the record-level length but advertises a
+            // duration it does not carry.
+            let mut audio_short = base.clone();
+            push_tail(&mut audio_short, TAIL_AUDIO, &[1, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert!(matches!(
+                IdentityRecord::decode(&audio_short),
+                Err(StateError::Corrupt(_))
+            ));
+
+            // Same for video: a duration bit with no duration words behind it.
+            let mut video_short = base.clone();
+            let mut payload = vec![VID_HAS_DURATION];
+            payload.extend_from_slice(&[0u8; 17]);
+            push_tail(&mut video_short, TAIL_VIDEO, &payload);
+            assert!(matches!(
+                IdentityRecord::decode(&video_short),
+                Err(StateError::Corrupt(_))
+            ));
+        }
+    );
+
+    /// Fault-injection store (AGENTS §11 rare-OS-error boundary): delegates to
+    /// a real backend but fails one operation on demand, so identity-plane
+    /// error branches are reachable without corrupting persistence.
+    struct FaultStore {
+        inner: Box<dyn EngineStateStore>,
+        fail_get: bool,
+        fail_scan: bool,
+        fail_remove: bool,
+        corrupt_scan: bool,
+    }
+
+    impl FaultStore {
+        fn new(inner: Box<dyn EngineStateStore>) -> Self {
+            Self {
+                inner,
+                fail_get: false,
+                fail_scan: false,
+                fail_remove: false,
+                corrupt_scan: false,
+            }
+        }
+    }
+
+    impl EngineStateStore for FaultStore {
+        fn get(&self, key: &[u8]) -> StateResult<Option<Vec<u8>>> {
+            if self.fail_get {
+                return Err(StateError::Other("injected get failure".into()));
+            }
+            self.inner.get(key)
+        }
+
+        fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> StateResult<()> {
+            self.inner.put_batch(batch)
+        }
+
+        fn remove_batch(&self, keys: &[Vec<u8>]) -> StateResult<()> {
+            if self.fail_remove {
+                return Err(StateError::Other("injected remove failure".into()));
+            }
+            self.inner.remove_batch(keys)
+        }
+
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            max_items: usize,
+        ) -> StateResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            if self.fail_scan {
+                return Err(StateError::Other("injected scan failure".into()));
+            }
+            if self.corrupt_scan {
+                return Ok(vec![(identity_key(1, 5), b"x".to_vec())]);
+            }
+            self.inner.scan_range(start, end, max_items)
+        }
+
+        fn entry_count(&self) -> StateResult<u64> {
+            self.inner.entry_count()
+        }
+    }
+
+    timed_test!(identity_remove_root_reports_scan_and_remove_faults, 30, {
+        let scan_dir = tmp_dir("fault-scan");
+        let scan_store = open_state_store(StateBackend::Redb, &scan_dir).unwrap();
+        put(
+            scan_store.as_ref(),
+            9,
+            1,
+            &make(0, 11, Some([3u8; 32]), b"a.bin"),
+        );
+        let mut scan_fault = FaultStore::new(scan_store);
+        scan_fault.fail_scan = true;
+        assert!(matches!(
+            identity_remove_root(&scan_fault, 9),
+            Err(StateError::Other(_))
+        ));
+
+        let remove_dir = tmp_dir("fault-remove");
+        let remove_store = open_state_store(StateBackend::Redb, &remove_dir).unwrap();
+        put(
+            remove_store.as_ref(),
+            9,
+            1,
+            &make(0, 11, Some([3u8; 32]), b"a.bin"),
+        );
+        let mut remove_fault = FaultStore::new(remove_store);
+        remove_fault.fail_remove = true;
+        assert!(matches!(
+            identity_remove_root(&remove_fault, 9),
+            Err(StateError::Other(_))
+        ));
+    });
+
+    timed_test!(identity_scan_reports_scan_and_decode_faults, 30, {
+        let scan_dir = tmp_dir("scan-fault");
+        let scan_store = open_state_store(StateBackend::Redb, &scan_dir).unwrap();
+        let mut scan_fault = FaultStore::new(scan_store);
+        scan_fault.fail_scan = true;
+        let mut scan = IdentityScan::new(&scan_fault, 1, 8);
+        assert!(matches!(scan.next_row(), Err(StateError::Other(_))));
+
+        let corrupt_dir = tmp_dir("scan-corrupt");
+        let corrupt_store = open_state_store(StateBackend::Redb, &corrupt_dir).unwrap();
+        let mut corrupt_fault = FaultStore::new(corrupt_store);
+        corrupt_fault.corrupt_scan = true;
+        let mut scan = IdentityScan::new(&corrupt_fault, 1, 8);
+        assert!(matches!(scan.next_row(), Err(StateError::Corrupt(_))));
+    });
+
+    timed_test!(duplicates_of_reports_get_and_scan_faults, 30, {
+        let get_dir = tmp_dir("dup-get-fault");
+        let get_store = open_state_store(StateBackend::Redb, &get_dir).unwrap();
+        put(
+            get_store.as_ref(),
+            9,
+            1,
+            &make(0, 11, Some([3u8; 32]), b"a.bin"),
+        );
+        let mut get_fault = FaultStore::new(get_store);
+        get_fault.fail_get = true;
+        assert!(matches!(
+            duplicates_of(&get_fault, 9, 1, 8, 8),
+            Err(StateError::Other(_))
+        ));
+
+        let scan_dir = tmp_dir("dup-scan-fault");
+        let scan_store = open_state_store(StateBackend::Redb, &scan_dir).unwrap();
+        put(
+            scan_store.as_ref(),
+            9,
+            1,
+            &make(0, 11, Some([3u8; 32]), b"a.bin"),
+        );
+        let mut scan_fault = FaultStore::new(scan_store);
+        scan_fault.fail_scan = true;
+        assert!(matches!(
+            duplicates_of(&scan_fault, 9, 1, 8, 8),
+            Err(StateError::Other(_))
+        ));
+    });
+
+    timed_test!(scripted_io_reaches_eof_and_seek_success, 30, {
+        // `content_hash_reader` issues one final read after consuming the data;
+        // the scripted source returns EOF (Ok(0)) there.
+        let mut buf = Vec::new();
+        let scripted =
+            content_hash_reader(ScriptedIo::new(vec![Ok(b"abc".to_vec())]), &mut buf).unwrap();
+        let mut cursor_buf = Vec::new();
+        let expected =
+            content_hash_reader(std::io::Cursor::new(b"abc".to_vec()), &mut cursor_buf).unwrap();
+        assert_eq!(scripted, expected);
+
+        // Oversized sample: head window, successful seek, tail window.
+        let window = SAMPLE_WINDOW_BYTES;
+        let covered = u64::try_from(window * SAMPLE_WINDOWS).unwrap();
+        let head = vec![0xAAu8; window];
+        let tail = vec![0xBBu8; window];
+        let mut buf = Vec::new();
+        let scripted = sample_hash_reader(
+            ScriptedIo::new(vec![Ok(head.clone()), Ok(tail.clone())]),
+            covered + 1,
+            window,
+            &mut buf,
+        )
+        .unwrap();
+
+        // A real cursor with one filler byte between the two windows proves the
+        // scripted seek lands on the same tail window.
+        let mut cursor_bytes = head;
+        cursor_bytes.push(0x7F);
+        cursor_bytes.extend_from_slice(&tail);
+        let mut cursor_buf = Vec::new();
+        let expected = sample_hash_reader(
+            std::io::Cursor::new(cursor_bytes),
+            covered + 1,
+            window,
+            &mut cursor_buf,
+        )
+        .unwrap();
+        assert_eq!(scripted, expected);
+        assert_eq!(scripted.size, covered + 1);
+    });
+
+    timed_test!(fault_store_proxies_put_and_entry_count, 30, {
+        let dir = tmp_dir("fault-proxy");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        let fault = FaultStore::new(store);
+        let record = make(0, 11, Some([3u8; 32]), b"a.bin");
+        fault
+            .put_batch(&[(identity_key(9, 1), record.encode())])
+            .unwrap();
+        assert!(fault.entry_count().unwrap() >= 1);
+        assert!(fault.get(&identity_key(9, 1)).unwrap().is_some());
+        fault.remove_batch(&[identity_key(9, 1)]).unwrap();
+        assert!(fault.get(&identity_key(9, 1)).unwrap().is_none());
     });
 }
