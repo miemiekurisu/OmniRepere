@@ -502,8 +502,41 @@ fn root_worker_loop(engine: Arc<Engine>, queue: Arc<RootTaskQueue>, stop: Arc<At
             indexer.mark_needs_reconcile();
             tracing::warn!(root = root_id, error = %e, "indexer pass failed; reconcile re-armed");
         }
+        // Sample backfill is its own lane: it only rewrites identity rows the
+        // ingest pass already committed, so a failure here must not re-arm a
+        // full reconcile. Cancellation is normal shutdown, not an error.
+        run_sample_backfill_lane(
+            root_id,
+            &stop,
+            || indexer.maintenance_cancelled(),
+            || indexer.backfill_samples(),
+        );
         drop(_gate);
     }
+}
+
+/// Runs the sample-backfill lane for one maintenance pass.
+///
+/// The lane is cancel-safe and idempotent, so a failure is a warning rather
+/// than a reconcile re-arm: the next pass retries from the same durable
+/// cursor. A stop request observed before or after the pass means shutdown,
+/// not a fault, and must stay silent.
+fn run_sample_backfill_lane(
+    root_id: u64,
+    stop: &AtomicBool,
+    is_cancelled: impl Fn() -> bool,
+    pass: impl FnOnce() -> Result<u64, String>,
+) {
+    if stop.load(Ordering::SeqCst) || is_cancelled() {
+        return;
+    }
+    let Err(e) = pass() else {
+        return;
+    };
+    if is_cancelled() {
+        return;
+    }
+    tracing::warn!(root = root_id, error = %e, "sample backfill pass deferred");
 }
 
 /// Duplicate-plane publication cadence. One pass reads every group row, so it
@@ -1538,4 +1571,56 @@ mod tests {
         });
         service.stop();
     });
+
+    #[test]
+    fn sample_backfill_lane_reports_only_uncancelled_failures() {
+        use std::cell::Cell;
+
+        let stop = AtomicBool::new(false);
+        let cancelled = Cell::new(false);
+        let ran = Cell::new(0u32);
+        let failing = || -> Result<u64, String> {
+            ran.set(ran.get() + 1);
+            Err("boom".to_string())
+        };
+
+        // A stop request observed before the pass means shutdown: no work,
+        // and no warning to log.
+        stop.store(true, Ordering::SeqCst);
+        run_sample_backfill_lane(1, &stop, || cancelled.get(), failing);
+        assert_eq!(ran.get(), 0, "a stopped lane must not run the pass");
+        stop.store(false, Ordering::SeqCst);
+
+        // Same for a cancellation already observed.
+        cancelled.set(true);
+        run_sample_backfill_lane(1, &stop, || cancelled.get(), failing);
+        assert_eq!(ran.get(), 0, "a cancelled lane must not run the pass");
+        cancelled.set(false);
+
+        // A failure while idle is reported (the warn arm).
+        run_sample_backfill_lane(1, &stop, || cancelled.get(), failing);
+        assert_eq!(ran.get(), 1);
+
+        // A failure that raced a cancellation is shutdown, not a fault.
+        let fail_then_cancel = || -> Result<u64, String> {
+            ran.set(ran.get() + 1);
+            cancelled.set(true);
+            Err("boom".to_string())
+        };
+        run_sample_backfill_lane(1, &stop, || cancelled.get(), fail_then_cancel);
+        assert_eq!(ran.get(), 2);
+        cancelled.set(false);
+
+        // A successful pass reports nothing.
+        run_sample_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(3)
+            },
+        );
+        assert_eq!(ran.get(), 3);
+    }
 }

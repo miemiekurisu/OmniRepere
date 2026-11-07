@@ -1370,6 +1370,75 @@ pub fn identity_get(
     }
 }
 
+/// OS path projection stored in an identity record. The bytes came from
+/// `OsStr::as_encoded_bytes` at write time, so decoding them back is the
+/// documented round-trip and preserves non-UTF-8 Windows/Unix names.
+pub fn identity_path(record: &IdentityRecord) -> &Path {
+    // SAFETY: identity rows store `OsStr::as_encoded_bytes` verbatim; the
+    // inverse conversion requires exactly that provenance, which every
+    // writer in this crate upholds.
+    Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&record.path) })
+}
+
+/// Cursor-row prefix for the oversized-file sample backfill:
+/// `b'S' + u64_be(root_id)` -> [`SampleBackfillCursor`]. `b'S'` sits outside
+/// every other plane prefix (`o`, `r`, `c`, `h`, `D`, `f`, `n`, `x`).
+pub const SAMPLE_BACKFILL_PREFIX: u8 = b'S';
+
+/// Durable progress of the legacy-row sample backfill. `next_object_id` is
+/// the first id not yet examined; `done` latches after a full ascending
+/// sweep so a settled index never re-reads the whole identity plane on every
+/// maintenance tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SampleBackfillCursor {
+    pub next_object_id: u64,
+    pub done: bool,
+}
+
+impl SampleBackfillCursor {
+    /// Fixed payload: u64 next id + one done byte.
+    #[must_use]
+    pub fn encode(&self) -> [u8; 9] {
+        let mut out = [0u8; 9];
+        out[..8].copy_from_slice(&self.next_object_id.to_be_bytes());
+        out[8] = u8::from(self.done);
+        out
+    }
+
+    /// `None` on a wrong width or a non-boolean flag byte: a corrupt cursor
+    /// restarts the sweep instead of decoding into a surprising position.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let payload: [u8; 9] = bytes.try_into().ok()?;
+        let done = match payload[8] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        Some(Self {
+            next_object_id: u64::from_be_bytes(payload[..8].try_into().ok()?),
+            done,
+        })
+    }
+}
+
+pub fn sample_backfill_key(root_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(SAMPLE_BACKFILL_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key
+}
+
+pub fn sample_backfill_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+) -> StateResult<Option<SampleBackfillCursor>> {
+    match store.get(&sample_backfill_key(root_id))? {
+        Some(bytes) => Ok(SampleBackfillCursor::decode(&bytes)),
+        None => Ok(None),
+    }
+}
+
 /// Removes one root's whole identity plane (root-removal parity with the
 /// `b'o'` plane purge); chunked deletes bound memory and reruns restart
 /// from the advanced cursor.
@@ -1420,10 +1489,24 @@ pub struct IdentityScan<'a> {
 
 impl<'a> IdentityScan<'a> {
     pub fn new(store: &'a dyn EngineStateStore, root_id: u64, chunk: usize) -> Self {
+        Self::starting_at(store, root_id, 0, chunk)
+    }
+
+    /// Scan beginning at `first_object_id` (inclusive). The sample backfill
+    /// resumes from its durable cursor through this constructor.
+    pub fn starting_at(
+        store: &'a dyn EngineStateStore,
+        root_id: u64,
+        first_object_id: u64,
+        chunk: usize,
+    ) -> Self {
+        // A zero chunk would make `scan_range` return an empty page, which the
+        // scan would read as "exhausted" and silently skip real rows.
+        let chunk = chunk.max(1);
         Self {
             store,
             end: identity_prefix_end(root_id),
-            cursor: identity_key(root_id, 0),
+            cursor: identity_key(root_id, first_object_id),
             chunk,
             queue: std::collections::VecDeque::new(),
             exhausted: false,
@@ -3000,4 +3083,112 @@ mod tests {
         fault.remove_batch(&[identity_key(9, 1)]).unwrap();
         assert!(fault.get(&identity_key(9, 1)).unwrap().is_none());
     });
+
+    // ---- sample backfill plumbing (cursor, key, resume scan) ----
+
+    timed_test!(identity_path_decodes_the_os_projection, 30, {
+        let source = Path::new(if cfg!(windows) {
+            "C:\\x\\文件.bin"
+        } else {
+            "/x/文件.bin"
+        });
+        let rec = make(0, 0, None, source.as_os_str().as_encoded_bytes());
+        assert_eq!(identity_path(&rec), source);
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(b"/x/\xFF\xFE.bin");
+            let rec = make(0, 0, None, raw.as_encoded_bytes());
+            assert_eq!(identity_path(&rec).as_os_str(), raw);
+        }
+    });
+
+    timed_test!(sample_backfill_cursor_codec_rejects_corruption, 30, {
+        let cursor = SampleBackfillCursor {
+            next_object_id: u64::MAX,
+            done: true,
+        };
+        let bytes = cursor.encode();
+        assert_eq!(bytes.len(), 9);
+        assert_eq!(&bytes[..8], &u64::MAX.to_be_bytes());
+        assert_eq!(bytes[8], 1);
+        assert_eq!(SampleBackfillCursor::decode(&bytes), Some(cursor));
+        assert_eq!(SampleBackfillCursor::decode(&bytes[..8]), None);
+        assert_eq!(SampleBackfillCursor::decode(&[0u8; 10]), None);
+        let mut bad_flag = bytes;
+        bad_flag[8] = 2;
+        assert_eq!(SampleBackfillCursor::decode(&bad_flag), None);
+        let zero = SampleBackfillCursor::decode(&SampleBackfillCursor::default().encode());
+        assert_eq!(zero, Some(SampleBackfillCursor::default()));
+    });
+
+    timed_test!(sample_backfill_key_is_root_scoped_and_prefixed, 30, {
+        let one = sample_backfill_key(1);
+        let max = sample_backfill_key(u64::MAX);
+        assert_eq!(one.len(), 9);
+        assert_eq!(one[0], SAMPLE_BACKFILL_PREFIX);
+        assert_eq!(&one[1..], &1u64.to_be_bytes());
+        assert_ne!(one, max, "each root owns its own cursor");
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, IDENTITY_PREFIX);
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, b'r');
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, b'c');
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, b'h');
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, b'D');
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, b'f');
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, b'n');
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, b'x');
+    });
+
+    timed_test!(
+        sample_backfill_get_reads_cursor_and_restarts_on_corruption,
+        30,
+        {
+            let dir = tmp_dir("backfill-cursor");
+            let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+            assert_eq!(sample_backfill_get(store.as_ref(), 7).unwrap(), None);
+            let cursor = SampleBackfillCursor {
+                next_object_id: 42,
+                done: false,
+            };
+            store
+                .put_batch(&[(sample_backfill_key(7), cursor.encode().to_vec())])
+                .unwrap();
+            assert_eq!(
+                sample_backfill_get(store.as_ref(), 7).unwrap(),
+                Some(cursor)
+            );
+            store
+                .put_batch(&[(sample_backfill_key(7), vec![9])])
+                .unwrap();
+            assert_eq!(
+                sample_backfill_get(store.as_ref(), 7).unwrap(),
+                None,
+                "a corrupt cursor restarts the sweep"
+            );
+        }
+    );
+
+    timed_test!(
+        identity_scan_starting_at_resumes_and_zero_chunk_scans_one,
+        30,
+        {
+            let dir = tmp_dir("scan-starting-at");
+            let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+            for obj in [1u64, 5, 9] {
+                put(store.as_ref(), 4, obj, &make(0, obj, None, b"x"));
+            }
+            // A zero chunk would look like an empty page; it must scan one row.
+            let mut scan = IdentityScan::starting_at(store.as_ref(), 4, 0, 0);
+            assert_eq!(scan.next_row().unwrap().map(|(id, _)| id), Some(1));
+            // Resuming past id 5 skips both 1 and 5.
+            let mut scan = IdentityScan::starting_at(store.as_ref(), 4, 6, 8);
+            let mut ids = Vec::new();
+            while let Some((id, _)) = scan.next_row().unwrap() {
+                ids.push(id);
+            }
+            assert_eq!(ids, vec![9]);
+        }
+    );
 }

@@ -75,6 +75,15 @@ const ADAPTIVE_MIN_PASS: usize = 32;
 /// cancelled (unregister/shutdown). Callers must never parse this string for
 /// control flow; [`Indexer::maintenance_cancelled`] is the signal.
 const CANCELLED_PASS: &str = "maintenance cancelled";
+/// Identity rows examined per oversized-sample backfill pass. Inspecting is
+/// cheap (decoded rows already in memory), but a settled index must not spin
+/// through the whole plane on every maintenance tick, so each pass walks at
+/// most this many rows and persists its position.
+const SAMPLE_BACKFILL_CHUNK: usize = 256;
+/// Files actually re-read per backfill pass. Each read is at most
+/// `2 × SAMPLE_WINDOW_BYTES` (128 KiB), keeping the lane far below a cold
+/// scan and well under the interactive-search budget.
+const SAMPLE_BACKFILL_ROWS: usize = 32;
 /// Lazy batch-size probe: the first OCR_BATCH_MIN plans of an upsert pass
 /// raise the OCR idle-band hint (mass ingest = use the 4-thread session);
 /// the drop path always clears it, including error returns, so the band
@@ -1525,6 +1534,145 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.expected_files.store(indexed_new, Ordering::Relaxed);
         }
         Ok(upsert_count + remove_count)
+    }
+
+    /// Backfills the v2 head/tail sample for oversized rows written by an
+    /// older index: rows with no sample at all, and rows carrying the legacy
+    /// v1 BLAKE3 layout. Without this lane an upgraded binary keeps serving
+    /// the old index but can never confirm a 64 MiB+ duplicate until the
+    /// file is touched again — the dedupe ladder would silently compare
+    /// "old token" against "no token" on real UAT corpora.
+    ///
+    /// Bounded and restartable: at most [`SAMPLE_BACKFILL_ROWS`] files are
+    /// read and [`SAMPLE_BACKFILL_CHUNK`] rows are examined per pass, the
+    /// position is a durable cursor committed in the same `put_batch` as the
+    /// row updates, and cancellation is checked before every file. Group
+    /// membership moves with the token (Leave old, Join new) so the
+    /// duplicate plane never sees one file under two content groups.
+    pub fn backfill_samples(&self) -> Result<u64, String> {
+        self.backfill_samples_with(|path, size, buf| {
+            crate::identity::sample_hash_into(path, size, crate::identity::SAMPLE_WINDOW_BYTES, buf)
+        })
+    }
+
+    /// Reader seam for [`Indexer::backfill_samples`]: the lane bookkeeping is
+    /// identical whether a row is sampled or skipped, so tests drive read
+    /// failures here instead of racing a real unreadable file.
+    fn backfill_samples_with<F>(&self, mut read: F) -> Result<u64, String>
+    where
+        F: FnMut(
+            &Path,
+            u64,
+            &mut Vec<u8>,
+        ) -> Result<crate::identity::TailSample, crate::identity::HashError>,
+    {
+        let cap = crate::identity::hash_cap_clamped(self.config.hash_max_file_bytes);
+        let mut cursor =
+            match crate::identity::sample_backfill_get(self.state.as_ref(), self.root_id) {
+                Ok(Some(cursor)) => cursor,
+                // Absent or corrupt: restart the sweep from object 0. Restarting
+                // is idempotent (already-current rows are skipped).
+                Ok(None) => crate::identity::SampleBackfillCursor::default(),
+                Err(e) => return Err(format!("sample backfill cursor read: {e}")),
+            };
+        if cursor.done {
+            return Ok(0);
+        }
+        let mut scan = crate::identity::IdentityScan::starting_at(
+            self.state.as_ref(),
+            self.root_id,
+            cursor.next_object_id,
+            SAMPLE_BACKFILL_CHUNK,
+        );
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(SAMPLE_BACKFILL_ROWS + 1);
+        let mut deltas: Vec<crate::content_group::GroupDelta> = Vec::new();
+        let mut sampled = 0u64;
+        let mut examined = 0usize;
+        let mut buf = self.hash_buf.lock().unwrap_or_else(|e| e.into_inner());
+        while examined < SAMPLE_BACKFILL_CHUNK && sampled < SAMPLE_BACKFILL_ROWS as u64 {
+            if self.maintenance_cancelled() {
+                return Err(CANCELLED_PASS.to_string());
+            }
+            let Some((object_id, mut record)) = scan
+                .next_row()
+                .map_err(|e| format!("sample backfill scan: {e}"))?
+            else {
+                cursor.done = true;
+                break;
+            };
+            examined += 1;
+            // Advance past every examined row, including unreadable ones: a
+            // permanently broken file must not pin the cursor and starve the
+            // rest of the plane (no infinite retry). A later reconcile
+            // re-upserts and retries inline.
+            cursor.next_object_id = object_id.saturating_add(1);
+            // Full BLAKE3 already is the authority; v2 samples are current.
+            if record.hash.is_some()
+                || record
+                    .sample
+                    .as_ref()
+                    .is_some_and(|s| s.version == crate::identity::SAMPLE_VERSION)
+            {
+                continue;
+            }
+            let path = crate::identity::identity_path(&record).to_path_buf();
+            let size = match std::fs::metadata(&path) {
+                Ok(meta) => meta.len(),
+                Err(e) => {
+                    tracing::debug!(object = object_id, error = %e, "sample backfill stat skipped");
+                    continue;
+                }
+            };
+            if !crate::identity::should_sample(size, cap) {
+                continue;
+            }
+            let old_token = record.dedupe_token();
+            match read(&path, size, &mut buf) {
+                Ok(sample) => record.sample = Some(sample),
+                Err(e) => {
+                    tracing::debug!(object = object_id, error = %e, "sample backfill read skipped");
+                    continue;
+                }
+            }
+            let new_token = record.dedupe_token();
+            rows.push((
+                crate::identity::identity_key(self.root_id, object_id),
+                record.encode(),
+            ));
+            // A selected row never keeps its token: it had no full hash and
+            // either no sample or a legacy v1 sample, so the v2 digest always
+            // lands under a different group key.
+            if let Some(old) = old_token {
+                deltas.push(crate::content_group::GroupDelta::Leave {
+                    hash: old,
+                    member: (self.root_id, object_id),
+                });
+            }
+            if let Some(new) = new_token {
+                deltas.push(crate::content_group::GroupDelta::Join(
+                    crate::content_group::ConfirmedMember {
+                        hash: new,
+                        member: (self.root_id, object_id),
+                    },
+                ));
+            }
+            sampled = sampled.saturating_add(1);
+        }
+        drop(buf);
+
+        rows.push((
+            crate::identity::sample_backfill_key(self.root_id),
+            cursor.encode().to_vec(),
+        ));
+        self.state
+            .put_batch(&rows)
+            .map_err(|e| format!("sample backfill state apply: {e}"))?;
+        if !deltas.is_empty()
+            && let Some(groups) = self.config.content_groups.as_ref()
+        {
+            groups.apply(self.state.as_ref(), &deltas);
+        }
+        Ok(sampled)
     }
 
     /// Turns drained events into apply plans. Touch on a directory or a
@@ -12944,5 +13092,353 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let ext = path_extension(Path::new(OsStr::from_bytes(b"clip.mp\xFF4")));
         assert!(ext.starts_with("mp"), "lossy prefix kept: {ext:?}");
         assert!(ext.contains('\u{FFFD}'), "unpaired byte is replaced");
+    }
+
+    // ---- oversized-sample backfill lane (upgrade path for legacy rows) ----
+
+    /// Sparse fixture: `set_len` gives a real size without writing 64 MiB of
+    /// bytes, so the oversized thresholds are exercised cheaply. Reads of the
+    /// unwritten tail return zeros, which is exactly what the sampler hashes.
+    fn sparse_file(root: &Path, name: &str, size: u64) -> PathBuf {
+        let path = root.join(name);
+        let file = std::fs::File::create(&path).expect("sparse file create");
+        file.set_len(size).expect("sparse length");
+        path
+    }
+
+    fn bare_record(path: &Path) -> crate::identity::IdentityRecord {
+        crate::identity::IdentityRecord {
+            dev: 0,
+            ino: 0,
+            hash: None,
+            path: path.as_os_str().as_encoded_bytes().to_vec(),
+            sim_hash: None,
+            photo: None,
+            audio: None,
+            video: None,
+            sample: None,
+        }
+    }
+
+    fn put_identity_row(
+        indexer: &Indexer<ObjBackend, ContentBackend>,
+        path: &Path,
+        record: &crate::identity::IdentityRecord,
+    ) {
+        indexer
+            .state
+            .put_batch(&[(
+                crate::identity::identity_key(indexer.root_id(), path_object_id(path)),
+                record.encode(),
+            )])
+            .expect("identity row put");
+    }
+
+    fn backfill_cursor(
+        indexer: &Indexer<ObjBackend, ContentBackend>,
+    ) -> Option<crate::identity::SampleBackfillCursor> {
+        crate::identity::sample_backfill_get(indexer.state.as_ref(), indexer.root_id())
+            .expect("cursor read")
+    }
+
+    #[test]
+    fn sample_backfill_reads_oversized_row_then_latches_done() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-oversized");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let size = crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1;
+        let big = sparse_file(&root, "big.bin", size);
+        let indexer = make_indexer("sample-backfill-oversized", &root);
+        put_identity_row(&indexer, &big, &bare_record(&big));
+        assert!(identity_of(&indexer, &big).unwrap().sample.is_none());
+
+        assert_eq!(indexer.backfill_samples().unwrap(), 1);
+        let rec = identity_of(&indexer, &big).unwrap();
+        let sample = rec.sample.clone().expect("sample written");
+        assert_eq!(sample.version, crate::identity::SAMPLE_VERSION);
+        assert_eq!(sample.size, size);
+        assert_eq!(
+            rec.dedupe_token(),
+            Some(crate::identity::sample_token(&sample)),
+            "the row token follows the recomputed sample"
+        );
+        assert!(backfill_cursor(&indexer).expect("cursor").done);
+        assert_eq!(
+            indexer.backfill_samples().unwrap(),
+            0,
+            "a latched cursor is zero work"
+        );
+
+        // A settled v2 row is never re-read even if the cursor is rewound.
+        indexer
+            .state
+            .put_batch(&[(
+                crate::identity::sample_backfill_key(indexer.root_id()),
+                crate::identity::SampleBackfillCursor::default()
+                    .encode()
+                    .to_vec(),
+            )])
+            .unwrap();
+        assert_eq!(indexer.backfill_samples().unwrap(), 0);
+        assert_eq!(identity_of(&indexer, &big).unwrap().sample, Some(sample));
+    }
+
+    #[test]
+    fn sample_backfill_skips_hashed_and_in_cap_rows() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-skip");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let big = sparse_file(
+            &root,
+            "hashed.bin",
+            crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1,
+        );
+        let small = write_file(&root, "small.txt", "tiny");
+        let indexer = make_indexer("sample-backfill-skip", &root);
+        let mut hashed = bare_record(&big);
+        hashed.hash = Some([7u8; 32]);
+        put_identity_row(&indexer, &big, &hashed);
+        put_identity_row(&indexer, &small, &bare_record(&small));
+
+        assert_eq!(indexer.backfill_samples().unwrap(), 0);
+        assert!(backfill_cursor(&indexer).expect("cursor").done);
+        assert!(
+            identity_of(&indexer, &big).unwrap().sample.is_none(),
+            "a full BLAKE3 digest stays authoritative"
+        );
+    }
+
+    #[test]
+    fn sample_backfill_migrates_legacy_sample_and_moves_group_membership() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-legacy");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let state_dir = tmp_dir("ps-engine", "sample-backfill-legacy-state");
+        let size = crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1;
+        let big = sparse_file(&root, "legacy.bin", size);
+        let state: std::sync::Arc<dyn EngineStateStore> =
+            std::sync::Arc::from(open_state_store(StateBackend::Redb, &state_dir).unwrap());
+        let groups = std::sync::Arc::new(crate::content_group::ContentGroupCoordinator::new());
+        let indexer = make_group_indexer(
+            "sample-backfill-legacy",
+            &root,
+            1,
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::clone(&groups),
+        );
+        let object_id = path_object_id(&big);
+        let mut record = bare_record(&big);
+        record.sample = Some(crate::identity::TailSample {
+            version: crate::identity::SAMPLE_VERSION_LEGACY,
+            size,
+            digest: [9u8; 32],
+        });
+        let old_token = record.dedupe_token().expect("legacy token");
+        groups.apply(
+            state.as_ref(),
+            &[crate::content_group::GroupDelta::Join(
+                crate::content_group::ConfirmedMember {
+                    hash: old_token,
+                    member: (1, object_id),
+                },
+            )],
+        );
+        put_identity_row(&indexer, &big, &record);
+
+        assert_eq!(indexer.backfill_samples().unwrap(), 1);
+        let migrated = identity_of(&indexer, &big).unwrap();
+        let new_token = migrated.dedupe_token().expect("v2 token");
+        assert_ne!(new_token, old_token, "the layout version separates tokens");
+        assert_eq!(
+            migrated.sample.as_ref().map(|s| s.version),
+            Some(crate::identity::SAMPLE_VERSION)
+        );
+        assert!(
+            !decode_group_row(state.as_ref(), &old_token)
+                .is_some_and(|row| row.members.contains(&(1, object_id))),
+            "the stale v1 group no longer lists the file"
+        );
+        assert_eq!(
+            decode_group_row(state.as_ref(), &new_token)
+                .map(|row| row.members.contains(&(1, object_id))),
+            Some(true),
+            "the recomputed token owns the membership"
+        );
+        assert!(has_member_pointer(state.as_ref(), object_id));
+    }
+
+    #[test]
+    fn sample_backfill_cursor_is_chunked_and_restartable() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-cursor");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let indexer = make_indexer("sample-backfill-cursor", &root);
+        for i in 0..300 {
+            let path = write_file(&root, &format!("f{i:04}.txt"), "x");
+            put_identity_row(&indexer, &path, &bare_record(&path));
+        }
+
+        assert_eq!(indexer.backfill_samples().unwrap(), 0);
+        let first = backfill_cursor(&indexer).expect("cursor");
+        assert!(!first.done, "the 256-row chunk leaves the rest for later");
+        assert!(first.next_object_id > 0, "progress is durable");
+
+        assert_eq!(indexer.backfill_samples().unwrap(), 0);
+        let second = backfill_cursor(&indexer).expect("cursor");
+        assert!(second.done, "the next pass finishes the sweep");
+        assert!(second.next_object_id >= first.next_object_id);
+        assert_eq!(indexer.backfill_samples().unwrap(), 0);
+    }
+
+    #[test]
+    fn sample_backfill_skips_missing_paths_and_advances_cursor() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-missing");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let indexer = make_indexer("sample-backfill-missing", &root);
+        let gone = root.join("vanished.bin");
+        put_identity_row(&indexer, &gone, &bare_record(&gone));
+
+        assert_eq!(
+            indexer.backfill_samples().unwrap(),
+            0,
+            "an unreadable path is skipped, not fatal"
+        );
+        assert!(backfill_cursor(&indexer).expect("cursor").done);
+    }
+
+    #[test]
+    fn sample_backfill_restarts_from_a_corrupt_cursor() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-corrupt-cursor");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let big = sparse_file(
+            &root,
+            "big.bin",
+            crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1,
+        );
+        let indexer = make_indexer("sample-backfill-corrupt-cursor", &root);
+        indexer
+            .state
+            .put_batch(&[(
+                crate::identity::sample_backfill_key(indexer.root_id()),
+                vec![1, 2, 3],
+            )])
+            .unwrap();
+        put_identity_row(&indexer, &big, &bare_record(&big));
+
+        assert_eq!(
+            indexer.backfill_samples().unwrap(),
+            1,
+            "a corrupt cursor restarts the sweep instead of decoding a bogus position"
+        );
+        assert!(backfill_cursor(&indexer).expect("cursor").done);
+    }
+
+    #[test]
+    fn sample_backfill_cancellation_returns_cancelled_pass_without_a_cursor() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-cancel");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let indexer = make_indexer("sample-backfill-cancel", &root);
+        indexer.cancel_maintenance();
+
+        assert_eq!(indexer.backfill_samples().unwrap_err(), CANCELLED_PASS);
+        assert!(
+            backfill_cursor(&indexer).is_none(),
+            "cancellation must not commit progress"
+        );
+    }
+
+    #[test]
+    fn sample_backfill_surfaces_state_write_failure() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-putfail");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let state_dir = tmp_dir("ps-engine", "sample-backfill-putfail-state");
+        let store: Box<dyn EngineStateStore> =
+            open_state_store(StateBackend::Redb, &state_dir).unwrap();
+        let wrapper = std::sync::Arc::new(FailPutStore {
+            inner: store,
+            fail_put: std::sync::atomic::AtomicBool::new(false),
+        });
+        let state: std::sync::Arc<dyn EngineStateStore> = wrapper.clone();
+        let indexer = make_indexer_with_state(
+            "sample-backfill-putfail",
+            &root,
+            IndexerConfig::default(),
+            state,
+        );
+        let big = sparse_file(
+            &root,
+            "big.bin",
+            crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1,
+        );
+        put_identity_row(&indexer, &big, &bare_record(&big));
+        wrapper
+            .fail_put
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let err = indexer.backfill_samples().unwrap_err();
+        assert!(err.contains("sample backfill state apply"), "{err}");
+    }
+
+    #[test]
+    fn sample_backfill_surfaces_cursor_read_failure() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-getfail");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let state_dir = tmp_dir("ps-engine", "sample-backfill-getfail-state");
+        let store: Box<dyn EngineStateStore> =
+            open_state_store(StateBackend::Redb, &state_dir).unwrap();
+        let wrapper = std::sync::Arc::new(FailGetStore {
+            inner: store,
+            fail_get: std::sync::atomic::AtomicBool::new(true),
+        });
+        let state: std::sync::Arc<dyn EngineStateStore> = wrapper.clone();
+        let indexer = make_indexer_with_state(
+            "sample-backfill-getfail",
+            &root,
+            IndexerConfig::default(),
+            state,
+        );
+
+        let err = indexer.backfill_samples().unwrap_err();
+        assert!(err.contains("sample backfill cursor read"), "{err}");
+    }
+    #[test]
+    fn sample_backfill_read_failure_skips_row_and_advances_cursor() {
+        let dir = tmp_dir("ps-engine", "sample-backfill-readfail");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let big = sparse_file(
+            &root,
+            "big.bin",
+            crate::identity::SAMPLE_DEDUPE_MIN_BYTES + 1,
+        );
+        let indexer = make_indexer("sample-backfill-readfail", &root);
+        put_identity_row(&indexer, &big, &bare_record(&big));
+
+        // A real unreadable file would race the filesystem; the seam lets the
+        // test pin the exact contract: one bad read is skipped, not fatal.
+        let sampled = indexer
+            .backfill_samples_with(|_, _, _| {
+                Err(crate::identity::HashError::Read(std::io::Error::other(
+                    "injected read failure",
+                )))
+            })
+            .expect("a skipped read is not a pass failure");
+
+        assert_eq!(sampled, 0, "the unreadable row produced no sample");
+        assert!(
+            identity_of(&indexer, &big).unwrap().sample.is_none(),
+            "the row keeps its previous (absent) sample"
+        );
+        let cursor = backfill_cursor(&indexer).expect("cursor written");
+        assert!(
+            cursor.next_object_id > 0,
+            "a permanently broken file must not pin the cursor"
+        );
+        assert!(cursor.done, "the sweep finished past the only row");
     }
 }
