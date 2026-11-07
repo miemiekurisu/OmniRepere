@@ -332,6 +332,12 @@ worker 已经把该作业从内存队列 `pop` 出来并释放 in-flight 标记�
   条件；采样 token 作为 ContentIdentity 组键参与 `fold_content_hits` 折叠；
   重 upsert 仅在 dev/ino/路径/size/mtime 全同时且**采样版本为 v2**才复用
   已存采样，旧 v1 记录会懒重算一次。
+
+- 补充（2026-11-08）：旧索引**不需要重索引**。新增持久化游标
+  `b'S' + u64_be(root_id)`（`identity::sample_backfill_key`，位于
+  `IdentityRecord` 键空间之外）与后台 lane `run_sample_backfill_lane` 逐行补齐
+  历史记录的头/尾采样；`IdentityRecord` 只增加一个**可选** tail tag 7，旧 v1 行
+  仍按原格式解码。`CODEC_VERSION` 保持 `"2"`，tantivy schema 无字段增删。
 - 独立报告：`documents/audit/reports/OmniRepere_Media_Dedup_Coverage_2026-11-01.md`
 
 ### 现象
