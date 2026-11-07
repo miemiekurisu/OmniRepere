@@ -81,7 +81,7 @@ namespace winrt::OmniRepere::implementation
         // in which case the key keeps its native focus meaning.
         bool StepTypeFilter(bool forward);
         void NoteTypeFilterCounts(std::vector<omni::ipc::SearchResult> const& hits,
-            std::wstring const& query);
+            std::wstring const& query, bool more);
         void RefreshTypeFilterLabels(std::wstring const& query);
         // Whether the tab underlined already has its whole answer on screen, in which case the daemon
         // must not be asked at all -- see the guard in ApplyTypeFilter for what counts as whole.

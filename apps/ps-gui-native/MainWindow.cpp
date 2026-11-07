@@ -1475,6 +1475,9 @@ namespace winrt::OmniRepere::implementation
         // belong to another query shows its bare name rather than a stale number.
         std::array<std::size_t, omni::insights::TypeFilterCount> typeFilterCounts{};
         std::wstring typeFilterCountsQuery;
+        // Whether the batch behind those counts is only part of the answer.  When it is, every
+        // number is a lower bound and the labels say so with "+".
+        bool typeFilterCountsMore = false;
         // The unfiltered batch behind those six numbers, kept so a tab click can paint the slice it
         // is about to ask for instead of waiting for the answer.  UI-thread-only, and only read when
         // unfilteredHitsQuery still matches the text on screen.  Bounded by the answer it came from:
@@ -3595,7 +3598,7 @@ namespace winrt::OmniRepere::implementation
     }
 
     void MainWindow::NoteTypeFilterCounts(std::vector<SearchResult> const& hits,
-        std::wstring const& query)
+        std::wstring const& query, bool more)
     {
         // The six numbers are the histogram of an unfiltered batch: they describe the query, not
         // the tab underlined, so the five named counts add up to the first one and stepping
@@ -3610,6 +3613,7 @@ namespace winrt::OmniRepere::implementation
         // blank slot is the honest "no counts yet".
         implementation->typeFilterCountsQuery
             = omni::insights::IsBlankQuery(query) ? std::wstring{} : query;
+        implementation->typeFilterCountsMore = more;
         RefreshTypeFilterLabels(query);
     }
 
@@ -3624,10 +3628,14 @@ namespace winrt::OmniRepere::implementation
         {
             // Normalized before it indexes the array: the tab count is a compile-time constant, so
             // a stray index must wrap onto a real tab rather than read past the end of it.
-            return haveCounts
-                ? omni::insights::TypeFilterTabLabel(index, implementation->typeFilterCounts[
-                    omni::insights::NormalizeTypeFilterIndex(index)])
-                : omni::insights::TypeFilterTabName(index);
+            if (!haveCounts) {
+                return omni::insights::TypeFilterTabName(index);
+            }
+            const std::size_t count = implementation->typeFilterCounts[
+                omni::insights::NormalizeTypeFilterIndex(index)];
+            return implementation->typeFilterCountsMore
+                ? omni::insights::TypeFilterTabLabelMore(index, count)
+                : omni::insights::TypeFilterTabLabel(index, count);
         };
         // Every render re-asks for the six labels, and every render used to write all six: each
         // write boxes a string and invalidates the tab strip's layout on the way.  A label only
@@ -4581,7 +4589,7 @@ namespace winrt::OmniRepere::implementation
                 RefreshTypeFilterLabels(batchQuery);
             }
             else {
-                NoteTypeFilterCounts({}, batchQuery);
+                NoteTypeFilterCounts({}, batchQuery, false);
             }
             SetNoMatchVisible(final);
             UpdateResultGeometry(false);
@@ -4601,6 +4609,13 @@ namespace winrt::OmniRepere::implementation
         // window recorded was folded on the way in, so folding it again spends a pass and an
         // allocation to prove that the answer is still the same answer -- which is what a tab click
         // used to do, and it measured 1.6 ms of an 18 ms paint.
+        // Whether the batch is the whole answer.  Measured before the fold below: folding only
+        // shrinks the batch, so a batch that filled the cap is still "more" even if a duplicate
+        // row was dropped on the way in -- a count that only ever under-claims is honest either
+        // way.  Without a daemon total, only a final batch short of the top-K cap can prove that
+        // no matching row exists outside it.
+        const std::size_t batchRows = heldBatch != nullptr ? heldBatch->size() : hits.size();
+        const bool moreRowsThanBatch = !(final && batchRows < implementation->topK);
         if (heldBatch == nullptr) {
             hits = omni::insights::DedupeHits(std::move(hits),
                 [](SearchResult const& hit) { return hit.objectId; },
@@ -4632,7 +4647,7 @@ namespace winrt::OmniRepere::implementation
             // batch back over itself was a second deep copy of all fifty hits per click.
         }
         else {
-            NoteTypeFilterCounts(hits, batchQuery);
+            NoteTypeFilterCounts(hits, batchQuery, moreRowsThanBatch);
             // Keep the whole batch for the six tabs to be projected from -- recorded before the
             // projection and before the render cap have had their say, because a tab has to be able
             // to answer for rows the cap trimmed.  An answer that finished short of the cap cannot
@@ -9016,6 +9031,7 @@ namespace winrt::OmniRepere::implementation
         // The histogram belonged to the text that is now gone; a later query that happens to reuse
         // that text still has to earn its numbers from a fresh batch.
         implementation->typeFilterCountsQuery.clear();
+        implementation->typeFilterCountsMore = false;
         implementation->unfilteredHits.clear();
         implementation->unfilteredHitsQuery.clear();
         implementation->unfilteredHitsComplete = false;

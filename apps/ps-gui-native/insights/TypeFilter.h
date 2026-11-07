@@ -174,4 +174,15 @@ namespace omni::insights
             + std::to_wstring(count) + L")";
     }
 
+    // "文档 (12+)" -- the batch behind it is only PART of the answer, so every count is a lower
+    // bound: the daemon reported rows beyond the batch, or the batch filled the top-K cap with no
+    // reported total.  A sum of lower bounds is still a lower bound of the sum, so the six tabs
+    // keep describing one batch, and a bare "12" no longer claims the index holds twelve documents
+    // when the answer merely stopped at the first page.
+    inline std::wstring TypeFilterTabLabelMore(std::uint32_t filterIndex, std::size_t count)
+    {
+        return std::wstring{ TypeFilterName(filterIndex) } + L" ("
+            + std::to_wstring(count) + L"+)";
+    }
+
 }

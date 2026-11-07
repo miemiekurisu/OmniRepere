@@ -2070,6 +2070,19 @@ namespace
         CheckEq(TypeFilterTabLabel(3u, std::numeric_limits<std::size_t>::max()),
             L"\u89c6\u9891 (" + std::to_wstring(std::numeric_limits<std::size_t>::max()) + L")",
             L"typefilter.label_size_max_is_exact");
+        CheckEq(TypeFilterTabLabelMore(2u, 4u), L"\u56fe\u7247 (4+)", L"typefilter.more_label_matches_the_mock");
+        CheckEq(TypeFilterTabLabelMore(4u, 0u), L"\u97f3\u9891 (0+)", L"typefilter.more_label_zero_still_says_more");
+        CheckEq(TypeFilterTabLabelMore(1u, 9u), L"\u6587\u6863 (9+)", L"typefilter.more_label_below_ten");
+        CheckEq(TypeFilterTabLabelMore(1u, 10u), L"\u6587\u6863 (10+)", L"typefilter.more_label_boundary_at_ten");
+        CheckEq(TypeFilterTabLabelMore(1u, 99u), L"\u6587\u6863 (99+)", L"typefilter.more_label_below_hundred");
+        CheckEq(TypeFilterTabLabelMore(1u, 100u), L"\u6587\u6863 (100+)", L"typefilter.more_label_at_hundred");
+        CheckEq(TypeFilterTabLabelMore(1u, 1000u), L"\u6587\u6863 (1000+)", L"typefilter.more_label_above_hundred");
+        CheckEq(TypeFilterTabLabelMore(TypeFilterCount, 1u), L"\u5168\u90e8 (1+)", L"typefilter.more_label_index_wraps");
+        CheckEq(TypeFilterTabLabelMore(std::numeric_limits<std::uint32_t>::max(), 2u),
+            L"\u89c6\u9891 (2+)", L"typefilter.more_label_maximum_index_wraps");
+        CheckEq(TypeFilterTabLabelMore(3u, std::numeric_limits<std::size_t>::max()),
+            L"\u89c6\u9891 (" + std::to_wstring(std::numeric_limits<std::size_t>::max()) + L"+)",
+            L"typefilter.more_label_size_max_is_a_lower_bound");
         // A tab name without a count: what the strip shows while the histogram belongs to another
         // query, so no digit may survive into it.
         CheckEq(TypeFilterTabName(2u), L"\u56fe\u7247", L"typefilter.name_only_label_has_no_count");
