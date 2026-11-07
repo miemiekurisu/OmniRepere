@@ -187,6 +187,12 @@ video_asr_seconds = 600
 concepts = true
 watch = "$Watch"
 poll_interval_secs = 300
+
+# Pinned so a UAT run is judged against one fixed retrieval threshold and a
+# later change to the compiled-in default cannot silently move the goalposts.
+[search]
+vector_min_similarity = 0.6
+clip_min_similarity = 0.3
 "@
 [System.IO.File]::WriteAllText(
     (Join-Path $out 'config.toml'),
