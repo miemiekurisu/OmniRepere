@@ -214,8 +214,8 @@ impl IdentityRecord {
         let mut video = None;
         let mut sample = None;
         while !rest.is_empty() {
-            match rest.first().copied() {
-                Some(TAIL_SIMHASH) => {
+            match rest[0] {
+                TAIL_SIMHASH => {
                     if sim_hash.is_some() || rest.len() < 9 {
                         return Err(StateError::Corrupt("identity simhash tail bad".into()));
                     }
@@ -224,14 +224,14 @@ impl IdentityRecord {
                     sim_hash = Some(u64::from_le_bytes(value));
                     rest = &rest[9..];
                 }
-                Some(TAIL_PHOTO) => {
+                TAIL_PHOTO => {
                     if photo.is_some() || rest.len() < 1 + PHOTO_TAIL_BYTES {
                         return Err(StateError::Corrupt("identity photo tail truncated".into()));
                     }
                     photo = Some(TailPhoto::decode_legacy(&rest[1..1 + PHOTO_TAIL_BYTES]));
                     rest = &rest[1 + PHOTO_TAIL_BYTES..];
                 }
-                Some(TAIL_PHOTO2) => {
+                TAIL_PHOTO2 => {
                     if photo.is_some() || rest.len() < 1 + PHOTO_TAIL_V2_BYTES {
                         return Err(StateError::Corrupt(
                             "identity photo v2 tail truncated".into(),
@@ -240,7 +240,7 @@ impl IdentityRecord {
                     photo = Some(TailPhoto::decode(&rest[1..1 + PHOTO_TAIL_V2_BYTES]));
                     rest = &rest[1 + PHOTO_TAIL_V2_BYTES..];
                 }
-                Some(TAIL_AUDIO) => {
+                TAIL_AUDIO => {
                     if audio.is_some() || rest.len() < 3 {
                         return Err(StateError::Corrupt(
                             "identity audio tail length missing".into(),
@@ -255,7 +255,7 @@ impl IdentityRecord {
                     audio = Some(TailAudio::decode(&rest[3..block]));
                     rest = &rest[block..];
                 }
-                Some(TAIL_VIDEO) => {
+                TAIL_VIDEO => {
                     if video.is_some() || rest.len() < 3 {
                         return Err(StateError::Corrupt(
                             "identity video tail length missing".into(),
@@ -270,7 +270,7 @@ impl IdentityRecord {
                     video = Some(TailVideo::decode(&rest[3..block]));
                     rest = &rest[block..];
                 }
-                Some(TAIL_SAMPLE) => {
+                TAIL_SAMPLE => {
                     if sample.is_some() || rest.len() < 1 + SAMPLE_TAIL_BYTES {
                         return Err(StateError::Corrupt("identity sample tail truncated".into()));
                     }
@@ -281,10 +281,9 @@ impl IdentityRecord {
                     );
                     rest = &rest[1 + SAMPLE_TAIL_BYTES..];
                 }
-                Some(_) => {
+                _ => {
                     return Err(StateError::Corrupt("unknown identity tail".into()));
                 }
-                None => break,
             }
         }
         Ok(Self {
@@ -303,6 +302,10 @@ impl IdentityRecord {
     /// Content-group token for this record. The confirmed BLAKE3 digest wins
     /// when present; oversized files that skipped the full read fall back to
     /// the domain-separated sample token. `None` means "no content evidence".
+    ///
+    /// This token is the b-layer group key: it always carries content
+    /// evidence (full digest or `size + XXH3-128(head ‖ tail)`), never a
+    /// filename or SimHash alone.
     #[must_use]
     pub fn dedupe_token(&self) -> Option<Hash> {
         match self.hash {
@@ -310,6 +313,151 @@ impl IdentityRecord {
             None => self.sample.as_ref().map(sample_token),
         }
     }
+}
+
+/// a-layer candidate signals: identical filename text, identical text
+/// SimHash, and identical byte size.
+///
+/// These three are a cheap screen, never a proof of sameness: two files can
+/// share a name, a size and a SimHash while their bytes differ. The b-layer
+/// head/tail XXH3-128 digest is the authority. `same_size` is the gate into
+/// the b-layer (the fclones shape): files of different sizes can never be the
+/// same file, so the digest read is pointless for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CandidateSignals {
+    pub same_size: bool,
+    pub same_filename: bool,
+    pub same_sim_hash: bool,
+}
+
+impl CandidateSignals {
+    /// All three a-layer elements matched. Still a candidate, not a verdict.
+    #[must_use]
+    pub const fn triple(&self) -> bool {
+        self.same_size && self.same_filename && self.same_sim_hash
+    }
+}
+
+/// Last path component as raw bytes.
+///
+/// Identity paths are stored as OS-encoded bytes, so this comparison is
+/// byte-exact: Windows case differences stay different names, and a
+/// non-UTF-8 name compares without a lossy round-trip.
+#[must_use]
+pub fn file_name_bytes(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|byte| is_path_separator(*byte)) {
+        Some(index) => &path[index + 1..],
+        None => path,
+    }
+}
+
+#[cfg(windows)]
+fn is_path_separator(byte: u8) -> bool {
+    byte == b'\\' || byte == b'/'
+}
+
+#[cfg(not(windows))]
+fn is_path_separator(byte: u8) -> bool {
+    byte == b'/'
+}
+
+/// Computes the a-layer screen for two records. Size comes from the stored
+/// sample because a full-hash row has no size field; a full-hash pair never
+/// reaches this screen (hash equality is already decisive).
+#[must_use]
+pub fn candidate_signals(a: &IdentityRecord, b: &IdentityRecord) -> CandidateSignals {
+    let same_size = match (a.sample, b.sample) {
+        (Some(left), Some(right)) => left.size == right.size,
+        _ => false,
+    };
+    let left_name = file_name_bytes(&a.path);
+    let same_filename = !left_name.is_empty() && left_name == file_name_bytes(&b.path);
+    let same_sim_hash = match (a.sim_hash, b.sim_hash) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    };
+    CandidateSignals {
+        same_size,
+        same_filename,
+        same_sim_hash,
+    }
+}
+
+/// Whether a record carries any content evidence at all.
+#[must_use]
+pub fn has_content_evidence(record: &IdentityRecord) -> bool {
+    record.hash.is_some() || record.sample.is_some()
+}
+
+/// Outcome of the progressive comparison ladder.
+///
+/// The ladder for files above [`SAMPLE_DEDUPE_MIN_BYTES`]:
+///
+/// 1. a-layer (cheap): filename text, text SimHash and byte size are screened.
+///    Two files of different sizes can never be the same file, so a size
+///    mismatch stops here and the b-layer is never consulted.
+/// 2. b-layer (authority): head 64 KiB plus tail 64 KiB welled into one
+///    XXH3-128 digest per file. Equal size, equal sample layout version and
+///    equal digest means the same file.
+///
+/// Filename and SimHash are recorded signals, never vetoes: a renamed or
+/// moved copy of one oversized file must still collapse into one group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedupeEvidence {
+    /// Both rows carry a confirmed full BLAKE3 digest and they match.
+    FullHashEqual,
+    /// Both rows carry a confirmed full BLAKE3 digest and they differ.
+    FullHashDiffer,
+    /// a-layer rejected the pair on byte size; b-layer not consulted.
+    SizeMismatch,
+    /// b-layer confirmed: equal size, equal layout version, equal digest.
+    SampleEqual(CandidateSignals),
+    /// b-layer refuted: equal size but layout version or digest differs.
+    SampleDiffer(CandidateSignals),
+    /// Nothing comparable: missing evidence, or full-hash vs sample-only.
+    NoEvidence,
+}
+
+impl DedupeEvidence {
+    /// Same-file verdict. Only content evidence can reach this.
+    #[must_use]
+    pub const fn is_same(self) -> bool {
+        matches!(self, Self::FullHashEqual | Self::SampleEqual(_))
+    }
+}
+
+/// Runs the progressive comparison and reports which rung decided.
+#[must_use]
+pub fn dedupe_evidence(a: &IdentityRecord, b: &IdentityRecord) -> DedupeEvidence {
+    match (a.hash, b.hash) {
+        (Some(left), Some(right)) => {
+            return if left == right {
+                DedupeEvidence::FullHashEqual
+            } else {
+                DedupeEvidence::FullHashDiffer
+            };
+        }
+        (Some(_), None) | (None, Some(_)) => return DedupeEvidence::NoEvidence,
+        (None, None) => {}
+    }
+    let (Some(left), Some(right)) = (a.sample, b.sample) else {
+        return DedupeEvidence::NoEvidence;
+    };
+    let signals = candidate_signals(a, b);
+    if !signals.same_size {
+        return DedupeEvidence::SizeMismatch;
+    }
+    if left.version == right.version && left.digest == right.digest {
+        DedupeEvidence::SampleEqual(signals)
+    } else {
+        DedupeEvidence::SampleDiffer(signals)
+    }
+}
+
+/// Same-file predicate built on [`dedupe_evidence`].
+#[must_use]
+pub fn same_content(a: &IdentityRecord, b: &IdentityRecord) -> bool {
+    dedupe_evidence(a, b).is_same()
 }
 
 /// Fixed payload width of the sample tail (version1 + size8 + digest32).
@@ -1289,9 +1437,13 @@ impl<'a> IdentityScan<'a> {
 /// grouping on top). Cross-volume content matches are a batch-2F
 /// question; when dev is known on both sides they must share the volume
 /// to claim duplicate identity, and an unknown dev (0) degrades to
-/// content-only matching. The compared evidence is [`IdentityRecord::dedupe_token`]:
-/// a confirmed BLAKE3 digest when the file was fully hashed, otherwise the
-/// token derived from `size + XXH3-128(head ‖ tail)` for oversized files.
+/// content-only matching.
+///
+/// Every candidate pair runs the progressive ladder in [`dedupe_evidence`]:
+/// the a-layer metadata screen rejects size mismatches without consulting the
+/// b-layer, and only the b-layer (full BLAKE3 digest, or the oversized
+/// `size + version + XXH3-128(head ‖ tail)` sample) can declare two rows the
+/// same file. Filename and SimHash never decide on their own.
 pub fn duplicates_of(
     store: &dyn EngineStateStore,
     root_id: u64,
@@ -1305,9 +1457,9 @@ pub fn duplicates_of(
     let Some(mine) = identity_get(store, root_id, object_id)? else {
         return Ok(Vec::new());
     };
-    let Some(mine_token) = mine.dedupe_token() else {
+    if !has_content_evidence(&mine) {
         return Ok(Vec::new());
-    };
+    }
     let mine_dev = mine.dev;
     let mut found = Vec::new();
     let mut scan = IdentityScan::new(store, root_id, chunk);
@@ -1321,7 +1473,7 @@ pub fn duplicates_of(
         if rec.dev != 0 && mine_dev != 0 && rec.dev != mine_dev {
             continue;
         }
-        if rec.dedupe_token() == Some(mine_token) {
+        if has_content_evidence(&rec) && same_content(&mine, &rec) {
             found.push((obj, rec.ino, rec.path));
         }
     }
@@ -1944,6 +2096,177 @@ mod tests {
         );
     });
 
+    timed_test!(file_name_bytes_uses_os_separators_only, 30, {
+        assert_eq!(file_name_bytes(b""), b"");
+        assert_eq!(file_name_bytes(b"name.txt"), b"name.txt");
+        assert_eq!(file_name_bytes(b"a/b/name.txt"), b"name.txt");
+        assert_eq!(
+            file_name_bytes(b"a/b/"),
+            b"",
+            "trailing separator yields an empty name"
+        );
+        assert_eq!(
+            file_name_bytes(b"a/\xFF\x01"),
+            b"\xFF\x01",
+            "non-UTF-8 names compare as bytes"
+        );
+        #[cfg(windows)]
+        assert_eq!(file_name_bytes(b"C:\\dir\\name.txt"), b"name.txt");
+        #[cfg(not(windows))]
+        assert_eq!(
+            file_name_bytes(b"C:\\dir\\name.txt"),
+            b"C:\\dir\\name.txt",
+            "backslash is an ordinary byte off Windows"
+        );
+    });
+
+    timed_test!(candidate_signals_screen_each_element, 30, {
+        let mut a = sampled(b"/x/movie.mkv", 64, [0x01; 32]);
+        a.sim_hash = Some(0x1234);
+        let mut b = sampled(b"/y/movie.mkv", 64, [0x01; 32]);
+        b.sim_hash = Some(0x1234);
+        let full = candidate_signals(&a, &b);
+        assert!(full.same_size && full.same_filename && full.same_sim_hash && full.triple());
+
+        let mut bigger = b.clone();
+        bigger.sample = Some(TailSample {
+            version: SAMPLE_VERSION,
+            size: 65,
+            digest: [0x01; 32],
+        });
+        let sized = candidate_signals(&a, &bigger);
+        assert!(!sized.same_size && sized.same_filename && sized.same_sim_hash);
+        assert!(!sized.triple());
+
+        let mut renamed = b.clone();
+        renamed.path = b"/y/other.mkv".to_vec();
+        let named = candidate_signals(&a, &renamed);
+        assert!(named.same_size && !named.same_filename && named.same_sim_hash);
+        assert!(!named.triple());
+
+        let mut no_sim = b;
+        no_sim.sim_hash = None;
+        let simmed = candidate_signals(&a, &no_sim);
+        assert!(simmed.same_size && simmed.same_filename && !simmed.same_sim_hash);
+        assert!(!simmed.triple());
+
+        // A full-hash row has no size field, so the a-layer cannot gate it;
+        // hash equality is already decisive there.
+        let hashed = make(5, 0, Some([0x01; 32]), b"/x/movie.mkv");
+        assert!(!candidate_signals(&a, &hashed).same_size);
+    });
+
+    timed_test!(dedupe_evidence_full_hash_rungs, 30, {
+        let a = make(5, 1, Some([0x10; 32]), b"/a");
+        let b = make(5, 2, Some([0x10; 32]), b"/b");
+        assert_eq!(dedupe_evidence(&a, &b), DedupeEvidence::FullHashEqual);
+        assert!(same_content(&a, &b));
+        assert!(dedupe_evidence(&a, &b).is_same());
+
+        let c = make(5, 3, Some([0x11; 32]), b"/c");
+        assert_eq!(dedupe_evidence(&a, &c), DedupeEvidence::FullHashDiffer);
+        assert!(!same_content(&a, &c));
+
+        // Full digest vs sample-only: different evidence kinds are never one identity.
+        let s = sampled(b"/s", 64, [0x10; 32]);
+        assert_eq!(dedupe_evidence(&a, &s), DedupeEvidence::NoEvidence);
+        assert!(!same_content(&a, &s));
+        assert!(has_content_evidence(&a));
+        assert!(has_content_evidence(&s));
+
+        let empty = make(5, 4, None, b"/e");
+        assert!(!has_content_evidence(&empty));
+        assert_eq!(dedupe_evidence(&empty, &empty), DedupeEvidence::NoEvidence);
+        assert!(!same_content(&empty, &empty));
+    });
+
+    timed_test!(dedupe_evidence_oversized_ladder, 30, {
+        let mut mine = sampled(b"/lib/movie.mkv", 5_000_000_000, [0x55; 32]);
+        mine.sim_hash = Some(7);
+        let mut twin = sampled(b"/backup/movie.mkv", 5_000_000_000, [0x55; 32]);
+        twin.sim_hash = Some(7);
+
+        let triple = CandidateSignals {
+            same_size: true,
+            same_filename: true,
+            same_sim_hash: true,
+        };
+        assert_eq!(
+            dedupe_evidence(&mine, &twin),
+            DedupeEvidence::SampleEqual(triple)
+        );
+        assert!(same_content(&mine, &twin));
+
+        // A renamed copy still groups: name and SimHash never veto content.
+        let renamed = sampled(b"/backup/renamed.mkv", 5_000_000_000, [0x55; 32]);
+        let renamed_evidence = dedupe_evidence(&mine, &renamed);
+        assert!(renamed_evidence.is_same());
+        assert_eq!(
+            renamed_evidence,
+            DedupeEvidence::SampleEqual(CandidateSignals {
+                same_size: true,
+                same_filename: false,
+                same_sim_hash: false,
+            })
+        );
+
+        // Same name, same size, same SimHash, different tail bytes: the
+        // triple match is only a screen, so this must NOT merge.
+        let mut impostor = sampled(b"/lib/movie.mkv", 5_000_000_000, [0x56; 32]);
+        impostor.sim_hash = Some(7);
+        assert!(candidate_signals(&mine, &impostor).triple());
+        assert_eq!(
+            dedupe_evidence(&mine, &impostor),
+            DedupeEvidence::SampleDiffer(triple)
+        );
+        assert!(!same_content(&mine, &impostor));
+
+        // Boundary: one byte of size difference stops at the a-layer.
+        let shorter = sampled(b"/lib/movie.mkv", 4_999_999_999, [0x55; 32]);
+        assert_eq!(
+            dedupe_evidence(&mine, &shorter),
+            DedupeEvidence::SizeMismatch
+        );
+        assert!(!same_content(&mine, &shorter));
+
+        // A v1 and a v2 digest were computed over different layouts and are
+        // therefore incomparable; the lazy rescan upgrades v1 rows instead of
+        // pretending they match.
+        let mut legacy = twin;
+        legacy.sample = Some(TailSample {
+            version: SAMPLE_VERSION_LEGACY,
+            size: 5_000_000_000,
+            digest: [0x55; 32],
+        });
+        assert_eq!(
+            dedupe_evidence(&mine, &legacy),
+            DedupeEvidence::SampleDiffer(triple)
+        );
+        assert!(!same_content(&mine, &legacy));
+    });
+
+    timed_test!(duplicates_of_requires_content_proof_for_triple_match, 30, {
+        let dir = tmp_dir("dup-triple");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        let mut mine = sampled(b"/lib/same.mkv", 5_000_000_000, [0x55; 32]);
+        mine.sim_hash = Some(9);
+        let mut impostor = sampled(b"/copy/same.mkv", 5_000_000_000, [0x56; 32]);
+        impostor.sim_hash = Some(9);
+        let mut renamed = sampled(b"/copy/renamed.mkv", 5_000_000_000, [0x55; 32]);
+        renamed.sim_hash = Some(9);
+        put(store.as_ref(), 1, 100, &mine);
+        put(store.as_ref(), 1, 101, &impostor);
+        put(store.as_ref(), 1, 102, &renamed);
+        put(store.as_ref(), 1, 103, &make(5, 5, None, b"/copy/same.mkv"));
+
+        let dups = duplicates_of(store.as_ref(), 1, 100, 10, 2).unwrap();
+        assert_eq!(
+            dups,
+            vec![(102u64, 0u64, b"/copy/renamed.mkv".to_vec())],
+            "name + size + SimHash is a screen; the head/tail digest decides"
+        );
+    });
+
     timed_test!(sample_hash_into_probes_head_and_tail_only, 30, {
         let dir = tmp_dir("sample-windows");
         let path = dir.join("media.bin");
@@ -2068,5 +2391,243 @@ mod tests {
         // idempotent re-run
         identity_remove_root(store.as_ref(), 3).unwrap();
         assert!(identity_get(store.as_ref(), 3, 1).unwrap().is_none());
+    });
+
+    fn push_tail(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+        out.push(tag);
+        out.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    timed_test!(identity_decode_rejects_every_truncated_tail, 30, {
+        let base = make(1, 2, None, b"x").encode();
+        assert_eq!(base.len(), 20);
+
+        // Declared path length exceeds the bytes that follow it.
+        let mut path_trunc = base[..19].to_vec();
+        path_trunc[17] = 5;
+        path_trunc[18] = 0;
+        assert!(IdentityRecord::decode(&path_trunc).is_err());
+
+        // Hash flag set but fewer than 32 digest bytes remain.
+        let mut hash_trunc = base.clone();
+        hash_trunc[16] |= FLAG_HASH;
+        assert!(IdentityRecord::decode(&hash_trunc).is_err());
+
+        let mut sim_short = base.clone();
+        sim_short.push(TAIL_SIMHASH);
+        assert!(IdentityRecord::decode(&sim_short).is_err());
+        let mut sim_dup = base.clone();
+        sim_dup.push(TAIL_SIMHASH);
+        sim_dup.extend_from_slice(&0u64.to_le_bytes());
+        sim_dup.push(TAIL_SIMHASH);
+        sim_dup.extend_from_slice(&1u64.to_le_bytes());
+        assert!(IdentityRecord::decode(&sim_dup).is_err());
+
+        let mut photo_short = base.clone();
+        photo_short.push(TAIL_PHOTO);
+        assert!(IdentityRecord::decode(&photo_short).is_err());
+        let mut photo_dup = base.clone();
+        photo_dup.push(TAIL_PHOTO);
+        photo_dup.extend_from_slice(&[0u8; PHOTO_TAIL_BYTES]);
+        photo_dup.push(TAIL_PHOTO);
+        photo_dup.extend_from_slice(&[0u8; PHOTO_TAIL_BYTES]);
+        assert!(IdentityRecord::decode(&photo_dup).is_err());
+
+        let mut photo2_short = base.clone();
+        photo2_short.push(TAIL_PHOTO2);
+        assert!(IdentityRecord::decode(&photo2_short).is_err());
+
+        let mut audio_missing_len = base.clone();
+        audio_missing_len.push(TAIL_AUDIO);
+        assert!(IdentityRecord::decode(&audio_missing_len).is_err());
+        let mut audio_trunc = base.clone();
+        audio_trunc.push(TAIL_AUDIO);
+        audio_trunc.extend_from_slice(&10u16.to_le_bytes());
+        audio_trunc.extend_from_slice(&[0u8; 3]);
+        assert!(IdentityRecord::decode(&audio_trunc).is_err());
+        let audio = TailAudio::default().encode();
+        let mut audio_dup = base.clone();
+        push_tail(&mut audio_dup, TAIL_AUDIO, &audio);
+        push_tail(&mut audio_dup, TAIL_AUDIO, &audio);
+        assert!(IdentityRecord::decode(&audio_dup).is_err());
+
+        let mut video_missing_len = base.clone();
+        video_missing_len.push(TAIL_VIDEO);
+        assert!(IdentityRecord::decode(&video_missing_len).is_err());
+        let mut video_trunc = base.clone();
+        video_trunc.push(TAIL_VIDEO);
+        video_trunc.extend_from_slice(&40u16.to_le_bytes());
+        video_trunc.extend_from_slice(&[0u8; 3]);
+        assert!(IdentityRecord::decode(&video_trunc).is_err());
+        let video = TailVideo::default().encode();
+        let mut video_dup = base.clone();
+        push_tail(&mut video_dup, TAIL_VIDEO, &video);
+        push_tail(&mut video_dup, TAIL_VIDEO, &video);
+        assert!(IdentityRecord::decode(&video_dup).is_err());
+
+        let mut sample_short = base.clone();
+        sample_short.push(TAIL_SAMPLE);
+        assert!(IdentityRecord::decode(&sample_short).is_err());
+        // A full-width payload with version 0 fails TailSample::decode.
+        let mut sample_bad = base.clone();
+        sample_bad.push(TAIL_SAMPLE);
+        sample_bad.extend_from_slice(&[0u8; SAMPLE_TAIL_BYTES]);
+        assert!(IdentityRecord::decode(&sample_bad).is_err());
+
+        let mut unknown = base;
+        unknown.push(0xFE);
+        assert!(IdentityRecord::decode(&unknown).is_err());
+    });
+
+    timed_test!(photo_tail_v2_optional_fields_roundtrip, 30, {
+        let photo = TailPhoto {
+            phash: 0x1122_3344_5566_7788,
+            width: 4_000,
+            height: 3_000,
+            sharpness: 77,
+            exposure: 128,
+            orientation: 6,
+            capture_ms: Some(1_700_000_000_123),
+            gps_lat_e7: Some(-33_868_000),
+            gps_lon_e7: Some(151_209_000),
+            pdq: Some([0x5A; 32]),
+            metrics_ver: TailPhoto::METRICS_VERSION,
+        };
+        let bytes = photo.encode();
+        assert_eq!(bytes.len(), PHOTO_TAIL_V2_BYTES);
+        assert_eq!(TailPhoto::decode(&bytes), photo);
+    });
+
+    timed_test!(audio_tail_all_optional_fields_roundtrip, 30, {
+        let audio = TailAudio {
+            duration_ms: Some(u64::MAX),
+            sample_rate: 48_000,
+            channels: 2,
+            bit_depth: Some(24),
+            lossless: true,
+            codec: Some(AudioCodec::Flac),
+            title: Some("title".into()),
+            artist: Some("artist".into()),
+            album: Some("album".into()),
+            genre: Some("genre".into()),
+            date: Some("2026".into()),
+            year: Some(2026),
+            track: Some(3),
+            disc: Some(2),
+        };
+        let bytes = audio.encode();
+        assert_eq!(TailAudio::decode(&bytes).unwrap(), audio);
+
+        // Every truncation point must fail closed, and trailing bytes are
+        // rejected rather than silently ignored.
+        for cut in 0..bytes.len() {
+            assert!(TailAudio::decode(&bytes[..cut]).is_err(), "cut {cut}");
+        }
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(TailAudio::decode(&trailing).is_err());
+    });
+
+    timed_test!(audio_and_video_codec_name_tables_are_complete, 30, {
+        let audio_cases: &[(Option<&str>, Option<AudioCodec>)] = &[
+            (Some("pcm/s"), Some(AudioCodec::PcmSigned)),
+            (Some("pcm"), Some(AudioCodec::PcmSigned)),
+            (Some("pcm_s16le"), Some(AudioCodec::PcmSigned)),
+            (Some("pcm/u"), Some(AudioCodec::PcmUnsigned)),
+            (Some("pcm/f32"), Some(AudioCodec::PcmF32)),
+            (Some("pcm/f64"), Some(AudioCodec::PcmF64)),
+            (Some("flac"), Some(AudioCodec::Flac)),
+            (Some("alac"), Some(AudioCodec::Alac)),
+            (Some("vorbis"), Some(AudioCodec::Vorbis)),
+            (Some("opus"), Some(AudioCodec::Opus)),
+            (Some("mp3"), Some(AudioCodec::Mp3)),
+            (Some("mp1"), Some(AudioCodec::Mp3)),
+            (Some("mp2"), Some(AudioCodec::Mp3)),
+            (Some("aac"), Some(AudioCodec::Aac)),
+            (Some("unknown"), None),
+            (None, None),
+        ];
+        for &(name, expected) in audio_cases {
+            assert_eq!(codec_from_name(name), expected, "audio {name:?}");
+        }
+        let video_cases: &[(Option<&str>, Option<VideoCodec>)] = &[
+            (Some("h264"), Some(VideoCodec::H264)),
+            (Some("h265"), Some(VideoCodec::H265)),
+            (Some("hevc"), Some(VideoCodec::H265)),
+            (Some("av1"), Some(VideoCodec::Av1)),
+            (Some("vp8"), Some(VideoCodec::Vp8)),
+            (Some("vp9"), Some(VideoCodec::Vp9)),
+            (Some("mpeg2video"), Some(VideoCodec::Mpeg2)),
+            (Some("mpeg4"), Some(VideoCodec::Mpeg4)),
+            (Some("mjpeg"), Some(VideoCodec::Mjpeg)),
+            (Some("unknown"), None),
+            (None, None),
+        ];
+        for &(name, expected) in video_cases {
+            assert_eq!(video_codec_from_name(name), expected, "video {name:?}");
+        }
+        assert_eq!(audio_codec_to_byte(None), 0);
+        assert_eq!(video_codec_to_byte(None), 0);
+    });
+
+    timed_test!(video_tail_all_optional_fields_and_rejections, 30, {
+        let video = TailVideo {
+            duration_ms: Some(7_200_000),
+            width: 3_840,
+            height: 2_160,
+            nb_frames: Some(172_800),
+            bitrate_bps: Some(25_000_000),
+            rotation_deg: 270,
+            video_streams: 1,
+            audio_streams: 2,
+            audio_sample_rate: 48_000,
+            codec: Some(VideoCodec::H265),
+            subtitle_langs: vec!["en".into(), "zh".into()],
+            phashes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+        let bytes = video.encode();
+        assert_eq!(TailVideo::decode(&bytes).unwrap(), video);
+        for cut in 0..bytes.len() {
+            assert!(TailVideo::decode(&bytes[..cut]).is_err(), "cut {cut}");
+        }
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(TailVideo::decode(&trailing).is_err());
+
+        // Count byte above the hard cap is rejected before any sizing math.
+        let mut over_cap = vec![VID_HAS_PHASHES];
+        over_cap.extend_from_slice(&0u32.to_le_bytes());
+        over_cap.extend_from_slice(&0u32.to_le_bytes());
+        over_cap.extend_from_slice(&0u16.to_le_bytes());
+        over_cap.extend_from_slice(&0u16.to_le_bytes());
+        over_cap.extend_from_slice(&0u32.to_le_bytes());
+        over_cap.push(0);
+        over_cap.push(u8::try_from(VIDEO_PHASHES_MAX + 1).unwrap());
+        assert!(TailVideo::decode(&over_cap).is_err());
+
+        // A codec byte with no pHash count is a truncated field block.
+        assert!(TailVideo::decode(&over_cap[..17]).is_err());
+
+        // An empty pHash run is legal: count 0 consumes no payload bytes.
+        let mut empty_phashes = over_cap[..18].to_vec();
+        empty_phashes.push(0);
+        let decoded = TailVideo::decode(&empty_phashes).unwrap();
+        assert!(decoded.phashes.is_empty());
+        assert_eq!(decoded.width, 0);
+    });
+
+    timed_test!(hash_error_display_and_capacity_next_edges, 30, {
+        let open = HashError::Open(std::io::Error::new(std::io::ErrorKind::NotFound, "open"));
+        assert!(format!("{open}").starts_with("open for hash:"));
+        let read = HashError::Read(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "read",
+        ));
+        assert!(format!("{read}").starts_with("read for hash:"));
+
+        assert_eq!(capacity_next(&[1, 2]), vec![1, 3]);
+        assert_eq!(capacity_next(&[1, u8::MAX]), vec![2, 0]);
+        assert_eq!(capacity_next(&[u8::MAX]), vec![0, 0]);
     });
 }
