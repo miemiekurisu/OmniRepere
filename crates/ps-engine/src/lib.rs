@@ -1628,6 +1628,10 @@ pub struct Engine {
     video_frames: AtomicBool,
     video_asr_seconds: AtomicU64,
     concept_lane: AtomicBool,
+    /// Live L2 caption prompt shared with every root indexer. The inner
+    /// `Arc<String>` is swapped under the lock; indexers snapshot it before
+    /// a describe call and never hold the lock across inference.
+    caption_prompt: Arc<RwLock<Arc<String>>>,
     /// Backend-owned exclude policy shared by all roots. The inner `Arc` is
     /// swapped atomically so scans and pumps never clone the rule set.
     /// Pinned cloud-sync guard (see `cloud_policy`): locations this process
@@ -2793,6 +2797,57 @@ fn persist_analysis_lanes(
         .map_err(|e| e.to_string())
 }
 
+/// Business setting key for the configurable L2 caption prompt. Stored in
+/// the same business store as every other user setting so backup/restore
+/// carries it and the GUI round-trips through PutSetting/GetSetting.
+pub const VLM_CAPTION_PROMPT_KEY: &str = "analysis.vlm_caption_prompt";
+
+fn default_caption_prompt() -> Arc<RwLock<Arc<String>>> {
+    Arc::new(RwLock::new(Arc::new(
+        ps_model::DEFAULT_CAPTION_PROMPT.to_owned(),
+    )))
+}
+
+/// Validates an operator-supplied caption prompt. Empty input is rejected
+/// (the GUI sends DeleteSetting to restore the default); over-long input is
+/// rejected before it can reach the business store or the object index, so
+/// a bad request can never leave a partially written setting behind.
+fn normalize_caption_prompt(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "caption prompt must not be empty; delete the setting to restore the default"
+                .to_owned(),
+        );
+    }
+    if trimmed.len() > ps_model::MAX_PROMPT_BYTES {
+        return Err(format!(
+            "caption prompt exceeds {} UTF-8 bytes (got {})",
+            ps_model::MAX_PROMPT_BYTES,
+            trimmed.len()
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Loads the persisted prompt at engine open. A missing or malformed row
+/// degrades to the shipped default instead of failing startup: the prompt
+/// is quality policy, not a lane gate.
+fn load_caption_prompt(business_path: &Path) -> Arc<RwLock<Arc<String>>> {
+    let stored = ps_business::BusinessStore::open(business_path)
+        .ok()
+        .and_then(|store| store.get_setting(VLM_CAPTION_PROMPT_KEY).ok().flatten());
+    let prompt = match stored.as_deref().map(normalize_caption_prompt) {
+        Some(Ok(prompt)) => prompt,
+        Some(Err(e)) => {
+            eprintln!("warn: stored caption prompt ignored: {e}");
+            ps_model::DEFAULT_CAPTION_PROMPT.to_owned()
+        }
+        None => ps_model::DEFAULT_CAPTION_PROMPT.to_owned(),
+    };
+    Arc::new(RwLock::new(Arc::new(prompt)))
+}
+
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
@@ -2965,13 +3020,15 @@ impl Engine {
         // Cloud-sync guard: detected once per engine, pinned into every
         // exclude policy this engine builds afterwards.
         let cloud = detect_cloud_guard();
+        let business_path = business_dir.join("business.db");
+        let caption_prompt = load_caption_prompt(&business_path);
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
             ranking,
             object,
             content,
-            business_path: business_dir.join("business.db"),
+            business_path,
             dup: dupplane::DupPlane::state(Arc::clone(&state)),
             ingest_plane: true,
             dup_published: AtomicU64::new(u64::MAX),
@@ -2988,6 +3045,7 @@ impl Engine {
             video_frames: AtomicBool::new(lanes.video_frames),
             video_asr_seconds: AtomicU64::new(lanes.video_asr_seconds),
             concept_lane: AtomicBool::new(lanes.concepts),
+            caption_prompt,
             cloud: Arc::clone(&cloud),
             exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
             vectors,
@@ -3340,6 +3398,9 @@ impl Engine {
             video_frames: AtomicBool::new(true),
             video_asr_seconds: AtomicU64::new(ps_media::track::TRACK_MAX_SECONDS_DEFAULT),
             concept_lane: AtomicBool::new(true),
+            // Read-only plane: it never runs indexing, so it does not need
+            // to load the persisted prompt.
+            caption_prompt: default_caption_prompt(),
             cloud: Arc::clone(&cloud),
             exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
             vectors,
@@ -7572,6 +7633,14 @@ impl Engine {
 
     fn put_setting(&self, key: &str, value: &str) -> Result<i64, String> {
         let _guard = self.business_guard();
+        // Validate BEFORE touching the store: an over-long prompt must not
+        // leave a durable row or an object-index doc behind.
+        let live_prompt = if key == VLM_CAPTION_PROMPT_KEY {
+            Some(normalize_caption_prompt(value)?)
+        } else {
+            None
+        };
+        let value = live_prompt.as_deref().unwrap_or(value);
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
         let setting_id = store.set_setting(key, value).map_err(|e| e.to_string())?;
@@ -7581,6 +7650,12 @@ impl Engine {
             "object index put setting",
         )?;
         self.embed_object(setting_object_id(setting_id), &format!("{key}\n{value}"));
+        if let Some(prompt) = live_prompt {
+            *self
+                .caption_prompt
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(prompt);
+        }
         Ok(setting_id)
     }
 
@@ -7603,6 +7678,15 @@ impl Engine {
                 "object index delete setting",
             )?;
             self.drop_object_vector(setting_object_id(setting_id));
+        }
+        if key == VLM_CAPTION_PROMPT_KEY {
+            // Deleting is the documented "restore shipped default" action;
+            // idempotent whether or not a row existed.
+            *self
+                .caption_prompt
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Arc::new(ps_model::DEFAULT_CAPTION_PROMPT.to_owned());
         }
         Ok(deleted.is_some())
     }
@@ -10360,6 +10444,7 @@ impl Engine {
         root_config.video_frames = video_frames;
         root_config.video_asr_seconds = video_asr_seconds;
         root_config.concepts = concepts;
+        root_config.caption_prompt = Arc::clone(&self.caption_prompt);
         root_config.exclusions = Arc::clone(&self.exclusions);
         let heavy_available = self.heavy_queue.is_some();
         root_config.photo_heavy_async = heavy_available;
@@ -12216,6 +12301,15 @@ mod tests {
     fn make_engine(name: &str) -> Engine {
         let dir = tmp_dir("ps-engine", name);
         Engine::open(&dir).expect("engine opens")
+    }
+
+    fn live_caption_prompt(engine: &Engine) -> String {
+        engine
+            .caption_prompt
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_str()
+            .to_owned()
     }
 
     // ---- lexical segment governance (doc §38C): compact() is a maintenance
@@ -17247,6 +17341,191 @@ mod tests {
             panic!("list failed")
         };
         assert!(roots.is_empty());
+    });
+
+    // ---- configurable L2 caption prompt (operator requirement 2026-11-08) ----
+
+    #[test]
+    fn caption_prompt_normalization_covers_bounds() {
+        assert_eq!(
+            normalize_caption_prompt("  Describe plainly.  ").expect("trim"),
+            "Describe plainly."
+        );
+        assert!(normalize_caption_prompt("").is_err());
+        assert_eq!(
+            normalize_caption_prompt("   \n\t").expect_err("blank"),
+            "caption prompt must not be empty; delete the setting to restore the default"
+        );
+        let max = ps_model::MAX_PROMPT_BYTES;
+        assert_eq!(
+            normalize_caption_prompt(&"a".repeat(max))
+                .expect("at cap")
+                .len(),
+            max
+        );
+        assert_eq!(
+            normalize_caption_prompt(&"a".repeat(max - 1))
+                .expect("under cap")
+                .len(),
+            max - 1
+        );
+        let err = normalize_caption_prompt(&"a".repeat(max + 1)).expect_err("over cap");
+        assert!(err.contains(&max.to_string()), "{err}");
+        // Byte-counted, not char-counted: a multi-byte prompt whose char
+        // count is far below the cap still crosses it.
+        let cjk = "\u{73ed}\u{9a6c}".repeat(max / 2);
+        assert_eq!(cjk.chars().count(), max, "char count stays under the cap");
+        assert!(cjk.len() > max, "utf-8 byte count crosses the cap");
+        assert!(normalize_caption_prompt(&cjk).is_err());
+    }
+
+    #[test]
+    fn load_caption_prompt_degrades_on_missing_and_invalid_rows() {
+        let dir = tmp_dir("ps-engine", "caption-prompt-load");
+        let db = dir.join("business.db");
+        let default = ps_model::DEFAULT_CAPTION_PROMPT.to_owned();
+        let read = |path: &Path| {
+            load_caption_prompt(path)
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_str()
+                .to_owned()
+        };
+        assert_eq!(read(&db), default, "missing db falls back");
+
+        {
+            let store = ps_business::BusinessStore::open(&db).expect("store");
+            store
+                .set_setting(VLM_CAPTION_PROMPT_KEY, "  Keep it short.  ")
+                .expect("set");
+        }
+        assert_eq!(read(&db), "Keep it short.");
+
+        {
+            let store = ps_business::BusinessStore::open(&db).expect("store");
+            store
+                .set_setting(VLM_CAPTION_PROMPT_KEY, "   ")
+                .expect("set blank");
+        }
+        assert_eq!(read(&db), default, "blank row falls back");
+
+        {
+            let store = ps_business::BusinessStore::open(&db).expect("store");
+            store
+                .set_setting(
+                    VLM_CAPTION_PROMPT_KEY,
+                    &"a".repeat(ps_model::MAX_PROMPT_BYTES + 1),
+                )
+                .expect("set overlong");
+        }
+        assert_eq!(read(&db), default, "overlong row falls back");
+    }
+
+    timed_test!(caption_prompt_setting_round_trips_and_reaches_roots, 60, {
+        let dir = tmp_dir("ps-engine", "caption-prompt-setting");
+        let custom = "Describe the subject, then two details.";
+        {
+            let engine = Engine::open(&dir).expect("open");
+            assert_eq!(
+                live_caption_prompt(&engine),
+                ps_model::DEFAULT_CAPTION_PROMPT
+            );
+
+            // Rejected writes leave no durable row and no live change.
+            assert!(engine.put_setting(VLM_CAPTION_PROMPT_KEY, "   ").is_err());
+            assert!(
+                engine
+                    .put_setting(
+                        VLM_CAPTION_PROMPT_KEY,
+                        &"a".repeat(ps_model::MAX_PROMPT_BYTES + 1),
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                engine.get_setting(VLM_CAPTION_PROMPT_KEY).expect("get"),
+                None
+            );
+            assert_eq!(
+                live_caption_prompt(&engine),
+                ps_model::DEFAULT_CAPTION_PROMPT
+            );
+
+            // Valid writes are trimmed, persisted, and live immediately.
+            let id = engine
+                .put_setting(VLM_CAPTION_PROMPT_KEY, &format!("  {custom}  "))
+                .expect("put");
+            assert!(id > 0);
+            assert_eq!(
+                engine.get_setting(VLM_CAPTION_PROMPT_KEY).expect("get"),
+                Some(custom.to_owned())
+            );
+            assert_eq!(live_caption_prompt(&engine), custom);
+
+            // A registered root shares the same live slot.
+            let root = tmp_dir("ps-engine", "caption-prompt-setting-root");
+            std::fs::create_dir_all(&root).expect("root dir");
+            let engine = Arc::new(engine);
+            engine
+                .register_root(
+                    1,
+                    root,
+                    WatchMode::Native,
+                    8,
+                    indexer::IndexerConfig::default(),
+                )
+                .expect("register root");
+            let snapshot = engine.runtime_snapshot().expect("snapshot");
+            let root_indexer = snapshot
+                .iter()
+                .find(|(root_id, _)| *root_id == 1)
+                .map(|(_, indexer)| Arc::clone(indexer))
+                .expect("root runtime");
+            assert_eq!(root_indexer.caption_prompt().as_str(), custom);
+
+            // Deleting restores the shipped default, idempotently.
+            assert!(
+                engine
+                    .delete_setting(VLM_CAPTION_PROMPT_KEY)
+                    .expect("delete")
+            );
+            assert_eq!(
+                engine.get_setting(VLM_CAPTION_PROMPT_KEY).expect("get"),
+                None
+            );
+            assert_eq!(
+                live_caption_prompt(&engine),
+                ps_model::DEFAULT_CAPTION_PROMPT
+            );
+            assert_eq!(
+                root_indexer.caption_prompt().as_str(),
+                ps_model::DEFAULT_CAPTION_PROMPT
+            );
+            assert!(
+                !engine
+                    .delete_setting(VLM_CAPTION_PROMPT_KEY)
+                    .expect("second delete")
+            );
+        }
+    });
+
+    timed_test!(caption_prompt_survives_reopen, 60, {
+        let dir = tmp_dir("ps-engine", "caption-prompt-reopen");
+        let custom = "Describe the visible subject and action.";
+        {
+            let engine = Engine::open(&dir).expect("open");
+            engine
+                .put_setting(VLM_CAPTION_PROMPT_KEY, custom)
+                .expect("put");
+        }
+        let engine = Engine::open(&dir).expect("reopen");
+        assert_eq!(live_caption_prompt(&engine), custom);
+        assert_eq!(
+            engine
+                .get_setting(VLM_CAPTION_PROMPT_KEY)
+                .expect("get")
+                .as_deref(),
+            Some(custom)
+        );
     });
 
     timed_test!(index_status_surface_reports_planes, 60, {

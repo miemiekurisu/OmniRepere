@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "SettingsWindow.h"
 #include "insights/Appearance.h"
+#include "insights/AnalysisPrompt.h"
 #include "insights/BoundedActionQueue.h"
 #include "insights/Hotkey.h"
 #include "insights/IndexStats.h"
@@ -125,6 +126,10 @@ namespace winrt::OmniRepere::implementation
             bool videoFrames = true;
             std::uint64_t videoAsrSeconds = omni::insights::DefaultVideoAsrSeconds;
             bool concepts = true;
+            // Requirement B: the caption prompt rides on the same click as the lanes, because
+            // one click commits the whole visible panel.  An empty value is not a prompt: it
+            // is the request to delete the row so the shipped default comes back.
+            std::optional<std::wstring> captionPrompt;
         };
 
         constexpr wchar_t const* DefaultHotkey = omni::insights::DefaultHotkey;
@@ -680,7 +685,7 @@ namespace winrt::OmniRepere::implementation
     {
         InitializeComponent();
         if (StatusBar() == nullptr) {
-            const std::array<const wchar_t*, 54> controlNames{
+            const std::array<const wchar_t*, 55> controlNames{
                 L"StatusBar", L"ServiceDot", L"StatusText", L"IndexProgressText",
                 L"ServiceControlButton", L"ServiceRestartButton",
                 L"NewRootBox", L"AddRootButton", L"RefreshButton",
@@ -696,6 +701,7 @@ namespace winrt::OmniRepere::implementation
                 L"ExportDiagnosticsButton", L"RebuildIndexButton",
                 L"AnalysisMasterToggle", L"AnalysisLlmToggle", L"AnalysisClipToggle",
                 L"AnalysisVideoFramesToggle", L"AnalysisAsrBox", L"AnalysisConceptsToggle",
+                L"AnalysisCaptionPromptBox",
                 L"SaveAnalysisLanesButton",
                 L"PreviewDefaultToggle", L"PreviewRememberToggle", L"PreviewHoverDelayCombo",
                 L"BlurHideToggle", L"InvokeSelectAllToggle", L"HotkeySummaryText"
@@ -807,6 +813,7 @@ namespace winrt::OmniRepere::implementation
                 std::optional<bool> videoFrames;
                 std::optional<std::uint64_t> videoAsrSeconds;
                 std::optional<bool> concepts;
+                std::optional<std::wstring> captionPrompt;
                 std::optional<std::wstring> diagnostics;
                 // The service strip travels as one snapshot so the lamp, the progress line and
                 // the three buttons cannot be rendered from three observations taken at three
@@ -883,6 +890,16 @@ namespace winrt::OmniRepere::implementation
                         videoFrames = indexStatus.videoFrames;
                         videoAsrSeconds = indexStatus.videoAsrSeconds;
                         concepts = indexStatus.concepts;
+                        {
+                            // An absent row means the shipped default is the policy in force,
+                            // so the box shows that default rather than an empty editor that
+                            // would read as "no prompt".
+                            const std::wstring storedPrompt =
+                                client.GetSetting(insights::CaptionPromptSetting);
+                            captionPrompt = storedPrompt.empty()
+                                ? std::wstring{ insights::DefaultCaptionPrompt }
+                                : storedPrompt;
+                        }
                         // Loading is not an action the user took.  The progress line above
                         // already reports service health and index counts; leaving the
                         // action line blank until the first click avoids a permanent
@@ -1238,6 +1255,24 @@ namespace winrt::OmniRepere::implementation
                     }
                     case ActionKind::SetAnalysisLanes:
                     {
+                        // Requirement B: the caption prompt is part of the same panel commit,
+                        // so it is written before the read-back that proves the click landed.
+                        // An empty draft is sent as DeleteSetting: the daemon refuses a blank
+                        // value, and deleting the row is what restores the shipped default.
+                        if (action.captionPrompt.has_value()) {
+                            if (action.captionPrompt->empty()) {
+                                // No row is the default, and deleting an absent row is a
+                                // protocol error, so only a real row is deleted.
+                                if (insights::CaptionPromptNeedsDelete(
+                                        client.GetSetting(insights::CaptionPromptSetting))) {
+                                    client.DeleteSetting(insights::CaptionPromptSetting);
+                                }
+                            }
+                            else {
+                                client.PutSetting(insights::CaptionPromptSetting,
+                                    *action.captionPrompt);
+                            }
+                        }
                         // The ack text is not the authority.  Read the policy back and
                         // compare every lane, so a daemon that ignored or clamped a field
                         // turns into a visible failure instead of a satisfied checkmark.
@@ -1249,11 +1284,23 @@ namespace winrt::OmniRepere::implementation
                         videoFrames = stored.videoFrames;
                         videoAsrSeconds = stored.videoAsrSeconds;
                         concepts = stored.concepts;
-                        const bool accepted = stored.l2 == action.l2
+                        bool accepted = stored.l2 == action.l2
                             && stored.l2Clip == action.l2Clip
                             && stored.videoFrames == action.videoFrames
                             && stored.videoAsrSeconds == action.videoAsrSeconds
                             && stored.concepts == action.concepts;
+                        if (action.captionPrompt.has_value()) {
+                            // The daemon trims what it stores and the panel trimmed the draft
+                            // before sending, so comparing the strings is exact.  An empty
+                            // read-back is "no row", which is the default, and that is what
+                            // the box keeps showing.
+                            const std::wstring storedPrompt =
+                                client.GetSetting(insights::CaptionPromptSetting);
+                            accepted = accepted && storedPrompt == *action.captionPrompt;
+                            captionPrompt = storedPrompt.empty()
+                                ? std::wstring{ insights::DefaultCaptionPrompt }
+                                : storedPrompt;
+                        }
                         if (accepted) {
                             status = L"高级分析设置已保存；只影响之后索引的文件，已有文件请重新扫描。";
                         }
@@ -1364,6 +1411,7 @@ namespace winrt::OmniRepere::implementation
                     themeIndex, densityIndex, historyEnabled, historyRetentionDays,
                     previewDefault, previewRemember, previewHoverDelayMs, blurHide, invokeSelectAll,
                     l2, l2Clip, videoFrames, videoAsrSeconds, concepts,
+                    captionPrompt,
                     diagnostics,
                     raisePreferencesChanged,
                     probe, serviceProbe,
@@ -1459,6 +1507,10 @@ namespace winrt::OmniRepere::implementation
                     }
                     if (concepts.has_value()) {
                         window->AnalysisConceptsToggle().IsOn(*concepts);
+                    }
+                    if (captionPrompt.has_value()) {
+                        window->AnalysisCaptionPromptBox().Text(
+                            winrt::hstring{ *captionPrompt });
                     }
                     // Derive the master from the persisted lanes after painting them.  The
                     // handler this fires only parks/unparks child widgets, so a load never
@@ -1704,11 +1756,27 @@ namespace winrt::OmniRepere::implementation
         if (!implementation) {
             return;
         }
+        // Requirement B: the prompt is validated before any half of the click is sent, so a
+        // rejected draft cannot leave the lanes written and the prompt untouched.  A blank
+        // draft means "restore the default" and is committed as a delete, because the daemon
+        // refuses to store an empty prompt.
+        std::wstring prompt;
+        const insights::CaptionPromptDraft draft = insights::NormalizeCaptionPrompt(
+            std::wstring{ AnalysisCaptionPromptBox().Text().c_str() }, prompt);
+        if (draft == insights::CaptionPromptDraft::TooLong) {
+            RenderStatus(L"提示词超过 2048 字节（UTF-8），没有保存。", true);
+            return;
+        }
+        if (draft == insights::CaptionPromptDraft::InvalidUnicode) {
+            RenderStatus(L"提示词含有无法编码的字符，没有保存。", true);
+            return;
+        }
         // The master switch is authoritative.  When it is off the pane applies "all lanes
         // disabled" without consulting the per-lane widgets or the ASR box: a stale or
-        // malformed ASR number must not block the one action the operator asked for.
+        // malformed ASR number must not block the one action the operator asked for.  The
+        // prompt is not a lane, so the same click still commits it.
         if (!AnalysisMasterToggle().IsOn()) {
-            SubmitSetAnalysisLanes(false, false, false, 0, false);
+            SubmitSetAnalysisLanes(false, false, false, 0, false, std::move(prompt));
             return;
         }
         const std::optional<std::uint64_t> seconds =
@@ -1720,7 +1788,8 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         SubmitSetAnalysisLanes(AnalysisLlmToggle().IsOn(), AnalysisClipToggle().IsOn(),
-            AnalysisVideoFramesToggle().IsOn(), *seconds, AnalysisConceptsToggle().IsOn());
+            AnalysisVideoFramesToggle().IsOn(), *seconds, AnalysisConceptsToggle().IsOn(),
+            std::move(prompt));
     }
 
     void SettingsWindow::OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&,
@@ -2177,7 +2246,7 @@ namespace winrt::OmniRepere::implementation
     }
 
     void SettingsWindow::SubmitSetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
-        std::uint64_t videoAsrSeconds, bool concepts)
+        std::uint64_t videoAsrSeconds, bool concepts, std::wstring captionPrompt)
     {
         if (videoAsrSeconds > insights::MaximumVideoAsrSeconds) {
             return;
@@ -2189,6 +2258,7 @@ namespace winrt::OmniRepere::implementation
         action.videoFrames = videoFrames;
         action.videoAsrSeconds = videoAsrSeconds;
         action.concepts = concepts;
+        action.captionPrompt = std::move(captionPrompt);
         SettingsSubmitHelper::Submit(*this, std::move(action), L"正在应用高级分析设置…");
     }
 
@@ -2453,6 +2523,10 @@ namespace winrt::OmniRepere::implementation
         AnalysisClipToggle().IsEnabled(lanesEditable);
         AnalysisVideoFramesToggle().IsEnabled(lanesEditable);
         AnalysisAsrBox().IsEnabled(lanesEditable);
+        // The prompt is text, not a lane, so it stays editable while the master is off: the
+        // user may prepare a wording and commit it together with the lanes later.  A busy
+        // window still parks it, because a submit is in flight.
+        AnalysisCaptionPromptBox().IsEnabled(!busy);
         AnalysisConceptsToggle().IsEnabled(lanesEditable);
         SaveAnalysisLanesButton().IsEnabled(!busy);
         if (busy) {
@@ -2672,6 +2746,9 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"AnalysisAsrBox") {
             AnalysisAsrBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"AnalysisCaptionPromptBox") {
+            AnalysisCaptionPromptBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
         }
         else if (name == L"AnalysisConceptsToggle") {
             AnalysisConceptsToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());

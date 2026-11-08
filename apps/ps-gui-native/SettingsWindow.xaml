@@ -568,6 +568,7 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                             <ToggleSwitch
                                 x:Name="AnalysisLlmToggle"
@@ -621,6 +622,27 @@
                                 HorizontalAlignment="Left"
                                 Content="保存高级分析设置"
                                 Click="OnSaveAnalysisLanesClick" />
+                            <StackPanel
+                                Grid.Row="3"
+                                Grid.Column="0"
+                                Grid.ColumnSpan="2"
+                                Spacing="6">
+                                <TextBlock
+                                    Text="图片/视频分析提示词"
+                                    FontWeight="SemiBold" />
+                                <TextBlock
+                                    TextWrapping="Wrap"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Text="最多 2048 字节（UTF-8）。只影响之后索引的文件；清空并保存可恢复默认提示词。" />
+                                <TextBox
+                                    x:Name="AnalysisCaptionPromptBox"
+                                    AutomationProperties.AutomationId="AnalysisCaptionPromptBox"
+                                    AutomationProperties.Name="图片与视频分析提示词"
+                                    AcceptsReturn="True"
+                                    TextWrapping="Wrap"
+                                    Height="140"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                            </StackPanel>
                         </Grid>
                         <TextBlock Text="高级 / 诊断" FontWeight="SemiBold" />
                         <TextBlock

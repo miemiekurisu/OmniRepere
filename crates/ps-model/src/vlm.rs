@@ -47,9 +47,10 @@ const STDERR_TAIL_BYTES: usize = 8192;
 const STARTUP_DEADLINE_SECS: u64 = 90;
 const REQUEST_DEADLINE_SECS: u64 = 120;
 
-/// Default caption prompt (matching the elected §6c measurements).
-pub const DEFAULT_CAPTION_PROMPT: &str =
-    "What is the main subject of this photo? One short sentence.";
+/// Default caption prompt (operator requirement 2026-11-08): document, not
+/// dialogue. Subject/action first, then the 2–4 most discriminative details;
+/// no guesses, no transcription (OCR owns text), no prefix.
+pub const DEFAULT_CAPTION_PROMPT: &str = "为搜索索引客观描述画面：先写可辨认的主体与动作，再补充最有区分度的2–4项细节，如环境、数量、颜色、外观、服饰、物品、背景或位置关系。用描述紧凑具体，不允许空泛概括；看不清的略过，不猜测、不转写文字、不加前缀。";
 
 /// DeepVision lane face. Engines hold session/runtime state, so use is
 /// `&mut self`; callers serialize through the ModelPool exactly like the

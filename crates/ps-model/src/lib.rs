@@ -217,7 +217,10 @@ pub mod ocr;
 pub mod vad;
 pub mod vlm;
 
-pub use vlm::{DEFAULT_CAPTION_PROMPT, LlamaServerConfig, VlmDescriber, VlmEngineKind, open_vlm};
+pub use vlm::{
+    DEFAULT_CAPTION_PROMPT, LlamaServerConfig, MAX_PROMPT_BYTES, VlmDescriber, VlmEngineKind,
+    open_vlm,
+};
 
 pub use ocr::{
     OcrError, OcrLine, OcrResult, PaddleOcr, PaddleOcrCls, PaddleOcrDet, PaddleOcrRec, TextBox,

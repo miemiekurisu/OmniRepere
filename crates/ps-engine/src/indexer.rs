@@ -208,10 +208,6 @@ const L2_JPEG_QUALITY: u8 = 85;
 /// Caption admission cap: VLMs must not win an unbounded segment; 720
 /// bytes ≈ 240 CJK chars at the engine-wide UTF-8 truncation point.
 const L2_CAPTION_MAX_BYTES: usize = 720;
-/// Caption prompt (ADR-MODEL-005 §70A search-grade wording): one sentence,
-/// main subject + scene, no text transcription (OCR owns text), no preamble.
-const L2_CAPTION_PROMPT: &str =
-    "用一句简短的中文描述这张照片的主要内容与场景；不要转写图中的文字，不要任何前缀或解释。";
 /// L1 concept-plane width: COCO-80 label table (one canonical segment per
 /// admitted class; the highest-scoring det wins the slot).
 const PICO_CLASSES: usize = ps_model::det::PICO_DET_LABELS.len();
@@ -427,6 +423,11 @@ pub struct IndexerConfig {
     /// on real corpora (the 0.50 BGE floor does not port across families);
     /// effective only with a live ModelPlane clip plane + `PS_L2_CLIP!=0`.
     pub l2_clip: bool,
+    /// Live L2 caption prompt shared with the Engine and every root.
+    /// The inner `Arc<String>` is swapped by `Engine::put_setting`; an
+    /// in-flight describe keeps the snapshot it started with. Callers never
+    /// hold the lock across inference (a VLM call can take seconds).
+    pub caption_prompt: Arc<RwLock<Arc<String>>>,
     /// 4B-1 subtitle lane (doc §72 "subtitle first"): sidecar + embedded
     /// subtitle text becomes the searchable evidence for videos. On by
     /// default — sidecars are free reads; the embedded extractor only
@@ -504,6 +505,9 @@ impl Default for IndexerConfig {
             // state is L0+L1; opt in via [index].l2 or the PS_L2 env.
             l2: false,
             l2_clip: false,
+            caption_prompt: Arc::new(RwLock::new(Arc::new(
+                ps_model::DEFAULT_CAPTION_PROMPT.to_owned(),
+            ))),
             // 4B-1 subtitle-first video evidence (doc §72): on by
             // default; the embedded half self-gates on ffmpeg presence.
             subtitle_index: true,
@@ -737,6 +741,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 l1_min_score: config.l1_min_score.max(0.0).min(1.0),
                 l2: config.l2,
                 l2_clip: config.l2_clip,
+                caption_prompt: Arc::clone(&config.caption_prompt),
                 subtitle_index: config.subtitle_index,
                 video_frames: config.video_frames,
                 // 4B-4: hard ceiling clamps config, 0 stays a legal "off"
@@ -889,6 +894,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.video_asr_seconds.load(Ordering::SeqCst),
             self.concept_lane.load(Ordering::SeqCst),
         )
+    }
+
+    /// Snapshot of the live L2 caption prompt. The lock is released before
+    /// the caller runs inference; a concurrent setting change only affects
+    /// the next photo.
+    #[must_use]
+    pub fn caption_prompt(&self) -> Arc<String> {
+        self.config
+            .caption_prompt
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Files whose extraction failed (unreadable etc.) since process start.
@@ -4201,7 +4218,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 poisoned.into_inner()
             }
         };
-        match describer.describe(&jpeg, L2_CAPTION_PROMPT) {
+        let prompt = self.caption_prompt();
+        match describer.describe(&jpeg, prompt.as_str()) {
             Ok(caption) => {
                 let trimmed = caption.trim();
                 if trimmed.is_empty() {
@@ -8256,20 +8274,33 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     struct FakeVlm {
         calls: std::sync::atomic::AtomicU64,
         fail: bool,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
 
     impl FakeVlm {
         #[allow(dead_code)]
         fn new(fail: bool) -> Self {
+            Self::with_prompts(fail, std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))
+        }
+
+        fn with_prompts(
+            fail: bool,
+            prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        ) -> Self {
             Self {
                 calls: std::sync::atomic::AtomicU64::new(0),
                 fail,
+                prompts,
             }
         }
     }
 
     impl ps_model::vlm::VlmDescriber for FakeVlm {
-        fn describe(&mut self, image_jpeg: &[u8], _prompt: &str) -> ps_model::ModelResult<String> {
+        fn describe(&mut self, image_jpeg: &[u8], prompt: &str) -> ps_model::ModelResult<String> {
+            self.prompts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(prompt.to_owned());
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             assert!(
@@ -8316,7 +8347,12 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let frame = small_photo_frame();
 
         // The engine slot receives the shared stub; only this test owns it.
-        let stub_fail = Box::new(FakeVlm::new(false));
+        // The prompt log is shared with every stub incarnation below.
+        let seen_prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stub_fail = Box::new(FakeVlm::with_prompts(
+            false,
+            std::sync::Arc::clone(&seen_prompts),
+        ));
         assert!(
             crate::set_vlm_override(stub_fail),
             "this test is the only L2-stub consumer in the binary"
@@ -8357,9 +8393,59 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             let (_, _, caption) = indexer.photo_segments("jpg", &frame);
             assert_eq!(caption, vec!["三只斑马在草地上奔跑".to_owned()]);
 
+            // The shipped default prompt reached the model verbatim.
+            assert_eq!(
+                seen_prompts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .last()
+                    .map(String::as_str),
+                Some(ps_model::DEFAULT_CAPTION_PROMPT)
+            );
+
             // Non-photo extension: lane is photo-only even when live.
             let (_, _, caption_png) = indexer.photo_segments("txt", &frame);
             assert!(caption_png.is_empty());
+        }
+
+        // Phase 2b - live prompt snapshot: swapping the shared slot changes
+        // what the next photo sends. Phase 2 consumed the stub slot, so a
+        // fresh stub (sharing the prompt log) is installed here.
+        assert!(
+            crate::set_vlm_override(Box::new(FakeVlm::with_prompts(
+                false,
+                std::sync::Arc::clone(&seen_prompts),
+            ))),
+            "slot free after phase 2 consumed it"
+        );
+        {
+            let Some((indexer, _plane)) = make_ocr_indexer(
+                "l2-prompt-swap",
+                &root,
+                false,
+                true,
+                Some(Arc::new(crate::VlmPlane::new())),
+                None,
+                None,
+            ) else {
+                return; // artifact-gated: machines without the model cache skip;
+            };
+            let custom = "Describe the visible subject and action only.";
+            *indexer
+                .config
+                .caption_prompt
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arc::new(custom.to_owned());
+            let (_, _, caption) = indexer.photo_segments("jpg", &frame);
+            assert_eq!(caption.len(), 1, "custom prompt kept the lane live");
+            assert_eq!(
+                seen_prompts
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .last()
+                    .map(String::as_str),
+                Some(custom)
+            );
         }
 
         // Phase 3 — stub failure: the photo degrades caption-free; the

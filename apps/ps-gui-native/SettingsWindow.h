@@ -127,7 +127,7 @@ namespace winrt::OmniRepere::implementation
         // Runtime analysis lanes.  LLM and CLIP are the expensive lanes, so they stay off
         // until the user opts in here; video ASR is disabled by the number zero.
         void SubmitSetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
-            std::uint64_t videoAsrSeconds, bool concepts);
+            std::uint64_t videoAsrSeconds, bool concepts, std::wstring captionPrompt);
         void SubmitServiceProbe();
         // Two operator controls: the primary button means start while disconnected and
         // stop while connected; the restart button is only offered while connected and

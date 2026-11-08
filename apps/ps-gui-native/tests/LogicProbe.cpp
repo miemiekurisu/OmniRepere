@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "tests/LogicProbe.h"
 #include "insights/Actions.h"
+#include "insights/AnalysisPrompt.h"
 #include "insights/Appearance.h"
 #include "insights/BoundedActionQueue.h"
 #include "insights/DuplicatePresentation.h"
@@ -10223,6 +10224,152 @@ namespace omni::diagnostics
         }
     }
 
+    // Analysis prompt: the client half of `analysis.vlm_caption_prompt`.
+    //
+    // The daemon trims, refuses an all-blank value and refuses more than 2048 UTF-8 bytes; the
+    // panel mirrors those rules so a draft never costs a round trip only to be rejected.  These
+    // cases pin the shipped default, both sides of the byte budget and the encoding shapes that
+    // the frame encoder's WC_ERR_INVALID_CHARS would throw on.
+    void RunAnalysisPrompt()
+    {
+        using insights::CaptionPromptDraft;
+        using insights::CaptionPromptUtf8Bytes;
+        using insights::MaxCaptionPromptBytes;
+
+        // The wchar_t literal here duplicates AnalysisPrompt.h and the Rust constant; the byte
+        // count pins the UTF-8 encoding of the punctuation, which editors like to normalise.
+        std::wstring const expected =
+            L"为搜索索引客观描述画面：先写可辨认的主体与动作，再补充最有区分度的2–4项细节，如环境、数量、颜色、外观、服饰、物品、背景或位置关系。用描述紧凑具体，不允许空泛概括；看不清的略过，不猜测、不转写文字、不加前缀。";
+        CheckEq(std::wstring{ insights::DefaultCaptionPrompt }, expected,
+            L"prompt.default_matches_the_shipped_text");
+        bool unpaired = false;
+        CheckCount(CaptionPromptUtf8Bytes(expected, unpaired), 311u,
+            L"prompt.default_is_311_utf8_bytes");
+        Check(!unpaired, L"prompt.default_is_well_formed_utf16");
+
+        // Encoding widths, including both sides of each wchar_t threshold.
+        CheckCount(CaptionPromptUtf8Bytes(L"A", unpaired), 1u, L"prompt.ascii_is_one_byte");
+        CheckCount(CaptionPromptUtf8Bytes(L"\x7F", unpaired), 1u, L"prompt.del_is_one_byte");
+        CheckCount(CaptionPromptUtf8Bytes(L"\x80", unpaired), 2u, L"prompt.u0080_is_two_bytes");
+        CheckCount(CaptionPromptUtf8Bytes(L"\x7FF", unpaired), 2u, L"prompt.u07ff_is_two_bytes");
+        CheckCount(CaptionPromptUtf8Bytes(L"\x800", unpaired), 3u, L"prompt.u0800_is_three_bytes");
+        CheckCount(CaptionPromptUtf8Bytes(L"\xFFFF", unpaired), 3u, L"prompt.uFFFF_is_three_bytes");
+        CheckCount(CaptionPromptUtf8Bytes(L"\xD83D\xDE00", unpaired), 4u,
+            L"prompt.surrogate_pair_is_four_bytes");
+        Check(!unpaired, L"prompt.surrogate_pair_is_well_formed");
+        CheckCount(CaptionPromptUtf8Bytes(L"\xD83D", unpaired), 3u,
+            L"prompt.lone_high_surrogate_counts_three_bytes");
+        Check(unpaired, L"prompt.lone_high_surrogate_is_flagged");
+        CheckCount(CaptionPromptUtf8Bytes(L"\xDE00", unpaired), 3u,
+            L"prompt.lone_low_surrogate_counts_three_bytes");
+        Check(unpaired, L"prompt.lone_low_surrogate_is_flagged");
+        CheckCount(CaptionPromptUtf8Bytes(L"\xD83D" L"A", unpaired), 4u,
+            L"prompt.high_surrogate_before_ascii_counts_three_plus_one");
+        Check(unpaired, L"prompt.high_surrogate_before_ascii_is_flagged");
+
+        // Unicode White_Space, which is exactly what Rust's str::trim removes.
+        wchar_t const blank[] = {
+            0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x0085, 0x00A0, 0x1680,
+            0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
+            0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+        };
+        for (wchar_t const code : blank) {
+            Check(insights::IsCaptionPromptBlank(code), L"prompt.white_space_is_blank",
+                L"code=" + std::to_wstring(static_cast<unsigned int>(code)));
+        }
+        Check(!insights::IsCaptionPromptBlank(0x0000), L"prompt.nul_is_not_blank");
+        Check(!insights::IsCaptionPromptBlank(0x000E), L"prompt.control_above_cr_is_not_blank");
+        Check(!insights::IsCaptionPromptBlank(L'a'), L"prompt.letter_is_not_blank");
+        Check(!insights::IsCaptionPromptBlank(0x180E),
+            L"prompt.mongolian_vowel_separator_is_not_blank");
+        Check(!insights::IsCaptionPromptBlank(0x200B), L"prompt.zero_width_space_is_not_blank");
+        Check(!insights::IsCaptionPromptBlank(0xFEFF), L"prompt.byte_order_mark_is_not_blank");
+
+        std::wstring normalized;
+
+        // A blank draft is a request to restore the default, not a value.
+        Check(insights::NormalizeCaptionPrompt(L"", normalized) == CaptionPromptDraft::RestoreDefault,
+            L"prompt.empty_restores_the_default");
+        Check(normalized.empty(), L"prompt.empty_clears_the_result");
+        Check(insights::NormalizeCaptionPrompt(L" \t\r\n\u3000", normalized)
+            == CaptionPromptDraft::RestoreDefault, L"prompt.all_blank_restores_the_default");
+        Check(normalized.empty(), L"prompt.all_blank_clears_the_result");
+
+        // Trimming is what makes the read-back comparison agree with the daemon.
+        Check(insights::NormalizeCaptionPrompt(L"  描述画面  ", normalized)
+            == CaptionPromptDraft::Valid, L"prompt.padded_text_is_valid");
+        CheckEq(normalized, L"描述画面", L"prompt.padded_text_is_trimmed");
+        Check(insights::NormalizeCaptionPrompt(L"\t描述画面\n", normalized)
+            == CaptionPromptDraft::Valid, L"prompt.tab_and_newline_are_trimmed");
+        CheckEq(normalized, L"描述画面", L"prompt.tab_and_newline_result");
+        Check(insights::NormalizeCaptionPrompt(L"  A  B  ", normalized) == CaptionPromptDraft::Valid,
+            L"prompt.inner_spaces_are_kept");
+        CheckEq(normalized, L"A  B", L"prompt.inner_spaces_are_not_collapsed");
+
+        // Both sides of the byte budget.  2048 is accepted; 2049 is not; a length is never
+        // silently clamped because the panel would then disagree with its own read-back.
+        Check(insights::NormalizeCaptionPrompt(std::wstring(2047, L'a'), normalized)
+            == CaptionPromptDraft::Valid, L"prompt.max_minus_one_byte_is_valid");
+        CheckCount(normalized.size(), 2047u, L"prompt.max_minus_one_byte_result");
+        Check(insights::NormalizeCaptionPrompt(std::wstring(MaxCaptionPromptBytes, L'a'), normalized)
+            == CaptionPromptDraft::Valid, L"prompt.max_bytes_is_valid");
+        CheckCount(normalized.size(), MaxCaptionPromptBytes, L"prompt.max_bytes_result");
+        Check(insights::NormalizeCaptionPrompt(std::wstring(MaxCaptionPromptBytes + 1, L'a'),
+            normalized) == CaptionPromptDraft::TooLong, L"prompt.max_plus_one_byte_is_too_long");
+        Check(normalized.empty(), L"prompt.too_long_clears_the_result");
+
+        // The budget is bytes, not characters: 1024 CJK characters are 3072 bytes.
+        Check(insights::NormalizeCaptionPrompt(std::wstring(1024, L'\u4E2D'), normalized)
+            == CaptionPromptDraft::TooLong, L"prompt.cjk_character_count_is_not_the_budget");
+        Check(insights::NormalizeCaptionPrompt(std::wstring(682, L'\u4E2D') + L"\u00E9",
+            normalized) == CaptionPromptDraft::Valid, L"prompt.mixed_width_exactly_max_is_valid");
+        CheckCount(CaptionPromptUtf8Bytes(normalized, unpaired), 2048u,
+            L"prompt.mixed_width_exactly_max_is_2048_bytes");
+        Check(insights::NormalizeCaptionPrompt(std::wstring(682, L'\u4E2D') + L"\u00E9A",
+            normalized) == CaptionPromptDraft::TooLong,
+            L"prompt.mixed_width_max_plus_one_is_too_long");
+
+        // Emoji: 512 fit in 2048 bytes, 513 do not.
+        std::wstring emoji;
+        for (int index = 0; index < 512; ++index) {
+            emoji += L"\xD83D\xDE00";
+        }
+        Check(insights::NormalizeCaptionPrompt(emoji, normalized) == CaptionPromptDraft::Valid,
+            L"prompt.512_emoji_is_valid");
+        CheckCount(CaptionPromptUtf8Bytes(normalized, unpaired), 2048u,
+            L"prompt.512_emoji_is_2048_bytes");
+        emoji += L"\xD83D\xDE00";
+        Check(insights::NormalizeCaptionPrompt(emoji, normalized) == CaptionPromptDraft::TooLong,
+            L"prompt.513_emoji_is_too_long");
+
+        // An unpaired surrogate would throw in the frame encoder and must never be sent.
+        Check(insights::NormalizeCaptionPrompt(L"描述\xD83D", normalized)
+            == CaptionPromptDraft::InvalidUnicode, L"prompt.lone_high_surrogate_is_invalid");
+        Check(normalized.empty(), L"prompt.invalid_unicode_clears_the_result");
+        Check(insights::NormalizeCaptionPrompt(L"\xDE00描述", normalized)
+            == CaptionPromptDraft::InvalidUnicode, L"prompt.lone_low_surrogate_is_invalid");
+        Check(insights::NormalizeCaptionPrompt(L"描述\xD83D" L"x", normalized)
+            == CaptionPromptDraft::InvalidUnicode,
+            L"prompt.high_surrogate_followed_by_ascii_is_invalid");
+
+        // RestoreDefault is decided before the encoding check: a blank draft is the default
+        // request, and blank text cannot encode invalid UTF-16.
+        Check(insights::NormalizeCaptionPrompt(L"\u3000", normalized)
+            == CaptionPromptDraft::RestoreDefault, L"prompt.blank_after_trim_wins_over_length");
+
+        // Restoring the default deletes a row, and the daemon reports a delete of an absent
+        // row as "not found".  The panel must therefore ask first: an empty read-back already
+        // means the default is in force and no delete is sent.
+        Check(!insights::CaptionPromptNeedsDelete(L""),
+            L"prompt.absent_row_needs_no_delete");
+        Check(insights::CaptionPromptNeedsDelete(L"x"),
+            L"prompt.stored_row_needs_delete");
+        Check(insights::CaptionPromptNeedsDelete(L" "),
+            L"prompt.whitespace_readback_still_needs_delete");
+        Check(insights::CaptionPromptNeedsDelete(insights::DefaultCaptionPrompt),
+            L"prompt.default_text_as_row_needs_delete");
+    }
+
     // The result list interleaves three kinds of positions: parent rows from the daemon batch,
     // synthesised copy rows inside an open duplicate group, and rows that name no file at all -
     // the duplicate overflow line plus the blank padding that keeps the preview page height.
@@ -10458,6 +10605,7 @@ namespace omni::diagnostics
         matched = run(L"previewcache", RunPreviewCache) || matched;
         matched = run(L"resultdedupe", RunResultDedupe) || matched;
         matched = run(L"marquee", RunMarquee) || matched;
+        matched = run(L"prompt", RunAnalysisPrompt) || matched;
         matched = run(L"rownavigation", RunResultRowNavigation) || matched;
         if (arguments.caseName == L"all") {
             RunBreadcrumb();
@@ -10502,6 +10650,7 @@ namespace omni::diagnostics
             RunPreviewCache();
             RunResultDedupe();
             RunMarquee();
+            RunAnalysisPrompt();
             RunResultRowNavigation();
             matched = true;
         }
