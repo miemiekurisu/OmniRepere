@@ -2215,3 +2215,22 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 需要确认：极端情况下（同大小、头尾各 64 KiB 相同、中间不同）会把两个不同文件折叠为同一组。
   采样窗口固定为头/尾各 64 KiB，中间差异不会被发现；这是成本与准确率的折中。
 - 若产品要求更严格，可把“文件名或 SimHash 至少一项相同”加为 b 层门槛，但会牺牲重命名副本合并率。
+
+## KI-2026-11-08-03 — 第二个 daemon 实例复用首个实例的 indexd 端点，索引会串写
+
+- 严重性：P2（多实例 / 测试隔离；正常单实例使用不受影响）
+- 发现时间：2026-11-08 CST
+- 状态：**已记录，未修改**
+- 现象：用独立 config（`ipc.endpoint_name = "personal-searchd-dedupe"`、独立 `data.data_dir`）
+  启动第二个 `personal-searchd` 时，兼容启动器仍按 `ps_engine::indexd_endpoint()` 的默认值
+  `personal-indexd` 派生子进程。首个实例的 indexd 已占用该端点，于是第二个实例的
+  `wait_for_indexd` 连上的是首个实例的 indexd，索引请求被写入首个实例的数据目录。
+- 证据：2026-11-08 隔离去重 E2E 中，dedupe 实例的 `index-status` 返回
+  `root #6 path=Z:\Library\电影\Other\zhcn` 与 `object_docs=15535`，即 staging 索引；
+  从 staging 移除误加的 root 后恢复 `object_docs=15525`。
+- 规避（已验证）：启动第二实例前设置 `PS_INDEXD_ENDPOINT=<独立端点>`；
+  设置后 dedupe 实例 `object_docs=10`、staging 保持 15525，完全隔离。
+- 修复方向（未实施）：启动器按 `ipc.endpoint_name` 派生 indexd 端点，
+  例如 `${endpoint_name}-indexd`；或在 config 增加显式 `[ipc] indexd_endpoint` 字段，
+  并保留不带后缀时的默认值以兼容既有部署。
+- 影响面：单实例部署无影响；影响并行测试、双实例对照实验和多用户同机场景。
