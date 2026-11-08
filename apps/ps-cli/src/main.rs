@@ -1026,7 +1026,7 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
 
 fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
     let mut out = format!(
-        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_enabled={}\n",
+        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_done={} heavy_done_saturated={} heavy_enabled={} census_settled={}\n",
         status.paused,
         status.object_docs,
         status.content_docs,
@@ -1034,7 +1034,10 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         status.heavy_pending,
         status.heavy_in_flight,
         status.heavy_pending_saturated,
+        status.heavy_done,
+        status.heavy_done_saturated,
         status.heavy_enabled,
+        status.census_settled,
     );
     out.push_str(&format!(
         "generations object={} content={}\n",

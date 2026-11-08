@@ -699,6 +699,28 @@ pub fn heavy_done_exists(
         .is_some())
 }
 
+/// End bound (exclusive) of the completion-marker range: every `b'D'` row
+/// sorts below `b'E'`, and no other state key lives in between.
+pub fn heavy_done_scan_start() -> &'static [u8] {
+    b"D"
+}
+
+pub fn heavy_done_scan_end() -> &'static [u8] {
+    b"E"
+}
+
+/// Parses `b'D' + be(root) + be(obj) + kind`. Only well-formed markers may
+/// be counted: a damaged row cannot prove a finished job and must neither
+/// inflate the heavy numerator nor stall pagination.
+pub fn heavy_done_parse_key(key: &[u8]) -> Option<(u64, u64, u8)> {
+    if key.len() != 18 || key.first() != Some(&b'D') {
+        return None;
+    }
+    let root_id = u64::from_be_bytes(key[1..9].try_into().ok()?);
+    let object_id = u64::from_be_bytes(key[9..17].try_into().ok()?);
+    Some((root_id, object_id, key[17]))
+}
+
 pub fn state_get(
     store: &dyn EngineStateStore,
     root_id: u64,
@@ -936,6 +958,27 @@ mod tests {
             heavy_done_key(7, 98, HEAVY_DONE_KIND_PHOTO)
         );
         assert_eq!(heavy_done_key(u64::MAX, u64::MAX, u8::MAX).len(), 18);
+        assert_eq!(
+            heavy_done_parse_key(&key),
+            Some((7, 99, HEAVY_DONE_KIND_PHOTO))
+        );
+        assert_eq!(
+            heavy_done_parse_key(&heavy_done_key(u64::MAX, u64::MAX, u8::MAX)),
+            Some((u64::MAX, u64::MAX, u8::MAX))
+        );
+        assert_eq!(heavy_done_parse_key(b""), None);
+        assert_eq!(heavy_done_parse_key(b"D"), None);
+        assert_eq!(heavy_done_parse_key(b"Dshort"), None);
+        assert_eq!(heavy_done_parse_key(&[b'E'; 18]), None);
+        assert_eq!(heavy_done_parse_key(&[b'D'; 17]), None);
+        assert_eq!(heavy_done_parse_key(&[b'D'; 19]), None);
+        assert!(heavy_done_scan_start() <= key.as_slice());
+        assert!(heavy_done_scan_start() < heavy_done_scan_end());
+        assert!(key.as_slice() < heavy_done_scan_end());
+        assert!(
+            heavy_done_key(u64::MAX, u64::MAX, u8::MAX).as_slice() < heavy_done_scan_end(),
+            "the widest marker still falls inside the range"
+        );
 
         assert!(
             !heavy_done_exists(store.as_ref(), 7, 99, HEAVY_DONE_KIND_PHOTO).unwrap(),

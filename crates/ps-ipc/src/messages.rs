@@ -678,6 +678,24 @@ pub struct IndexStatus {
     /// for older daemons that cannot answer. Trailing additive field.
     #[serde(default = "default_heavy_enabled")]
     pub heavy_enabled: bool,
+    /// KI-2026-11-08: durable heavy completions, the numerator of the
+    /// separated deep-analysis progress. The denominator is
+    /// `heavy_done + heavy_pending`: a finished job drops its pending row as
+    /// it writes the marker, so the ranges never overlap and `heavy_in_flight`
+    /// must not be added again. Trailing additive field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub heavy_done: u64,
+    /// `true` when the completion census hit its page budget, so
+    /// `heavy_done` is a lower bound ("at least N"). Trailing additive field.
+    #[serde(default)]
+    pub heavy_done_saturated: bool,
+    /// KI-2026-11-08: `true` when every enabled, reachable source root has
+    /// published a complete census denominator. While false, the per-root
+    /// counters are a partial sum (roots register asynchronously at startup),
+    /// so a client must not divide by `sum(expected_files)`. Trailing
+    /// additive field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub census_settled: bool,
 }
 
 /// `heavy_enabled` defaults to `true`: an all-zero status must never read as
@@ -706,6 +724,9 @@ impl Default for IndexStatus {
             heavy_pending_saturated: false,
             heavy_in_flight: 0,
             heavy_enabled: true,
+            heavy_done: 0,
+            heavy_done_saturated: false,
+            census_settled: false,
         }
     }
 }
@@ -3740,6 +3761,9 @@ mod tests {
                 heavy_pending_saturated: false,
                 heavy_in_flight: 1,
                 heavy_enabled: true,
+                heavy_done: 7,
+                heavy_done_saturated: false,
+                census_settled: true,
             },
         };
         let resp_back: Response =
@@ -3785,6 +3809,9 @@ mod tests {
             heavy_pending_saturated: true,
             heavy_in_flight: 9,
             heavy_enabled: false,
+            heavy_done: u64::MAX,
+            heavy_done_saturated: true,
+            census_settled: true,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);

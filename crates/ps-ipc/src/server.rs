@@ -503,6 +503,9 @@ mod tests {
                     heavy_pending_saturated: false,
                     heavy_in_flight: 0,
                     heavy_enabled: true,
+                    heavy_done: 0,
+                    heavy_done_saturated: false,
+                    census_settled: true,
                 },
             },
             Request::ObjectStatus { root_id, object_id } => Response::ObjectStatus {

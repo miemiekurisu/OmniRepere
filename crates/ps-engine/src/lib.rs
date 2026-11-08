@@ -62,10 +62,24 @@ pub(crate) const HEAVY_STATUS_MAX_PAGES: usize = 256;
 /// durable backlog on every poll would compete with the heavy worker it is
 /// describing, so a snapshot younger than this is reused.
 const HEAVY_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// The completion census walks the whole `b'D'` range, which grows with the
+/// library. Its answer changes slowly (one row per finished job), so it is
+/// refreshed far less often than the backlog: a 1 Hz GUI poll must not turn
+/// into a full state walk on every tick.
+const HEAVY_DONE_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Point-in-time durable heavy-backlog census. Cached so a 1 Hz
 /// `IndexStatus` poll cannot turn into repeated state walks.
 #[derive(Debug, Clone, Copy)]
 struct HeavyPendingSnapshot {
+    at: Instant,
+    count: u64,
+    saturated: bool,
+}
+/// Point-in-time durable heavy-completion census, cached independently of
+/// the backlog so the two scans never share a TTL and neither can starve the
+/// other. `saturated` means the count is a lower bound (KI-2026-11-01-02).
+#[derive(Debug, Clone, Copy)]
+struct HeavyDoneSnapshot {
     at: Instant,
     count: u64,
     saturated: bool,
@@ -1662,6 +1676,9 @@ pub struct Engine {
     heavy_router: Arc<HeavyRouter>,
     /// KI-2026-11-01-02: cached durable backlog census (TTL bounded).
     heavy_pending_cache: Mutex<Option<HeavyPendingSnapshot>>,
+    /// KI-2026-11-08: cached durable completion census. A separate TTL so
+    /// the growing `b'D'` range is not walked on every backlog poll.
+    heavy_done_cache: Mutex<Option<HeavyDoneSnapshot>>,
     /// Whether this plane can run deep-analysis lanes. The ingest plane
     /// reports the artifact/gate outcome; the read-only query mirror reports
     /// `true` because it describes the owning ingest plane, not itself.
@@ -3060,6 +3077,7 @@ impl Engine {
             heavy_join: Mutex::new(heavy_join),
             heavy_router,
             heavy_pending_cache: Mutex::new(None),
+            heavy_done_cache: Mutex::new(None),
             heavy_enabled: heavy_available,
             clip_reaper_stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             clip_reaper_join: Mutex::new(None),
@@ -3424,6 +3442,7 @@ impl Engine {
             heavy_join: Mutex::new(None),
             heavy_router: Arc::new(HeavyRouter::new()),
             heavy_pending_cache: Mutex::new(None),
+            heavy_done_cache: Mutex::new(None),
             heavy_enabled: true,
             clip_reaper_stop,
             clip_reaper_join,
@@ -8942,6 +8961,10 @@ impl Engine {
         // the census touches the state store, and holding `indexers` across a
         // state walk would invert the lock order used by ingest paths.
         let (heavy_pending, heavy_pending_saturated) = self.durable_heavy_pending()?;
+        // The completion census answers the other half of heavy progress:
+        // how many objects already finished. It is cached separately because
+        // the `b'D'` range only grows, while the backlog shrinks.
+        let (heavy_done, heavy_done_saturated) = self.durable_heavy_done()?;
         let heavy_in_flight = self.heavy_queue.as_ref().map_or(0, |queue| {
             u64::try_from(queue.in_flight_len()).unwrap_or(u64::MAX)
         });
@@ -8952,6 +8975,12 @@ impl Engine {
             .lock()
             .map_err(|_| "indexer registry poisoned".to_string())?;
         let mut roots = Vec::new();
+        // False while any enabled, reachable root has not published a complete
+        // census yet. Roots are registered asynchronously, so the first frames
+        // after a daemon start carry zero counters for roots that are still
+        // being attached; summing those zeros yields a denominator that covers
+        // only part of the tree. The GUI must not divide by it (KI-2026-11-08).
+        let mut census_settled = true;
         for root in store.list_source_roots().map_err(|e| e.to_string())? {
             let root_id_u = u64::try_from(root.id).unwrap_or(u64::MAX);
             let (
@@ -8962,6 +8991,7 @@ impl Engine {
                 watcher_alive,
                 permission_skipped,
                 hash_stats,
+                census_published,
             ) = match registry.get(&root_id_u) {
                 Some(runtime) => (
                     runtime.indexer.needs_reconcile(),
@@ -8971,12 +9001,13 @@ impl Engine {
                     runtime.watcher.is_some(),
                     runtime.indexer.permission_denied_skipped(),
                     Some(runtime.indexer.hash_reuse_stats()),
+                    runtime.indexer.census_published(),
                 ),
                 None => {
                     let flag = state::state_get_root(self.state.as_ref(), root_id_u)
                         .map_err(|e| e.to_string())?
                         .is_some_and(|flag| flag.needs_reconcile);
-                    (flag, 0, 0, 0, false, 0, None)
+                    (flag, 0, 0, 0, false, 0, None, false)
                 }
             };
             let (hash_reuses, hash_computes) = hash_stats.unwrap_or((0, 0));
@@ -8987,6 +9018,9 @@ impl Engine {
                 },
                 None => (false, 0),
             };
+            if root.enabled && !offline && !census_published {
+                census_settled = false;
+            }
             roots.push(RootStatus {
                 id: root.id,
                 path: root.path,
@@ -9057,8 +9091,11 @@ impl Engine {
             user_uninterruptible: signals.user_uninterruptible,
             heavy_pending,
             heavy_pending_saturated,
+            heavy_done,
+            heavy_done_saturated,
             heavy_in_flight,
             heavy_enabled: self.heavy_enabled,
+            census_settled,
             object_generation,
             content_generation,
             l2: self.l2.load(Ordering::SeqCst),
@@ -10879,6 +10916,91 @@ impl Engine {
         let probe = state
             .scan_range(&cursor, &end_bound, 1)
             .map_err(|e| format!("heavy pending status scan failed: {e}"))?;
+        Ok((count, !probe.is_empty()))
+    }
+
+    /// Durable deep-analysis completions plus whether the census saturated.
+    ///
+    /// The heavy denominator is `done + pending` (never `+ in_flight`): the
+    /// durable pending row survives until the job finishes, and a completion
+    /// marker and a pending row for the same object+kind never coexist, so
+    /// the two ranges are disjoint. `saturated` means the count is a lower
+    /// bound, matching the backlog census semantics.
+    fn durable_heavy_done(&self) -> Result<(u64, bool), String> {
+        {
+            let cache = self
+                .heavy_done_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(snapshot) = *cache
+                && snapshot.at.elapsed() < HEAVY_DONE_STATUS_CACHE_TTL
+            {
+                return Ok((snapshot.count, snapshot.saturated));
+            }
+        }
+        let (count, saturated) = Self::count_heavy_done_paged(
+            self.state.as_ref(),
+            HEAVY_STATUS_PAGE,
+            HEAVY_STATUS_MAX_PAGES,
+        )?;
+        let mut cache = self
+            .heavy_done_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *cache = Some(HeavyDoneSnapshot {
+            at: Instant::now(),
+            count,
+            saturated,
+        });
+        Ok((count, saturated))
+    }
+
+    /// Counts durable heavy-completion markers without an unbounded walk.
+    ///
+    /// Mirrors the backlog census: only well-formed 18-byte `b'D'` keys
+    /// count, every row read (including corrupt ones) advances the cursor,
+    /// and spending the page budget probes one more row to report
+    /// `saturated` instead of presenting a truncated depth as exact.
+    fn count_heavy_done_paged(
+        state: &dyn ps_engine_state::EngineStateStore,
+        page_size: usize,
+        max_pages: usize,
+    ) -> Result<(u64, bool), String> {
+        let start_bound = state::heavy_done_scan_start().to_vec();
+        let end_bound = state::heavy_done_scan_end().to_vec();
+        if page_size == 0 || max_pages == 0 {
+            let probe = state
+                .scan_range(&start_bound, &end_bound, 1)
+                .map_err(|e| format!("heavy done status scan failed: {e}"))?;
+            return Ok((0, !probe.is_empty()));
+        }
+        let mut cursor = start_bound;
+        let mut count: u64 = 0;
+        for _ in 0..max_pages {
+            let rows = state
+                .scan_range(&cursor, &end_bound, page_size)
+                .map_err(|e| format!("heavy done status scan failed: {e}"))?;
+            if rows.is_empty() {
+                return Ok((count, false));
+            }
+            for (key, _value) in &rows {
+                if state::heavy_done_parse_key(key).is_some() {
+                    count = count.saturating_add(1);
+                }
+            }
+            if rows.len() < page_size {
+                return Ok((count, false));
+            }
+            // `rows` is non-empty (checked above), so the last row exists.
+            let last_key = &rows[rows.len() - 1].0;
+            cursor = last_key.clone();
+            cursor.push(0);
+        }
+        // The page budget is spent. One probe row separates "exactly at the
+        // cap" (nothing left, not saturated) from "more remained".
+        let probe = state
+            .scan_range(&cursor, &end_bound, 1)
+            .map_err(|e| format!("heavy done status scan failed: {e}"))?;
         Ok((count, !probe.is_empty()))
     }
 
@@ -17776,12 +17898,118 @@ mod tests {
         }
     );
 
+    // KI-2026-11-08: the completion census must be bounded and exact up to
+    // the page budget, so the heavy denominator is never a truncated lie.
+    timed_test!(heavy_done_census_is_exact_up_to_the_page_budget, 60, {
+        let dir = tmp_dir("ps-engine", "heavy-done-census-budget");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        let census = |page: usize, pages: usize| {
+            Engine::count_heavy_done_paged(store.as_ref(), page, pages).expect("census")
+        };
+        for n in 0..=5u64 {
+            if n > 0 {
+                state::heavy_done_put(store.as_ref(), 1, n, state::HEAVY_DONE_KIND_PHOTO).unwrap();
+            }
+            let expected = if n <= 4 { (n, false) } else { (4, true) };
+            assert_eq!(census(2, 2), expected, "rows={n}");
+        }
+        assert_eq!(census(2, 3), (5, false));
+    });
+
+    // Corrupt markers must neither inflate the numerator nor stall pagination.
+    timed_test!(heavy_done_census_skips_corrupt_rows_without_stalling, 60, {
+        let dir = tmp_dir("ps-engine", "heavy-done-census-corrupt");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        state::heavy_done_put(store.as_ref(), 1, 1, state::HEAVY_DONE_KIND_PHOTO).unwrap();
+        store
+            .put_batch(&[
+                (b"Dbad".to_vec(), Vec::new()),
+                (vec![b'D'; 17], Vec::new()),
+                (vec![b'D'; 19], Vec::new()),
+                (vec![b'E'; 18], Vec::new()),
+            ])
+            .unwrap();
+        assert_eq!(
+            Engine::count_heavy_done_paged(store.as_ref(), 1, 8).expect("census"),
+            (1, false)
+        );
+    });
+
+    timed_test!(heavy_done_census_zero_budget_probes_without_counting, 60, {
+        let dir = tmp_dir("ps-engine", "heavy-done-census-zero");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        for (page, pages) in [(0usize, 8usize), (8, 0), (0, 0)] {
+            assert_eq!(
+                Engine::count_heavy_done_paged(store.as_ref(), page, pages).expect("census"),
+                (0, false),
+                "empty completions page={page} pages={pages}"
+            );
+        }
+        state::heavy_done_put(store.as_ref(), 1, 1, state::HEAVY_DONE_KIND_PHOTO).unwrap();
+        for (page, pages) in [(0usize, 8usize), (8, 0), (0, 0)] {
+            assert_eq!(
+                Engine::count_heavy_done_paged(store.as_ref(), page, pages).expect("census"),
+                (0, true),
+                "non-empty completions page={page} pages={pages}"
+            );
+        }
+    });
+
+    // Completions and backlog are disjoint per object+kind: writing the
+    // marker removes the pending row in the real ingest path, so the
+    // denominator can add them without double-counting an in-flight job.
+    timed_test!(heavy_done_and_pending_ranges_are_disjoint, 60, {
+        let mut engine = make_engine("heavy-done-pending");
+        engine.heavy_queue = Some(Arc::new(heavy::HeavyQueue::new(8)));
+        let observe = |engine: &Engine| {
+            *engine
+                .heavy_pending_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = None;
+            *engine
+                .heavy_done_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = None;
+            match engine.handle(Request::IndexStatus) {
+                Response::IndexInfo { status } => (
+                    status.heavy_done,
+                    status.heavy_pending,
+                    status.heavy_in_flight,
+                ),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(observe(&engine), (0, 0, 0));
+
+        state::heavy_done_put(engine.state.as_ref(), 1, 10, state::HEAVY_DONE_KIND_PHOTO).unwrap();
+        state::heavy_pending_put(engine.state.as_ref(), 1, 11, Path::new("b.jpg")).unwrap();
+        assert_eq!(observe(&engine), (1, 1, 0));
+
+        state::heavy_done_remove(engine.state.as_ref(), 1, 10, state::HEAVY_DONE_KIND_PHOTO)
+            .unwrap();
+        assert_eq!(observe(&engine), (0, 1, 0));
+    });
+
     #[test]
     fn index_status_default_reports_heavy_enabled() {
         let status = IndexStatus::default();
         assert!(status.heavy_enabled);
         assert!(!status.heavy_pending_saturated);
         assert_eq!(status.heavy_pending, 0);
+        assert!(!status.heavy_done_saturated);
+        assert_eq!(status.heavy_done, 0);
         assert_eq!(status.heavy_in_flight, 0);
     }
 

@@ -549,6 +549,7 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// truncated, denied, or deferred, so the UI falls back to
     /// `indexed_files + pending`. Session-scoped like `indexed_files`.
     expected_files: AtomicU64,
+    census_published: AtomicBool,
     /// Policy-skipped entries counted by the most recent complete census
     /// (hidden/dot names, symlinks/reparse points, exclusion rules, mid-scan
     /// races). Display-only; unrelated to `permission_denied` OS denials.
@@ -761,6 +762,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             reconcile_requested: AtomicBool::new(false),
             indexed_files: AtomicU64::new(0),
             expected_files: AtomicU64::new(0),
+            census_published: AtomicBool::new(false),
             skipped_files: AtomicU64::new(0),
             progress_tracking: AtomicBool::new(false),
             maintenance_cancel: AtomicBool::new(false),
@@ -847,6 +849,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// sampled subset older builds reported.
     pub fn expected_files(&self) -> u64 {
         self.expected_files.load(Ordering::Relaxed)
+    }
+
+    /// Whether a complete census has published this root's denominator since
+    /// the current indexer instance was built. `false` means the Settings
+    /// progress line must not trust the denominator sum yet.
+    pub fn census_published(&self) -> bool {
+        self.census_published.load(Ordering::Relaxed)
     }
 
     /// Policy-skipped entries from the last complete census (0 until one
@@ -1110,6 +1119,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .map_err(|e| format!("purge removes failed: {e}"))?;
         self.indexed_files.store(0, Ordering::Relaxed);
         self.expected_files.store(0, Ordering::Relaxed);
+        self.census_published.store(false, Ordering::Relaxed);
         self.skipped_files.store(0, Ordering::Relaxed);
         self.progress_tracking.store(false, Ordering::Relaxed);
         if let Err(e) = state_set_root(
@@ -1401,6 +1411,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.skipped_files.store(skipped_files, Ordering::Relaxed);
             self.indexed_files.store(already_done, Ordering::Relaxed);
             self.progress_tracking.store(true, Ordering::Relaxed);
+            // The denominator is honest from this point on, even while the
+            // extraction pass is still filling `indexed_files`.
+            self.census_published.store(true, Ordering::Relaxed);
         }
         let applied = self.apply_upserts(diff.upserts.into_iter(), upsert_total);
         self.progress_tracking.store(false, Ordering::Relaxed);
@@ -6290,6 +6303,27 @@ mod tests {
             );
         }
     );
+
+    timed_test!(census_publication_tracks_reconcile_and_purge, 10, {
+        let root = tmp_dir("census-published", "root");
+        write_file(&root, "visible.txt", "visible text");
+        let indexer = make_indexer("census-published", &root);
+
+        // A fresh indexer has not walked the tree, so xpected_files is the
+        // zero of an unregistered root and must never be used as a denominator
+        // (KI-2026-11-08 startup frame).
+        assert!(!indexer.census_published());
+        assert_eq!(indexer.expected_files(), 0);
+
+        indexer.reconcile().expect("reconcile succeeds");
+        assert!(indexer.census_published());
+        assert_eq!(indexer.expected_files(), 1);
+
+        indexer.purge().expect("purge succeeds");
+        assert!(!indexer.census_published());
+        assert_eq!(indexer.expected_files(), 0);
+        assert_eq!(indexer.indexed_files(), 0);
+    });
 
     timed_test!(hidden_indexing_policy_reconciles_both_directions, 10, {
         let root = tmp_dir("hidden-policy", "root");
