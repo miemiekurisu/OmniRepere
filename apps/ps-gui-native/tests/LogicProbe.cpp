@@ -2071,7 +2071,13 @@ namespace
             L"\u89c6\u9891 (" + std::to_wstring(std::numeric_limits<std::size_t>::max()) + L")",
             L"typefilter.label_size_max_is_exact");
         CheckEq(TypeFilterTabLabelMore(2u, 4u), L"\u56fe\u7247 (4+)", L"typefilter.more_label_matches_the_mock");
-        CheckEq(TypeFilterTabLabelMore(4u, 0u), L"\u97f3\u9891 (0+)", L"typefilter.more_label_zero_still_says_more");
+        // A lower bound of zero carries no information -- it read as "this tab is empty" beside a
+        // tab that answered with rows -- so a zero count falls back to the bare name.
+        CheckEq(TypeFilterTabLabelMore(4u, 0u), L"\u97f3\u9891", L"typefilter.more_label_zero_is_no_bound");
+        CheckEq(TypeFilterTabLabelMore(1u, 0u), L"\u6587\u6863", L"typefilter.more_label_zero_document");
+        CheckEq(TypeFilterTabLabelMore(TypeFilterAll, 0u), L"\u5168\u90e8", L"typefilter.more_label_zero_all");
+        CheckEq(TypeFilterTabLabelMore(TypeFilterCount, 0u), L"\u5168\u90e8",
+            L"typefilter.more_label_zero_index_wraps");
         CheckEq(TypeFilterTabLabelMore(1u, 9u), L"\u6587\u6863 (9+)", L"typefilter.more_label_below_ten");
         CheckEq(TypeFilterTabLabelMore(1u, 10u), L"\u6587\u6863 (10+)", L"typefilter.more_label_boundary_at_ten");
         CheckEq(TypeFilterTabLabelMore(1u, 99u), L"\u6587\u6863 (99+)", L"typefilter.more_label_below_hundred");

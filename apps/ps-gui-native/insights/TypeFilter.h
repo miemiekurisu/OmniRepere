@@ -179,8 +179,16 @@ namespace omni::insights
     // reported total.  A sum of lower bounds is still a lower bound of the sum, so the six tabs
     // keep describing one batch, and a bare "12" no longer claims the index holds twelve documents
     // when the answer merely stopped at the first page.
+    //
+    // A lower bound of zero is not a number: "0+" says only "we know nothing", and it was read as
+    // "this tab is empty" right next to a tab that answered with rows of exactly that type.  A tab
+    // with no counted rows therefore falls back to its bare name, the same blank a tab with no
+    // counts at all uses.
     inline std::wstring TypeFilterTabLabelMore(std::uint32_t filterIndex, std::size_t count)
     {
+        if (count == 0u) {
+            return TypeFilterTabName(filterIndex);
+        }
         return std::wstring{ TypeFilterName(filterIndex) } + L" ("
             + std::to_wstring(count) + L"+)";
     }

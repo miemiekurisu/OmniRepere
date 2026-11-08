@@ -1478,6 +1478,16 @@ namespace winrt::OmniRepere::implementation
         // Whether the batch behind those counts is only part of the answer.  When it is, every
         // number is a lower bound and the labels say so with "+".
         bool typeFilterCountsMore = false;
+        // The count a single type tab answered with when it went out as an extension set.  The
+        // histogram above describes the unfiltered batch and is the only number the other five
+        // tabs have, but it cannot describe one tab's own answer: a top-K of fifty videos counts
+        // zero documents while the document tab is holding ten txt files.  Keyed by the query text
+        // like the histogram, and cleared when a complete unfiltered batch makes the histogram
+        // authoritative again.
+        std::array<std::size_t, omni::insights::TypeFilterCount> typeFilterNarrowedCounts{};
+        std::array<bool, omni::insights::TypeFilterCount> typeFilterNarrowedKnown{};
+        std::array<bool, omni::insights::TypeFilterCount> typeFilterNarrowedMore{};
+        std::wstring typeFilterNarrowedQuery;
         // The unfiltered batch behind those six numbers, kept so a tab click can paint the slice it
         // is about to ask for instead of waiting for the answer.  UI-thread-only, and only read when
         // unfilteredHitsQuery still matches the text on screen.  Bounded by the answer it came from:
@@ -3614,7 +3624,38 @@ namespace winrt::OmniRepere::implementation
         implementation->typeFilterCountsQuery
             = omni::insights::IsBlankQuery(query) ? std::wstring{} : query;
         implementation->typeFilterCountsMore = more;
+        // A batch that finished short of the cap is the whole answer for every tab, so it also
+        // supersedes any narrowed count recorded earlier: keeping the old one would let a tab quote
+        // a number the authoritative histogram just disproved.
+        if (!more) {
+            implementation->typeFilterNarrowedCounts = {};
+            implementation->typeFilterNarrowedKnown = {};
+            implementation->typeFilterNarrowedMore = {};
+            implementation->typeFilterNarrowedQuery.clear();
+        }
         RefreshTypeFilterLabels(query);
+    }
+
+    void MainWindow::NoteNarrowedTypeFilterCount(std::uint32_t filterIndex, std::size_t count,
+        std::wstring const& query, bool more)
+    {
+        const std::uint32_t selected = omni::insights::NormalizeTypeFilterIndex(filterIndex);
+        // 全部 is a view over a batch rather than a classification of a row, and a blank query never
+        // produces an answer, so neither can own a narrowed count.
+        if (selected == omni::insights::TypeFilterAll || omni::insights::IsBlankQuery(query)) {
+            return;
+        }
+        // The slots describe one text.  A different text starts from a clean slate rather than
+        // quoting a count from the previous question, which is the same rule the histogram follows.
+        if (implementation->typeFilterNarrowedQuery != query) {
+            implementation->typeFilterNarrowedCounts = {};
+            implementation->typeFilterNarrowedKnown = {};
+            implementation->typeFilterNarrowedMore = {};
+            implementation->typeFilterNarrowedQuery = query;
+        }
+        implementation->typeFilterNarrowedCounts[selected] = count;
+        implementation->typeFilterNarrowedKnown[selected] = true;
+        implementation->typeFilterNarrowedMore[selected] = more;
     }
 
     void MainWindow::RefreshTypeFilterLabels(std::wstring const& query)
@@ -3624,15 +3665,27 @@ namespace winrt::OmniRepere::implementation
         // that no longer holds, which is the honest version of a stale count.
         const bool haveCounts = !implementation->typeFilterCountsQuery.empty()
             && implementation->typeFilterCountsQuery == query;
-        const auto label = [this, haveCounts](std::uint32_t const index) -> std::wstring
+        // Two batches can speak for a tab, and they answer different questions.  A narrowed count is
+        // the tab's own answer -- the batch it asked for with an extension set contains only rows of
+        // that type -- so it wins whenever it belongs to this text.  The unfiltered histogram is the
+        // only number the other five tabs have, and it is only honest for this text as well.
+        const bool haveNarrowed = !implementation->typeFilterNarrowedQuery.empty()
+            && implementation->typeFilterNarrowedQuery == query;
+        const auto label = [this, haveCounts, haveNarrowed](std::uint32_t const index) -> std::wstring
         {
             // Normalized before it indexes the array: the tab count is a compile-time constant, so
             // a stray index must wrap onto a real tab rather than read past the end of it.
+            const std::uint32_t normalized = omni::insights::NormalizeTypeFilterIndex(index);
+            if (haveNarrowed && implementation->typeFilterNarrowedKnown[normalized]) {
+                const std::size_t count = implementation->typeFilterNarrowedCounts[normalized];
+                return implementation->typeFilterNarrowedMore[normalized]
+                    ? omni::insights::TypeFilterTabLabelMore(index, count)
+                    : omni::insights::TypeFilterTabLabel(index, count);
+            }
             if (!haveCounts) {
                 return omni::insights::TypeFilterTabName(index);
             }
-            const std::size_t count = implementation->typeFilterCounts[
-                omni::insights::NormalizeTypeFilterIndex(index)];
+            const std::size_t count = implementation->typeFilterCounts[normalized];
             return implementation->typeFilterCountsMore
                 ? omni::insights::TypeFilterTabLabelMore(index, count)
                 : omni::insights::TypeFilterTabLabel(index, count);
@@ -4629,13 +4682,38 @@ namespace winrt::OmniRepere::implementation
                 });
         }
         phase("render.dedupe", heldBatch != nullptr ? heldBatch->size() : hits.size());
-        // Counted here, before the projection and before the render cap: the six numbers describe
-        // an unfiltered batch, because only such a batch can speak for all six tabs.  An answer
-        // that already carries a type tab extension set leaves them as they were -- recounting it
-        // would report five zeros and one total -- and the labels fall back to bare names whenever
-        // the histogram no longer belongs to this text.
+        // Counted here, before the projection and before the render cap.  An unfiltered batch is the
+        // only batch that can speak for all six tabs, so it owns the histogram.  An answer that
+        // carries an extension set speaks for exactly one tab: recounting it into the histogram
+        // would report five zeros and one total, so its row count is recorded on that tab alone and
+        // the histogram is left describing the unfiltered batch it came from.
         if (filteredBatch) {
-            RefreshTypeFilterLabels(batchQuery);
+            // A page turn is more of an answer already counted, and its rows arrive under the same
+            // tab, so recounting it would only let the label chase a window that grows with the
+            // scroll.  The first batch is what the tab's own count describes.
+            if (!pageExtension) {
+                // A provisional projection and a local answer paint from the batch this window
+                // already holds, and only that batch can say how many of its rows are in this tab.
+                // Reading the incoming frame there reports zero for every filtered repaint -- the
+                // rows live in the held batch -- and would overwrite a count the daemon just sent.
+                std::vector<SearchResult> const& counted =
+                    heldBatch != nullptr ? *heldBatch : hits;
+                // A frame with no rows that is not the whole answer is a provisional projection or
+                // an empty streamed frame.  It cannot prove the tab holds nothing, so it records
+                // nothing; a final empty batch is a real answer of zero.
+                if (!counted.empty() || final) {
+                    std::size_t matching = 0;
+                    for (SearchResult const& hit : counted) {
+                        if (omni::insights::MatchesTypeFilter(
+                                implementation->typeFilter, hit.kind, hit.path)) {
+                            ++matching;
+                        }
+                    }
+                    NoteNarrowedTypeFilterCount(implementation->typeFilter, matching, batchQuery,
+                        moreRowsThanBatch);
+                }
+                RefreshTypeFilterLabels(batchQuery);
+            }
         }
         else if (pageExtension || heldBatch != nullptr) {
             // The histogram, the six labels and the batch kept for the tabs all describe an answer

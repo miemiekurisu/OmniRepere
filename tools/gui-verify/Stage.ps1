@@ -64,6 +64,28 @@ foreach ($source in @($modelsSource, $runtimeSource)) {
 # Junction-aware cleanup.  A staged tree may contain `models` and `runtime`
 # junctions; Remove-Item -Recurse would walk through them and delete the real
 # model store.  Reparse points are unlinked, never recursed into.
+
+# A staged daemon keeps DirectML.dll and its own image mapped, so a rebuild
+# cannot delete or overwrite those files.  When the file on disk is byte-for-byte
+# the payload the source tree would install, keeping it in place is exactly the
+# result a delete-then-copy would produce -- and it lets staging rebuild while
+# the index holds the generation a UAT session must not lose.  A locked file
+# whose contents differ is still a hard failure: silently keeping stale code
+# would make the staged tree lie about what was built.
+function Test-StagingPayloadIdentical {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Source)
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+        return $false
+    }
+    $existing = Get-Item -LiteralPath $Path -Force
+    $origin = Get-Item -LiteralPath $Source -Force
+    if ($existing.Length -ne $origin.Length) {
+        return $false
+    }
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq
+        (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash
+}
+
 function Remove-StagingEntry {
     param([Parameter(Mandatory)][string]$Path)
     $item = Get-Item -LiteralPath $Path -Force
@@ -83,7 +105,40 @@ function Remove-StagingEntry {
         Remove-Item -LiteralPath $Path -Force
         return
     }
-    Remove-Item -LiteralPath $Path -Force
+    try {
+        Remove-Item -LiteralPath $Path -Force
+    }
+    catch {
+        $relative = $Path.Substring($out.Length + 1)
+        foreach ($sourceRoot in @($GuiBin, $rustDir)) {
+            $candidate = Join-Path $sourceRoot $relative
+            if (Test-StagingPayloadIdentical -Path $Path -Source $candidate) {
+                return
+            }
+        }
+        throw ("cannot remove staged file that differs from the build: $Path -- " +
+            $_.Exception.Message)
+    }
+}
+
+function Install-StagingPayload {
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
+    $parent = Split-Path -Parent $Destination
+    if (-not (Test-Path -LiteralPath $parent -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    if (Test-Path -LiteralPath $Destination -PathType Leaf) {
+        if (Test-StagingPayloadIdentical -Path $Destination -Source $Source) {
+            return
+        }
+    }
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Destination -Force
+    }
+    catch {
+        throw ("cannot replace staged file while it is in use: $Destination -- " +
+            $_.Exception.Message)
+    }
 }
 
 if (Test-Path -LiteralPath $out) {
@@ -98,9 +153,16 @@ else {
     New-Item -ItemType Directory -Force -Path $out | Out-Null
 }
 
-Copy-Item -Path (Join-Path $GuiBin '*') -Destination $out -Recurse -Force
+# Copy the payload file by file so a file the running daemon holds open is
+# skipped when (and only when) it already carries the exact bytes being built.
+$payloadFiles = Get-ChildItem -LiteralPath $GuiBin -Recurse -File -Force |
+    Where-Object { $_.Extension -notin @('.pdb', '.ilk', '.exp', '.lib') }
+foreach ($payloadFile in $payloadFiles) {
+    $relative = $payloadFile.FullName.Substring($GuiBin.Length + 1)
+    Install-StagingPayload -Source $payloadFile.FullName -Destination (Join-Path $out $relative)
+}
 foreach ($name in $rustExes) {
-    Copy-Item -LiteralPath (Join-Path $rustDir $name) -Destination $out -Force
+    Install-StagingPayload -Source (Join-Path $rustDir $name) -Destination (Join-Path $out $name)
 }
 
 # PDB/ILK/EXP/LIB are build debris and make a staged app look like a build

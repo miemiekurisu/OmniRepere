@@ -82,6 +82,13 @@ namespace winrt::OmniRepere::implementation
         bool StepTypeFilter(bool forward);
         void NoteTypeFilterCounts(std::vector<omni::ipc::SearchResult> const& hits,
             std::wstring const& query, bool more);
+        // Records the count a single type tab answered with.  A tab that goes out as an extension
+        // set is answered by a batch that contains only rows of that tab, so its size is the tab's
+        // own count -- exact when the batch finished short of the cap, a lower bound otherwise.
+        // The unfiltered histogram cannot say this: its top-K can hold fifty videos and zero
+        // documents while the document tab is holding ten txt files.
+        void NoteNarrowedTypeFilterCount(std::uint32_t filterIndex, std::size_t count,
+            std::wstring const& query, bool more);
         void RefreshTypeFilterLabels(std::wstring const& query);
         // Whether the tab underlined already has its whole answer on screen, in which case the daemon
         // must not be asked at all -- see the guard in ApplyTypeFilter for what counts as whole.
