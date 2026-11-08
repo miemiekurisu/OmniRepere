@@ -137,6 +137,28 @@
   `saturated_backlog_is_lower_bound`、`heavy_disabled_with_backlog`、
   `heavy_disabled_and_idle_is_complete`。
 - 全量 probe：`LOGICPROBE_RESULT case=all passed=3804 failed=0`。
+
+### 实施记录（2026-11-09，视觉分离）
+
+**再次上报**：用户复看设置页仍认为“轻重任务的百分比进展没有分开”。UIA 复核显示两条 lane 在数据层一直是独立的：轻任务 `100%`（`140,430 / 140,566`，跳过 136），重任务 `38%`（`7,663 / 19,863`，未完成 12,200，进行中 16），`LightProgressBar.value=100`、`HeavyProgressBar.value=38`。真正的混淆来自**视觉**：两条 4px 进度条同为默认蓝色、紧贴排列、没有 lane 标题，第二条因此被读成第一条的续段。
+
+**GUI 版式（`apps/ps-gui-native/SettingsWindow.xaml`，提交 `76f6244`）**
+
+- 轻任务 lane：新增标题 `轻任务（文件索引）`；进度条 4px→6px，品牌蓝 `#FF0F6CBD`。
+- 重任务 lane：新增标题 `重任务（深度分析）` 与 1px 分隔线；进度条 4px→6px，琥珀 `#FFC77D0C`；文案 `SemiBold`。
+- 右侧服务按钮列由垂直居中改为顶部对齐，避免被读成“第二行属于按钮”。
+- 标题是静态 XAML 文本；`RenderServiceState` 与 `ServiceStatusLine.h` 的百分比算法未改动，无新增绑定。
+
+**验证**
+
+- `OmniRepere.exe --logic-probe --case statusline`：`LOGICPROBE_RESULT case=statusline passed=1316 failed=0`。
+- `tools/gui-verify/Unit.ps1`：`ROW_RECONCILE passed=18181 capacity=1697 seed=1380931411`。
+- staging 实例 UIA：`IndexLaneCaption=轻任务（文件索引）`、`HeavyLaneCaption=重任务（深度分析）`，两条 ProgressBar 位置独立（y=704 / y=769），截图 `_tmp/settings_lanes.png`。
+
+**遗留待办（未修）**
+
+- `ServiceDot`（`Ellipse`）不出现在 UIA 树中：读屏软件无法读取“已连接/未连接”，属可访问性缺口，需要改带 `AutomationProperties.Name` 的图元或补 `AutomationPeer`。
+
 ### 代码参考
 
 - `apps/ps-gui-native/insights/ServiceStatusLine.h:39-51`（ProgressPercent）

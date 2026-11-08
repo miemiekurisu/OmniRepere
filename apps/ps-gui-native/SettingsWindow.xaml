@@ -709,7 +709,7 @@
                         heavy work (deep analysis) progress at unrelated rates, so each lane owns
                         a caption, a bar colour and a percentage of its own.  Sharing one accent
                         colour made the second bar read as a segment of the first one
-                        (KI-2026-11-08).
+                        (KI-2026-11-01-01).
                     -->
                     <StackPanel Spacing="4">
                         <TextBlock
