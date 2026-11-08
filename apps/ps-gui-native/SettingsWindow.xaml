@@ -702,9 +702,22 @@
                 <StackPanel
                     Grid.Column="1"
                     Orientation="Vertical"
-                    Spacing="10"
+                    Spacing="6"
                     VerticalAlignment="Center">
+                    <!--
+                        Two lanes, two denominators.  Light work (census + file indexing) and
+                        heavy work (deep analysis) progress at unrelated rates, so each lane owns
+                        a caption, a bar colour and a percentage of its own.  Sharing one accent
+                        colour made the second bar read as a segment of the first one
+                        (KI-2026-11-08).
+                    -->
                     <StackPanel Spacing="4">
+                        <TextBlock
+                            x:Name="IndexLaneCaption"
+                            AutomationProperties.AutomationId="IndexLaneCaption"
+                            Text="轻任务（文件索引）"
+                            FontSize="11"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock
                             x:Name="IndexProgressText"
                             AutomationProperties.AutomationId="IndexProgressText"
@@ -716,8 +729,9 @@
                             x:Name="LightProgressBar"
                             AutomationProperties.AutomationId="LightProgressBar"
                             AutomationProperties.Name="轻任务进度"
-                            Height="4"
-                            MinHeight="4"
+                            Height="6"
+                            MinHeight="6"
+                            Foreground="#FF0F6CBD"
                             Maximum="100"
                             Value="0"
                             Visibility="Collapsed" />
@@ -726,17 +740,30 @@
                         x:Name="HeavyLanePanel"
                         Spacing="4"
                         Visibility="Collapsed">
+                        <Rectangle
+                            Height="1"
+                            Margin="0,4,0,2"
+                            Opacity="0.35"
+                            Fill="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock
+                            x:Name="HeavyLaneCaption"
+                            AutomationProperties.AutomationId="HeavyLaneCaption"
+                            Text="重任务（深度分析）"
+                            FontSize="11"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock
                             x:Name="HeavyProgressText"
                             AutomationProperties.AutomationId="HeavyProgressText"
+                            FontWeight="SemiBold"
                             TextWrapping="NoWrap"
                             TextTrimming="CharacterEllipsis" />
                         <ProgressBar
                             x:Name="HeavyProgressBar"
                             AutomationProperties.AutomationId="HeavyProgressBar"
                             AutomationProperties.Name="重任务进度"
-                            Height="4"
-                            MinHeight="4"
+                            Height="6"
+                            MinHeight="6"
+                            Foreground="#FFC77D0C"
                             Maximum="100"
                             Value="0"
                             Visibility="Collapsed" />
@@ -753,7 +780,8 @@
                     Grid.Column="2"
                     Orientation="Horizontal"
                     Spacing="8"
-                    VerticalAlignment="Center">
+                    VerticalAlignment="Top"
+                    Margin="0,2,0,0">
                     <Button
                         x:Name="ServiceRestartButton"
                         AutomationProperties.AutomationId="ServiceRestartButton"
