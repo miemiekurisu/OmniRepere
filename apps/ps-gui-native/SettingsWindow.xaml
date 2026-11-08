@@ -702,12 +702,18 @@
                 <StackPanel
                     Grid.Column="1"
                     Orientation="Vertical"
-                    Spacing="2"
+                    Spacing="6"
                     VerticalAlignment="Center">
                     <TextBlock
                         x:Name="IndexProgressText"
                         AutomationProperties.AutomationId="IndexProgressText"
                         Text="后台索引服务未连接"
+                        TextWrapping="NoWrap"
+                        TextTrimming="CharacterEllipsis" />
+                    <TextBlock
+                        x:Name="HeavyProgressText"
+                        AutomationProperties.AutomationId="HeavyProgressText"
+                        TextWrapping="NoWrap"
                         TextTrimming="CharacterEllipsis" />
                     <TextBlock
                         x:Name="StatusText"

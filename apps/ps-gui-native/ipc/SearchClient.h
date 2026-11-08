@@ -192,6 +192,18 @@ namespace omni::ipc
         bool heavyPendingSaturated{};
         std::uint64_t heavyInFlight{};
         bool heavyEnabled{ true };
+        // KI-2026-11-08: durable heavy completions.  The denominator of the
+        // separated heavy progress line is `heavyDone + heavyPending`; an
+        // in-flight job still holds its pending row, so it is not added.
+        // A daemon older than v24 sends nothing and these default to zero.
+        std::uint64_t heavyDone{};
+        bool heavyDoneSaturated{};
+        // KI-2026-11-08: true when every enabled, reachable root has published
+        // a complete census denominator. A daemon older than v25 sends nothing,
+        // so `censusSettledKnown` stays false and the caller falls back to its
+        // watcher/offline heuristic instead of trusting the default.
+        bool censusSettledKnown{};
+        bool censusSettled{};
     };
 
     struct SearchRequest

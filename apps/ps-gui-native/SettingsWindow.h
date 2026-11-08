@@ -34,6 +34,23 @@ namespace winrt::OmniRepere::implementation
         // healthy line stays short.
         std::uint64_t skippedFiles = 0;
 
+        // True when at least one enabled root still reports needsReconcile, i.e.
+        // its census has not settled.  Summed counters can line up with the old
+        // denominator in that window, so the light line uses this bit to refuse
+        // the "已完成" badge until every walk has published its own census.
+        bool censusPending = false;
+
+        // True only when every enabled root has published a census already, so
+        // `expectedFiles` covers the whole enabled tree.  The engine registers
+        // roots asynchronously and reports the live counters of a root it has
+        // not registered yet as zeros, so a frame taken during startup sums a
+        // partial tree; the light line then reports progress without a
+        // percentage instead of dividing by a fraction of the corpus
+        // (KI-2026-11-08 startup frame).  A daemon that cannot answer an empty
+        // root list is left settled: `expectedFiles` is then zero and the line
+        // already refuses a denominator on its own.
+        bool censusSettled = true;
+
         std::uint64_t pendingChanges = 0;
 
         std::uint64_t heavyPending = 0;
@@ -43,9 +60,18 @@ namespace winrt::OmniRepere::implementation
         // still present for those, so completion needs both counters at zero.
         std::uint64_t heavyInFlight = 0;
 
+        // Durable heavy completions, the numerator of the heavy progress line
+        // (KI-2026-11-08).  The denominator is done + pending; `heavyInFlight`
+        // is not added because an in-flight job still holds its pending row.
+        std::uint64_t heavyDone = 0;
+
         // True when the durable backlog census hit its page budget, making
         // `heavyPending` a lower bound rather than an exact depth.
         bool heavyPendingSaturated = false;
+
+        // True when the completion census hit its page budget, making
+        // `heavyDone` (and therefore the denominator) a lower bound.
+        bool heavyDoneSaturated = false;
 
         // Whether the backend can run deep analysis at all.  False means a
         // non-zero backlog will never drain on its own.
@@ -57,6 +83,13 @@ namespace winrt::OmniRepere::implementation
         // so instead of rendering the zeros of a default-constructed snapshot, which would
         // read as "0 files, finished" against a service that is actually answering.
         bool counts = false;
+
+        // Identity of the scan-root set this observation saw.  The initial Load can beat
+        // the daemon's root registration and paint an empty list, so the renderer compares
+        // this against the set the rows were painted from and asks for one reload when the
+        // two disagree (KI-2026-11-09 startup race).  It stays empty when IndexStatus could
+        // not be read, because a failed probe is not evidence that the roots changed.
+        std::wstring rootSignature;
     };
 
     struct SettingsWindow : SettingsWindowT<SettingsWindow>
@@ -104,6 +137,10 @@ namespace winrt::OmniRepere::implementation
         friend struct SettingsSubmitHelper;
 
         void SubmitLoad();
+        // Probe-driven refresh of the scan-root rows.  Unlike SubmitLoad it reports a full
+        // queue quietly: the user did not ask for this request, so a transient rejection must
+        // not replace the action line with an error sentence.
+        void SubmitRootsReload();
         void SubmitAddRoot(std::wstring const& root, std::wstring const& label);
         void AddRootFromInput();
         void SubmitRemoveRoot(std::int64_t rootId);

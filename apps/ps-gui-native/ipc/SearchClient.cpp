@@ -1710,6 +1710,21 @@ namespace omni::ipc
         status.heavyPendingSaturated = reader.Byte() != 0;
         status.heavyInFlight = reader.Varint();
         status.heavyEnabled = reader.Byte() != 0;
+        // KI-2026-11-08 trailing completion census.  A v23 daemon ends right
+        // here; a frame that stops inside the new group still trips the
+        // reader's truncation check.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.heavyDone = reader.Varint();
+        status.heavyDoneSaturated = reader.Byte() != 0;
+        // KI-2026-11-08 census-settled tail. A v24 daemon ends right here and
+        // leaves `censusSettledKnown` false, which is the documented fallback.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.censusSettled = reader.Byte() != 0;
+        status.censusSettledKnown = true;
         return status;
     }
 

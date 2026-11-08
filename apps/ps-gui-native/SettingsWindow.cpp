@@ -166,6 +166,12 @@ namespace winrt::OmniRepere::implementation
         constexpr std::size_t MaxExportPathChars = 4096;
         constexpr wchar_t const* DiagnosticsLogVariable = L"OMNIREPERE_GUI_DIAG";
 
+        // The startup root race resolves in one reload; a daemon that keeps answering with a
+        // different set than the rows it also painted is broken in a way a fourth request will
+        // not fix, so the automatic reload spends a small bounded budget and then stops.  A
+        // successful RenderRoots refunds the budget.
+        constexpr std::uint32_t MaxRootsReloadAttempts = 3;
+
         // The lamp and the progress line.  One probe per second is plenty for a progress
         // read-out, and because the queue coalesces by kind a daemon that answers slowly can
         // never be backed up by the timer (AGENTS.md 1: bounded queues, bounded retries).
@@ -573,15 +579,35 @@ namespace winrt::OmniRepere::implementation
                 std::vector<std::uint64_t> rootIndexed;
                 std::vector<std::uint64_t> rootExpected;
                 std::vector<std::uint64_t> rootSkipped;
+                std::vector<bool> rootEnabled;
+                bool censusPending = false;
+                bool censusSettled = true;
                 rootPaths.reserve(index.roots.size());
                 rootIndexed.reserve(index.roots.size());
                 rootExpected.reserve(index.roots.size());
                 rootSkipped.reserve(index.roots.size());
+                rootEnabled.reserve(index.roots.size());
                 for (omni::ipc::IndexRootStatus const& root : index.roots) {
                     rootPaths.push_back(root.path);
                     rootIndexed.push_back(root.indexedFiles);
                     rootExpected.push_back(root.expectedFiles);
                     rootSkipped.push_back(root.skippedFiles);
+                    rootEnabled.push_back(root.enabled);
+                    // A paused root owns no census obligation: it is deliberately
+                    // not walking, and blocking the whole line on it would report
+                    // "still scanning" forever.  An enabled root that wants a
+                    // reconcile has not published a settled denominator yet.
+                    censusPending = censusPending || (root.enabled && root.needsReconcile);
+                    // A root whose census never landed reports `expectedFiles == 0`
+                    // for this whole frame, so the sum below would cover only the
+                    // roots that did publish one.  An unregistered root is also the
+                    // only zero-census case that has no watcher yet; a registered
+                    // empty directory still runs one, and an offline root must not
+                    // hold the whole line in "still scanning".
+                    if (root.enabled && !root.offline
+                        && root.expectedFiles == 0 && !root.watcherAlive) {
+                        censusSettled = false;
+                    }
                 }
                 // A scan root nested under a root that appears earlier on the wire is walked
                 // twice by the backend, so summing the raw per-root counters reports more files
@@ -591,10 +617,21 @@ namespace winrt::OmniRepere::implementation
                 snapshot.indexedFiles = insights::SumUniqueRootCounts(rootPaths, rootIndexed);
                 snapshot.expectedFiles = insights::SumUniqueRootCounts(rootPaths, rootExpected);
                 snapshot.skippedFiles = insights::SumUniqueRootCounts(rootPaths, rootSkipped);
+                snapshot.rootSignature = insights::RootSetSignature(rootPaths, rootEnabled);
+                snapshot.censusPending = censusPending;
+                // A v25 daemon answers this explicitly. Its bit also covers the
+                // startup window where a root is registered and its watcher is
+                // already alive but the first complete census has not landed, a
+                // case the watcher heuristic below cannot distinguish from a
+                // settled empty root. Older daemons keep the heuristic.
+                snapshot.censusSettled = index.censusSettledKnown
+                    ? index.censusSettled : censusSettled;
                 snapshot.pendingChanges = index.pendingChanges;
                 snapshot.heavyPending = index.heavyPending;
+                snapshot.heavyDone = index.heavyDone;
                 snapshot.heavyInFlight = index.heavyInFlight;
                 snapshot.heavyPendingSaturated = index.heavyPendingSaturated;
+                snapshot.heavyDoneSaturated = index.heavyDoneSaturated;
                 snapshot.heavyEnabled = index.heavyEnabled;
                 snapshot.paused = index.paused;
                 snapshot.detail = L"索引服务已连接 · 服务版本 " + version;
@@ -607,6 +644,19 @@ namespace winrt::OmniRepere::implementation
             catch (...) {
                 snapshot.detail = L"查询服务在线（" + version + L"），索引服务未响应。";
             }
+        }
+
+        // Re-observes the strip inside a render that already changed the scan-root set.
+        // The 1 Hz poll would eventually repaint, but until it does the lamp and the census
+        // describe the previous root set, which is exactly the "new folder changed nothing"
+        // report.  A failed probe is not a failed mutation: it only paints the lamp red and
+        // leaves the action line for the mutation's own status text.
+        void RefreshServiceSnapshot(omni::ipc::SearchClient& client,
+            std::optional<ServiceSnapshot>& probe)
+        {
+            ServiceSnapshot snapshot;
+            ProbeService(client, snapshot);
+            probe = std::move(snapshot);
         }
 
     }
@@ -635,6 +685,17 @@ namespace winrt::OmniRepere::implementation
         // the next 1 Hz probe to arrive.
         bool serviceBusy = false;
         bool lastServiceConnected = false;
+        // The root-set signature the visible rows were painted from.  Written by RenderRoots
+        // on the UI thread, read by RenderServiceState on the same thread; a probe that sees a
+        // different signature asks for one reload instead of leaving the list stale.
+        std::wstring lastRootSignature;
+        // Retry guard for that reload, so a daemon that keeps refusing the Load cannot turn
+        // the one-second probe into a one-second request storm.
+        std::chrono::steady_clock::time_point lastRootsReload{};
+        // Remaining automatic reloads before the probe stops asking.  Refunded by the next
+        // successful RenderRoots, which is also the only event that can make the signatures
+        // agree again.
+        std::uint32_t rootsReloadAttempts = 0;
         std::wstring serviceBusyText;
 
         ~Implementation()
@@ -655,7 +716,11 @@ namespace winrt::OmniRepere::implementation
     // place, and rejects with a visible error when the queue is full.
     struct SettingsSubmitHelper
     {
-        static bool Submit(SettingsWindow& window, PendingAction action, wchar_t const* busyStatus)
+        // quietReject is for requests the user did not initiate (the probe-driven root
+        // reload).  It suppresses only the queue-full sentence; the action line belongs to
+        // whatever the user last clicked, and a background refresh must not overwrite it.
+        static bool Submit(SettingsWindow& window, PendingAction action, wchar_t const* busyStatus,
+            bool quietReject = false)
         {
             if (!window.implementation) {
                 return false;
@@ -669,7 +734,9 @@ namespace winrt::OmniRepere::implementation
                 accepted = window.implementation->queue.Push(action.kind, std::move(action));
             }
             if (!accepted) {
-                window.RenderStatus(L"设置操作队列已满，本次操作已拒绝。", true);
+                if (!quietReject) {
+                    window.RenderStatus(L"设置操作队列已满，本次操作已拒绝。", true);
+                }
                 return false;
             }
             window.implementation->signal.notify_one();
@@ -685,8 +752,9 @@ namespace winrt::OmniRepere::implementation
     {
         InitializeComponent();
         if (StatusBar() == nullptr) {
-            const std::array<const wchar_t*, 55> controlNames{
+            const std::array<const wchar_t*, 56> controlNames{
                 L"StatusBar", L"ServiceDot", L"StatusText", L"IndexProgressText",
+                L"HeavyProgressText",
                 L"ServiceControlButton", L"ServiceRestartButton",
                 L"NewRootBox", L"AddRootButton", L"RefreshButton",
                 L"RootList", L"ToggleRootButton", L"RemoveRootButton", L"ReconcileRootButton",
@@ -904,6 +972,7 @@ namespace winrt::OmniRepere::implementation
                         // already reports service health and index counts; leaving the
                         // action line blank until the first click avoids a permanent
                         // "settings synced" banner that says nothing about the index.
+                        RefreshServiceSnapshot(client, probe);
                         status.clear();
                         break;
                     }
@@ -911,16 +980,19 @@ namespace winrt::OmniRepere::implementation
                         status = client.AddRoot(action.rootPath, action.label);
                         roots = client.ListRoots();
                         excludes = client.GetExcludeDirs();
+                        RefreshServiceSnapshot(client, probe);
                         break;
                     case ActionKind::RemoveRoot:
                         status = client.RemoveRoot(action.rootId);
                         roots = client.ListRoots();
                         excludes = client.GetExcludeDirs();
+                        RefreshServiceSnapshot(client, probe);
                         break;
                     case ActionKind::ToggleRoot:
                         status = client.SetRoot(action.rootId, action.enabled);
                         roots = client.ListRoots();
                         excludes = client.GetExcludeDirs();
+                        RefreshServiceSnapshot(client, probe);
                         break;
                     case ActionKind::ExcludeRules:
                         status = client.SetExcludeDirs(action.excludeRules);
@@ -1205,11 +1277,17 @@ namespace winrt::OmniRepere::implementation
                         break;
                     }
                     case ActionKind::ReconcileRoot:
+                    {
                         status = client.ReconcileRoot(action.rootId);
+                        RefreshServiceSnapshot(client, probe);
                         break;
+                    }
                     case ActionKind::RescanRoot:
+                    {
                         status = client.RescanRoot(action.rootId);
+                        RefreshServiceSnapshot(client, probe);
                         break;
+                    }
                     case ActionKind::Diagnostics:
                         diagnostics = BuildDiagnosticsText(client);
                         status = L"诊断信息已读取";
@@ -2101,6 +2179,13 @@ namespace winrt::OmniRepere::implementation
         SettingsSubmitHelper::Submit(*this, std::move(action), nullptr);
     }
 
+    void SettingsWindow::SubmitRootsReload()
+    {
+        PendingAction action;
+        action.kind = ActionKind::Load;
+        SettingsSubmitHelper::Submit(*this, std::move(action), nullptr, true);
+    }
+
     void SettingsWindow::SubmitAddRoot(std::wstring const& root, std::wstring const& label)
     {
         PendingAction action;
@@ -2411,7 +2496,13 @@ namespace winrt::OmniRepere::implementation
     void SettingsWindow::RenderRoots(std::vector<omni::ipc::RootInfo> const& roots)
     {
         implementation->rootItems.Clear();
+        std::vector<std::wstring> paths;
+        std::vector<bool> enabled;
+        paths.reserve(roots.size());
+        enabled.reserve(roots.size());
         for (omni::ipc::RootInfo const& root : roots) {
+            paths.push_back(root.path);
+            enabled.push_back(root.enabled);
             auto item = winrt::make<implementation::RootSettingsItem>();
             item.RootId(root.id);
             item.Label(root.label.empty() ? root.path : root.label);
@@ -2420,6 +2511,10 @@ namespace winrt::OmniRepere::implementation
             item.Status(root.enabled ? L"已启用" : L"已暂停");
             implementation->rootItems.Append(item);
         }
+        implementation->lastRootSignature = insights::RootSetSignature(paths, enabled);
+        // A successful paint is the retry budget's reset: whatever the probe saw before this
+        // response landed no longer describes the rows on screen.
+        implementation->rootsReloadAttempts = 0;
     }
 
     void SettingsWindow::RenderStatus(std::wstring const& status, bool isError)
@@ -2446,32 +2541,84 @@ namespace winrt::OmniRepere::implementation
         if (ServiceDot() == nullptr || IndexProgressText() == nullptr) {
             return;
         }
+        const bool wasConnected = implementation && implementation->lastServiceConnected;
         ServiceDot().Fill(LampBrush(snapshot.connected ? LampGreen : LampRed));
         if (implementation) {
             implementation->lastServiceConnected = snapshot.connected;
         }
+        // A load that raced the backend's startup leaves a transport failure in the action
+        // line.  The green lamp then contradicts it forever, because the one second probe
+        // deliberately never repaints StatusText.  Clear only a transport sentence, and only
+        // on the transition to connected, so a real action error is never swallowed.
+        if (snapshot.connected && !wasConnected && StatusText() != nullptr) {
+            const winrt::hstring current = StatusText().Text();
+            const std::wstring text{ current.c_str(), current.size() };
+            if (text.rfind(L"daemon ", 0) == 0) {
+                RenderStatus(std::wstring{}, false);
+            }
+        }
+        // A reconnect is exactly the event that can make the rows and the probe agree again,
+        // so it refunds the automatic reload budget as well.
+        if (snapshot.connected && !wasConnected && implementation) {
+            implementation->rootsReloadAttempts = 0;
+        }
 
         // The wording lives in insights/ServiceStatusLine.h so LogicProbe can verify every
-        // branch without a window; this method only paints the result.
-        const std::wstring progress = insights::ServiceProgressLine(
+        // branch without a window; this method only paints the result.  Light and heavy work
+        // are two independent fractions: the census line must never be capped by the
+        // deep-analysis backlog, and each line keeps its own denominator (KI-2026-11-08).
+        const std::wstring light = insights::ServiceLightProgressLine(
             snapshot.connected,
             snapshot.counts,
             snapshot.indexedFiles,
             snapshot.expectedFiles,
             snapshot.skippedFiles,
             snapshot.pendingChanges,
-            snapshot.heavyPending,
-            snapshot.heavyInFlight,
-            snapshot.heavyPendingSaturated,
-            snapshot.heavyEnabled,
-            snapshot.paused);
-        IndexProgressText().Text(winrt::hstring{ progress });
+            snapshot.paused,
+            snapshot.censusPending,
+            snapshot.censusSettled);
+        IndexProgressText().Text(winrt::hstring{ light });
+        if (HeavyProgressText() != nullptr) {
+            const std::wstring heavy = insights::ServiceHeavyProgressLine(
+                snapshot.connected,
+                snapshot.counts,
+                snapshot.heavyDone,
+                snapshot.heavyPending,
+                snapshot.heavyInFlight,
+                snapshot.heavyPendingSaturated,
+                snapshot.heavyDoneSaturated,
+                snapshot.heavyEnabled);
+            HeavyProgressText().Text(winrt::hstring{ heavy });
+            HeavyProgressText().Visibility(heavy.empty()
+                ? Microsoft::UI::Xaml::Visibility::Collapsed
+                : Microsoft::UI::Xaml::Visibility::Visible);
+        }
         // SetToolTip rather than the XAML attached-property read: the projection exposes the
         // attached property only as Get/Set, and a null value is how the tip gets cleared again
         // once a failure reason turns into a healthy line.
         winrt::Windows::Foundation::IInspectable const tip = snapshot.detail.empty()
             ? nullptr : winrt::box_value(winrt::hstring{ snapshot.detail });
         Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(IndexProgressText(), tip);
+
+        // The rows are painted from the initial Load and from mutation replies; the probe is
+        // the only observer that keeps running afterwards.  An initial Load can land before
+        // the daemon registers the configured roots and paint an empty list, so a probe that
+        // sees a different root signature asks for one reload.  RenderRoots records the
+        // signature, which stops this at the next tick once the reload lands; the cooldown
+        // keeps a daemon that refuses the Load from turning the poll into a request storm, and
+        // the attempt budget stops a daemon whose two answers can never agree.
+        if (implementation && snapshot.connected && snapshot.counts
+            && snapshot.rootSignature != implementation->lastRootSignature) {
+            const auto now = std::chrono::steady_clock::now();
+            if (implementation->lastRootsReload == std::chrono::steady_clock::time_point{}
+                || now - implementation->lastRootsReload >= std::chrono::seconds(2)) {
+                if (implementation->rootsReloadAttempts < MaxRootsReloadAttempts) {
+                    ++implementation->rootsReloadAttempts;
+                    implementation->lastRootsReload = now;
+                    SubmitRootsReload();
+                }
+            }
+        }
 
         // One button, two meanings.  `serviceBusy` wins over the lamp so a second click
         // cannot race the worker that is already waiting on the endpoint.
@@ -2576,6 +2723,9 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"IndexProgressText") {
             IndexProgressText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
+        }
+        else if (name == L"HeavyProgressText") {
+            HeavyProgressText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
         }
         else if (name == L"ServiceControlButton") {
             ServiceControlButton(target.as<Microsoft::UI::Xaml::Controls::Button>());

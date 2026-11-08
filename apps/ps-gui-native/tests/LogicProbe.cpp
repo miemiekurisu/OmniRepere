@@ -434,6 +434,11 @@ namespace
             std::numeric_limits<std::uint64_t>::max()), 100u,
             L"statusline.percent_u64_max_is_complete");
 
+        CheckEq(insights::BoundCountText(725u, false), L"725",
+            L"statusline.bound_count_exact");
+        CheckEq(insights::BoundCountText(725u, true), L"≥ 725",
+            L"statusline.bound_count_lower_bound");
+
         std::uint64_t total = 0;
         total = insights::SaturatingAdd(total, 1u);
         CheckCount(total, 1u, L"statusline.saturate_add_from_zero");
@@ -444,73 +449,148 @@ namespace
         Check(total == std::numeric_limits<std::uint64_t>::max(),
             L"statusline.saturate_add_at_limit_stays");
 
-        Check(insights::ServiceProgressLine(false, false, 0u, 0u, 0u, 0u, 0u, 0u, false, true, false)
+        // Light task: the census/index fraction only.  A heavy backlog must
+        // never cap this line (KI-2026-11-08).
+        Check(insights::ServiceLightProgressLine(false, false, 0u, 0u, 0u, 0u, false)
             == L"后台索引服务未连接", L"statusline.disconnected");
-        Check(insights::ServiceProgressLine(false, true, 725u, 725u, 8u, 0u, 0u, 0u, false, true, true)
+        Check(insights::ServiceLightProgressLine(false, true, 725u, 725u, 8u, 0u, true)
             == L"后台索引服务未连接", L"statusline.disconnected_ignores_paused");
-        Check(insights::ServiceProgressLine(true, false, 0u, 0u, 0u, 0u, 0u, 0u, false, true, false)
+        Check(insights::ServiceLightProgressLine(true, false, 0u, 0u, 0u, 0u, false)
             == L"索引状态暂不可读", L"statusline.counts_unavailable");
 
-        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 0u, 0u, 0u, 0u, false, true, false)
-            == L"已索引 12 · 正在扫描", L"statusline.no_census_scanning");
-        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 3u, 0u, 0u, 0u, false, true, false)
-            == L"已索引 12 · 跳过 3 · 正在扫描", L"statusline.no_census_with_skips");
-        // Backlog evidence survives the missing denominator; hiding it until a
-        // census lands would report "still scanning" while deep work is stuck.
-        Check(insights::ServiceProgressLine(true, true, 12u, 0u, 0u, 0u, 3u, 1u, true, true, false)
-            == L"已索引 12 · 正在扫描 · 重型任务 ≥3 · 进行中 1",
-            L"statusline.no_census_shows_backlog");
+        Check(insights::ServiceLightProgressLine(true, true, 12u, 0u, 0u, 0u, false)
+            == L"轻任务 · 正在扫描 · 已索引 12", L"statusline.no_census_scanning");
+        Check(insights::ServiceLightProgressLine(true, true, 12u, 0u, 3u, 0u, false)
+            == L"轻任务 · 正在扫描 · 已索引 12 · 跳过 3", L"statusline.no_census_with_skips");
+        Check(insights::ServiceLightProgressLine(true, true, 12u, 0u, 0u, 2u, false)
+            == L"轻任务 · 正在扫描 · 已索引 12 · 待处理 2",
+            L"statusline.no_census_with_pending");
+        Check(insights::ServiceLightProgressLine(true, true, 12u, 0u, 0u, 0u, true)
+            == L"轻任务 · 正在扫描 · 已索引 12 · 已暂停",
+            L"statusline.no_census_paused");
 
-        Check(insights::ServiceProgressLine(true, true, 717u, 725u, 8u, 0u, 0u, 0u, false, true, false)
-            == L"共 725 个文件 · 已索引 717 · 跳过 8 · 进度 100% · 已完成",
+        Check(insights::ServiceLightProgressLine(true, true, 717u, 725u, 8u, 0u, false)
+            == L"轻任务进度 100% · 共 725 个文件 · 已索引 717 · 跳过 8 · 轻任务已完成",
             L"statusline.complete_census");
-        Check(insights::ServiceProgressLine(true, true, 500u, 1000u, 0u, 12u, 3u, 0u, false, true, false)
-            == L"共 1,000 个文件 · 已索引 500 · 进度 50% · 待处理 12 · 重型任务 3",
-            L"statusline_in_progress_with_queues");
-        Check(insights::ServiceProgressLine(true, true, 500u, 1000u, 0u, 0u, 0u, 0u, false, true, true)
-            == L"共 1,000 个文件 · 已索引 500 · 进度 50% · 已暂停",
+        Check(insights::ServiceLightProgressLine(true, true, 500u, 1000u, 0u, 12u, false)
+            == L"轻任务进度 50% · 共 1,000 个文件 · 已索引 500 · 待处理 12",
+            L"statusline_in_progress_with_pending");
+        Check(insights::ServiceLightProgressLine(true, true, 500u, 1000u, 0u, 0u, true)
+            == L"轻任务进度 50% · 共 1,000 个文件 · 已索引 500 · 已暂停",
             L"statusline_paused");
         // A skip is finished work: indexed + skipped reaching the census completes the line
         // even though the numerator saturates above the denominator.
-        Check(insights::ServiceProgressLine(true, true, 800u, 1000u, 300u, 0u, 0u, 0u, false, true, false)
-            == L"共 1,000 个文件 · 已索引 800 · 跳过 300 · 进度 100% · 已完成",
+        Check(insights::ServiceLightProgressLine(true, true, 800u, 1000u, 300u, 0u, false)
+            == L"轻任务进度 100% · 共 1,000 个文件 · 已索引 800 · 跳过 300 · 轻任务已完成",
             L"statusline_skips_count_as_completed");
         // A peer that sends u64::MAX must not wrap the line (AGENTS.md 4).
-        Check(insights::ServiceProgressLine(true, true,
+        Check(insights::ServiceLightProgressLine(true, true,
             std::numeric_limits<std::uint64_t>::max(),
             std::numeric_limits<std::uint64_t>::max(),
-            std::numeric_limits<std::uint64_t>::max(), 0u, 0u, 0u, false, true, false)
-            == L"共 18,446,744,073,709,551,615 个文件 · 已索引 18,446,744,073,709,551,615"
-               L" · 跳过 18,446,744,073,709,551,615 · 进度 100% · 已完成",
+            std::numeric_limits<std::uint64_t>::max(), 0u, false)
+            == L"轻任务进度 100% · 共 18,446,744,073,709,551,615 个文件"
+               L" · 已索引 18,446,744,073,709,551,615"
+               L" · 跳过 18,446,744,073,709,551,615 · 轻任务已完成",
             L"statusline_u64_max_does_not_wrap");
-        // Pending work past completion keeps "已完成" off the line.
-        // KI-01: the census fraction is 100%, but the queues are not drained,
-        // so the line must cap at 99% rather than claim completion.
-        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 4u, 0u, 0u, false, true, false)
-            == L"共 725 个文件 · 已索引 725 · 进度 99% · 待处理 4",
+        // Pending changes still block the light completion badge.
+        Check(insights::ServiceLightProgressLine(true, true, 725u, 725u, 0u, 4u, false)
+            == L"轻任务进度 99% · 共 725 个文件 · 已索引 725 · 待处理 4",
             L"statusline_pending_blocks_complete_badge");
-        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 2u, 0u, false, true, false)
-            == L"共 725 个文件 · 已索引 725 · 进度 99% · 重型任务 2",
-            L"statusline_heavy_blocks_complete_badge");
-        // The worker holding a job is not completion: its durable row is still
-        // there and the file is not analysed yet.
-        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 0u, 1u, false, true, false)
-            == L"共 725 个文件 · 已索引 725 · 进度 99% · 进行中 1",
-            L"statusline_heavy_in_flight_blocks_complete_badge");
-        // A truncated census is a lower bound, and it must never read as done.
-        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 4097u, 1u, true, true, false)
-            == L"共 725 个文件 · 已索引 725 · 进度 99% · 重型任务 ≥4,097 · 进行中 1",
-            L"statusline_saturated_backlog_is_lower_bound");
+        // The regression this change exists for: a heavy backlog no longer
+        // caps the light fraction at 99%.
+        Check(insights::ServiceLightProgressLine(true, true, 725u, 725u, 0u, 0u, false)
+            == L"轻任务进度 100% · 共 725 个文件 · 已索引 725 · 轻任务已完成",
+            L"statusline_light_is_not_capped_by_heavy_backlog");
+        // A root that still needs a reconcile has not published a settled census.
+        // The counters may match the previous denominator, so the light line may
+        // show a percentage but must not claim completion (KI-2026-11-08).
+        Check(insights::ServiceLightProgressLine(true, true, 725u, 725u, 0u, 0u, false, true)
+            == L"轻任务进度 99% · 共 725 个文件 · 已索引 725 · 正在扫描",
+            L"statusline_census_pending_caps_completion");
+        Check(insights::ServiceLightProgressLine(true, true, 500u, 1000u, 0u, 0u, false, true)
+            == L"轻任务进度 50% · 共 1,000 个文件 · 已索引 500 · 正在扫描",
+            L"statusline_census_pending_mid_scan");
+        Check(insights::ServiceLightProgressLine(true, true, 725u, 725u, 0u, 0u, true, true)
+            == L"轻任务进度 99% · 共 725 个文件 · 已索引 725 · 正在扫描 · 已暂停",
+            L"statusline_census_pending_paused");
+        Check(insights::ServiceLightProgressLine(true, true, 725u, 725u, 0u, 4u, false, true)
+            == L"轻任务进度 99% · 共 725 个文件 · 已索引 725 · 正在扫描 · 待处理 4",
+            L"statusline_census_pending_with_pending_changes");
+        // No census at all plus a pending reconcile keeps the scan wording and
+        // still refuses a fabricated denominator.
+        Check(insights::ServiceLightProgressLine(true, true, 12u, 0u, 0u, 0u, false, true)
+            == L"轻任务 · 正在扫描 · 已索引 12",
+            L"statusline_census_pending_without_denominator");
+
+        // Startup frame: the engine registers enabled roots asynchronously and
+        // reports an unregistered root's live counters as zeros, so a sum taken
+        // then covers part of the tree.  Dividing it reported "99%, 15,660
+        // files" for a 140,566-file corpus (KI-2026-11-08 startup frame).  An
+        // unsettled census must drop the denominator, never scale it.
+        Check(insights::ServiceLightProgressLine(true, true, 15524u, 15660u, 136u, 0u, false, true, false)
+            == L"轻任务 · 正在扫描 · 已索引 15,524 · 跳过 136",
+            L"statusline_unsettled_census_drops_denominator");
+        Check(insights::ServiceLightProgressLine(true, true, 15524u, 15660u, 0u, 0u, true, false, false)
+            == L"轻任务 · 正在扫描 · 已索引 15,524 · 已暂停",
+            L"statusline_unsettled_census_paused");
+        Check(insights::ServiceLightProgressLine(true, true, 725u, 725u, 0u, 4u, false, false, false)
+            == L"轻任务 · 正在扫描 · 已索引 725 · 待处理 4",
+            L"statusline_unsettled_census_keeps_pending_changes");
+        // Settled and empty: the census is honest, so a zero denominator is
+        // still "scanning" (the wire cannot tell an empty root apart).
+        Check(insights::ServiceLightProgressLine(true, true, 0u, 0u, 0u, 0u, false, false, true)
+            == L"轻任务 · 正在扫描 · 已索引 0",
+            L"statusline_settled_empty_census");
+
+        // Heavy task: its own denominator.  `heavyInFlight` is deliberately
+        // absent from the addition because those rows are still pending.
+        Check(insights::ServiceHeavyProgressLine(false, false, 0u, 0u, 0u, false, false, true)
+            == L"", L"statusline.heavy_absent_when_disconnected");
+        Check(insights::ServiceHeavyProgressLine(true, false, 0u, 0u, 0u, false, false, true)
+            == L"", L"statusline.heavy_absent_when_counts_unavailable");
+        Check(insights::ServiceHeavyProgressLine(true, true, 0u, 0u, 0u, false, false, true)
+            == L"重任务 · 暂无任务", L"statusline.heavy_idle_enabled");
+        Check(insights::ServiceHeavyProgressLine(true, true, 0u, 0u, 0u, false, false, false)
+            == L"重任务 · 未启用", L"statusline.heavy_idle_disabled");
+        // A peer claiming in-flight work without a durable row is not given a
+        // fabricated denominator.
+        Check(insights::ServiceHeavyProgressLine(true, true, 0u, 0u, 1u, false, false, true)
+            == L"重任务 · 进行中 1", L"statusline.heavy_in_flight_without_rows");
+
+        Check(insights::ServiceHeavyProgressLine(true, true, 717u, 8u, 0u, false, false, true)
+            == L"重任务进度 98% · 已完成 717 / 共 725 · 未完成 8",
+            L"statusline.heavy_partial");
+        Check(insights::ServiceHeavyProgressLine(true, true, 725u, 0u, 0u, false, false, true)
+            == L"重任务进度 100% · 已完成 725 / 共 725 · 重任务已完成",
+            L"statusline.heavy_complete");
+        Check(insights::ServiceHeavyProgressLine(true, true, 725u, 2u, 1u, false, false, true)
+            == L"重任务进度 99% · 已完成 725 / 共 727 · 未完成 2 · 进行中 1",
+            L"statusline.heavy_pending_and_in_flight");
+        // A saturated backlog is a lower bound, and never reads as done.  A
+        // percentage from a lower-bound denominator would point the wrong way,
+        // so the line names the truncation and drops the fraction.
+        Check(insights::ServiceHeavyProgressLine(true, true, 725u, 4097u, 1u, true, false, true)
+            == L"重任务 · 深度截断 · 已完成 725 / 共 ≥ 4,822 · 未完成 ≥ 4,097 · 进行中 1",
+            L"statusline.heavy_saturated_backlog_is_lower_bound");
+        // Only the numerator saturated: the denominator is a settled total and
+        // the ratio has no direction either, so it is not rendered.
+        Check(insights::ServiceHeavyProgressLine(true, true,
+            std::numeric_limits<std::uint64_t>::max(), 2u, 0u, false, true, true)
+            == L"重任务 · 计数饱和 · 已完成 ≥ 18,446,744,073,709,551,615"
+               L" / 共 ≥ 18,446,744,073,709,551,615 · 未完成 2",
+            L"statusline.heavy_done_saturated_is_lower_bound");
         // Deep analysis off with a backlog: nothing will drain it, so say so
         // and do not claim completion.
-        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 2u, 0u, false, false, false)
-            == L"共 725 个文件 · 已索引 725 · 进度 99% · 重型任务 2（未启用）",
-            L"statusline_heavy_disabled_with_backlog");
-        // Disabled with an empty backlog is legitimately complete: there is no
-        // outstanding work, only no further work to do.
-        Check(insights::ServiceProgressLine(true, true, 725u, 725u, 0u, 0u, 0u, 0u, false, false, false)
-            == L"共 725 个文件 · 已索引 725 · 进度 100% · 已完成",
-            L"statusline_heavy_disabled_and_idle_is_complete");
+        Check(insights::ServiceHeavyProgressLine(true, true, 0u, 2u, 0u, false, false, false)
+            == L"重任务进度 0% · 已完成 0 / 共 2 · 未完成 2（未启用）",
+            L"statusline.heavy_disabled_with_backlog");
+        Check(insights::ServiceHeavyProgressLine(true, true,
+            std::numeric_limits<std::uint64_t>::max(),
+            std::numeric_limits<std::uint64_t>::max(), 0u, false, false, true)
+            == L"重任务进度 99% · 已完成 18,446,744,073,709,551,615"
+               L" / 共 18,446,744,073,709,551,615"
+               L" · 未完成 18,446,744,073,709,551,615",
+            L"statusline.heavy_u64_max_does_not_wrap");
 
         Check(insights::ServiceControlText(true, false, L"") == L"关闭服务",
             L"statusline.button_connected_closes");
@@ -10009,6 +10089,56 @@ namespace omni::diagnostics
         CheckEq(insights::GroupCount(1000), L"1,000", L"indexstats.group_four_digits");
         CheckEq(insights::GroupCount(std::numeric_limits<std::uint64_t>::max()),
             L"18,446,744,073,709,551,615", L"indexstats.group_u64_max");
+
+        // Root-set identity.  The rows and the probe arrive as separate requests, so the
+        // signature must not depend on enumeration order, and it must stay bounded even when
+        // a peer reports the whole wire root budget.
+        const std::wstring rootA = L"D:\\Pictures";
+        const std::wstring rootB = L"E:\\Videos";
+        const std::wstring emptySignature = insights::RootSetSignature({}, {});
+        CheckEq(emptySignature.substr(0, 2), L"0#", L"indexstats.root_signature_empty_prefix");
+        Check(insights::RootSetSignature({ rootA }, { true }) != emptySignature,
+            L"indexstats.root_signature_empty_differs");
+
+        CheckEq(insights::RootSetSignature({ rootA, rootB }, { true, true }),
+            insights::RootSetSignature({ rootB, rootA }, { true, true }),
+            L"indexstats.root_signature_is_order_independent");
+
+        Check(insights::RootSetSignature({ rootA }, { true })
+                != insights::RootSetSignature({ rootA }, { false }),
+            L"indexstats.root_signature_tracks_enabled_flag");
+
+        // Length-prefixed parts: a path containing the separator or the flag glyph must not
+        // collide with the set built from the two smaller paths.
+        Check(insights::RootSetSignature({ L"a;b" }, { true })
+                != insights::RootSetSignature({ L"a", L"b" }, { true, true }),
+            L"indexstats.root_signature_separator_is_unambiguous");
+        Check(insights::RootSetSignature({ L"a+b" }, { true })
+                != insights::RootSetSignature({ L"a", L"b" }, { true, true }),
+            L"indexstats.root_signature_flag_glyph_is_unambiguous");
+
+        // The same path twice is a different set, and the count in the prefix says so.
+        Check(insights::RootSetSignature({ rootA }, { true })
+                != insights::RootSetSignature({ rootA, rootA }, { true, true }),
+            L"indexstats.root_signature_counts_duplicates");
+
+        // Truncation is deterministic: paths differing only past the cap compare equal,
+        // because those two rows would render identically in the list.
+        const std::wstring longPath = rootA + std::wstring(300, L'x');
+        const std::wstring clippedPath = rootA
+            + std::wstring(insights::MaxRootSignaturePathChars - rootA.size(), L'x');
+        CheckEq(insights::RootSetSignature({ longPath }, { true }),
+            insights::RootSetSignature({ clippedPath }, { true }),
+            L"indexstats.root_signature_truncates_deterministically");
+
+        // A missing enabled flag reads as disabled, never past the end of the vector.
+        CheckEq(insights::RootSetSignature({ rootA }, {}),
+            insights::RootSetSignature({ rootA }, { false }),
+            L"indexstats.root_signature_missing_flag_is_disabled");
+
+        // Fixed width, so one probe never allocates a path-sized string.
+        Check(insights::RootSetSignature({}, {}).size() <= 32,
+            L"indexstats.root_signature_is_bounded");
     }
 
     // Marquee: the timing arithmetic behind the horizontal reveal on the selected row.

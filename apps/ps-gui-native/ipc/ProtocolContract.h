@@ -427,7 +427,11 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t ProtocolMajor = 0;
 
-    inline constexpr std::uint16_t ProtocolMinor = 23;
+    // v24 adds the trailing IndexStatus.heavy_done tail; older daemons end
+    // the status frame before it, which SearchClient treats as zero. v25 adds
+    // the trailing census_settled byte, which says whether every enabled root
+    // has published a complete census denominator.
+    inline constexpr std::uint16_t ProtocolMinor = 25;
 
     inline constexpr std::size_t MaxStreamFrames = 16;
 }
