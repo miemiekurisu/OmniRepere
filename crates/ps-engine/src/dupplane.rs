@@ -720,11 +720,13 @@ impl MirrorSource {
         if let Some(candidate) = candidate
             && candidate.revision() != writer.revision()
         {
-            tracing::debug!(
-                revision = candidate.revision(),
-                groups = candidate.group_count(),
-                "dup plane mirror advanced"
-            );
+            // Read the counters into locals first: tracing captures field
+            // expressions lazily inside its own expansion, which leaves the
+            // argument lines unmeasurable for line coverage while the branch
+            // itself is exercised.
+            let revision = candidate.revision();
+            let groups = candidate.group_count();
+            tracing::debug!(revision, groups, "dup plane mirror advanced");
             *writer = candidate;
         }
         Arc::clone(&writer)
