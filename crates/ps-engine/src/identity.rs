@@ -1415,8 +1415,10 @@ impl SampleBackfillCursor {
             1 => true,
             _ => return None,
         };
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&payload[..8]);
         Some(Self {
-            next_object_id: u64::from_be_bytes(payload[..8].try_into().ok()?),
+            next_object_id: u64::from_be_bytes(raw),
             done,
         })
     }
