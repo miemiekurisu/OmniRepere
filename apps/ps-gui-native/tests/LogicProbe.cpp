@@ -449,6 +449,99 @@ namespace
         Check(total == std::numeric_limits<std::uint64_t>::max(),
             L"statusline.saturate_add_at_limit_stays");
 
+        // Each lane's bar fraction is produced by the same pure function that
+        // writes its sentence, so the two can never disagree.  A lane without
+        // an honest denominator must report no fraction at all: the renderer
+        // hides its bar instead of drawing a fabricated number.
+        Check(!insights::ServiceLightProgressPercent(false, true, 1u, 1u, 0u, 0u).has_value(),
+            L"statusline.light_percent_disconnected");
+        Check(!insights::ServiceLightProgressPercent(true, false, 1u, 1u, 0u, 0u).has_value(),
+            L"statusline.light_percent_counts_unavailable");
+        Check(!insights::ServiceLightProgressPercent(true, true, 0u, 0u, 0u, 0u).has_value(),
+            L"statusline.light_percent_zero_denominator");
+        Check(!insights::ServiceLightProgressPercent(true, true, 12u, 725u, 0u, 0u, false, false)
+            .has_value(), L"statusline.light_percent_unsettled_census");
+        CheckCount(insights::ServiceLightProgressPercent(true, true, 0u, 725u, 0u, 0u)
+            .value_or(999u), 0u, L"statusline.light_percent_none_done");
+        CheckCount(insights::ServiceLightProgressPercent(true, true, 500u, 1000u, 0u, 0u)
+            .value_or(999u), 50u, L"statusline.light_percent_half");
+        CheckCount(insights::ServiceLightProgressPercent(true, true, 717u, 725u, 8u, 0u)
+            .value_or(999u), 100u, L"statusline.light_percent_skips_count_as_finished");
+        CheckCount(insights::ServiceLightProgressPercent(true, true, 725u, 725u, 0u, 1u)
+            .value_or(999u), 99u, L"statusline.light_percent_pending_caps_below_complete");
+        CheckCount(insights::ServiceLightProgressPercent(true, true, 725u, 725u, 0u, 0u, true)
+            .value_or(999u), 99u, L"statusline.light_percent_rescan_caps_below_complete");
+        CheckCount(insights::ServiceLightProgressPercent(true, true, 800u, 725u, 0u, 0u)
+            .value_or(999u), 100u, L"statusline.light_percent_numerator_above_total_clamps");
+
+        Check(!insights::ServiceHeavyProgressPercent(false, true, 1u, 1u, 0u, false, false)
+            .has_value(), L"statusline.heavy_percent_disconnected");
+        Check(!insights::ServiceHeavyProgressPercent(true, false, 1u, 1u, 0u, false, false)
+            .has_value(), L"statusline.heavy_percent_counts_unavailable");
+        Check(!insights::ServiceHeavyProgressPercent(true, true, 0u, 0u, 0u, false, false)
+            .has_value(), L"statusline.heavy_percent_no_tasks");
+        Check(!insights::ServiceHeavyProgressPercent(true, true, 1u, 1u, 0u, true, false)
+            .has_value(), L"statusline.heavy_percent_pending_saturated");
+        Check(!insights::ServiceHeavyProgressPercent(true, true, 1u, 1u, 0u, false, true)
+            .has_value(), L"statusline.heavy_percent_done_saturated");
+        CheckCount(insights::ServiceHeavyProgressPercent(true, true, 0u, 2u, 0u, false, false)
+            .value_or(999u), 0u, L"statusline.heavy_percent_zero_done");
+        CheckCount(insights::ServiceHeavyProgressPercent(true, true, 1u, 1u, 0u, false, false)
+            .value_or(999u), 50u, L"statusline.heavy_percent_half");
+        CheckCount(insights::ServiceHeavyProgressPercent(true, true, 717u, 8u, 0u, false, false)
+            .value_or(999u), 98u, L"statusline.heavy_percent_partial");
+        CheckCount(insights::ServiceHeavyProgressPercent(true, true, 725u, 0u, 0u, false, false)
+            .value_or(999u), 100u, L"statusline.heavy_percent_complete");
+        CheckCount(insights::ServiceHeavyProgressPercent(true, true, 725u, 2u, 1u, false, false)
+            .value_or(999u), 99u, L"statusline.heavy_percent_in_flight_caps_below_complete");
+
+        // Property sweep: the fraction is bounded, agrees with completion, and
+        // the sentence always starts with exactly that fraction.
+        for (std::uint64_t indexed = 0; indexed <= 30; ++indexed) {
+            for (std::uint64_t skipped = 0; skipped <= 3; ++skipped) {
+                const std::optional<unsigned long long> percent =
+                    insights::ServiceLightProgressPercent(
+                        true, true, indexed, 30u, skipped, 0u);
+                Check(percent.has_value(), L"statusline.light_percent_sweep_present");
+                Check(*percent <= 100u, L"statusline.light_percent_sweep_bounded");
+                const std::wstring line = insights::ServiceLightProgressLine(
+                    true, true, indexed, 30u, skipped, 0u, false);
+                const std::wstring prefix =
+                    L"轻任务进度 " + std::to_wstring(*percent) + L"%";
+                Check(line.rfind(prefix, 0) == 0, L"statusline.light_percent_sweep_matches_text");
+                if (indexed + skipped >= 30u) {
+                    Check(*percent == 100u, L"statusline.light_percent_sweep_complete");
+                }
+                else {
+                    Check(*percent < 100u, L"statusline.light_percent_sweep_partial");
+                }
+            }
+        }
+        for (std::uint64_t done = 0; done <= 30; ++done) {
+            for (std::uint64_t pending = 0; pending <= 5; ++pending) {
+                const std::optional<unsigned long long> percent =
+                    insights::ServiceHeavyProgressPercent(
+                        true, true, done, pending, 0u, false, false);
+                if (done + pending == 0u) {
+                    Check(!percent.has_value(), L"statusline.heavy_percent_sweep_empty");
+                    continue;
+                }
+                Check(percent.has_value(), L"statusline.heavy_percent_sweep_present");
+                Check(*percent <= 100u, L"statusline.heavy_percent_sweep_bounded");
+                const std::wstring line = insights::ServiceHeavyProgressLine(
+                    true, true, done, pending, 0u, false, false, true);
+                const std::wstring prefix =
+                    L"重任务进度 " + std::to_wstring(*percent) + L"%";
+                Check(line.rfind(prefix, 0) == 0, L"statusline.heavy_percent_sweep_matches_text");
+                if (pending == 0u) {
+                    Check(*percent == 100u, L"statusline.heavy_percent_sweep_complete");
+                }
+                else {
+                    Check(*percent < 100u, L"statusline.heavy_percent_sweep_partial");
+                }
+            }
+        }
+
         // Light task: the census/index fraction only.  A heavy backlog must
         // never cap this line (KI-2026-11-08).
         Check(insights::ServiceLightProgressLine(false, false, 0u, 0u, 0u, 0u, false)

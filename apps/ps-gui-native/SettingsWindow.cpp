@@ -752,9 +752,10 @@ namespace winrt::OmniRepere::implementation
     {
         InitializeComponent();
         if (StatusBar() == nullptr) {
-            const std::array<const wchar_t*, 56> controlNames{
+            const std::array<const wchar_t*, 59> controlNames{
                 L"StatusBar", L"ServiceDot", L"StatusText", L"IndexProgressText",
-                L"HeavyProgressText",
+                L"LightProgressBar", L"HeavyLanePanel", L"HeavyProgressText",
+                L"HeavyProgressBar",
                 L"ServiceControlButton", L"ServiceRestartButton",
                 L"NewRootBox", L"AddRootButton", L"RefreshButton",
                 L"RootList", L"ToggleRootButton", L"RemoveRootButton", L"ReconcileRootButton",
@@ -2578,6 +2579,25 @@ namespace winrt::OmniRepere::implementation
             snapshot.censusPending,
             snapshot.censusSettled);
         IndexProgressText().Text(winrt::hstring{ light });
+        // Each lane owns a bar drawn from the same pure fraction as its sentence, so the
+        // two percentages cannot drift apart and a lane with no honest denominator has no
+        // bar at all.  This is the visual half of "light and heavy progress are separate".
+        if (LightProgressBar() != nullptr) {
+            const std::optional<unsigned long long> percent =
+                insights::ServiceLightProgressPercent(
+                    snapshot.connected,
+                    snapshot.counts,
+                    snapshot.indexedFiles,
+                    snapshot.expectedFiles,
+                    snapshot.skippedFiles,
+                    snapshot.pendingChanges,
+                    snapshot.censusPending,
+                    snapshot.censusSettled);
+            LightProgressBar().Value(percent ? static_cast<double>(*percent) : 0.0);
+            LightProgressBar().Visibility(percent
+                ? Microsoft::UI::Xaml::Visibility::Visible
+                : Microsoft::UI::Xaml::Visibility::Collapsed);
+        }
         if (HeavyProgressText() != nullptr) {
             const std::wstring heavy = insights::ServiceHeavyProgressLine(
                 snapshot.connected,
@@ -2589,9 +2609,26 @@ namespace winrt::OmniRepere::implementation
                 snapshot.heavyDoneSaturated,
                 snapshot.heavyEnabled);
             HeavyProgressText().Text(winrt::hstring{ heavy });
-            HeavyProgressText().Visibility(heavy.empty()
-                ? Microsoft::UI::Xaml::Visibility::Collapsed
-                : Microsoft::UI::Xaml::Visibility::Visible);
+            const std::optional<unsigned long long> percent =
+                insights::ServiceHeavyProgressPercent(
+                    snapshot.connected,
+                    snapshot.counts,
+                    snapshot.heavyDone,
+                    snapshot.heavyPending,
+                    snapshot.heavyInFlight,
+                    snapshot.heavyPendingSaturated,
+                    snapshot.heavyDoneSaturated);
+            if (HeavyLanePanel() != nullptr) {
+                HeavyLanePanel().Visibility(heavy.empty()
+                    ? Microsoft::UI::Xaml::Visibility::Collapsed
+                    : Microsoft::UI::Xaml::Visibility::Visible);
+            }
+            if (HeavyProgressBar() != nullptr) {
+                HeavyProgressBar().Value(percent ? static_cast<double>(*percent) : 0.0);
+                HeavyProgressBar().Visibility(percent
+                    ? Microsoft::UI::Xaml::Visibility::Visible
+                    : Microsoft::UI::Xaml::Visibility::Collapsed);
+            }
         }
         // SetToolTip rather than the XAML attached-property read: the projection exposes the
         // attached property only as Get/Set, and a null value is how the tip gets cleared again
@@ -2724,8 +2761,17 @@ namespace winrt::OmniRepere::implementation
         else if (name == L"IndexProgressText") {
             IndexProgressText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
         }
+        else if (name == L"LightProgressBar") {
+            LightProgressBar(target.as<Microsoft::UI::Xaml::Controls::ProgressBar>());
+        }
+        else if (name == L"HeavyLanePanel") {
+            HeavyLanePanel(target.as<Microsoft::UI::Xaml::Controls::StackPanel>());
+        }
         else if (name == L"HeavyProgressText") {
             HeavyProgressText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
+        }
+        else if (name == L"HeavyProgressBar") {
+            HeavyProgressBar(target.as<Microsoft::UI::Xaml::Controls::ProgressBar>());
         }
         else if (name == L"ServiceControlButton") {
             ServiceControlButton(target.as<Microsoft::UI::Xaml::Controls::Button>());

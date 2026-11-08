@@ -696,25 +696,51 @@
                     AutomationProperties.AutomationId="ServiceDot"
                     Width="12"
                     Height="12"
-                    Margin="1,0,11,0"
-                    VerticalAlignment="Center"
+                    Margin="1,4,11,0"
+                    VerticalAlignment="Top"
                     Fill="#FFC62828" />
                 <StackPanel
                     Grid.Column="1"
                     Orientation="Vertical"
-                    Spacing="6"
+                    Spacing="10"
                     VerticalAlignment="Center">
-                    <TextBlock
-                        x:Name="IndexProgressText"
-                        AutomationProperties.AutomationId="IndexProgressText"
-                        Text="后台索引服务未连接"
-                        TextWrapping="NoWrap"
-                        TextTrimming="CharacterEllipsis" />
-                    <TextBlock
-                        x:Name="HeavyProgressText"
-                        AutomationProperties.AutomationId="HeavyProgressText"
-                        TextWrapping="NoWrap"
-                        TextTrimming="CharacterEllipsis" />
+                    <StackPanel Spacing="4">
+                        <TextBlock
+                            x:Name="IndexProgressText"
+                            AutomationProperties.AutomationId="IndexProgressText"
+                            Text="后台索引服务未连接"
+                            FontWeight="SemiBold"
+                            TextWrapping="NoWrap"
+                            TextTrimming="CharacterEllipsis" />
+                        <ProgressBar
+                            x:Name="LightProgressBar"
+                            AutomationProperties.AutomationId="LightProgressBar"
+                            AutomationProperties.Name="轻任务进度"
+                            Height="4"
+                            MinHeight="4"
+                            Maximum="100"
+                            Value="0"
+                            Visibility="Collapsed" />
+                    </StackPanel>
+                    <StackPanel
+                        x:Name="HeavyLanePanel"
+                        Spacing="4"
+                        Visibility="Collapsed">
+                        <TextBlock
+                            x:Name="HeavyProgressText"
+                            AutomationProperties.AutomationId="HeavyProgressText"
+                            TextWrapping="NoWrap"
+                            TextTrimming="CharacterEllipsis" />
+                        <ProgressBar
+                            x:Name="HeavyProgressBar"
+                            AutomationProperties.AutomationId="HeavyProgressBar"
+                            AutomationProperties.Name="重任务进度"
+                            Height="4"
+                            MinHeight="4"
+                            Maximum="100"
+                            Value="0"
+                            Visibility="Collapsed" />
+                    </StackPanel>
                     <TextBlock
                         x:Name="StatusText"
                         AutomationProperties.AutomationId="StatusText"

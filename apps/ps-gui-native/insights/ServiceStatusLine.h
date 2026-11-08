@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 
 namespace omni::insights
@@ -58,6 +59,64 @@ namespace omni::insights
         return saturated ? L"≥ " + CountText(value) : CountText(value);
     }
 
+    // The percentage a lane may show as a bar.  It is the same value the text
+    // line renders, from the same inputs and the same 99% cap, so the bar and
+    // the sentence can never disagree.  `nullopt` means "no honest fraction":
+    // the service is down, the counters are unreadable, the census has not
+    // landed, or the peer saturated a counter.  The renderer hides the bar in
+    // that case instead of drawing a made-up number.
+    inline std::optional<unsigned long long> ServiceLightProgressPercent(
+        bool connected,
+        bool counts,
+        std::uint64_t indexedFiles,
+        std::uint64_t expectedFiles,
+        std::uint64_t skippedFiles,
+        std::uint64_t pendingChanges,
+        bool censusPending = false,
+        bool censusSettled = true)
+    {
+        if (!connected || !counts || !censusSettled || expectedFiles == 0) {
+            return std::nullopt;
+        }
+        const std::uint64_t completed = SaturatingAdd(indexedFiles, skippedFiles);
+        const bool converged = completed >= expectedFiles
+            && pendingChanges == 0 && !censusPending;
+        const std::uint64_t counted = completed < expectedFiles ? completed : expectedFiles;
+        unsigned long long percent = ProgressPercent(counted, expectedFiles);
+        if (!converged && percent >= 100) {
+            percent = 99;
+        }
+        return percent;
+    }
+
+    // Heavy lane fraction: `done / (done + pending)`, again capped at 99 while
+    // any row is still outstanding.  A saturated census has no direction, so
+    // it yields no bar at all (KI-2026-11-01-02).
+    inline std::optional<unsigned long long> ServiceHeavyProgressPercent(
+        bool connected,
+        bool counts,
+        std::uint64_t heavyDone,
+        std::uint64_t heavyPending,
+        std::uint64_t heavyInFlight,
+        bool heavyPendingSaturated,
+        bool heavyDoneSaturated)
+    {
+        if (!connected || !counts || heavyPendingSaturated || heavyDoneSaturated) {
+            return std::nullopt;
+        }
+        const std::uint64_t total = SaturatingAdd(heavyDone, heavyPending);
+        if (total == 0) {
+            return std::nullopt;
+        }
+        const bool complete = heavyPending == 0 && heavyInFlight == 0;
+        const std::uint64_t counted = heavyDone < total ? heavyDone : total;
+        unsigned long long percent = ProgressPercent(counted, total);
+        if (!complete && percent >= 100) {
+            percent = 99;
+        }
+        return percent;
+    }
+
     // Light-task progress: the filesystem census and the indexing of that
     // census.  It owns the file denominator; the heavy lane owns its own object
     // denominator, so neither backlog may cap the other (KI-2026-11-08).
@@ -104,6 +163,9 @@ namespace omni::insights
         const bool denominatorKnown = censusSettled && expectedFiles != 0;
         const bool converged = denominatorKnown && completed >= expectedFiles
             && pendingChanges == 0 && !censusPending;
+        const std::optional<unsigned long long> lanePercent = ServiceLightProgressPercent(
+            connected, counts, indexedFiles, expectedFiles, skippedFiles, pendingChanges,
+            censusPending, censusSettled);
 
         std::wstring progress;
         if (!denominatorKnown) {
@@ -112,15 +174,10 @@ namespace omni::insights
             progress = L"轻任务 · 正在扫描 · 已索引 " + CountText(indexedFiles);
         }
         else {
-            const std::uint64_t counted = completed < expectedFiles ? completed : expectedFiles;
-            unsigned long long percent = ProgressPercent(counted, expectedFiles);
-            if (!converged && percent >= 100) {
-                percent = 99;
-            }
             // The lane label and its own percentage lead the line.  Light and
             // heavy work have independent denominators, so neither percentage
             // may read as the progress of the whole index (KI-2026-11-08).
-            progress = L"轻任务进度 " + std::to_wstring(percent) + L"% · 共 "
+            progress = L"轻任务进度 " + std::to_wstring(lanePercent.value_or(0)) + L"% · 共 "
                 + CountText(expectedFiles) + L" 个文件 · 已索引 " + CountText(indexedFiles);
         }
         if (skippedFiles > 0) {
@@ -191,17 +248,15 @@ namespace omni::insights
         // rendered as a plain percentage.
         const bool totalSaturated = heavyPendingSaturated || heavyDoneSaturated;
         const bool complete = heavyPending == 0 && heavyInFlight == 0;
+        const std::optional<unsigned long long> lanePercent = ServiceHeavyProgressPercent(
+            connected, counts, heavyDone, heavyPending, heavyInFlight,
+            heavyPendingSaturated, heavyDoneSaturated);
         std::wstring progress = L"重任务";
         if (totalSaturated) {
             progress += heavyDoneSaturated ? L" · 计数饱和" : L" · 深度截断";
         }
         else {
-            const std::uint64_t counted = heavyDone < total ? heavyDone : total;
-            unsigned long long percent = ProgressPercent(counted, total);
-            if (!complete && percent >= 100) {
-                percent = 99;
-            }
-            progress += L"进度 " + std::to_wstring(percent) + L"%";
+            progress += L"进度 " + std::to_wstring(lanePercent.value_or(0)) + L"%";
         }
         progress += L" · 已完成 " + BoundCountText(heavyDone, heavyDoneSaturated)
             + L" / 共 " + BoundCountText(total, totalSaturated);
