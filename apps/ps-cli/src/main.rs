@@ -137,7 +137,8 @@ enum Command {
     /// Force a full rescan of every root (drops cached per-file state so
     /// the whole extraction pipeline re-runs; test/diag lever).
     Reindex,
-    /// List confirmed duplicate files of one indexed object (BLAKE3 identity).
+    /// List confirmed duplicate files of one indexed object (full BLAKE3
+    /// under the hash cap, else the oversized head/tail sample identity).
     Duplicates {
         root_id: u64,
         object_id: ObjectKey,

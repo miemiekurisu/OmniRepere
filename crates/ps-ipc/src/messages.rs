@@ -893,7 +893,8 @@ pub enum Request {
     },
     IndexStatus,
     /// Batch 2A: confirmed-duplicate files of one indexed object, resolved
-    /// from the identity plane (BLAKE3 digests, same-volume preference).
+    /// from the identity plane (full BLAKE3 digests under the hash cap, else
+    /// the oversized head/tail sample; same-volume preference).
     Duplicates {
         root_id: u64,
         object_id: u64,
@@ -1047,9 +1048,10 @@ pub enum Request {
         cursor: u64,
     },
     /// Batch 2F: expand the full duplicate set behind one folded search row.
-    /// `token` is the BLAKE3 ContentIdentity returned in `SearchHit`; callers
-    /// never need to know the hidden member's root/object coordinates to fetch
-    /// the whole bounded group.
+    /// `token` is the ContentIdentity returned in `SearchHit` (a full BLAKE3
+    /// digest, or the domain-separated oversized sample token); callers never
+    /// need to know the hidden member's root/object coordinates to fetch the
+    /// whole bounded group.
     ContentGroup {
         token: [u8; 32],
         top_k: usize,
