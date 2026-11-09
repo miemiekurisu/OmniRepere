@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -71,6 +71,13 @@ const OCR_BATCH_MIN: usize = 32;
 /// commits periodically instead of buffering the whole root and flushing
 /// once at the end. See `apply_upserts_locked` / `apply_removes`.
 const ADAPTIVE_MIN_PASS: usize = 32;
+/// How long a light upsert pass parks after handing `upsert_lock` to a queued
+/// heavy job. `std::sync::Mutex` gives a released lock to whoever wins the
+/// wake-up, so an immediate re-acquire would let the pass take it straight
+/// back and starve the waiter indefinitely. One scheduling quantum is enough
+/// for the woken heavy thread to enter, and a 125 k-file pass (a few hundred
+/// chunk boundaries) loses well under a second.
+const HEAVY_LOCK_YIELD: std::time::Duration = std::time::Duration::from_millis(3);
 /// Marker returned by maintenance passes that aborted because their root was
 /// cancelled (unregister/shutdown). Callers must never parse this string for
 /// control flow; [`Indexer::maintenance_cancelled`] is the signal.
@@ -94,6 +101,26 @@ struct OcrBatchGuard;
 impl Drop for OcrBatchGuard {
     fn drop(&mut self) {
         crate::OCR_BATCH_MODE.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+/// Declares this thread as an `upsert_lock` waiter so an in-flight light
+/// pass hands the lock over at its next committed chunk instead of pinning
+/// the whole root first (KI-2026-11-09-04). RAII, because the count must drop
+/// even when the job panics or the mutex is poisoned.
+struct HeavyLockWaiter<'a> {
+    waiters: &'a AtomicUsize,
+}
+
+impl<'a> HeavyLockWaiter<'a> {
+    fn new(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self { waiters }
+    }
+}
+
+impl Drop for HeavyLockWaiter<'_> {
+    fn drop(&mut self) {
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 /// Per-file segment cap: bounds one file's index footprint and keeps a
@@ -594,6 +621,11 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// heavy worker both drive `apply_upserts`, and the per-file seg/text
     /// bookkeeping must not interleave.
     upsert_lock: Mutex<()>,
+    /// Heavy workers currently blocked on `upsert_lock`. A light pass reads
+    /// this at every committed chunk boundary: while a heavy job is queued
+    /// behind the lock the pass hands it over instead of holding the root for
+    /// the whole sweep (KI-2026-11-09-04).
+    heavy_lock_waiters: AtomicUsize,
     /// Serializes whole maintenance passes on this root. Root workers
     /// try-acquire it (one pass per root at a time); unregister acquires it
     /// after setting `maintenance_cancel` to wait out the in-flight pass.
@@ -787,6 +819,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             models,
             heavy_plane: Mutex::new(None),
             upsert_lock: Mutex::new(()),
+            heavy_lock_waiters: AtomicUsize::new(0),
             maintenance_gate: Mutex::new(()),
             video_keyframes: Mutex::new(None),
             video_heavy_running: Mutex::new(None),
@@ -1066,9 +1099,53 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// cancellation flag immediately after taking `upsert_lock`, so the wait
     /// is bounded by one file-level check rather than a model inference.
     pub(crate) fn wait_for_upsert(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock_upsert()
+    }
+
+    /// Takes `upsert_lock`, recovering a poisoned mutex: the index is a
+    /// rebuildable projection, so a panicked pass leaves nothing a later
+    /// pass cannot re-derive.
+    fn lock_upsert(&self) -> std::sync::MutexGuard<'_, ()> {
         self.upsert_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The error a cancelled pass returns, or `None` while it may continue.
+    /// Cancellation re-arms the reconcile so the aborted work is re-planned
+    /// from the state on the next tick instead of being silently skipped.
+    fn cancelled_pass(&self) -> Option<String> {
+        if !self.maintenance_cancelled() {
+            return None;
+        }
+        self.reconcile_requested.store(true, Ordering::SeqCst);
+        Some(CANCELLED_PASS.to_string())
+    }
+
+    /// Hands `upsert_lock` to a queued heavy job at a committed chunk
+    /// boundary. Yields only when a heavy worker actually declared itself a
+    /// waiter: releasing for nobody would cost a handoff and a sleep per
+    /// chunk for no benefit. The caller re-checks cancellation afterwards,
+    /// because the pass may have been cancelled while it was not holding the
+    /// lock.
+    fn yield_upsert_lock<'a>(&'a self, guard: &mut Option<std::sync::MutexGuard<'a, ()>>) {
+        self.release_and_repark(guard, || std::thread::sleep(HEAVY_LOCK_YIELD));
+    }
+
+    /// Effect behind [`Self::yield_upsert_lock`] with the park step injected:
+    /// a test can prove the lock really is released (and stand in for the
+    /// heavy job taking it) without relying on wall-clock scheduling.
+    fn release_and_repark<'a, F: FnOnce()>(
+        &'a self,
+        guard: &mut Option<std::sync::MutexGuard<'a, ()>>,
+        park: F,
+    ) {
+        if self.heavy_lock_waiters.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        guard.take();
+        park();
+        *guard = Some(self.lock_upsert());
     }
 
     /// True when the next pass must reconcile first: pending-map overflow,
@@ -1904,10 +1981,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// (decode → OCR/L1/L2 fan-out → segments/textstore/ledger) with the
     /// injected plane. Identity digest reuse keeps unchanged files cheap.
     pub(crate) fn force_rescan(&self, path: &Path) -> Result<(), String> {
-        let _guard = self
-            .upsert_lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        // Announce the wait before blocking: the light pass checks this
+        // count at every committed chunk and hands the lock over instead of
+        // running the whole sweep first (KI-2026-11-09-04).
+        let waiter = HeavyLockWaiter::new(&self.heavy_lock_waiters);
+        let mut guard = Some(self.lock_upsert());
+        drop(waiter);
         if self.maintenance_cancelled() {
             return Ok(());
         }
@@ -1919,6 +1998,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let old = self
             .state_record(object_id)
             .map_err(|e| format!("engine state: {e}"))?;
+        // One plan is below ADAPTIVE_MIN_PASS, so the body never yields:
+        // the guard is held start to finish, exactly as before.
         self.apply_upserts_locked(
             std::iter::once(PlanUpsert {
                 path: path.to_path_buf(),
@@ -1928,6 +2009,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 old,
             }),
             1,
+            &mut guard,
         )?;
         Ok(())
     }
@@ -1942,11 +2024,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// reruns just overwrite the same bounded block/identity rows.
     pub(crate) fn video_heavy_rescan(&self, path: &Path) -> Result<(), String> {
         // Serialize against light upserts on the same root: visual-block
-        // writes must not interleave with a resample/reconcile.
-        let _guard = self
-            .upsert_lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        // writes must not interleave with a resample/reconcile. The waiter
+        // count makes the light pass hand the lock over at its next chunk
+        // (KI-2026-11-09-04).
+        let waiter = HeavyLockWaiter::new(&self.heavy_lock_waiters);
+        let _guard = self.lock_upsert();
+        drop(waiter);
         if self.maintenance_cancelled() {
             return Ok(());
         }
@@ -2958,17 +3041,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     ) -> Result<u64, String> {
         // Serializes against the heavy worker's forced rescans on the same
         // root: seg/text bookkeeping must not interleave (ADR-HEAVY-001).
-        let _upsert_guard = self
-            .upsert_lock
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        self.apply_upserts_locked(upserts, total_hint)
+        let mut upsert_guard = Some(self.lock_upsert());
+        self.apply_upserts_locked(upserts, total_hint, &mut upsert_guard)
     }
 
-    fn apply_upserts_locked<I: Iterator<Item = PlanUpsert>>(
-        &self,
+    /// Body of an upsert pass. `upsert_guard` is passed in rather than held
+    /// here so the pass can hand the lock to a queued heavy job at each
+    /// committed chunk instead of pinning the whole root for the sweep
+    /// (KI-2026-11-09-04). Every chunk boundary is a commit point, so nothing
+    /// of this pass is mid-flight while the lock is elsewhere.
+    fn apply_upserts_locked<'a, I: Iterator<Item = PlanUpsert>>(
+        &'a self,
         upserts: I,
         total_hint: usize,
+        upsert_guard: &mut Option<std::sync::MutexGuard<'a, ()>>,
     ) -> Result<u64, String> {
         let _ocr_batch_end = OcrBatchGuard;
         // bug #21: a mass pass with more plans than the configured thresholds
@@ -3014,9 +3100,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         for plan in upserts {
             // Cancellation is checked per FILE, before any decode/probe work:
             // unregister must not wait for a whole media pass to finish.
-            if self.maintenance_cancelled() {
-                self.reconcile_requested.store(true, Ordering::SeqCst);
-                return Err(CANCELLED_PASS.to_string());
+            if let Some(cancelled) = self.cancelled_pass() {
+                return Err(cancelled);
             }
             seen += 1;
             if seen == OCR_BATCH_MIN {
@@ -3125,6 +3210,23 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         .fetch_add(progress_batch, Ordering::Relaxed);
                 }
                 progress_batch = 0;
+                // `flush` drained `text_ops`, so the buffered-body counter
+                // must start over: keeping the pre-flush total made every
+                // later file trip the budget again, turning a mass pass into
+                // one commit per file.
+                in_flight_bytes = 0;
+                // The chunk is committed; a queued heavy job may take the
+                // lock here. Without this the pass pins `upsert_lock` for
+                // the whole root (125 k files on one OneDrive sweep), the
+                // heavy worker blocks inside `force_rescan`, and deep
+                // analysis never advances (KI-2026-11-09-04).
+                self.yield_upsert_lock(upsert_guard);
+                // The pass held nothing while it yielded, so a cancel that
+                // landed in that window must abort here before the next
+                // decode starts.
+                if let Some(cancelled) = self.cancelled_pass() {
+                    return Err(cancelled);
+                }
             }
         }
         self.flush(
@@ -13188,6 +13290,189 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
         waiter.join().expect("upsert waiter joins");
     }
+
+    timed_test!(extract_budget_resets_after_each_flush, 30, {
+        let root = tmp_dir("commit-cadence", "extract-budget");
+        for i in 0..6 {
+            write_file(&root, &format!("f{i}.txt"), "12345678");
+        }
+        let obj_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let content_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let dir = tmp_dir("commit-cadence", "extract-budget-state");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
+        let indexer = Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(CountingBackend::new(std::sync::Arc::clone(&obj_calls))),
+            Arc::new(CountingBackend::new(std::sync::Arc::clone(&content_calls))),
+            Arc::from(store),
+            textstore,
+            timeline,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                object_chunk_ops: MAX_BATCH_OPS,
+                ingest_chunk_ops: MAX_BATCH_OPS,
+                // Two 8-byte bodies fill the budget, so the counter has to
+                // restart after each flush instead of tripping on every file.
+                extract_budget_bytes: 10,
+                ..IndexerConfig::default()
+            },
+            None,
+            None,
+            None,
+        );
+
+        let report = indexer.reconcile().expect("reconcile");
+        assert_eq!(report.upserted, 6);
+        assert_eq!(
+            content_calls.load(Ordering::Relaxed),
+            3,
+            "6 files / 2 per budget window → 3 content commits, not one per file"
+        );
+    });
+
+    #[test]
+    fn heavy_lock_waiter_counts_until_drop() {
+        let waiters = AtomicUsize::new(0);
+        let first = HeavyLockWaiter::new(&waiters);
+        assert_eq!(waiters.load(Ordering::SeqCst), 1);
+        let second = HeavyLockWaiter::new(&waiters);
+        assert_eq!(waiters.load(Ordering::SeqCst), 2);
+        drop(first);
+        assert_eq!(waiters.load(Ordering::SeqCst), 1);
+        drop(second);
+        assert_eq!(waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn heavy_lock_waiter_drops_its_count_while_unwinding() {
+        let waiters = AtomicUsize::new(0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _waiter = HeavyLockWaiter::new(&waiters);
+            assert_eq!(waiters.load(Ordering::SeqCst), 1);
+            panic!("heavy job panics");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            waiters.load(Ordering::SeqCst),
+            0,
+            "a panicking heavy job must not leave the light pass yielding forever"
+        );
+    }
+
+    #[test]
+    fn release_and_repark_keeps_the_lock_when_nobody_is_waiting() {
+        let root = tmp_dir("upsert-yield", "no-waiter");
+        let indexer = make_indexer("upsert-yield-none", &root);
+        let mut guard = Some(indexer.lock_upsert());
+        let mut parked = false;
+        indexer.release_and_repark(&mut guard, || parked = true);
+        assert!(!parked, "no waiter means no handoff and no park");
+        assert!(guard.is_some());
+        assert!(
+            indexer.upsert_lock.try_lock().is_err(),
+            "the pass keeps upsert_lock when there is no waiter"
+        );
+    }
+
+    #[test]
+    fn release_and_repark_hands_the_lock_to_a_waiter_and_takes_it_back() {
+        let root = tmp_dir("upsert-yield", "waiter");
+        let indexer = make_indexer("upsert-yield-waiter", &root);
+        let waiter = HeavyLockWaiter::new(&indexer.heavy_lock_waiters);
+        let mut guard = Some(indexer.lock_upsert());
+        indexer.release_and_repark(&mut guard, || {
+            // The heavy job's view of the yield point: the lock is free.
+            let taken = indexer
+                .upsert_lock
+                .try_lock()
+                .expect("yield must release upsert_lock for the waiter");
+            drop(taken);
+        });
+        assert!(guard.is_some(), "the pass re-acquires its own guard");
+        assert!(
+            indexer.upsert_lock.try_lock().is_err(),
+            "the pass continues to hold upsert_lock after the handoff"
+        );
+        drop(waiter);
+        assert_eq!(indexer.heavy_lock_waiters.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cancelled_pass_reports_none_until_cancelled_then_rearms_reconcile() {
+        let root = tmp_dir("upsert-yield", "cancel");
+        let indexer = make_indexer("upsert-yield-cancel", &root);
+        assert_eq!(indexer.cancelled_pass(), None);
+        assert!(!indexer.reconcile_requested.load(Ordering::SeqCst));
+
+        indexer.cancel_maintenance();
+        assert_eq!(indexer.cancelled_pass().as_deref(), Some(CANCELLED_PASS));
+        assert!(
+            indexer.reconcile_requested.load(Ordering::SeqCst),
+            "a cancelled pass must re-arm reconcile"
+        );
+
+        indexer.resume_maintenance();
+        assert_eq!(indexer.cancelled_pass(), None);
+    }
+
+    #[test]
+    fn lock_upsert_recovers_from_a_poisoned_mutex() {
+        let root = tmp_dir("upsert-yield", "poison");
+        let indexer = Arc::new(make_indexer("upsert-yield-poison", &root));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe({
+            let indexer = Arc::clone(&indexer);
+            move || {
+                let _guard = indexer.lock_upsert();
+                panic!("pass panics while holding upsert_lock");
+            }
+        }));
+        assert!(panicked.is_err());
+        assert!(indexer.upsert_lock.is_poisoned());
+        let guard = indexer.lock_upsert();
+        assert!(
+            indexer.upsert_lock.try_lock().is_err(),
+            "the recovered guard really owns the lock"
+        );
+        drop(guard);
+    }
+
+    timed_test!(
+        mass_upsert_pass_completes_while_a_heavy_waiter_is_queued,
+        30,
+        {
+            let root = tmp_dir("upsert-yield", "mass");
+            for i in 0..6 {
+                write_file(&root, &format!("f{i}.txt"), format!("body text {i}"));
+            }
+            let indexer = make_indexer_with(
+                "upsert-yield-mass",
+                &root,
+                IndexerConfig {
+                    debounce_quiet: std::time::Duration::from_millis(50),
+                    debounce_max: std::time::Duration::from_millis(200),
+                    object_chunk_ops: 2,
+                    ingest_chunk_ops: 2,
+                    ..IndexerConfig::default()
+                },
+            );
+            // Stand in for a heavy worker blocked on the lock: every committed
+            // chunk must be handed over instead of the pass pinning the whole
+            // root (KI-2026-11-09-04).
+            let waiter = HeavyLockWaiter::new(&indexer.heavy_lock_waiters);
+            let report = indexer
+                .reconcile()
+                .expect("reconcile with a queued heavy job");
+            drop(waiter);
+            assert_eq!(report.upserted, 6);
+            assert_eq!(state_file_count(&indexer), 6);
+        }
+    );
 
     #[test]
     fn path_extension_lowercases_ascii_only() {

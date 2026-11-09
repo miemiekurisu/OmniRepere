@@ -2256,3 +2256,65 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   例如 `${endpoint_name}-indexd`；或在 config 增加显式 `[ipc] indexd_endpoint` 字段，
   并保留不带后缀时的默认值以兼容既有部署。
 - 影响面：单实例部署无影响；影响并行测试、双实例对照实验和多用户同机场景。
+
+## KI-2026-11-09-04 — 轻任务整轮持有 `upsert_lock`，重任务深度分析永远停在 0%
+
+- 严重性：P1（重任务进度长期不可信；设置页显示轻任务 100% 而重任务 0%）
+- 发现时间：2026-11-09 CST
+- 状态：**已修复**（`crates/ps-engine/src/indexer.rs`，未改索引结构，无需重索引）
+- 现象：`ps.exe index-status` 连续采样：
+
+  ```
+  heavy=10484 → 12122 → 13041 → 14156 → 14961 → 16676   (单调上涨)
+  heavy_done=10                                          (恒定)
+  heavy_in_flight=16                                     (恒定)
+  ```
+
+  设置页“扫描位置”tab 的重任务行因此长期 `重任务 进度 0%`，用户看到的“轻重任务百分比不对”
+  就是这个读数，不是前端把两个百分比算进了同一个分母。
+- 根因（两层叠加）：
+  1. `apply_upserts` 在整轮 pass 只取一次 `upsert_lock`；`force_rescan` /
+     `video_heavy_rescan` 都要先等同一把锁。根 #9（`z:\OneDrive\`）一次轻任务
+     pass 有 124,906 个文件，锁被整轮持有，heavy worker 一直等不到。
+  2. `HEAVY_BATCH=16` + 单 worker + `InFlightGuard` 整批持有 in-flight 标记：
+     批次里的第一个 job 卡在 `force_rescan`，16 个 in-flight 名额就全部占住，
+     `heavy_done` 无法前进。
+- 影响：深度分析（VLM/ASR/概念等 heavy lane）在超大 root 下永不推进；重任务进度
+  永远是 0%，且 durable `heavy` 待办只增不减。轻任务本身不受影响。
+- 修法（已实施）：
+  - 新增 `heavy_lock_waiters: AtomicUsize` 与 RAII 计数器 `HeavyLockWaiter`：
+    heavy 侧在阻塞取锁前登记，阻塞结束后（含 panic 展开）自动注销。
+  - 轻任务 pass 在**每个已提交的 chunk 边界**（`flush()` 之后，缓冲区已清空）
+    调用 `yield_upsert_lock`：有 heavy 等待者时释放 `upsert_lock`，让出
+    `HEAVY_LOCK_YIELD=3ms` 后重新获取；没有等待者时零开销。
+  - 让锁期间不持有任何未提交状态；重新拿锁后立即重新检查取消，取消会重新
+    武装 reconcile，不丢工作。
+  - `force_rescan` / `video_heavy_rescan` 保持原有语义：单文件 plan 小于
+    `ADAPTIVE_MIN_PASS`，内部不会让锁。
+- 验证：
+  - 新增单测：`HeavyLockWaiter` 计数与 panic 注销、`release_and_repark` 两个分支
+    （有/无等待者时锁的真实持有状态）、`cancelled_pass`、毒化 mutex 恢复、
+    带 heavy 等待者时 6 文件 mass pass 仍完整提交。
+  - `cargo test -p ps-engine --lib`：823 passed / 0 failed。
+  - 运行期验收（staging 重建后）：`heavy_done` 持续增长、`heavy_in_flight` 不再
+    恒为 16、`heavy` 不再单调上涨，同时轻任务 files/expected 继续推进。
+- 残余风险：`InFlightGuard` 仍按 16 个一批持有 in-flight 标记。若单个 heavy job
+  自身卡住（模型加载、外部进程），仍会占住整批名额；建议后续改为按 job 释放。
+
+## KI-2026-11-09-05 — `in_flight_bytes` 从不重置，越过抽取预算后退化为每文件一次提交
+
+- 严重性：P2（索引吞吐 / 写放大；不影响正确性）
+- 发现时间：2026-11-09 CST（审计 KI-2026-11-09-04 的同一热循环时发现）
+- 状态：**已修复**（`crates/ps-engine/src/indexer.rs`，未改索引结构，无需重索引）
+- 现象：`apply_upserts_locked` 用 `in_flight_bytes` 累计本批待写正文大小，达到
+  `extract_budget_bytes` 就 flush；但 `flush()` 已经 `drain` 了 `text_ops`，
+  计数器却没有归零。于是第一次越过预算后，后续每个文件都再次满足
+  `in_flight_bytes >= extract_budget_bytes`，mass pass 退化成“每个文件一次提交”。
+- 影响：大正文目录的索引写放大和提交次数显著上升，直接拖慢首轮索引；
+  不影响索引正确性或内存上限（flush 仍然清空缓冲）。
+- 修法：在每次 `flush()` 之后把 `in_flight_bytes` 归零，使预算重新表示
+  “当前缓冲区里的正文字节数”。
+- 验证：新增 `extract_budget_resets_after_each_flush`：预算 10 字节、6 个 8 字节
+  文件，断言内容提交次数为 3（每 2 个文件一个窗口），而不是每文件一次。
+- 残余风险：预算为 0 时仍等价于“每文件一次提交”，这是显式配置的下限语义，
+  未改动。
