@@ -308,6 +308,12 @@ fn protocol_constants() -> BTreeMap<String, String> {
             MAX_TIME_NEIGHBOR_WINDOW_MS.to_string(),
         ),
         ("MAX_STREAM_FRAMES", MAX_STREAM_FRAMES.to_string()),
+        ("MAX_PREVIEW_CHARS", MAX_PREVIEW_CHARS.to_string()),
+        ("MAX_PREVIEW_SEGMENTS", MAX_PREVIEW_SEGMENTS.to_string()),
+        (
+            "MAX_PREVIEW_SECTION_LEN",
+            MAX_PREVIEW_SECTION_LEN.to_string(),
+        ),
         (
             "SCENES_PER_EVIDENCE_MAX",
             SCENES_PER_EVIDENCE_MAX.to_string(),
@@ -398,6 +404,12 @@ const TOP_K: usize = 50;
 const MTIME_START: i64 = 1_700_000_000_000;
 const MTIME_END: i64 = 1_800_000_000_000;
 const WINDOW_MS: i64 = 3_600_000;
+// PR-2 preview fixture: a max-budget text read of the body segment of a
+// document whose indexed identity still matches the row on screen.
+const PREVIEW_SIZE: u64 = 524_288;
+const PREVIEW_MTIME_MS: i64 = 1_728_000_000_000;
+const PREVIEW_PAGE: u32 = 17;
+const PREVIEW_MAX_CHARS: u32 = 8_192;
 const CANCEL_TARGET: u64 = 770;
 const TOKEN: [u8; 32] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
@@ -440,6 +452,10 @@ fn fixtures() -> Vec<Fixture> {
     let row = ROW_ID.to_string();
     let window = WINDOW_MS.to_string();
     let cancel = CANCEL_TARGET.to_string();
+    let preview_size = PREVIEW_SIZE.to_string();
+    let preview_mtime = PREVIEW_MTIME_MS.to_string();
+    let preview_chars = PREVIEW_MAX_CHARS.to_string();
+    let locator = format!("page:{PREVIEW_PAGE}");
     let token = hex(&TOKEN);
     let filters = fixture_filters();
     let filter_args = fixture_filter_args();
@@ -932,6 +948,33 @@ fn fixtures() -> Vec<Fixture> {
             args: arg(&[("path", PATH_PHOTO)]),
             request: Request::PhotoPreview {
                 path: PATH_PHOTO.to_string(),
+            },
+        },
+        Fixture {
+            name: "document_preview",
+            variant: "DocumentPreview",
+            message_type: MSG_DOCUMENT_PREVIEW,
+            args: arg(&[
+                ("root_id", root.as_str()),
+                ("object_id", object.as_str()),
+                ("path", PATH_DOC),
+                ("expected_size", preview_size.as_str()),
+                ("expected_mtime_ms", preview_mtime.as_str()),
+                ("segment_id", ""),
+                ("locator", locator.as_str()),
+                ("mode", "text"),
+                ("max_chars", preview_chars.as_str()),
+            ]),
+            request: Request::DocumentPreview {
+                root_id: ROOT_ID,
+                object_id: OBJECT_ID,
+                path: PATH_DOC.to_string(),
+                expected_size: Some(PREVIEW_SIZE),
+                expected_mtime_ms: Some(PREVIEW_MTIME_MS),
+                segment_id: None,
+                locator: PreviewLocator::Page(PREVIEW_PAGE),
+                mode: PreviewMode::TextContext,
+                max_chars: PREVIEW_MAX_CHARS,
             },
         },
         Fixture {

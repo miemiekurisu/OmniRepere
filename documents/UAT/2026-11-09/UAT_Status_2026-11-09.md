@@ -196,3 +196,191 @@ heavy 排空速率修正：`heavy_done` 14:42:53 = 138 → 15:06:25 = 185，即
 
 - 语义检索阈值（BGE 0.6 / CLIP 0.3）是否下探，待用户决策后再改配置并重测。
 - heavy 分型并发（照片并行 / 视频与 ASR 串行）列为下一轮架构事项。
+
+## 9. 文档索引错误审计与库体积（2026-11-10 CST 只读复核）
+
+索引进程未中断，本节全部为只读观测（日志读取用共享读句柄，DB 未打开）。
+
+### 9.1 日志侧：无真实错误
+
+| 日志 | 字节 | 行数 | 级别 token 统计 |
+|---|---:|---:|---|
+| `indexd.log` | 700,565 | 6,711 | INFO=6,772 |
+| `indexd.log.1` | 1,048,547 | 10,067 | INFO=10,067 |
+
+`ERROR` / `WARN` / `PANIC` / `DEBUG` / `TRACE` 作为日志级别出现次数全部为 **0**。
+正则 `\bERROR\b` 命中 3 次，全部是 INFO 行里的结构化字段 `error=`（照片像素超过策略上限，
+`photo decode declined by policy`），不是文档解析错误。关键词
+`parse_fail` / `docx` / `xlsx` / `pptx` / `Unsupported` / `corrupt` / `merge_conflict` 均为 0 命中。
+
+结论：**日志层面文档索引没有报错**，但这一结论的证明力受限（见 9.3）。
+
+### 9.2 正向抽检：正文抽取可用
+
+`ps.exe search <q> --ext <ext>` 实测（全部返回 `[正文]` 片段）：
+
+| 查询 | 类型 | 结果字段 |
+|---|---|---|
+| 违约责任 | pdf | `[正文]`（专利共同申请协议） |
+| 合计 / 金额 | docx | `[正文]`（理赔数据结构） |
+| 意外险新规 | pptx | `[正文]`（2022Q1 处室汇报） |
+| CHINA CONTINENT INSURANCE | pptx | `[正文]`（司庆模板、理赔反欺诈汇报、创新规划汇报-KURISU 系列） |
+
+**单个异常样本**：`Z:\OneDrive\文档\大地\工作汇报\述职报告\创新规划汇报.pptx`
+（3.37 MiB / 11 slides）离线可读出 slide1 文本「中国大地保险 人工智能创新规划汇报 / 信息科技部 /
+人工智能-数据分析应用处」，但 `--ext pptx` 查询「创新目标划分」「各创新目标详细介绍」「中国大地保险」
+对该文件只在 `[文件名]` 命中、无 `[正文]`；同目录 `-KURISU-HOME-SERVER`、`-2`、`-3`、`-4`
+四个变体均有正文。判定为**单文件正文未入库**（疑似抽取失败被持久化为 parse-fail 且未重试），
+不是 PPTX 格式整体失效。
+
+### 9.3 新发现 KI：解析失败完全不可观测（记录，暂不改）
+
+- 内容抽取失败在 `crates/ps-engine/src/indexer.rs:3837` 走 `tracing::debug!`，而运行级别为 INFO，
+  因此**任何 docx/xlsx/pptx/pdf 解析失败在日志里都不留痕**（9.1 的「0 错误」因此不能证明零失败）。
+- 失败行持久化在 `engine.redb` 的 `engine_state` 表：key = `b'f' + root_id_be + object_id_be`
+  （17 B），value 为 17 B `ParseFailRecord { parser_ver u32, class u8, attempt_count u32, retry_after_ms u64 }`
+  （`indexer.rs:39xx` 附近）。该库被 indexd 以 redb 单写者方式独占，**在线无法读取**，
+  所以在不重启 daemon 的前提下无法给出 parse-fail 行数。
+- `Indexer.extract_errors: AtomicU64`（`indexer.rs:595/954/3837`）存在但**未暴露**给 CLI/doctor，
+  是第二个观测盲区。
+- 建议（下一轮修复）：抽取失败按聚合方式 WARN 输出（限速、每类每 N 条聚合一次），并在 `doctor`
+  中暴露 `extract_errors` 与 `parse_fail_rows`，使「文档索引有没有报错」可被直接回答。
+
+### 9.4 索引库体积（读取时刻仍在增长）
+
+根目录 `_tmp/staging/OmniRepere/Release/data`：**48,970 文件 / 2,294,014,746 B = 2,187.7 MiB（≈2.14 GiB）**。
+
+| 区域 | 文件数 | MiB |
+|---|---:|---:|
+| content-index | 264 | 1,104.2 |
+| textstore | 24,000 | 351.0 |
+| object-index | 151 | 283.4 |
+| previews | 22,535 | 167.8 |
+| engine-state（`engine.redb`） | 1 | 126.3 |
+| 根目录（`image-vectors.bin` 61.7 + `vectors.bin` 60.5 + `concepts.sqlite` 1.2） | 3 | 123.4 |
+| dup-plane | 3 | 28.5 |
+| logs | 4 | 1.7 |
+| timeline | 2,008 | 1.3 |
+| business | 1 | 0.2 |
+
+单文件最大：`engine.redb` 126.3 MiB、`content-index` 最大 `.idx` 约 90 MiB。
+textstore 分片 24,000 个、previews 22,535 个，随 heavy 深度分析继续增长。磁盘 D: 余量 **8.21 GB / 591.79 GB 已用**。
+
+## 10. 复核 2026-11-10 06:30（索引已收敛后）：文档索引错误 + 索引库体积
+
+索引已收敛：`pending=0 heavy=0 heavy_in_flight=0 census_settled=true heavy_done=19865`，
+`generations object=44435 content=44027`，进程未中断，全部为只读观测。
+
+### 10.1 文档索引错误——INFO 及以上仍无文档解析错误
+
+| 日志 | 字节 | 行数 | DEBUG/TRACE | WARN | ERROR |
+|---|---:|---:|---:|---:|---:|
+| `indexd.log` | 664,712 | 6,361 | 0 / 0 | 7 | 2 |
+| `indexd.log.1` | 1,048,530 | 10,065 | 0 / 0 | 0 | 0 |
+| `queryd.log` | 37,114 | 222 | 0 / 0 | 0 | 0 |
+| `daemon.log` | 13,921 | 106 | 0 / 0 | 0 | 0 |
+
+9 条告警全部是网络盘，与文档解析无关，且都集中在 19:58–20:00 的同一次网络瞬断：
+
+- `ERROR notify::windows: unknown error in ReadDirectoryChangesW` ×2，目录为
+  `\\?\UNC\192.168.2.100\storage\Library\电影\Other\zhcn` 与 `\\?\UNC\192.168.2.100\storage\OneDrive`（error 64）。
+- `WARN source scan failed ... root=9 path=z:\OneDrive\ error=io error: 找不到网络路径 (os error 53)` ×3。
+- `WARN reconcile removed nothing: scan was incomplete` ×4（保护性保留未访问状态行）。
+
+正则 `WARN|ERROR` 共 13 命中，其中 4 条是 INFO 行的结构化字段
+`error=photo decode refused: N pixels above policy`（大照片按像素策略拒绝解码），不是文档错误。
+`DEBUG`/`TRACE` 级别出现次数为 0，即 §9.3 的盲区仍存在：docx/xlsx/pptx/pdf 解析失败依旧只走
+`tracing::debug!`，日志不留痕。
+
+正向证据（staging 稳定实例）：
+
+- `search "剩余价值率"` → 5 条 docx/pptx，全部带 `[正文]` 片段与「另有 N 处匹配」。
+- `search "root verify"` → `probe-a.txt` / `probe-b.txt` 返回 `[正文] "root verify a"`，纯文本通道
+  （`content.rs:29` PLAINTEXT_EXTENSIONS = txt/md/log/htm/html/srt）正常。
+- 索引库内 live 计数与 daemon 自报逐位一致：
+
+| 索引 | segments | max_doc | deleted | live | 删除占比 |
+|---|---:|---:|---:|---:|---:|
+| `content-index` | 38 | 1,318,512 | 29,306 | 1,289,206 | 2.22% |
+| `object-index` | 16 | 148,406 | 7,971 | 140,435 | 5.37% |
+
+`content_docs=1,289,206`、`object_docs=140,435` 与上表相同，文档入库计数没有虚报。
+
+### 10.2 索引库体积（2026-11-10 06:30 读数）
+
+`_tmp/staging/OmniRepere/Release/data`：51,081 文件 / 2,209.01 MiB（约 2.16 GiB）。
+
+| 组件 | 文件数 | MiB |
+|---|---:|---:|
+| `content-index/` | 264 | 1,115.01 |
+| `textstore/` | 25,061 | 351.33 |
+| `object-index/` | 139 | 283.27 |
+| `previews/` | 23,597 | 173.80 |
+| `engine-state/engine.redb` | 1 | 126.25 |
+| `image-vectors.bin` | 1 | 63.79 |
+| `vectors.bin` | 1 | 62.70 |
+| `dup-plane/` | 3 | 28.50 |
+| `logs/` | 4 | 1.68 |
+| `timeline/` | 2,008 | 1.27 |
+| `concepts.sqlite` | 1 | 1.25 |
+| `business/` | 1 | 0.16 |
+
+与 §9.4 相比：content-index +10.8 MiB、textstore 24,000→25,061 分片、previews 22,535→23,597，其余基本不变；
+增量来自收敛前最后一批深度分析，heavy 队列此刻已为 0。
+单文件最大 `engine.redb` 126.25 MiB；textstore 最大分片 11,092,996 B，均值约 14.7 KiB。
+磁盘：D: 余 8.02 GiB，C: 余 12.52 GiB——content-index 下次大合并前需先腾空间。
+
+### 10.3 仍未解决的单文件项（沿用 §9.2 样本）
+
+`Z:\OneDrive\文档\大地\工作汇报\述职报告\创新规划汇报.pptx`（3.37 MiB / 11 slides）在收敛后仍然只在
+`[文件名]` 命中：`search "创新目标划分"`、`search "中国大地保险"` 均未返回其正文，而同目录 4 个
+`-KURISU-HOME-SERVER*` 变体都有正文。判定维持：单文件正文未入库（疑似 parse-fail 行按 Permanent 7 天窗口未重试），
+不是 PPTX 通道整体失效；待 §9.3 的观测盲区修复后一次性确认。
+
+### 10.4 文档抽取失败的真实分布（2026-11-10 07:20–07:45 实测）
+
+日志仍然看不到解析失败（§9.3 盲区未修），因此改用真实抽取器直接采样 `Z:\OneDrive\文档`：
+
+| 扩展名 | 样本 | ok | err | truncated | 失败类别 |
+|---|---:|---:|---:|---:|---|
+| docx | 40 | 39 | 1 | 0 | `office container` |
+| pptx | 40 | 39 | 1 | 0 | `office container` |
+| xlsx | 40 | 38 | 2 | 0 | `office container` |
+| txt | 40 | 40 | 0 | 1 | 超过 25 MiB 上限按策略截断 |
+| htm / html | 40 / 40 | 80 | 0 | 0 | — |
+| md / log | 7 / 4 | 11 | 0 | 0 | — |
+
+即 Office 容器整体失败率约 3.3%（4/120），全部是容器级错误，不是编码或字段问题。
+`parse-check` 不输出文件名，故追加一次 zip 目录级全量探测（等价于 OOXML 容器判定）：
+
+- 枚举 `Z:\OneDrive\文档` 下全部 docx/pptx/xlsx：**1,735 个，8 个容器不可读（0.46%）**。
+- 失败文件全部 `Attributes=Normal`（非 OneDrive 占位挂起态）：
+
+| 文件 | 字节 | 失败原因 |
+|---|---:|---|
+| `icansee\工作分解（2016-07-20）.xlsx` | 112,120 | End of Central Directory record could not be found |
+| `TPbackup\Merkel  OB用例\需求用例模板.docx` | 0 | Central Directory corrupt |
+| `大地\服务器清单.xlsx` | 29,696 | End of Central Directory record could not be found |
+| `大地\Project\创新技术实施方案\…- 各业务系统 机器学习模型服务系统.docx` | 1,092,096 | 同上 |
+| `大地\Project\创新技术实施方案\…- 各业务系统.docx` | 1,096,192 | 同上 |
+| `大地\Project\机器学习模型服务系统\XC\…- 各业务系统.docx` | 1,020,416 | 同上 |
+| `大地\Project\机器学习模型服务系统\XC\验收材料更新\…现场技术验收报告（2023年）V6-定稿…docx` | 451,072 | 同上 |
+| `大地\Project\爬虫\爬虫.docx` | 0 | Central Directory corrupt |
+
+结论：**失败源是文件本身截断/损坏（2 个 0 字节、6 个缺失 zip 目录尾记录），不是抽取器缺陷**；
+这些文件在索引里只留下 `ParseFailRecord`（Permanent 类 7 天退避），正文预期为空。
+风险在于该状态对用户完全不可见——`extract_errors()` 无产线读取路径，`doctor` 不暴露 parse-fail 计数。
+建议（未改生产代码）：把 parse-fail 计数与最近失败样本接入 `doctor` / 设置页诊断，并把失败日志从 `debug!`
+提升为带 path 与错误分类的 `warn!`。
+
+### 10.5 索引库体积复核（2026-11-10 07:30 读数）
+
+`_tmp/staging/OmniRepere/Release/data`：51,081 文件 / 2,209.02 MiB（2.16 GiB），与 §10.2 一致，本轮无新增写入。
+
+补充结构细节：
+
+- `content-index/`：42 组 `.idx/.pos/.term/.store` 分片（含已合并待 GC 的旧分片），`.idx` 合计 678.46 MiB，最大单段 90.24 MiB。
+- `object-index/`：21 组分片，`.idx` 合计 150.46 MiB，最大 31.44 MiB。
+- `textstore/`：256 个哈希分片目录，25,061 个 blob，平均约 14.7 KiB，合计 351.33 MiB。
+- 发现 1 个残留合并临时文件 `content-index/*.tmpsysSkE`（0.01 MiB），不影响正确性，下次提交或 GC 会清掉。
+- 磁盘余量：C: 12.12 GiB、D: 7.09 GiB、Z: 1,991.72 GiB。content-index 下次大合并（约需 1.1 GiB 临时空间）前 D 盘仍有空间，但已进入警戒区。

@@ -80,6 +80,14 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t ObjectStatusReplyMessageType = 101;
 
+    // v26 (PR-2 of the RC document-hit preview plan): one bounded text preview
+    // for the row the user selected.  The request is answered by the query plane,
+    // so a slow document read never blocks an index write, and the reply text is
+    // capped by MaxPreviewChars.  The GUI only issues it for a stable selection.
+    inline constexpr std::uint16_t DocumentPreviewRequestMessageType = 102;
+
+    inline constexpr std::uint16_t DocumentPreviewReplyMessageType = 103;
+
     inline constexpr std::uint16_t CancelSearchRequestMessageType = 53;
 
     inline constexpr std::uint16_t CapabilitiesRequestMessageType = 51;
@@ -335,6 +343,13 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint64_t ResponseObjectStatus = 33;
 
+    // Postcard variant index of Request::DocumentPreview.  It is appended after
+    // ObjectStatus in messages.rs, so the index moves only if a variant is added
+    // in front of it, which the golden wire fixture catches.
+    inline constexpr std::uint64_t RequestDocumentPreview = 68;
+
+    inline constexpr std::uint64_t ResponseDocumentPreviewContent = 34;
+
     inline constexpr std::uint64_t ResponseAck = 18;
 
     inline constexpr std::uint64_t ResponseRootList = 19;
@@ -424,14 +439,25 @@ namespace omni::ipc::wire
 
     inline constexpr std::size_t MaxSavedViewBytes = 32;
 
+    // messages.rs MAX_PREVIEW_CHARS / MAX_PREVIEW_SEGMENTS / MAX_PREVIEW_SECTION_LEN.
+    // A preview is a bounded read of one file, not a document viewer: the GUI
+    // refuses a request outside these bounds before building the frame and rejects
+    // a reply that exceeds them, so no selection can drive an unbounded allocation.
+    inline constexpr std::size_t MaxPreviewChars = 8192;
+
+    inline constexpr std::size_t MaxPreviewSegments = 3;
+
+    inline constexpr std::size_t MaxPreviewSectionLength = 256;
+
 
     inline constexpr std::uint16_t ProtocolMajor = 0;
 
     // v24 adds the trailing IndexStatus.heavy_done tail; older daemons end
     // the status frame before it, which SearchClient treats as zero. v25 adds
     // the trailing census_settled byte, which says whether every enabled root
-    // has published a complete census denominator.
-    inline constexpr std::uint16_t ProtocolMinor = 25;
+    // has published a complete census denominator. v26 adds DocumentPreview
+    // (MSG_DOCUMENT_PREVIEW / MSG_DOCUMENT_PREVIEW_REPLY).
+    inline constexpr std::uint16_t ProtocolMinor = 26;
 
     inline constexpr std::size_t MaxStreamFrames = 16;
 }

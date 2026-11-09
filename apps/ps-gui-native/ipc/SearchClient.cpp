@@ -555,6 +555,7 @@ namespace omni::ipc
                 AckMessageType, RootListMessageType, IndexInfoMessageType, SettingMessageType,
                 CapabilitiesListMessageType, DuplicateListMessageType, SimilarListMessageType,
                 PhotoSimilarListMessageType, VideoSimilarListMessageType, PreviewPathMessageType,
+                DocumentPreviewReplyMessageType,
                 ContentGroupListMessageType, HierarchyDirListMessageType,
                 NoteReplyMessageType, FileNoteReplyMessageType, ModelStatusReplyMessageType,
                 FileFavoriteReplyMessageType, FileTagsReplyMessageType,
@@ -1211,6 +1212,66 @@ namespace omni::ipc
             return writer.Bytes();
         }
 
+        // postcard Option<u64> / Option<i64>: one presence byte, then the value.
+        void WriteOptionalNumber(ByteWriter& writer, std::optional<std::uint64_t> const& value)
+        {
+            if (!value.has_value()) {
+                writer.Varint(0);
+                return;
+            }
+            writer.Varint(1);
+            writer.Varint(*value);
+        }
+
+        void WriteOptionalSigned(ByteWriter& writer, std::optional<std::int64_t> const& value)
+        {
+            if (!value.has_value()) {
+                writer.Varint(0);
+                return;
+            }
+            writer.Varint(1);
+            writer.SignedVarint(*value);
+        }
+
+        // messages.rs PreviewLocator: Page=0, Slide=1, Section=2, None=3.
+        void WritePreviewLocator(ByteWriter& writer, DocumentPreviewLocator const& locator)
+        {
+            switch (locator.kind) {
+            case DocumentPreviewLocatorKind::Page:
+                writer.Varint(0);
+                writer.Varint(locator.page);
+                return;
+            case DocumentPreviewLocatorKind::Slide:
+                writer.Varint(1);
+                writer.Varint(locator.slide);
+                return;
+            case DocumentPreviewLocatorKind::Section:
+                writer.Varint(2);
+                writer.String(locator.section);
+                return;
+            case DocumentPreviewLocatorKind::None:
+                writer.Varint(3);
+                return;
+            }
+            throw std::invalid_argument{ "invalid document preview locator" };
+        }
+
+        std::vector<std::uint8_t> EncodeDocumentPreview(DocumentPreviewRequest const& request)
+        {
+            ByteWriter writer;
+            writer.Varint(RequestDocumentPreview);
+            writer.Varint(request.rootId);
+            writer.Varint(request.objectId);
+            writer.String(request.path);
+            WriteOptionalNumber(writer, request.expectedSize);
+            WriteOptionalSigned(writer, request.expectedMtimeMs);
+            WriteOptionalNumber(writer, request.segmentId);
+            WritePreviewLocator(writer, request.locator);
+            writer.Varint(request.mode == DocumentPreviewMode::RenderPage ? 1 : 0);
+            writer.Varint(request.maxChars);
+            return writer.Bytes();
+        }
+
         std::vector<std::uint8_t> EncodeNeighbourRequest(std::uint64_t variant,
             std::uint64_t rootId, std::uint64_t objectId, std::size_t topK)
         {
@@ -1287,9 +1348,107 @@ namespace omni::ipc
             return message;
         }
 
-        // postcard Option<bool>: 0 = None, 1 followed by one 0/1 byte = Some(value).
-        // Anything else is a corrupt frame rather than a guess; a frame that ends
-        // inside the option is caught by ByteReader as truncated.
+        // postcard enum tag for PreviewLocator: Page=0, Slide=1, Section=2,
+        // None=3.  Anything else is a corrupt frame rather than a guess; a frame
+        // that ends mid-field is caught by ByteReader as truncated.
+        DocumentPreviewLocator DecodePreviewLocator(ByteReader& reader)
+        {
+            DocumentPreviewLocator locator;
+            const std::uint64_t tag = reader.Varint();
+            switch (tag) {
+            case 0: {
+                const std::uint64_t page = reader.Varint();
+                if (page == 0 || page > std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::invalid_argument{ "invalid IPC preview page" };
+                }
+                locator.kind = DocumentPreviewLocatorKind::Page;
+                locator.page = static_cast<std::uint32_t>(page);
+                return locator;
+            }
+            case 1: {
+                const std::uint64_t slide = reader.Varint();
+                if (slide == 0 || slide > std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::invalid_argument{ "invalid IPC preview slide" };
+                }
+                locator.kind = DocumentPreviewLocatorKind::Slide;
+                locator.slide = static_cast<std::uint32_t>(slide);
+                return locator;
+            }
+            case 2: {
+                locator.section = reader.String(MaxPreviewSectionLength);
+                if (locator.section.empty()) {
+                    throw std::invalid_argument{ "invalid IPC preview section" };
+                }
+                locator.kind = DocumentPreviewLocatorKind::Section;
+                return locator;
+            }
+            case 3:
+                locator.kind = DocumentPreviewLocatorKind::None;
+                return locator;
+            default:
+                throw std::invalid_argument{ "invalid IPC preview locator" };
+            }
+        }
+
+        // Decodes one Response::DocumentPreviewContent payload.  Every field is read
+        // with the bound the daemon validated on write, and the reply's own invariants
+        // are re-checked: at most MaxPreviewSegments passages, at most MaxPreviewChars
+        // UTF-8 bytes of text, and a source present exactly when status is Ok.
+        DocumentPreviewContent DecodeDocumentPreview(std::vector<std::uint8_t> const& payload)
+        {
+            ByteReader reader{ payload };
+            if (reader.Varint() != ResponseDocumentPreviewContent) {
+                throw std::invalid_argument{ "unexpected IPC document preview payload" };
+            }
+            DocumentPreviewContent content;
+            content.objectId = reader.Varint();
+            content.path = reader.String(MaxRequestPathBytes);
+            const std::uint64_t status = reader.Varint();
+            if (status > 4) {
+                throw std::invalid_argument{ "invalid IPC document preview status" };
+            }
+            content.status = static_cast<DocumentPreviewStatus>(status);
+            const std::uint8_t sourceTag = reader.Byte();
+            if (sourceTag == 1) {
+                const std::uint64_t source = reader.Varint();
+                if (source > 2) {
+                    throw std::invalid_argument{ "invalid IPC document preview source" };
+                }
+                content.source = static_cast<DocumentPreviewSource>(source);
+            } else if (sourceTag != 0) {
+                throw std::invalid_argument{ "invalid IPC document preview source tag" };
+            }
+            const bool ok = content.status == DocumentPreviewStatus::Ok;
+            if (ok != content.source.has_value()) {
+                throw std::invalid_argument{ "IPC document preview source does not match status" };
+            }
+            const std::uint64_t segmentCount = reader.Varint();
+            if (segmentCount > MaxPreviewSegments) {
+                throw std::invalid_argument{ "IPC document preview segment count is invalid" };
+            }
+            std::size_t textBudget = 0;
+            content.segments.reserve(static_cast<std::size_t>(segmentCount));
+            for (std::uint64_t index = 0; index < segmentCount; ++index) {
+                DocumentPreviewSegment segment;
+                segment.locator = DecodePreviewLocator(reader);
+                segment.text = reader.String(MaxPreviewChars);
+                textBudget += Utf8ByteLength(segment.text);
+                if (textBudget > MaxPreviewChars) {
+                    throw std::invalid_argument{ "IPC document preview text exceeds its budget" };
+                }
+                content.segments.push_back(std::move(segment));
+            }
+            const std::uint64_t moreSegments = reader.Varint();
+            if (moreSegments > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument{ "IPC document preview more_segments is invalid" };
+            }
+            content.moreSegments = static_cast<std::uint32_t>(moreSegments);
+            if (reader.Offset() != payload.size()) {
+                throw std::invalid_argument{ "trailing IPC document preview data" };
+            }
+            return content;
+        }
+
         SignalTriState DecodeSignalTriState(ByteReader& reader)
         {
             const std::uint8_t tag = reader.Byte();
@@ -2248,6 +2407,64 @@ namespace omni::ipc
         catch (std::exception const& failure) {
             error = FailureMessage(failure);
             return {};
+        }
+    }
+
+    bool SearchClient::RequestDocumentPreview(DocumentPreviewRequest const& request,
+        DocumentPreviewContent& content, std::wstring& error)
+    {
+        error.clear();
+        content = DocumentPreviewContent{};
+        try {
+            // rootId 0 is the documented "resolve from the object" form: the
+            // search wire carries no root id and an object id names exactly
+            // one physical path. Only the object is a hard identity.
+            if (request.objectId == 0) {
+                throw std::invalid_argument{ "document preview object id is invalid" };
+            }
+            if (request.path.empty() || Utf8ByteLength(request.path) > MaxRequestPathBytes) {
+                throw std::invalid_argument{ "document preview path is invalid" };
+            }
+            if (request.maxChars == 0 || request.maxChars > MaxPreviewChars) {
+                throw std::invalid_argument{ "document preview text budget is invalid" };
+            }
+            switch (request.locator.kind) {
+            case DocumentPreviewLocatorKind::Page:
+                if (request.locator.page == 0) {
+                    throw std::invalid_argument{ "document preview page is invalid" };
+                }
+                break;
+            case DocumentPreviewLocatorKind::Slide:
+                if (request.locator.slide == 0) {
+                    throw std::invalid_argument{ "document preview slide is invalid" };
+                }
+                break;
+            case DocumentPreviewLocatorKind::Section:
+                if (request.locator.section.empty()
+                    || Utf8ByteLength(request.locator.section) > MaxPreviewSectionLength) {
+                    throw std::invalid_argument{ "document preview section is invalid" };
+                }
+                break;
+            case DocumentPreviewLocatorKind::None:
+                break;
+            }
+            ControlReply reply = RequestControl(DocumentPreviewRequestMessageType,
+                EncodeDocumentPreview(request));
+            if (reply.messageType != DocumentPreviewReplyMessageType) {
+                throw std::runtime_error{ "unexpected IPC document preview response" };
+            }
+            content = DecodeDocumentPreview(reply.payload);
+            // The reply echoes the object it answered for; a different id would mean
+            // the preview panel shows text from a file the user did not select.
+            if (content.objectId != request.objectId) {
+                throw std::runtime_error{ "IPC document preview answered a different object" };
+            }
+            return true;
+        }
+        catch (std::exception const& failure) {
+            content = DocumentPreviewContent{};
+            error = FailureMessage(failure);
+            return false;
         }
     }
 

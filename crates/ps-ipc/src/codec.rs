@@ -50,7 +50,11 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v25: adds trailing `IndexStatus.census_settled`, which tells the client
 /// whether every enabled root has published a complete census denominator.
 /// Additive: v24 peers ignore the tail.
-pub const PROTOCOL_MINOR: u16 = 25;
+/// v26: adds the `Request::DocumentPreview` / `Response::DocumentPreviewContent`
+/// preview family (PR-2). Message-family only: the frame header is unchanged,
+/// and a v25 daemon answers `Response::Error` for the new message type, which
+/// the GUI degrades to the existing snippet.
+pub const PROTOCOL_MINOR: u16 = 26;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -305,7 +309,7 @@ mod tests {
     // `SearchPageFound.total` field. v22 adds `Request::SearchPageOptions`;
     // v23 adds the heavy-backlog status tail and `Request::ObjectStatus`;
     // v24 adds the heavy-completion status tail; v25 adds the census-settled
-    // status tail.
+    // status tail; v26 adds the bounded document preview message family.
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -317,7 +321,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x19, 0x00, // protocol_minor = 25 (v25: census-settled tail), LE
+                0x1A, 0x00, // protocol_minor = 26 (v26: document preview family), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

@@ -17,9 +17,10 @@ use ps_fs::{
 };
 
 use ps_ipc::{
-    HierarchyDir, IndexAction, IndexMode, IndexStatus, ModelLaneStatus, ModelStatus,
-    ObjectHeavyStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, Request, Response, RootInfo, RootStatus,
-    SearchFilter, SearchFilterExpr, SearchHit,
+    DocumentPreviewContent, DocumentPreviewSegment, HierarchyDir, IndexAction, IndexMode,
+    IndexStatus, MAX_PREVIEW_CHARS, ModelLaneStatus, ModelStatus, ObjectHeavyStatus,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, PreviewLocator, PreviewSource, PreviewStatus, Request,
+    Response, RootInfo, RootStatus, SearchFilter, SearchFilterExpr, SearchHit,
 };
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{
@@ -9158,6 +9159,149 @@ impl Engine {
         })
     }
 
+    /// Resolve the `FileRecord` a preview request names.
+    ///
+    /// `root_id == 0` means "the caller only knows the object". The search
+    /// wire carries no root id, and `ObjectId` is derived from the physical
+    /// path (`path_object_id`), so exactly one live root can own the row. The
+    /// scan is bounded by the configured root count and ordered by root id, so
+    /// the answer never depends on SQLite iteration order; a real root id is
+    /// still read directly, unchanged.
+    fn preview_state_row(
+        &self,
+        root_id: u64,
+        object_id: u64,
+    ) -> Result<Option<crate::state::FileRecord>, String> {
+        if root_id != 0 {
+            return state::state_get(self.state.as_ref(), root_id, object_id)
+                .map_err(|e| format!("document state read: {e}"));
+        }
+        for root in self.preview_root_ids() {
+            match state::state_get(self.state.as_ref(), root, object_id) {
+                Ok(Some(record)) => return Ok(Some(record)),
+                Ok(None) => {}
+                Err(e) => return Err(format!("document state read: {e}")),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Live root ids in deterministic order, for the bounded `root_id == 0`
+    /// resolution above.
+    fn preview_root_ids(&self) -> Vec<u64> {
+        let Ok(store) = ps_business::BusinessStore::open(&self.business_path) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u64> = store
+            .list_source_roots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|root| u64::try_from(root.id).ok())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// PR-2: bounded document body text for one selected row.
+    ///
+    /// Authority order is fixed (doc §8): the index generation must still
+    /// describe the row the caller saw before one byte of body text is read.
+    /// `(root_id, object_id)` must exist and, when the caller supplied them,
+    /// size/mtime must equal the indexed ones; otherwise the reply is
+    /// `Stale`, never the text of the renamed/replaced file on disk.
+    ///
+    /// The RC TextStore keeps ONE joined body per object (`indexer.rs`), so
+    /// there is no segment->byte-range map yet. The reply therefore labels
+    /// its text `PreviewLocator::None` ("body related") and never echoes a
+    /// requested page/slide it cannot verify; PR-5 adds that mapping.
+    #[allow(clippy::too_many_arguments)]
+    fn document_preview(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        path: &str,
+        expected_size: Option<u64>,
+        expected_mtime_ms: Option<i64>,
+        _segment_id: Option<u64>,
+        _requested_locator: PreviewLocator,
+        // `ps_ipc::PreviewMode` shadows the ingest `crate::preview::PreviewMode`.
+        mode: ps_ipc::PreviewMode,
+        max_chars: u32,
+    ) -> Result<DocumentPreviewContent, String> {
+        let terminal = |status: PreviewStatus| DocumentPreviewContent {
+            object_id,
+            path: path.to_owned(),
+            status,
+            source: None,
+            segments: Vec::new(),
+            more_segments: 0,
+        };
+        if mode == ps_ipc::PreviewMode::RenderPage {
+            // PR-3 owns rasterisation; a v26 daemon says so instead of
+            // failing the frame, so the client degrades to text context.
+            return Ok(terminal(PreviewStatus::Unsupported));
+        }
+        let Some(record) = self.preview_state_row(root_id, object_id)? else {
+            return Ok(terminal(PreviewStatus::NotIndexed));
+        };
+        let size_mismatch = expected_size.is_some_and(|size| size != record.size);
+        // `FileRecord::mtime_ms` is u64 while the wire field is i64: compare in
+        // the u64 domain so a negative or out-of-range request can never be
+        // reinterpreted as a matching generation.
+        let mtime_mismatch =
+            expected_mtime_ms.is_some_and(|mtime| u64::try_from(mtime) != Ok(record.mtime_ms));
+        if size_mismatch || mtime_mismatch {
+            return Ok(terminal(PreviewStatus::Stale));
+        }
+        if record.seg_count == 0 {
+            // Metadata-only doc: the format carried no extractable text.
+            return Ok(terminal(PreviewStatus::NoText));
+        }
+        let budget = (max_chars as usize).min(MAX_PREVIEW_CHARS);
+        let body = match self
+            .textstore
+            .get_prefix(ps_search::ContentId(object_id), budget)
+        {
+            Ok(body) => body,
+            // A metadata row can outlive its TextStore blob (eviction, partial
+            // write, or a pre-TextStore generation). That is "no body text",
+            // not an IPC failure the client has to handle.
+            Err(ps_search::textstore::TextStoreError::NotFound(_)) => {
+                return Ok(terminal(PreviewStatus::NoText));
+            }
+            Err(e) => return Err(format!("document body read: {e}")),
+        };
+        if body.is_empty() {
+            return Ok(terminal(PreviewStatus::NoText));
+        }
+        let decoded = String::from_utf8_lossy(&body);
+        let mut text = decoded.trim().to_owned();
+        if text.is_empty() {
+            return Ok(terminal(PreviewStatus::NoText));
+        }
+        // Lossy decoding can expand bytes (U+FFFD is three), so re-clamp to
+        // the byte budget the reply contract promises.
+        if text.len() > budget {
+            let mut cut = budget;
+            while cut > 0 && !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+        }
+        let segments = vec![DocumentPreviewSegment {
+            locator: PreviewLocator::None,
+            text,
+        }];
+        Ok(DocumentPreviewContent {
+            object_id,
+            path: path.to_owned(),
+            status: PreviewStatus::Ok,
+            source: Some(PreviewSource::Segment),
+            segments,
+            more_segments: record.seg_count.saturating_sub(1),
+        })
+    }
+
     /// Streaming gateway (§7A.3/§38D.1): StreamSearch becomes the bounded
     /// frame burst Start→Lexical→Fused; every other request family falls
     /// through to the single-frame `handle`. Test/UE-level convenience —
@@ -9901,6 +10045,30 @@ impl Engine {
                     Err(e) => Response::Error { message: e },
                 }
             }
+            Request::DocumentPreview {
+                root_id,
+                object_id,
+                path,
+                expected_size,
+                expected_mtime_ms,
+                segment_id,
+                locator,
+                mode,
+                max_chars,
+            } => match self.document_preview(
+                root_id,
+                object_id,
+                &path,
+                expected_size,
+                expected_mtime_ms,
+                segment_id,
+                locator,
+                mode,
+                max_chars,
+            ) {
+                Ok(content) => Response::DocumentPreviewContent { content },
+                Err(e) => Response::Error { message: e },
+            },
             Request::Duplicates {
                 root_id,
                 object_id,
@@ -20016,5 +20184,638 @@ mod tests {
         assert_eq!(policy.signals().foreground_queries, 1);
         drop(guard);
         assert_eq!(policy.signals().foreground_queries, 0);
+    }
+
+    // ---- PR-2: bounded document body preview (plan §8 "evidence before
+    // text"): the index generation must still describe the row before one
+    // body byte is read, and the reply must never exceed the byte budget. ----
+
+    fn forge_doc_row(
+        engine: &Engine,
+        root_id: u64,
+        path: &Path,
+        size: u64,
+        mtime_ms: u64,
+        seg_count: u32,
+    ) {
+        let obj = path_object_id(path);
+        let record = crate::identity::IdentityRecord {
+            dev: 1,
+            ino: obj,
+            hash: None,
+            path: path
+                .file_name()
+                .expect("file name")
+                .as_encoded_bytes()
+                .to_vec(),
+            sim_hash: None,
+            photo: None,
+            audio: None,
+            video: None,
+            sample: None,
+        };
+        let row = crate::state::FileRecord {
+            size,
+            mtime_ms,
+            seg_count,
+            ..crate::state::FileRecord::ZERO
+        }
+        .encode();
+        engine
+            .state
+            .put_batch(&[
+                (crate::identity::identity_key(root_id, obj), record.encode()),
+                (crate::state::file_key(root_id, obj), row.to_vec()),
+            ])
+            .expect("forge state rows");
+    }
+
+    fn doc_preview(
+        engine: &Engine,
+        root_id: u64,
+        object_id: u64,
+        size: Option<u64>,
+        mtime_ms: Option<i64>,
+        mode: ps_ipc::PreviewMode,
+        max_chars: u32,
+    ) -> Result<DocumentPreviewContent, String> {
+        engine.document_preview(
+            root_id,
+            object_id,
+            "D:\\docs\\年度报告.docx",
+            size,
+            mtime_ms,
+            None,
+            PreviewLocator::None,
+            mode,
+            max_chars,
+        )
+    }
+
+    #[test]
+    fn document_preview_returns_bounded_body_for_indexed_row() {
+        let engine = make_engine("document-preview-ok");
+        let root_id = 3u64;
+        let path = Path::new("D:\\docs\\年度报告.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, root_id, path, 1234, 1_700_000_000_000, 3);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "  第一段正文。\n第二段正文。  ".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            root_id,
+            object_id,
+            Some(1234),
+            Some(1_700_000_000_000),
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("preview answers");
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.object_id, object_id);
+        assert_eq!(content.path, "D:\\docs\\年度报告.docx");
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments.len(), 1);
+        assert_eq!(content.segments[0].locator, PreviewLocator::None);
+        assert_eq!(content.segments[0].text, "第一段正文。\n第二段正文。");
+        assert_eq!(content.more_segments, 2);
+    }
+
+    #[test]
+    fn document_preview_without_expectations_reads_the_row() {
+        let engine = make_engine("document-preview-no-expectation");
+        let root_id = 3u64;
+        let path = Path::new("D:\\docs\\无预期.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, root_id, path, 9, 42, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "正文".as_bytes())
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            root_id,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("preview answers");
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.more_segments, 0, "one segment leaves no tail");
+        assert_eq!(content.segments[0].text, "正文");
+    }
+
+    #[test]
+    fn document_preview_max_chars_is_a_byte_budget_with_utf8_boundaries() {
+        let engine = make_engine("document-preview-budget");
+        let root_id = 5u64;
+        let path = Path::new("D:\\docs\\预算.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, root_id, path, 100, 100, 1);
+        // 10 x 3 bytes: every budget below 30 lands mid-character.
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "中文正文".repeat(3).as_bytes(),
+            )
+            .expect("textstore put");
+
+        for (max_chars, expected_len) in [(1u32, 0usize), (2, 0), (3, 3), (4, 3), (5, 3), (6, 6)] {
+            let content = doc_preview(
+                &engine,
+                root_id,
+                object_id,
+                Some(100),
+                Some(100),
+                ps_ipc::PreviewMode::TextContext,
+                max_chars,
+            )
+            .expect("preview answers");
+            assert_eq!(content.status, PreviewStatus::Ok, "max_chars={max_chars}");
+            let text = &content.segments[0].text;
+            assert!(
+                text.len() <= expected_len,
+                "max_chars={max_chars} text={text:?}"
+            );
+            assert!(text.len() <= max_chars as usize);
+            assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+            if expected_len == 0 {
+                assert!(text.is_empty(), "mid-character cut leaves nothing");
+            }
+        }
+    }
+
+    #[test]
+    fn document_preview_zero_budget_reports_no_text() {
+        let engine = make_engine("document-preview-zero-budget");
+        let path = Path::new("D:\\docs\\零点.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 7, path, 10, 10, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "正文".as_bytes())
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            7,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            0,
+        )
+        .expect("preview answers");
+        assert_eq!(content.status, PreviewStatus::NoText);
+        assert!(content.segments.is_empty());
+        assert_eq!(content.source, None);
+    }
+
+    #[test]
+    fn document_preview_clamps_above_max_preview_chars() {
+        let engine = make_engine("document-preview-clamp");
+        let path = Path::new("D:\\docs\\超长.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 9, path, 10, 10, 1);
+        let body = "x".repeat(MAX_PREVIEW_CHARS + 100);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), body.as_bytes())
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            9,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            u32::MAX,
+        )
+        .expect("preview answers");
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.segments[0].text.len(), MAX_PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn document_preview_reports_no_text_for_metadata_only_row() {
+        let engine = make_engine("document-preview-metadata-only");
+        let path = Path::new("D:\\docs\\只元数据.xyz");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 11, path, 10, 10, 0);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "不该被读到的正文".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            11,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("preview answers");
+        assert_eq!(content.status, PreviewStatus::NoText);
+        assert!(
+            content.segments.is_empty(),
+            "seg_count=0 never reads the store"
+        );
+    }
+
+    #[test]
+    fn document_preview_reports_no_text_when_body_blob_is_missing() {
+        let engine = make_engine("document-preview-blob-missing");
+        let path = Path::new("D:\\docs\\缺正文.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 13, path, 10, 10, 2);
+
+        let content = doc_preview(
+            &engine,
+            13,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("preview answers");
+        assert_eq!(content.status, PreviewStatus::NoText);
+        assert_eq!(content.more_segments, 0);
+    }
+
+    #[test]
+    fn document_preview_reports_no_text_for_blank_body() {
+        let engine = make_engine("document-preview-blank");
+        let path = Path::new("D:\\docs\\空白.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 15, path, 10, 10, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), b" \n\t\r\n ".as_slice())
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            15,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("preview answers");
+        assert_eq!(content.status, PreviewStatus::NoText);
+    }
+
+    #[test]
+    fn document_preview_reports_not_indexed_for_absent_row() {
+        let engine = make_engine("document-preview-absent");
+        let path = Path::new("D:\\docs\\没索引.docx");
+        let object_id = path_object_id(path);
+
+        let content = doc_preview(
+            &engine,
+            17,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("preview answers");
+        assert_eq!(content.status, PreviewStatus::NotIndexed);
+        assert!(content.segments.is_empty());
+    }
+
+    #[test]
+    fn document_preview_reports_stale_when_size_or_mtime_drifted() {
+        let engine = make_engine("document-preview-stale");
+        let path = Path::new("D:\\docs\\改了.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 19, path, 500, 1_700_000_000_000, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "正文".as_bytes())
+            .expect("textstore put");
+
+        for (size, mtime) in [
+            (Some(501), Some(1_700_000_000_000i64)),
+            (Some(500), Some(1_700_000_000_001i64)),
+            // A negative or out-of-range wire mtime must not be reinterpreted
+            // as a matching u64 generation.
+            (Some(500), Some(-1i64)),
+            (Some(500), Some(i64::MAX)),
+        ] {
+            let content = doc_preview(
+                &engine,
+                19,
+                object_id,
+                size,
+                mtime,
+                ps_ipc::PreviewMode::TextContext,
+                MAX_PREVIEW_CHARS as u32,
+            )
+            .expect("preview answers");
+            assert_eq!(
+                content.status,
+                PreviewStatus::Stale,
+                "size={size:?} mtime={mtime:?}"
+            );
+            assert!(content.segments.is_empty(), "stale never reads the store");
+            assert_eq!(content.source, None);
+        }
+    }
+
+    #[test]
+    fn document_preview_reports_unsupported_for_render_page() {
+        let engine = make_engine("document-preview-render");
+        let path = Path::new("D:\\docs\\渲染.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 21, path, 10, 10, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "正文".as_bytes())
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            21,
+            object_id,
+            Some(10),
+            Some(10),
+            ps_ipc::PreviewMode::RenderPage,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("v26 daemon degrades instead of failing the frame");
+        assert_eq!(content.status, PreviewStatus::Unsupported);
+        assert!(content.segments.is_empty());
+        assert_eq!(content.object_id, object_id);
+    }
+
+    #[test]
+    fn document_preview_surfaces_unreadable_store_as_error() {
+        let dir = tmp_dir("ps-engine", "document-preview-store-error");
+        let engine = Engine::open(&dir).expect("engine opens");
+        let path = Path::new("D:\\docs\\坏块.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 23, path, 10, 10, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "正文".as_bytes())
+            .expect("textstore put");
+        // Replace the blob with a directory: opening it is a non-NotFound IO
+        // failure, which must surface instead of being misread as "no text".
+        let shard = dir
+            .join("textstore")
+            .join(format!("{:02x}", object_id % 256));
+        let blob_path = shard.join(format!("{object_id:016x}.bin"));
+        std::fs::remove_file(&blob_path).expect("blob exists");
+        std::fs::create_dir(&blob_path).expect("dir replaces blob");
+
+        let err = doc_preview(
+            &engine,
+            23,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect_err("store failure must not degrade to NoText");
+        assert!(err.contains("document body read"), "{err}");
+    }
+
+    #[test]
+    fn document_preview_request_maps_to_a_content_frame() {
+        let engine = make_engine("document-preview-dispatch");
+        let path = Path::new("D:\\docs\\帧.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 25, path, 10, 10, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "帧正文".as_bytes())
+            .expect("textstore put");
+
+        let Response::DocumentPreviewContent { content } =
+            engine.handle(Request::DocumentPreview {
+                root_id: 25,
+                object_id,
+                path: "D:\\docs\\帧.docx".to_owned(),
+                expected_size: Some(10),
+                expected_mtime_ms: Some(10),
+                segment_id: None,
+                locator: PreviewLocator::Page(3),
+                mode: ps_ipc::PreviewMode::TextContext,
+                max_chars: 16,
+            })
+        else {
+            panic!("DocumentPreview must answer DocumentPreviewContent");
+        };
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(
+            content.segments[0].text, "帧正文",
+            "an unverifiable page locator is not echoed"
+        );
+        assert_eq!(content.segments[0].locator, PreviewLocator::None);
+    }
+
+    // ---- PR-2: `root_id == 0` root resolution --------------------------
+    //
+    // The search wire carries no root id, so a document preview request may
+    // name only the object. Resolution must be bounded by the registered
+    // roots and deterministic (ascending id), never SQLite iteration order.
+
+    fn register_source_root(engine: &Engine, path: &str, label: &str) -> u64 {
+        let store =
+            ps_business::BusinessStore::open(&engine.business_path).expect("business store opens");
+        let id = store.add_source_root(path, label).expect("root registers");
+        u64::try_from(id).expect("root id is non-negative")
+    }
+
+    #[test]
+    fn document_preview_root_zero_resolves_through_registered_roots() {
+        let engine = make_engine("document-preview-root-zero");
+        let path = Path::new("D:\\docs\\根解析.docx");
+        let object_id = path_object_id(path);
+        let root = register_source_root(&engine, "D:\\docs", "docs");
+        forge_doc_row(&engine, root, path, 10, 10, 3);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "根解析正文".as_bytes())
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            0,
+            object_id,
+            Some(10),
+            Some(10),
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("root 0 resolves");
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.segments[0].text, "根解析正文");
+        assert_eq!(content.more_segments, 2);
+    }
+
+    #[test]
+    fn document_preview_root_zero_skips_roots_and_reads_ascending() {
+        let engine = make_engine("document-preview-root-zero-order");
+        let path = Path::new("D:\\docs\\重叠树.docx");
+        let object_id = path_object_id(path);
+        let outer = register_source_root(&engine, "D:\\overlap", "outer");
+        let inner = register_source_root(&engine, "D:\\overlap\\inner", "inner");
+        let deep = register_source_root(&engine, "D:\\overlap\\inner\\deep", "deep");
+        assert!(
+            outer < inner && inner < deep,
+            "ids ascend with registration"
+        );
+        // `outer` owns nothing; `inner` and `deep` both own the same object
+        // with different segment counts, so the answer proves which root won.
+        forge_doc_row(&engine, inner, path, 10, 10, 1);
+        forge_doc_row(&engine, deep, path, 10, 10, 4);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "重叠正文".as_bytes())
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            0,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("root 0 resolves");
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(
+            content.more_segments, 0,
+            "the lowest owning root id wins deterministically"
+        );
+
+        // An explicit root id still reads exactly that root's row.
+        let explicit = doc_preview(
+            &engine,
+            deep,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("explicit root reads its own row");
+        assert_eq!(explicit.more_segments, 3);
+    }
+
+    #[test]
+    fn document_preview_root_zero_reports_not_indexed_without_registered_roots() {
+        let engine = make_engine("document-preview-root-zero-none");
+        let path = Path::new("D:\\docs\\未登记.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 31, path, 10, 10, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "未登记正文".as_bytes())
+            .expect("textstore put");
+
+        let content = doc_preview(
+            &engine,
+            0,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("an unregistered root is not an IPC failure");
+        assert_eq!(content.status, PreviewStatus::NotIndexed);
+        assert!(content.segments.is_empty());
+    }
+
+    #[test]
+    fn document_preview_root_zero_survives_an_unopenable_business_store() {
+        let dir = tmp_dir("ps-engine", "document-preview-root-zero-no-store");
+        let mut engine = Engine::open(&dir).expect("engine opens");
+        let path = Path::new("D:\\docs\\无业务库.docx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 33, path, 10, 10, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "无业务库正文".as_bytes())
+            .expect("textstore put");
+        // A missing parent directory makes `BusinessStore::open` fail; the
+        // resolver must degrade to "no roots", not panic or read a wrong row.
+        engine.business_path = dir.join("missing-dir").join("business.db");
+
+        let content = doc_preview(
+            &engine,
+            0,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("an unreadable root list is not an IPC failure");
+        assert_eq!(content.status, PreviewStatus::NotIndexed);
+    }
+
+    #[test]
+    fn document_preview_surfaces_a_corrupt_state_row_as_error() {
+        let engine = make_engine("document-preview-root-zero-corrupt");
+        let path = Path::new("D:\\docs\\坏行.docx");
+        let object_id = path_object_id(path);
+        let clean = register_source_root(&engine, "D:\\clean", "clean");
+        let corrupt = register_source_root(&engine, "D:\\corrupt", "corrupt");
+        forge_doc_row(&engine, clean, Path::new("D:\\docs\\别的.docx"), 10, 10, 1);
+        engine
+            .state
+            .put_batch(&[(crate::state::file_key(corrupt, object_id), vec![1, 2, 3])])
+            .expect("corrupt row lands");
+
+        let err = doc_preview(
+            &engine,
+            0,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect_err("a corrupt row must not be read as NotIndexed");
+        assert!(err.contains("document state read"), "{err}");
+
+        let err = doc_preview(
+            &engine,
+            corrupt,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect_err("an explicit corrupt root also surfaces");
+        assert!(err.contains("document state read"), "{err}");
     }
 }

@@ -157,6 +157,12 @@ pub const MSG_SEARCH_PAGE_OPTIONS: u16 = 99;
 // distinguish "never queued" from "finished".
 pub const MSG_OBJECT_STATUS: u16 = 100;
 pub const MSG_OBJECT_STATUS_REPLY: u16 = 101;
+// v26 (PR-2 of the RC document-hit preview plan): one bounded, cancellable
+// document text preview for the row the user actually selected. The request is
+// owned by the query plane so a slow document read can never block an index
+// write, and the reply is capped by MAX_PREVIEW_CHARS.
+pub const MSG_DOCUMENT_PREVIEW: u16 = 102;
+pub const MSG_DOCUMENT_PREVIEW_REPLY: u16 = 103;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -172,6 +178,14 @@ pub const MAX_EXTENSION_LEN: usize = 64;
 pub const MAX_SMART_VIEW_LEN: usize = 32;
 /// Hard half-window for time neighbours: the widest GUI preset is one week.
 pub const MAX_TIME_NEIGHBOR_WINDOW_MS: i64 = 302_400_000;
+/// Hard byte ceiling for the text of one document preview reply. The RC plan
+/// asks for 4-8 KiB; the daemon never sends more, so a hostile or buggy peer
+/// cannot turn one row selection into an unbounded allocation.
+pub const MAX_PREVIEW_CHARS: usize = 8_192;
+/// Hard cap on segments per preview reply (plan: at most 3 relevant passages).
+pub const MAX_PREVIEW_SEGMENTS: usize = 3;
+/// Section locators are short human labels ("chapter 3"), never paths.
+pub const MAX_PREVIEW_SECTION_LEN: usize = 256;
 
 /// Streaming query contract (authority doc §7A.3/§38D.1): one request,
 /// a bounded frame burst carried by one handler call —
@@ -1111,6 +1125,33 @@ pub enum Request {
         root_id: u64,
         object_id: u64,
     },
+    /// Bounded document text preview for one selected row (PR-2). Answers
+    /// [`Response::DocumentPreviewContent`].
+    ///
+    /// The gateway treats `path` as display data, never as an authority: it
+    /// re-checks `(root_id, object_id, path, size, mtime)` against the index
+    /// generation before reading a single segment. A mismatch answers
+    /// [`PreviewStatus::Stale`] instead of returning the new file's text.
+    DocumentPreview {
+        /// Indexed root that owns the row. Zero means "resolve from the
+        /// object": the search wire carries no root id, and an `ObjectId`
+        /// names exactly one physical path, so the daemon scans its bounded
+        /// live-root list instead of trusting a caller-supplied guess.
+        root_id: u64,
+        object_id: u64,
+        path: String,
+        /// Index-generation size; `None` means "no identity guard on size".
+        expected_size: Option<u64>,
+        /// Index-generation mtime (epoch ms).
+        expected_mtime_ms: Option<i64>,
+        /// Exact indexed segment to read back, when the hit carried one.
+        segment_id: Option<u64>,
+        /// Where the caller believes the hit lives; the reply re-verifies it.
+        locator: PreviewLocator,
+        mode: PreviewMode,
+        /// Requested text budget; `1..=MAX_PREVIEW_CHARS`.
+        max_chars: u32,
+    },
 }
 
 /// Point-in-time heavy-lane evidence for one `(root, object)` pair.
@@ -1138,6 +1179,86 @@ pub struct ObjectHeavyStatus {
     pub in_flight_video: bool,
     pub done_photo: bool,
     pub done_video: bool,
+}
+
+/// Where a document hit verifiably lives inside one file (PR-2, Tier 1).
+///
+/// `None` is a first-class answer: the RC index can prove a PDF page and, once
+/// PR-4 lands, a PPTX slide, but DOCX has no visual page without layout
+/// reconstruction and XLSX has no cell address yet. A fabricated position is
+/// worse than no position, so callers must render "body related" instead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreviewLocator {
+    /// 1-based PDF page number.
+    Page(u32),
+    /// 1-based slide number in presentation order (not the ZIP entry number).
+    Slide(u32),
+    /// A verified human-readable section label ("chapter 3", "appendix B").
+    Section(String),
+    /// No verified position; the text is still real, the location is unknown.
+    None,
+}
+
+/// Which preview the caller asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreviewMode {
+    /// Bounded text around the best verified position (the RC capability).
+    TextContext,
+    /// One rasterised page (PR-3). A v26 daemon answers
+    /// [`PreviewStatus::Unsupported`] rather than failing the frame, so a
+    /// client that advertises the feature still degrades transparently.
+    RenderPage,
+}
+
+/// Which authority produced the text of one preview reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreviewSource {
+    /// The exact indexed segment, read back through the TextStore.
+    Segment,
+    /// A bounded on-demand re-parse of a file whose identity still matches.
+    Reparse,
+    /// The bounded snippet the search hit already carried (last resort).
+    Evidence,
+}
+
+/// Terminal state of one document preview request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreviewStatus {
+    /// `segments` carries verified text.
+    Ok,
+    /// The `(root_id, object_id)` pair is not in this generation's index.
+    NotIndexed,
+    /// The identity guard failed: size or mtime no longer match the index.
+    Stale,
+    /// The format carried no extractable text in this build.
+    NoText,
+    /// The requested [`PreviewMode`] is not implemented by this daemon.
+    Unsupported,
+}
+
+/// One verified text passage. `locator` describes THIS passage, so a reply can
+/// mix "page 17" evidence with "body related" evidence without lying.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentPreviewSegment {
+    pub locator: PreviewLocator,
+    pub text: String,
+}
+
+/// Bounded document text preview for one selected row.
+///
+/// Invariants enforced by every gateway: `segments.len() <=
+/// MAX_PREVIEW_SEGMENTS`, the sum of segment text bytes is `<=
+/// MAX_PREVIEW_CHARS`, `more_segments` counts matches that did not fit, and
+/// `source` is present exactly when `status == PreviewStatus::Ok`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentPreviewContent {
+    pub object_id: u64,
+    pub path: String,
+    pub status: PreviewStatus,
+    pub source: Option<PreviewSource>,
+    pub segments: Vec<DocumentPreviewSegment>,
+    /// Matching segments outside this reply's bound (0 when unknown).
+    pub more_segments: u32,
 }
 
 /// One directory row of [`Response::HierarchyDirList`]: the strongest child
@@ -1393,6 +1514,10 @@ pub enum Response {
     ObjectStatus {
         status: ObjectHeavyStatus,
     },
+    /// Bounded document text for [`Request::DocumentPreview`].
+    DocumentPreviewContent {
+        content: DocumentPreviewContent,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1434,6 +1559,14 @@ pub enum RequestValidationError {
     TooManyExcludeRules(usize),
     InvalidExcludeRule,
     TagTooLarge(usize),
+    /// `max_chars` must stay inside `1..=MAX_PREVIEW_CHARS`; zero would make
+    /// the reply carry a `PreviewStatus::Ok` with no text at all.
+    PreviewCharsOutOfRange(u32),
+    /// `PreviewLocator::Section` labels are display text, so an empty or
+    /// oversized label is a caller bug rather than a rendering choice.
+    InvalidPreviewSection,
+    /// `Page(0)` / `Slide(0)` are not real positions (pages are 1-based).
+    InvalidPreviewLocator,
 }
 
 /// Kind strings are fixed vocabulary; the bound only rejects absurd input
@@ -1503,6 +1636,39 @@ impl Request {
                     return Err(RequestValidationError::InvalidId(0));
                 }
                 Ok(())
+            }
+            // `root_id == 0` is the documented "resolve from object" form
+            // (PR-2); only the object is a hard identity, so it is not read
+            // here at all.
+            Request::DocumentPreview {
+                root_id: _,
+                object_id,
+                path,
+                locator,
+                max_chars,
+                ..
+            } => {
+                if *object_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+                validate_path(path)?;
+                if *max_chars == 0 || *max_chars as usize > MAX_PREVIEW_CHARS {
+                    return Err(RequestValidationError::PreviewCharsOutOfRange(*max_chars));
+                }
+                match locator {
+                    PreviewLocator::Page(page) if *page == 0 => {
+                        Err(RequestValidationError::InvalidPreviewLocator)
+                    }
+                    PreviewLocator::Slide(slide) if *slide == 0 => {
+                        Err(RequestValidationError::InvalidPreviewLocator)
+                    }
+                    PreviewLocator::Section(label)
+                        if label.is_empty() || label.len() > MAX_PREVIEW_SECTION_LEN =>
+                    {
+                        Err(RequestValidationError::InvalidPreviewSection)
+                    }
+                    _ => Ok(()),
+                }
             }
             Request::PutFileNote { path, title, body } => {
                 validate_path(path)?;
@@ -2092,6 +2258,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::ClearNotes => MSG_CLEAR_NOTES,
         Request::ClearBookmarks => MSG_CLEAR_BOOKMARKS,
         Request::ObjectStatus { .. } => MSG_OBJECT_STATUS,
+        Request::DocumentPreview { .. } => MSG_DOCUMENT_PREVIEW,
     }
 }
 
@@ -2131,6 +2298,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::ModelStatus { .. } => MSG_MODEL_STATUS_REPLY,
         Response::Setting { .. } => MSG_SETTING,
         Response::ObjectStatus { .. } => MSG_OBJECT_STATUS_REPLY,
+        Response::DocumentPreviewContent { .. } => MSG_DOCUMENT_PREVIEW_REPLY,
     }
 }
 
@@ -2193,6 +2361,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::ClearNotes | Request::ClearBookmarks => MSG_ACK,
         Request::ModelStatus => MSG_MODEL_STATUS_REPLY,
         Request::ObjectStatus { .. } => MSG_OBJECT_STATUS_REPLY,
+        Request::DocumentPreview { .. } => MSG_DOCUMENT_PREVIEW_REPLY,
         Request::ListSchedule => MSG_SCHEDULE_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
@@ -5037,6 +5206,279 @@ mod tests {
         assert_eq!(
             postcard::from_bytes::<Response>(&bytes).expect("decode empty status"),
             empty_response
+        );
+    }
+
+    #[test]
+    fn document_preview_request_identity_and_bounds_validation() {
+        let make = |root_id: u64,
+                    object_id: u64,
+                    path: String,
+                    locator: PreviewLocator,
+                    max_chars: u32| Request::DocumentPreview {
+            root_id,
+            object_id,
+            path,
+            expected_size: None,
+            expected_mtime_ms: None,
+            segment_id: None,
+            locator,
+            mode: PreviewMode::TextContext,
+            max_chars,
+        };
+
+        // root 0 is the documented "resolve from the object" form; an explicit
+        // root is equally valid because the reply re-verifies the identity.
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.txt"),
+                PreviewLocator::None,
+                64
+            )
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            make(
+                3,
+                1,
+                String::from("D:/docs/a.txt"),
+                PreviewLocator::None,
+                64
+            )
+            .validate(),
+            Ok(())
+        );
+        // Object ids start at 1 on both request forms.
+        assert_eq!(
+            make(
+                0,
+                0,
+                String::from("D:/docs/a.txt"),
+                PreviewLocator::None,
+                64
+            )
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+        // max_chars is 1..=MAX_PREVIEW_CHARS: Boundary-1 / Boundary / +1.
+        assert_eq!(
+            make(0, 1, String::from("D:/docs/a.txt"), PreviewLocator::None, 0).validate(),
+            Err(RequestValidationError::PreviewCharsOutOfRange(0))
+        );
+        assert_eq!(
+            make(0, 1, String::from("D:/docs/a.txt"), PreviewLocator::None, 1).validate(),
+            Ok(())
+        );
+        let max_chars = u32::try_from(MAX_PREVIEW_CHARS).expect("preview cap fits u32");
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.txt"),
+                PreviewLocator::None,
+                max_chars
+            )
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.txt"),
+                PreviewLocator::None,
+                max_chars + 1
+            )
+            .validate(),
+            Err(RequestValidationError::PreviewCharsOutOfRange(
+                max_chars + 1
+            ))
+        );
+        // Page and slide numbers are 1-based; zero is not a position.
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.pdf"),
+                PreviewLocator::Page(0),
+                64
+            )
+            .validate(),
+            Err(RequestValidationError::InvalidPreviewLocator)
+        );
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.pdf"),
+                PreviewLocator::Page(1),
+                64
+            )
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.pdf"),
+                PreviewLocator::Page(u32::MAX),
+                64
+            )
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.pptx"),
+                PreviewLocator::Slide(0),
+                64
+            )
+            .validate(),
+            Err(RequestValidationError::InvalidPreviewLocator)
+        );
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.pptx"),
+                PreviewLocator::Slide(1),
+                64
+            )
+            .validate(),
+            Ok(())
+        );
+        // Section labels are display text: empty and oversize are caller bugs.
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.docx"),
+                PreviewLocator::Section(String::new()),
+                64
+            )
+            .validate(),
+            Err(RequestValidationError::InvalidPreviewSection)
+        );
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.docx"),
+                PreviewLocator::Section("x".repeat(MAX_PREVIEW_SECTION_LEN)),
+                64
+            )
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            make(
+                0,
+                1,
+                String::from("D:/docs/a.docx"),
+                PreviewLocator::Section("x".repeat(MAX_PREVIEW_SECTION_LEN + 1)),
+                64
+            )
+            .validate(),
+            Err(RequestValidationError::InvalidPreviewSection)
+        );
+        // The path travels as display data but stays bounded.
+        assert_eq!(
+            make(0, 1, String::new(), PreviewLocator::None, 64).validate(),
+            Err(RequestValidationError::EmptyPath)
+        );
+        assert_eq!(
+            make(0, 1, "x".repeat(MAX_PATH_LEN), PreviewLocator::None, 64).validate(),
+            Ok(())
+        );
+        assert_eq!(
+            make(0, 1, "x".repeat(MAX_PATH_LEN + 1), PreviewLocator::None, 64).validate(),
+            Err(RequestValidationError::PathTooLong(MAX_PATH_LEN + 1))
+        );
+    }
+
+    #[test]
+    fn document_preview_request_accepts_render_page_mode() {
+        let request = Request::DocumentPreview {
+            root_id: 0,
+            object_id: 7,
+            path: String::from("D:/docs/a.pdf"),
+            expected_size: Some(4),
+            expected_mtime_ms: Some(-1),
+            segment_id: Some(0),
+            locator: PreviewLocator::Page(2),
+            mode: PreviewMode::RenderPage,
+            max_chars: MAX_PREVIEW_CHARS as u32,
+        };
+        assert_eq!(request.validate(), Ok(()));
+    }
+
+    #[test]
+    fn document_preview_frames_round_trip_with_their_message_types() {
+        let request = Request::DocumentPreview {
+            root_id: 0,
+            object_id: 42,
+            path: String::from("D:/docs/报告.docx"),
+            expected_size: Some(1_048_576),
+            expected_mtime_ms: Some(1_700_000_000_000),
+            segment_id: Some(3),
+            locator: PreviewLocator::Section(String::from("第三章")),
+            mode: PreviewMode::TextContext,
+            max_chars: 512,
+        };
+        assert_eq!(message_type_of_request(&request), MSG_DOCUMENT_PREVIEW);
+        assert_eq!(expected_response_type(&request), MSG_DOCUMENT_PREVIEW_REPLY);
+        let bytes = postcard::to_allocvec(&request).expect("encode document preview request");
+        assert_eq!(
+            postcard::from_bytes::<Request>(&bytes).expect("decode document preview request"),
+            request
+        );
+
+        let ok = Response::DocumentPreviewContent {
+            content: DocumentPreviewContent {
+                object_id: 42,
+                path: String::from("D:/docs/报告.docx"),
+                status: PreviewStatus::Ok,
+                source: Some(PreviewSource::Segment),
+                segments: vec![
+                    DocumentPreviewSegment {
+                        locator: PreviewLocator::Section(String::from("第三章")),
+                        text: String::from("正文片段"),
+                    },
+                    DocumentPreviewSegment {
+                        locator: PreviewLocator::None,
+                        text: String::from("第二段"),
+                    },
+                ],
+                more_segments: 4,
+            },
+        };
+        assert_eq!(message_type_of_response(&ok), MSG_DOCUMENT_PREVIEW_REPLY);
+        let bytes = postcard::to_allocvec(&ok).expect("encode document preview reply");
+        assert_eq!(
+            postcard::from_bytes::<Response>(&bytes).expect("decode document preview reply"),
+            ok
+        );
+
+        let not_indexed = Response::DocumentPreviewContent {
+            content: DocumentPreviewContent {
+                object_id: 42,
+                path: String::from("D:/docs/报告.docx"),
+                status: PreviewStatus::NotIndexed,
+                source: None,
+                segments: Vec::new(),
+                more_segments: 0,
+            },
+        };
+        let bytes = postcard::to_allocvec(&not_indexed).expect("encode not-indexed reply");
+        assert_eq!(
+            postcard::from_bytes::<Response>(&bytes).expect("decode not-indexed reply"),
+            not_indexed
         );
     }
 }

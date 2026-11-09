@@ -19,6 +19,11 @@ namespace omni::ipc
     inline constexpr std::uint32_t DefaultSearchTimeoutMs = 20000;
     inline constexpr std::uint32_t DefaultStreamSearchTimeoutMs = 60000;
 
+    // Mirrors messages.rs MAX_PREVIEW_CHARS, which this header cannot include
+    // (ProtocolContract.h expects pch.h first).  The protocol probe compares this
+    // value with the backend's MAX_PREVIEW_CHARS, so the two cannot drift silently.
+    inline constexpr std::uint32_t MaxDocumentPreviewChars = 8192;
+
     // postcard Option<bool> has three states, and "the daemon did not answer the
     // platform signal" must not be painted as "false".  The status strip shows
     // Unknown as unknown and only renders a concrete battery/presentation hint
@@ -289,6 +294,86 @@ namespace omni::ipc
         std::wstring detail;
     };
 
+    // messages.rs PreviewLocator.  A verified position is either a PDF page, a
+    // slide in presentation order, or a human-readable section label; None is a
+    // first-class answer because the RC index cannot prove DOCX pages or XLSX
+    // cells, and a fabricated position is worse than none.
+    enum class DocumentPreviewLocatorKind : std::uint8_t
+    {
+        Page,
+        Slide,
+        Section,
+        None,
+    };
+
+    struct DocumentPreviewLocator
+    {
+        DocumentPreviewLocatorKind kind{ DocumentPreviewLocatorKind::None };
+        std::uint32_t page{};
+        std::uint32_t slide{};
+        std::wstring section;
+    };
+
+    // messages.rs PreviewMode.  RenderPage is the PR-3 capability; a v26 daemon
+    // answers Unsupported instead of failing the frame, so a client may ask.
+    enum class DocumentPreviewMode : std::uint8_t
+    {
+        TextContext,
+        RenderPage,
+    };
+
+    // messages.rs PreviewStatus.
+    enum class DocumentPreviewStatus : std::uint8_t
+    {
+        Ok,
+        NotIndexed,
+        Stale,
+        NoText,
+        Unsupported,
+    };
+
+    // messages.rs PreviewSource: which authority produced the text.
+    enum class DocumentPreviewSource : std::uint8_t
+    {
+        Segment,
+        Reparse,
+        Evidence,
+    };
+
+    struct DocumentPreviewSegment
+    {
+        DocumentPreviewLocator locator;
+        std::wstring text;
+    };
+
+    struct DocumentPreviewContent
+    {
+        std::uint64_t objectId{};
+        std::wstring path;
+        DocumentPreviewStatus status{ DocumentPreviewStatus::NotIndexed };
+        std::optional<DocumentPreviewSource> source;
+        std::vector<DocumentPreviewSegment> segments;
+        std::uint32_t moreSegments{};
+    };
+
+    // One bounded request: the daemon re-verifies (object_id, path, size, mtime)
+    // against the index generation and answers Stale rather than returning the
+    // text of a file that changed under the index.
+    struct DocumentPreviewRequest
+    {
+        // Zero asks the daemon to resolve the root from the object id; the
+        // reply re-verifies the identity before reading any text.
+        std::uint64_t rootId{};
+        std::uint64_t objectId{};
+        std::wstring path;
+        std::optional<std::uint64_t> expectedSize;
+        std::optional<std::int64_t> expectedMtimeMs;
+        std::optional<std::uint64_t> segmentId;
+        DocumentPreviewLocator locator;
+        DocumentPreviewMode mode{ DocumentPreviewMode::TextContext };
+        std::uint32_t maxChars{ MaxDocumentPreviewChars };
+    };
+
     class SearchClient
     {
     public:
@@ -419,6 +504,12 @@ namespace omni::ipc
         std::vector<HierarchyRow> HierarchyDirs(std::wstring const& query, std::size_t topK,
             std::wstring& error);
         std::wstring RequestPhotoPreview(std::wstring const& path, std::wstring& error);
+        // PR-2: bounded text preview for one selected document row.  Returns false
+        // and fills `error` on transport/decode failure; a daemon-side NoText,
+        // NotIndexed, Stale or Unsupported answer is a successful call whose
+        // status says why no text came back.
+        bool RequestDocumentPreview(DocumentPreviewRequest const& request,
+            DocumentPreviewContent& content, std::wstring& error);
         std::vector<ModelLane> QueryModelStatus(std::wstring& error);
 
     };

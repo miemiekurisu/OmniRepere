@@ -401,6 +401,9 @@ mod tests {
             Request::SearchPage { .. } | Request::SearchPageOptions { .. } => Response::Error {
                 message: "mock page server unsupported".into(),
             },
+            Request::DocumentPreview { .. } => Response::Error {
+                message: "mock preview server unsupported".into(),
+            },
             Request::Ping { client_version } => Response::Pong {
                 server_version: format!("srv::{client_version}"),
                 protocol_major: PROTOCOL_MAJOR,

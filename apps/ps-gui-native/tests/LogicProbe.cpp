@@ -8517,6 +8517,52 @@ namespace omni::diagnostics
             return ArgNumber(args, key) != 0;
         }
 
+        // Key presence, not value truthiness: `key=` is still a present key.
+        bool ArgHas(std::vector<Arg> const& args, wchar_t const* key)
+        {
+            for (Arg const& arg : args) {
+                if (arg.key == key) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Probe-side locator parser.  The backend fixture spells the value
+        // inline as `locator=page:17`; the older `locator=page` +
+        // `locator_value=17` pair is still accepted.  An unknown kind stays
+        // None, the honest "no verified position" answer rather than a guess.
+        omni::ipc::DocumentPreviewLocator ParsePreviewLocator(std::vector<Arg> const& args)
+        {
+            omni::ipc::DocumentPreviewLocator locator;
+            std::wstring kind = ArgValue(args, L"locator");
+            std::wstring value = ArgValue(args, L"locator_value");
+            const std::size_t colon = kind.find(L':');
+            if (colon != std::wstring::npos) {
+                if (value.empty()) {
+                    value = kind.substr(colon + 1);
+                }
+                kind = kind.substr(0, colon);
+            }
+            if (kind == L"page") {
+                locator.kind = omni::ipc::DocumentPreviewLocatorKind::Page;
+                if (auto const number = Decimal(value)) {
+                    locator.page = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(*number, 0xFFFFFFFFull));
+                }
+            } else if (kind == L"slide") {
+                locator.kind = omni::ipc::DocumentPreviewLocatorKind::Slide;
+                if (auto const number = Decimal(value)) {
+                    locator.slide = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(*number, 0xFFFFFFFFull));
+                }
+            } else if (kind == L"section") {
+                locator.kind = omni::ipc::DocumentPreviewLocatorKind::Section;
+                locator.section = value;
+            }
+            return locator;
+        }
+
         void CheckConstant(Fixture const& fixture, wchar_t const* key, std::uint64_t actual,
             std::set<std::wstring>& consumed, std::set<std::uint64_t>& messageTypes)
         {
@@ -9097,6 +9143,32 @@ namespace omni::diagnostics
                 SearchClient client; client.RequestPhotoPreview(ArgValue(args, L"path"),
                     reported);
             } },
+            { L"document_preview", [](std::vector<Arg> const& args, std::wstring& reported) {
+                omni::ipc::DocumentPreviewRequest request;
+                request.rootId = ArgNumber(args, L"root_id");
+                request.objectId = ArgNumber(args, L"object_id");
+                request.path = ArgValue(args, L"path");
+                // Optional identity guards follow key presence: the fixture
+                // omits a key to mean `None`, so a present key is `Some` --
+                // that is exactly what postcard writes (1 + varint vs 0).
+                if (ArgHas(args, L"expected_size")) {
+                    request.expectedSize = ArgNumber(args, L"expected_size");
+                }
+                if (ArgHas(args, L"expected_mtime_ms")) {
+                    request.expectedMtimeMs = ArgSigned(args, L"expected_mtime_ms");
+                }
+                if (!ArgValue(args, L"segment_id").empty()) {
+                    request.segmentId = ArgNumber(args, L"segment_id");
+                }
+                request.locator = ParsePreviewLocator(args);
+                request.mode = ArgValue(args, L"mode") == L"render"
+                    ? omni::ipc::DocumentPreviewMode::RenderPage
+                    : omni::ipc::DocumentPreviewMode::TextContext;
+                request.maxChars = static_cast<std::uint32_t>(ArgNumber(args, L"max_chars"));
+                omni::ipc::DocumentPreviewContent content;
+                SearchClient client;
+                client.RequestDocumentPreview(request, content, reported);
+            } },
             { L"model_status", [](std::vector<Arg> const&, std::wstring& reported) {
                 SearchClient client; client.QueryModelStatus(reported);
             } },
@@ -9202,6 +9274,16 @@ namespace omni::diagnostics
             CheckConstant(c, L"MAX_QUERY_LEN", wire::MaxQueryLength, consumed, messageTypes);
             CheckConstant(c, L"MAX_QUERY_LEN", wire::MaxSavedQueryBytes, consumed, messageTypes);
             CheckConstant(c, L"MAX_TOP_K", wire::MaxTopK, consumed, messageTypes);
+            CheckConstant(c, L"MAX_PREVIEW_CHARS", wire::MaxPreviewChars, consumed, messageTypes);
+            // The client header keeps its own copy because it cannot include
+            // ProtocolContract.h; pairing both against the backend value is what
+            // keeps that copy honest.
+            CheckConstant(c, L"MAX_PREVIEW_CHARS", omni::ipc::MaxDocumentPreviewChars, consumed,
+                messageTypes);
+            CheckConstant(c, L"MAX_PREVIEW_SEGMENTS", wire::MaxPreviewSegments, consumed,
+                messageTypes);
+            CheckConstant(c, L"MAX_PREVIEW_SECTION_LEN", wire::MaxPreviewSectionLength, consumed,
+                messageTypes);
             CheckConstant(c, L"MAX_ROOTS", wire::MaxRoots, consumed, messageTypes);
             CheckConstant(c, L"MAX_EXCLUDE_RULES", wire::MaxExcludeRules, consumed, messageTypes);
             CheckConstant(c, L"MAX_PATH_LEN", wire::MaxRequestPathBytes, consumed, messageTypes);
@@ -9289,6 +9371,10 @@ namespace omni::diagnostics
                 messageTypes);
             CheckConstant(c, L"MSG_INDEX_STATUS", wire::IndexInfoMessageType, consumed,
                 messageTypes);
+            CheckConstant(c, L"MSG_DOCUMENT_PREVIEW", wire::DocumentPreviewRequestMessageType,
+                consumed, messageTypes);
+            CheckConstant(c, L"MSG_DOCUMENT_PREVIEW_REPLY",
+                wire::DocumentPreviewReplyMessageType, consumed, messageTypes);
             CheckConstant(c, L"MSG_LIST_COLLECTIONS", wire::ListCollectionsRequestMessageType,
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_LIST_ROOTS", wire::ListRootsRequestMessageType, consumed,
@@ -9401,6 +9487,8 @@ namespace omni::diagnostics
                 wire::RequestGetSetting, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"ObjectStatus",
                 wire::RequestObjectStatus, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"DocumentPreview",
+                wire::RequestDocumentPreview, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"HierarchyDirs",
                 wire::RequestHierarchyDirs, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"IndexControl",
@@ -9496,6 +9584,8 @@ namespace omni::diagnostics
                 wire::ResponseSetting, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"ObjectStatus",
                 wire::ResponseObjectStatus, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"DocumentPreviewContent",
+                wire::ResponseDocumentPreviewContent, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"SimilarList",
                 wire::ResponseSimilarList, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"SmartCollectionList",

@@ -218,6 +218,7 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::ModelStatus
         | Request::HierarchyDirs { .. }
         | Request::ObjectStatus { .. }
+        | Request::DocumentPreview { .. }
         | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },

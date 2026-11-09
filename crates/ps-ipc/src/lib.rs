@@ -8,12 +8,14 @@ pub mod win_sec;
 pub use client::Connection;
 pub use codec::{IpcError, MAX_PAYLOAD_LEN, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 pub use messages::{
-    CollectionRefView, CollectionView, FileNoteView, FileTagView, GroupSample, HierarchyDir,
-    IndexAction, IndexMode, IndexStatus, MAX_EXTENSION_LEN, MAX_SEARCH_FILTER_EXPR_NODES,
-    MAX_SEARCH_FILTERS, MAX_STREAM_FRAMES, MAX_TIME_NEIGHBOR_WINDOW_MS, MAX_TOP_K, MatchEvidence,
-    ModelLaneStatus, ModelStatus, ObjectHeavyStatus, Request, RequestValidationError, Response,
-    RootInfo, RootStatus, SCENES_PER_EVIDENCE_MAX, SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SceneView,
-    ScheduleEntryView, SearchFilter, SearchFilterExpr, SearchHit, SearchOptions,
-    SmartCollectionView, StreamPhase, evidence_kind,
+    CollectionRefView, CollectionView, DocumentPreviewContent, DocumentPreviewSegment,
+    FileNoteView, FileTagView, GroupSample, HierarchyDir, IndexAction, IndexMode, IndexStatus,
+    MAX_EXTENSION_LEN, MAX_PREVIEW_CHARS, MAX_PREVIEW_SECTION_LEN, MAX_PREVIEW_SEGMENTS,
+    MAX_SEARCH_FILTER_EXPR_NODES, MAX_SEARCH_FILTERS, MAX_STREAM_FRAMES,
+    MAX_TIME_NEIGHBOR_WINDOW_MS, MAX_TOP_K, MatchEvidence, ModelLaneStatus, ModelStatus,
+    ObjectHeavyStatus, PreviewLocator, PreviewMode, PreviewSource, PreviewStatus, Request,
+    RequestValidationError, Response, RootInfo, RootStatus, SCENES_PER_EVIDENCE_MAX,
+    SEARCH_HIT_DUPLICATE_SAMPLE_MAX, SceneView, ScheduleEntryView, SearchFilter, SearchFilterExpr,
+    SearchHit, SearchOptions, SmartCollectionView, StreamPhase, evidence_kind,
 };
 pub use server::{Handler, MAX_CONNECTIONS, ServerShutdown, serve_forever, serve_until};
