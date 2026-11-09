@@ -124,6 +124,88 @@ pub fn is_permission_denied(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::PermissionDenied
 }
 
+/// True when `err` carries a Windows network-unreachable signature: the
+/// share or UNC name vanished (`ERROR_BAD_NETPATH` 53, `ERROR_BAD_NET_NAME`
+/// 67), the network stack reported an unexpected loss (59, 64), or the
+/// network itself is unreachable (1231). These MUST be treated as transient:
+/// the remote media is not gone, only unreachable, so a reconcile pass must
+/// never tombstone index rows on one of them. The set is intentionally narrow
+/// and Windows-only: raw codes on POSIX denote unrelated errnos.
+#[must_use]
+pub fn is_unreachable_network_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(53 | 59 | 64 | 67 | 1231))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// True when `path`'s root component is remote: a UNC share
+/// (`\\server\share`, `\\?\UNC\server\share`) or, on Windows, a
+/// mapped drive whose volume type is `DRIVE_REMOTE`. Reconcile treats a
+/// vanished root of such a source as a disconnect, never as deletion proof —
+/// Windows maps a dropped share to `NotFound`, which would otherwise
+/// tombstone the whole index in one pass.
+#[must_use]
+pub fn is_network_root(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => true,
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => drive_is_remote(letter),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn drive_is_remote(letter: u8) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0u16];
+    // SAFETY: `root` is a NUL-terminated UTF-16 buffer that outlives the
+    // call, and `GetDriveTypeW` only reads it.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+/// Reconcile policy for a root-level scan failure. `true` means the failure
+/// is transient (unreachable or denied root): the caller must mark the source
+/// offline, back off, and defer every removal. `false` means the root is
+/// genuinely gone — never the case for a network root — and the caller may
+/// run the empty-scan confirmation window.
+#[must_use]
+pub fn root_scan_failure_is_transient(err: &FsError, root: &Path) -> bool {
+    match err {
+        FsError::Io(e) => {
+            if is_unreachable_network_error(e) {
+                return true;
+            }
+            // A missing root on a NETWORK source is a disconnect signature;
+            // only a local root that is actually gone may confirm deletion.
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return is_network_root(root);
+            }
+            // ACL denial on the root and every other I/O failure defer.
+            true
+        }
+        FsError::NotADirectory(_) => is_network_root(root),
+        FsError::JournalInvalidated { .. } | FsError::Watcher(_) => false,
+    }
+}
+
 /// `WinBase.h` attributes that mark an **online-only cloud placeholder**
 /// (OneDrive "Free up space", iCloud dataless files, Dropbox online-only):
 /// the bytes are not resident on this machine, so opening the file makes the
@@ -718,6 +800,93 @@ mod tests {
             std::io::ErrorKind::NotFound,
             "missing"
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_network_error_codes_are_transient() {
+        for code in [53, 59, 64, 67, 1231] {
+            assert!(
+                is_unreachable_network_error(&std::io::Error::from_raw_os_error(code)),
+                "code {code} is a network-unreachable signature"
+            );
+        }
+        // Local absence/permission errors must never be classified as network.
+        for code in [0, 2, 3, 5, 32] {
+            assert!(
+                !is_unreachable_network_error(&std::io::Error::from_raw_os_error(code)),
+                "code {code} is not a network-unreachable signature"
+            );
+        }
+        assert!(!is_unreachable_network_error(&std::io::Error::other(
+            "no raw code"
+        )));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn network_error_codes_are_windows_only() {
+        assert!(!is_unreachable_network_error(
+            &std::io::Error::from_raw_os_error(53)
+        ));
+        assert!(!is_unreachable_network_error(
+            &std::io::Error::from_raw_os_error(67)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unc_and_verbatim_unc_roots_are_network() {
+        assert!(is_network_root(Path::new(r"\\server\share\dir")));
+        assert!(is_network_root(Path::new(r"\\?\UNC\server\share\dir")));
+        assert!(!is_network_root(Path::new(r"relative\dir")));
+    }
+
+    #[test]
+    fn root_scan_failure_policy_keeps_local_missing_root_as_gone() {
+        let local = tmp_root("policy-local");
+        // Raw 2 is ENOENT on POSIX and ERROR_FILE_NOT_FOUND on Windows.
+        let missing = std::io::Error::from_raw_os_error(2);
+        assert!(
+            !root_scan_failure_is_transient(&FsError::Io(missing), &local),
+            "a local root that vanished may confirm deletion after the window"
+        );
+        assert!(!root_scan_failure_is_transient(
+            &FsError::NotADirectory(local.clone()),
+            &local
+        ));
+        assert!(
+            root_scan_failure_is_transient(
+                &FsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied"
+                )),
+                &local
+            ),
+            "an ACL-denied root is transient"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_root_failures_are_always_transient() {
+        let remote = Path::new(r"\\server\share\dir");
+        assert!(root_scan_failure_is_transient(
+            &FsError::Io(std::io::Error::from_raw_os_error(53)),
+            Path::new(r"C:\local")
+        ));
+        assert!(root_scan_failure_is_transient(
+            &FsError::Io(std::io::Error::from_raw_os_error(2)),
+            remote
+        ));
+        assert!(root_scan_failure_is_transient(
+            &FsError::NotADirectory(remote.to_path_buf()),
+            remote
+        ));
+        assert!(!root_scan_failure_is_transient(
+            &FsError::Io(std::io::Error::from_raw_os_error(2)),
+            Path::new(r"C:\local")
+        ));
     }
 
     #[test]

@@ -1335,9 +1335,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut skipped_files: u64 = 0;
         let mut scan_io_failure = false;
         // True only when the root directory itself was reached and
-        // enumerated (a real empty scan). A NotFound root (genuinely gone)
-        // is NOT an "empty scan" — it tombstones immediately as before.
+        // enumerated (a real empty scan).
         let mut scan_ok = false;
+        // True when the LOCAL root itself is gone (NotFound / not a
+        // directory). Removal still needs the confirmation window below:
+        // one racing stat must never tombstone a source.
+        let mut root_missing = false;
         {
             let mut visitor = RowVisitor {
                 rows: &mut rows,
@@ -1371,42 +1374,32 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         );
                     }
                 }
-                // vanished/replaced root: empty scan; the merge-join
-                // tombstones every tracked file below it
-                Err(ps_fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(ps_fs::FsError::NotADirectory(_)) => {}
-                // §53: transient I/O on the root (NAS/NFS offline, network
-                // loss). Mark the source offline with backoff and defer
-                // EVERY removal — a momentary disconnect must never delete
-                // the index. NotFound (root gone) is handled above.
-                Err(ps_fs::FsError::Io(e)) if !ps_fs::is_permission_denied(&e) => {
+                // §53 network sources: a dropped UNC share or mapped drive
+                // surfaces as NotFound on Windows (`ERROR_BAD_NETPATH` 53,
+                // `ERROR_BAD_NET_NAME` 67) or as NotADirectory. That is a
+                // disconnect, NOT deletion: mark the source offline with
+                // backoff and defer EVERY removal so the existing index keeps
+                // serving while the share is unreachable.
+                Err(e) if ps_fs::root_scan_failure_is_transient(&e, &self.root_path) => {
                     tracing::warn!(
                         root = self.root_id,
                         path = %self.root_path.display(),
                         error = %e,
-                        "source scan failed with a transient I/O error; marking source offline"
+                        "source scan failed with a transient unreachable-root error; marking source offline"
                     );
                     self.source_mark_offline(crate::state::OfflineClass::Io)?;
                     crate::state::state_mark_needs_reconcile(self.state.as_ref(), self.root_id)
                         .map_err(|e| format!("engine state: {e}"))?;
                     scan_io_failure = true;
                 }
-                // §53: the root's own I/O failure (e.g. an ACL denial on
-                // the root directory itself) must not abort the whole
-                // reconcile. Apply the same transient-error discipline:
-                // mark the source offline, defer every removal, and flag
-                // the scan incomplete so no negative proof is available.
-                Err(ps_fs::FsError::Io(e)) => {
-                    tracing::warn!(
-                        root = self.root_id,
-                        path = %self.root_path.display(),
-                        error = %e,
-                        "root scan failed with an I/O error; marking source offline"
-                    );
-                    self.source_mark_offline(crate::state::OfflineClass::Io)?;
-                    crate::state::state_mark_needs_reconcile(self.state.as_ref(), self.root_id)
-                        .map_err(|e| format!("engine state: {e}"))?;
-                    scan_io_failure = true;
+                // vanished/replaced LOCAL root: the root is genuinely gone,
+                // but removals still wait for the empty-scan confirmation
+                // window below so a racing stat cannot tombstone live rows.
+                Err(ps_fs::FsError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    root_missing = true;
+                }
+                Err(ps_fs::FsError::NotADirectory(_)) => {
+                    root_missing = true;
                 }
                 // A journal invalidation or watcher failure still needs the
                 // caller's full-rescan path: never mask it as a partial scan.
@@ -1436,14 +1429,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             return Err(CANCELLED_PASS.to_string());
         }
 
-        // §53 empty-scan confirmation: a COMPLETE scan that found nothing
-        // while the engine still tracks files is NOT proof of deletion — a
-        // momentarily-unmounted NAS leaves a silent empty mountpoint. Only
-        // `EMPTY_SCAN_CONFIRM` consecutive empty complete scans tombstone.
+        // §53 empty-scan / vanished-root confirmation: a COMPLETE scan that
+        // found nothing (or a local root that is gone) while the engine still
+        // tracks files is NOT proof of deletion — a momentarily-unmounted NAS
+        // leaves a silent empty mountpoint, and a local root can vanish for
+        // one stat during a remount. Confirmation requires
+        // `EMPTY_SCAN_CONFIRM` consecutive complete observations AND at least
+        // `EMPTY_SCAN_CONFIRM_MIN_GAP_MS` between the first and the
+        // confirming one, so a watcher-failure storm of back-to-back scans
+        // can never tombstone the index.
         let mut deferred = scan_io_failure;
-        if scan_complete && scan_ok && rows.is_empty() && deleted > 0 {
-            let confirm = self.source_empty_scan_step()?;
-            if confirm < crate::state::EMPTY_SCAN_CONFIRM {
+        if scan_complete && (scan_ok || root_missing) && rows.is_empty() && deleted > 0 {
+            let (confirm, first_ms) = self.source_empty_scan_step()?;
+            let elapsed_ms = now_unix_ms().saturating_sub(first_ms);
+            if confirm < crate::state::EMPTY_SCAN_CONFIRM
+                || elapsed_ms < crate::state::EMPTY_SCAN_CONFIRM_MIN_GAP_MS
+            {
                 deferred = true;
                 deleted = 0;
                 diff.removes.clear();
@@ -1454,7 +1455,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     root = self.root_id,
                     path = %self.root_path.display(),
                     confirm,
-                    "empty scan on a tracked source: deferring removals pending confirmation"
+                    elapsed_ms,
+                    root_missing,
+                    "empty/missing root on a tracked source: deferring removals pending confirmation"
                 );
             } else {
                 self.source_clear()?;
@@ -2580,33 +2583,37 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .map_err(|e| format!("engine state: {e}"))
     }
 
-    /// §53: one empty-complete-scan observation. Returns the consecutive
-    /// confirmation count (1 for a fresh sequence); tombstones only happen
-    /// once it reaches `EMPTY_SCAN_CONFIRM`.
-    fn source_empty_scan_step(&self) -> Result<u32, String> {
+    /// §53: one empty-complete-scan (or vanished-local-root) observation.
+    /// Returns `(consecutive confirmation count, first-observation time)`.
+    /// Tombstoning requires the count to reach `EMPTY_SCAN_CONFIRM` AND the
+    /// caller to observe `EMPTY_SCAN_CONFIRM_MIN_GAP_MS` since `first_ms`.
+    /// `retry_after_ms` parks the daemon for that same gap so a 90 ms
+    /// maintenance tick cannot re-run a full state diff hundreds of times
+    /// while the confirmation is pending.
+    fn source_empty_scan_step(&self) -> Result<(u32, u64), String> {
         let now = now_unix_ms();
         let prior = crate::state::source_state_get(self.state.as_ref(), self.root_id)
             .map_err(|e| format!("engine state: {e}"))?;
-        let count = match prior {
-            Some(p) if p.offline && p.class == crate::state::OfflineClass::EmptyScan.code() => {
-                p.attempt_count.saturating_add(1)
+        let (count, first_ms) = match prior {
+            Some(p)
+                if p.offline
+                    && p.class == crate::state::OfflineClass::EmptyScan.code()
+                    && p.since_ms != 0 =>
+            {
+                (p.attempt_count.saturating_add(1), p.since_ms)
             }
-            _ => 1,
+            _ => (1, now),
         };
         let row = crate::state::SourceState {
             offline: true,
             class: crate::state::OfflineClass::EmptyScan.code(),
             attempt_count: count,
-            // No backoff for the confirmation class: the source is
-            // reachable (just empty), so the next cadence may confirm
-            // immediately. `retry_after_ms = now` keeps it retryable while
-            // the offline marker still reads through `source_status`.
-            retry_after_ms: now,
-            since_ms: now,
+            retry_after_ms: now.saturating_add(crate::state::EMPTY_SCAN_CONFIRM_MIN_GAP_MS),
+            since_ms: first_ms,
         };
         crate::state::source_state_put(self.state.as_ref(), self.root_id, &row)
             .map_err(|e| format!("engine state: {e}"))?;
-        Ok(count)
+        Ok((count, first_ms))
     }
 
     /// §53: clears the offline row (source reachable again, or the empty
@@ -6734,7 +6741,9 @@ mod tests {
             1,
             "rows retained during deferral"
         );
-        // the second consecutive empty scan confirms the removal
+        // an immediate second sweep is parked by the retry window; once the
+        // 30 s confirmation gap elapses the removal is confirmed
+        expire_empty_scan_window(&indexer);
         indexer.force_reconcile_due_for_test();
         let processed = indexer.process_pending().unwrap();
         assert_eq!(processed, 1, "confirmed empty scan tombstones");
@@ -7237,20 +7246,68 @@ mod tests {
         );
     });
 
-    timed_test!(reconcile_on_missing_root_tombstones_all_files, 30, {
-        let root = tmp_dir("reconcile-missing", "root");
-        write_file(&root, "start.txt", "first");
-        let indexer = make_indexer("reconcile-missing", &root);
-        indexer.reconcile().unwrap();
-        assert_eq!(state_file_count(&indexer), 1);
+    timed_test!(
+        reconcile_on_missing_root_defers_then_confirms_after_window,
+        30,
+        {
+            let root = tmp_dir("reconcile-missing", "root");
+            write_file(&root, "start.txt", "first");
+            let indexer = make_indexer("reconcile-missing", &root);
+            indexer.reconcile().unwrap();
+            assert_eq!(state_file_count(&indexer), 1);
 
-        std::fs::remove_dir_all(&root).unwrap();
-        let report = indexer.reconcile().unwrap();
-        assert_eq!(report.files_seen, 0);
-        assert_eq!(report.deleted, 1);
-        assert_eq!(state_file_count(&indexer), 0);
-        assert_eq!(indexer.indexed_files(), 0);
-    });
+            std::fs::remove_dir_all(&root).unwrap();
+            // First observation of a vanished LOCAL root: defer. A single
+            // racing stat must never tombstone a source.
+            let report = indexer.reconcile().unwrap();
+            assert_eq!(report.files_seen, 0);
+            assert!(report.deferred, "first vanished-root pass defers");
+            assert_eq!(report.deleted, 0);
+            assert_eq!(
+                state_file_count(&indexer),
+                1,
+                "rows retained during deferral"
+            );
+            let row = crate::state::source_state_get(indexer.state.as_ref(), indexer.root_id)
+                .expect("state read")
+                .expect("empty-scan marker");
+            assert_eq!(row.class, crate::state::OfflineClass::EmptyScan.code());
+            let first_ms = row.since_ms;
+            assert!(first_ms > 0);
+            assert!(
+                row.retry_after_ms >= first_ms + crate::state::EMPTY_SCAN_CONFIRM_MIN_GAP_MS,
+                "the pending confirmation parks the daemon for the gap"
+            );
+
+            // Immediate second pass: the count reaches EMPTY_SCAN_CONFIRM but the
+            // minimum wall-clock gap has not elapsed, so it must still defer and
+            // keep since_ms pinned to the FIRST observation.
+            let report = indexer.reconcile().unwrap();
+            assert!(report.deferred, "back-to-back passes never confirm");
+            assert_eq!(report.deleted, 0);
+            assert_eq!(state_file_count(&indexer), 1);
+            let row = crate::state::source_state_get(indexer.state.as_ref(), indexer.root_id)
+                .expect("state read")
+                .expect("empty-scan marker");
+            assert_eq!(row.since_ms, first_ms, "first observation is stable");
+
+            // Backfill the window: count AND gap satisfied confirms the root is
+            // gone and tombstones the tracked rows.
+            let now = now_unix_ms();
+            let backfilled = crate::state::SourceState {
+                since_ms: now.saturating_sub(crate::state::EMPTY_SCAN_CONFIRM_MIN_GAP_MS + 1),
+                retry_after_ms: now.saturating_sub(1),
+                ..row
+            };
+            crate::state::source_state_put(indexer.state.as_ref(), indexer.root_id, &backfilled)
+                .unwrap();
+            let report = indexer.reconcile().unwrap();
+            assert!(!report.deferred, "window elapsed: removals confirmed");
+            assert_eq!(report.deleted, 1);
+            assert_eq!(state_file_count(&indexer), 0);
+            assert_eq!(indexer.indexed_files(), 0);
+        }
+    );
 
     // ---- Batch 2A: identity plane through the real apply pipeline ----
 
@@ -7261,6 +7318,24 @@ mod tests {
     /// to size+mtime identity and must be asserted accordingly.
     fn expect_real_physical(path: &Path) -> bool {
         crate::identity::physical_identity_of_path(path).is_some()
+    }
+
+    /// §53 test helper: simulate the 30 s empty-scan confirmation window
+    /// elapsing so a vanished/empty root can be confirmed without sleeping.
+    fn expire_empty_scan_window(indexer: &Indexer<ObjBackend, ContentBackend>) {
+        let mut row = crate::state::source_state_get(indexer.state.as_ref(), indexer.root_id)
+            .expect("state read")
+            .expect("empty-scan marker");
+        assert_eq!(
+            row.class,
+            crate::state::OfflineClass::EmptyScan.code(),
+            "window helper applies only to an empty-scan marker"
+        );
+        row.since_ms =
+            now_unix_ms().saturating_sub(crate::state::EMPTY_SCAN_CONFIRM_MIN_GAP_MS + 1);
+        row.retry_after_ms = 0;
+        crate::state::source_state_put(indexer.state.as_ref(), indexer.root_id, &row)
+            .expect("state write");
     }
 
     fn identity_of(
@@ -11208,6 +11283,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             heavy_pending_exists(&indexer, object_id),
             "deferred pass retains the durable row until confirmed"
         );
+        expire_empty_scan_window(&indexer);
         indexer.reconcile().expect("delete reconcile (confirmed)");
         assert!(
             !heavy_pending_exists(&indexer, object_id),
@@ -11413,6 +11489,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
         std::fs::remove_file(&photo).expect("remove photo");
         indexer.reconcile().expect("delete reconcile (deferred)");
+        expire_empty_scan_window(&indexer);
         indexer.reconcile().expect("delete reconcile (confirmed)");
         assert!(
             !heavy_done_exists(&indexer, object_id, crate::state::HEAVY_DONE_KIND_PHOTO),
@@ -13149,8 +13226,11 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         ));
 
         // content returns before the confirmation pass: the source
-        // recovers, no stale tombstone, offline marker clears
+        // recovers, no stale tombstone, offline marker clears. The retry
+        // window parks scans for up to 30 s, so simulate it elapsing with
+        // the content already back.
         write_file(&root, "back.txt", "body two");
+        expire_empty_scan_window(&indexer);
         let report = indexer.reconcile().expect("recovery pass");
         assert!(!report.deferred);
         assert_eq!(report.deleted, 1, "gone.txt confirmed removed");
@@ -13159,6 +13239,44 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(indexer.source_status(), SourceStatus::Online);
         assert!(!object_query(&indexer, "back", 10).is_empty());
         assert!(object_query(&indexer, "gone", 10).is_empty());
+    });
+
+    #[cfg(windows)]
+    timed_test!(unreachable_network_root_is_offline_not_deleted, 30, {
+        let root = tmp_dir("netroot-offline", "root");
+        write_file(&root, "kept.txt", "body one");
+        let mut indexer = make_indexer("netroot-offline", &root);
+        indexer.reconcile().expect("baseline");
+        assert_eq!(state_file_count(&indexer), 1);
+
+        // A dropped or unreachable UNC share surfaces as NotFound on Windows
+        // (ERROR_BAD_NETPATH 53 / ERROR_BAD_NET_NAME 67). That is a
+        // disconnect, NOT deletion proof: the pass must mark the source
+        // offline and defer every removal, keeping the index serving.
+        indexer.root_path = PathBuf::from(r"\\localhost\no-such-share-psk\dir");
+        let report = indexer.reconcile().expect("offline pass");
+        assert!(report.offline);
+        assert!(report.deferred);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(
+            state_file_count(&indexer),
+            1,
+            "rows retained while the share is unreachable"
+        );
+        assert!(matches!(
+            indexer.source_status(),
+            SourceStatus::Offline {
+                class: crate::state::OfflineClass::Io,
+                ..
+            }
+        ));
+        let root_state = crate::state::state_get_root(indexer.state.as_ref(), indexer.root_id)
+            .expect("state read")
+            .expect("root row");
+        assert!(
+            root_state.needs_reconcile,
+            "the daemon tick keeps retrying the unreachable source"
+        );
     });
 
     timed_test!(

@@ -560,6 +560,12 @@ pub fn source_offline_backoff_ms(attempt_count: u32) -> u64 {
 /// prove a source is genuinely gone rather than momentarily empty (unmount).
 pub const EMPTY_SCAN_CONFIRM: u32 = 2;
 
+/// §53: minimum wall-clock gap between the FIRST empty/vanished-root
+/// observation and the confirming one. Two back-to-back scans (for example a
+/// watcher-failure storm on a 90 ms tick) must never tombstone a source; the
+/// daemon reconcile cadence (>= 60 s) satisfies this on its second pass.
+pub const EMPTY_SCAN_CONFIRM_MIN_GAP_MS: u64 = 30_000;
+
 pub fn heavy_pending_scan_start() -> &'static [u8] {
     b"h"
 }
@@ -1333,5 +1339,6 @@ mod tests {
             "huge attempts saturate, never overflow"
         );
         assert_eq!(EMPTY_SCAN_CONFIRM, 2);
+        assert_eq!(EMPTY_SCAN_CONFIRM_MIN_GAP_MS, 30_000);
     });
 }

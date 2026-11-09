@@ -2349,3 +2349,73 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   文件，断言内容提交次数为 3（每 2 个文件一个窗口），而不是每文件一次。
 - 残余风险：预算为 0 时仍等价于“每文件一次提交”，这是显式配置的下限语义，
   未改动。
+
+## KI-2026-11-09-06 — Windows 网络路径瞬断被映射为 NotFound，一次 reconcile 清空 root#9 约 12.5 万行
+
+- 严重性：P0（索引数据面被误清空，必须整根重建；搜索召回骤降）
+- 发现时间：2026-11-09 CST
+- 状态：**已修复**（`crates/ps-fs/src/lib.rs`、`crates/ps-engine/src/state.rs`、
+  `crates/ps-engine/src/indexer.rs`；**未改索引结构**，已有索引可直接复用；
+  修复只影响之后的 reconcile，运行中的旧 indexd 需重启才生效）
+- 现象：root #9（`z:\OneDrive\`；`Z:` 是 `\\192.168.2.100\storage` 的映射盘，
+  `Win32_LogicalDisk.DriveType=4` = `DRIVE_REMOTE`）在一次维护扫描后，
+  运行期 `index-status` 采样从
+  `object_docs≈140,434 / content_docs≈1,223,795` 掉到
+  `object_docs≈15,538 / content_docs≈176,522`；root#9 随后按原根 ID 从头重建
+  （修复落地时进度 `27,366 / 124,906`）。同时间线出现过
+  `ReadDirectoryChangesW ... error 64`（`ERROR_NETNAME_DELETED`，网络名不再可用）。
+- 根因：Windows 在网络共享瞬断时把失败映射为 `NotFound`。实测错误码映射：
+
+  ```text
+  code=   2 kind=NotFound          系统找不到指定的文件。
+  code=   3 kind=NotFound          系统找不到指定的路径。
+  code=  53 kind=NotFound          找不到网络路径。          (ERROR_BAD_NETPATH)
+  code=  59 kind=Uncategorized     出现了意外的网络错误。    (ERROR_UNEXP_NET_ERR)
+  code=  64 kind=Uncategorized     指定的网络名不再可用。    (ERROR_NETNAME_DELETED)
+  code=  67 kind=NotFound          找不到网络名。            (ERROR_BAD_NET_NAME)
+  code=1231 kind=NetworkUnreachable 不能访问网络位置。
+  ```
+
+  旧 `reconcile` 把根目录扫描的 `NotFound` 直接当作“真实空扫描”：不设
+  `scan_io_failure`、`scan_complete=true`，merge-join 于是把全部状态行判为删除。
+  一次瞬断即可墓碑化整根。`EMPTY_SCAN_CONFIRM=2` 当时也挡不住：`retry_after_ms=now`，
+  两次背靠背扫描（200 ms tick）就能“确认”。
+- 修法：
+  - `ps-fs::is_unreachable_network_error`：Windows raw code `53/59/64/67/1231`
+    判定为网络不可达。
+  - `ps-fs::is_network_root`：UNC / `\\?\UNC` 前缀，或 `GetDriveTypeW` 返回
+    `DRIVE_REMOTE` 的映射盘。
+  - `ps-fs::root_scan_failure_is_transient`：网络错误码一律 transient；
+    `NotFound` / `NotADirectory` 仅当根是网络源时 transient；其余根级 I/O
+    （ACL 拒绝、`ENAMETOOLONG` 等）transient；`JournalInvalidated` / `Watcher`
+    返回 false（走调用方的全量重建路径）。
+  - `reconcile`：transient 根失败 → `source_mark_offline(Io)` +
+    `state_mark_needs_reconcile` + `scan_io_failure=true`，**不删除任何行**。
+  - 本地根真实消失（`NotFound` / `NotADirectory`）不再立即墓碑化，改为进入
+    空扫描确认：至少 `EMPTY_SCAN_CONFIRM=2` 次完整观测，且距首次观测
+    ≥ `EMPTY_SCAN_CONFIRM_MIN_GAP_MS=30_000` ms。
+  - `source_empty_scan_step` 返回 `(count, first_ms)` 并保持 `since_ms` 为首次
+    观测时间；`retry_after_ms=now+30s` 把 200 ms 维护 tick 停在该窗口之外，
+    避免 30 秒内反复做全量 diff。
+- 验证：
+  - `ps-fs` 新增：错误码集合、跨平台仅 Windows、UNC/VerbatimUNC 识别、
+    本地缺失根不算 transient、网络根失败恒 transient；`ps-fs` 单测 219 passed。
+  - `ps-engine` 新增 `unreachable_network_root_is_offline_not_deleted`：真实扫描
+    `\\localhost\no-such-share-psk\dir`，断言 `offline=true / deferred=true /
+    deleted=0`、行保留、`OfflineClass::Io`、`needs_reconcile` 保留。
+  - 更新受新语义影响的测试：本地缺失根“先延迟、窗口到期后确认”、周期扫描、
+    photo heavy 删除、完成标记清理、空扫描后内容恢复。
+  - `cargo test -p ps-engine --lib`：824 passed / 0 failed；
+    `cargo clippy -p ps-fs -p ps-engine --all-targets --all-features -- -D warnings`
+    干净；`cargo fmt --all -- --check` 干净。
+- 残余风险：
+  1. 映射盘被 `net use /delete` 彻底移除后 `GetDriveTypeW` 返回
+     `DRIVE_NO_ROOT_DIR`，本修复无法区分“本地盘符消失”与“网络映射被删”，
+     仍会在 30 s 窗口 + 两次确认后墓碑化。后续建议在 root 注册时持久化
+     `remote` 标记（属 root state schema 变更，需迁移并单独验证）。
+  2. 网络源永久下线时索引会永久保留（符合“离线不清空”策略），只能由用户
+     显式移除 root 释放空间。
+  3. 本地 root 真被删除时需 ≥30 s 且两次确认才 tombstone，期间 UI 仍显示
+     旧结果，属于确认窗口的显式取舍。
+  4. 修复不改变已删除的行：root#9 需要跑完当前重建；
+     修复本身不需要重索引，也不需要迁移索引格式。
