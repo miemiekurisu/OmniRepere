@@ -666,11 +666,21 @@
                                 folded by default and SettingsWindow.cpp expands it when a snapshot
                                 lands, so the advanced pane does not spend permanent height on
                                 machine text the operator only wants on demand.
+
+                                Width is a separate rule from height.  By default an Expander
+                                sizes its header to the content, so the control would be wide
+                                when the box is filled and narrow when it folds or when the box
+                                is still empty.  The documented fix (Windows app design guide,
+                                "Expander / Control the size of an Expander") is Stretch on both
+                                the control and its content presenter: the parent StackPanel owns
+                                the width, and only the height follows IsExpanded.
                             -->
                             <Expander
                                 x:Name="DiagnosticsExpander"
                                 AutomationProperties.AutomationId="DiagnosticsExpander"
                                 Header="诊断输出（日志）"
+                                HorizontalAlignment="Stretch"
+                                HorizontalContentAlignment="Stretch"
                                 IsExpanded="False">
                                 <TextBox
                                     x:Name="DiagnosticsBox"
