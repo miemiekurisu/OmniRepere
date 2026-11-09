@@ -1140,6 +1140,23 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
   （深度分析仍在后台推进，与精确去重无关）。
 - 兼容性：**不需要重索引**。v1 采样可解码，`TAIL_SAMPLE = 7` 为可选尾，
   `run_sample_backfill_lane` 为旧记录逐行补齐 v2 采样。
+
+### 验证记录（2026-11-09，HEAD `e9ab003` 制品重建准备）
+
+- `cargo build -p ps-daemon -p ps-queryd -p ps-indexd -p ps-cli --release -j 1`
+  （Idle 优先级）在 HEAD `e9ab003` 完成，耗时 **12m34s**；产物时间戳（CST）：
+  `ps.exe` 14:17:24、`personal-indexd.exe` 14:23:43、
+  `personal-queryd.exe` 14:27:33、`personal-searchd.exe` 14:28:30。
+- SHA-256：
+  `ps.exe` `33B75B9655779275633D486FAD6B21F9C23FB24DF7F7664496DB59B1E4B63C75`
+  `personal-indexd.exe` `30AB1290879E7CFA174B6E2B91F3C57779CA8C47A66627B5CE410F23AEB5D7AD`
+  `personal-queryd.exe` `3AFAFB264238CFDEE18117F7260B071CE9DF88068767FA25202C1C7A7912391F`
+  `personal-searchd.exe` `D70AAA22939CC7D3BB4CF5A5572848FA2843A35A5F62A04632ABD9F0904823EB`
+- 用 HEAD 的 `ps.exe` 直连仍在运行的 staging 索引（服务进程仍是 `6d2692b`
+  制品）执行 `duplicates 6 17944049434431001015 5` → **n=1**，说明 b 层判定
+  与索引持久化格式跨版本兼容，**不需要重索引**。
+- staging 制品替换（`6d2692b` → `e9ab003`）等当前压测索引收敛后执行，
+  替换时 `Stage.ps1` 显式跳过 `data`，压测基线索引保留。
 - a 层语义定案（与需求原文措辞的差异，显式记录）：文件名完全一致、文本
   SimHash 相同、文件大小完全一致这三项只作为**筛查信号**，不单独判定"同一
   文件"；判定权始终归 b 层（全量 BLAKE3，或 size + version + 头/尾 64 KiB
