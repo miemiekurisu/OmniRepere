@@ -20,15 +20,15 @@
 | KI-2026-11-01-02 | heavy backlog 深度被截断为 4097，真实剩余量不可观测 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-03 | 大写扩展名导致 heavy 误路由为 PhotoAnalyze | P1 | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-04 | PhotoAnalyze 且 plane == None 时 durable 行永不结束 | P1 | 已复核并修复（2026-11-05） |
-| KI-2026-11-01-05 | 超过 64 MiB 的媒体文件不参与精确内容去重且用户侧静默 | P1 | 已修复（2026-11-07，头/中/尾 BLAKE3 采样，见 KI-13） |
+| KI-2026-11-01-05 | 超过 64 MiB 的媒体文件不参与精确内容去重且用户侧静默 | P1 | 已修复并验证（2026-11-09，a 层筛选 + b 层头/尾 64 KiB XXH3-128；真实 215 MiB 副本折叠 n=1，见 KI-13） |
 | KI-2026-11-01-06 | 视频关键帧 lane 每部视频跑 8 次完整 photo pipeline，VLM 时间约 80% 落在视频上 | P2 | 已记录（未修改） |
 | KI-2026-11-01-07 | `indexd.log` 每 1 MB 轮转，索引累计进度无法回溯 | P2 | 已记录（未修改） |
 | KI-2026-11-01-08 | heavy 队列无按对象状态查询，且深度被截断，"该文件是否已分析"不可判定 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-09 | `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出 | P3 | 已记录（未修改） |
 | KI-2026-11-01-10 | heavy 队列饱和期间 `refill_heavy_backlog` 永不触发，且丢弃计数不可观测 | P1 | 已记录（未修改） |
 | KI-2026-11-01-11 | `search` 的尺寸/时间过滤无条件返回空结果 | P1 | 已记录（未修改） |
-| KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已修复（2026-11-07，采样精确去重通道；近似通道仍见 KI-13 剩余项） |
-| KI-2026-11-01-13 | 大体积媒体去重修复方案（采样哈希 + 视频相似折叠 + GUI 折叠，待统一实施） | P1 | 部分实施（2026-11-07：采样哈希已落地；视频相似折叠未实施） |
+| KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已修复并验证（2026-11-09，采样精确去重通道；UAT 215 MiB 副本折叠 n=1。近似折叠仍见 KI-13 剩余项） |
+| KI-2026-11-01-13 | 大体积媒体去重修复方案（采样哈希 + 视频相似折叠 + GUI 折叠，待统一实施） | P1 | 部分实施（2026-11-09 验证：a/b 双层精确去重已落地且行覆盖 100%；视频相似折叠未实施） |
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05） |
 
@@ -348,12 +348,18 @@ worker 已经把该作业从内存队列 `pop` 出来并释放 in-flight 标记�
 
 - 严重性：P1（用户可见功能缺失 + 状态误导：系统"没有重复"的结论是错的）
 - 发现时间：2026-11-01 11:52 CST
-- 状态：**已修复（2026-11-07，第二次修订）**。超过 64 MiB 的文件计算
-  **头部 64 KiB + 尾部 64 KiB** 的 **XXH3-128** 采样
-  （`identity::sample_hash_into`，`SAMPLE_VERSION = 2`），文件大小是强制
-  条件；采样 token 作为 ContentIdentity 组键参与 `fold_content_hits` 折叠；
-  重 upsert 仅在 dev/ino/路径/size/mtime 全同时且**采样版本为 v2**才复用
-  已存采样，旧 v1 记录会懒重算一次。
+- 状态：**已修复并验证（2026-11-09）**。超过 64 MiB 的文件走**两层**判定：
+  a 层（廉价筛选）比较文件名文本、文本 SimHash 与字节大小——大小不同立即
+  否决，同名/同 SimHash **只是筛选信号，永不单独构成"同一文件"**；
+  b 层（内容证明）比较**头部 64 KiB + 尾部 64 KiB** 的 **XXH3-128** 采样
+  （`identity::sample_hash_into`，`SAMPLE_VERSION = 2`），大小 + 采样版本
+  + digest 三者全等才判定同一内容。采样 token 作为 ContentIdentity 组键
+  参与 `fold_content_hits` 折叠；重 upsert 仅在 dev/ino/路径/size/mtime
+  全同时且**采样版本为 v2**才复用已存采样，旧 v1 记录会懒重算一次。
+- 验证（2026-11-09）：staging 实例执行
+  `ps duplicates 6 17944049434431001015 20` 返回 `duplicates n=1`，
+  另一份 `obj=6198122715306033229`（Korea 子目录）被折叠；215.15 MiB 的
+  真实文件由此进入精确去重，不再被静默跳过。
 
 - 补充（2026-11-08）：旧索引**不需要重索引**。新增持久化游标
   `b'S' + u64_be(root_id)`（`identity::sample_backfill_key`，位于
@@ -946,6 +952,10 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
 - 发现时间：2026-11-01 17:40 CST
 - 状态：**已修复（2026-11-07，精确采样通道）**。采样命中只声明"内容相同"，
   不做全量二次确认；视频**近似**（非同一文件）折叠仍属于 KI-13 未实施部分。
+- 验证（2026-11-09）：staging 实例对上述两副本执行
+  `ps duplicates 6 17944049434431001015 20` → `duplicates n=1`，返回
+  `obj=6198122715306033229`、`path=Z:\Library\电影\Other\zhcn\Korea\...`。
+  该文件 225,610,042 B（215.15 MiB）大于 64 MiB，因此走 b 层采样而非全量 BLAKE3。
 
 ### 现象
 
@@ -1100,6 +1110,27 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
   需补 verify lane，且必须重新评估折叠延迟。
 - 未实施：`config.toml` 的 `sample_hash_bytes` / `verify_duplicates` 字段；
   当前采样窗口是编译期常量，不暴露给用户。
+
+### 验证记录（2026-11-09）
+
+- 单测：`cargo test -p ps-engine --lib` → **823 passed / 0 failed**（63.09 s）。
+- 覆盖率：`cargo llvm-cov -p ps-engine --lib`，`identity.rs` 行 **1043/1043**、
+  函数 **94/94**；剩余 4 个未覆盖 region 均无缺失行，是 `assert!`/`assert_eq!`
+  展开的失败分支（与 `content_group.rs`、`text_fp.rs` 等 100% 行覆盖文件同型）。
+- 死代码清理：零工作量采样原先借 `Cursor<Vec<u8>>` 走泛型 reader，导致
+  `hash_exact_chunks` 为其死单态化并计入未覆盖行；现改用共享 header helper
+  直接构造 digest（commit `a13db37`），并新增测试断言两条路径摘要逐字节相同。
+- 语义不变性：`duplicates_of_requires_content_proof_for_triple_match` 断言
+  文件名/SimHash/大小三要素相同但 b 层 digest 不同**不得**合并；
+  `dedupe_evidence` 全量 BLAKE3 优先，其次 size + version + digest，缺证据
+  返回 `NoEvidence`。
+- 真实 UAT：215.15 MiB 视频两副本在 staging 索引中折叠为一行，
+  `ps duplicates` 返回 `n=1`；`index-status` 为 `pending=0`、`heavy=19053`
+  （深度分析仍在后台推进，与精确去重无关）。
+- 兼容性：**不需要重索引**。v1 采样可解码，`TAIL_SAMPLE = 7` 为可选尾，
+  `run_sample_backfill_lane` 为旧记录逐行补齐 v2 采样。
+- 仍待实施：视频**近似**折叠（非同一文件）、`sample_hash_bytes` /
+  `verify_duplicates` 配置项、GUI 折叠展开交互。
 
 ### 明确不做
 
