@@ -91,3 +91,49 @@ path=Z:\Library\电影\Other\zhcn\Korea\13 伪娘 ...\13 伪娘 ... .mp4
 - 视频“近似相似”折叠仍延后（按用户指示，当前只做精确内容折叠）。
 - KI-2026-11-09-07：语义阈值与语料分布的关系仍需按召回率 A/B 决定。
 
+## 7. 最终 staging 制品替换（2026-11-09 17:05 CST）
+
+按目标要求“最终应替换当前 staging 文件提供 UAT 测试”，已用
+`tools/gui-verify/Build-Staging.ps1 -Configuration Release` 在 `HEAD d3f29f2`
+（`crates/ps-engine/src` 与 `b55717c` 相同）上重建整套制品：
+
+| 制品 | SHA-256 |
+|---|---|
+| `OmniRepere.exe` | `41683CBDE807AD34A4F4B54FA44BB0AEBE6EE49B880FB83C977BE443743B18F2` |
+| `personal-searchd.exe` | `09738545CCF9F072FF0156A917193727F0F892E1D73268DD7349EE3AE09D1060` |
+| `personal-indexd.exe` | `DB060D2398473066D1FE6AE4688C110445DFB7B0C085E18FD9AD808C963F8DDF` |
+| `personal-queryd.exe` | `34487FB530EA2D119191901AC5A21E67B7C98605051CF146AC23A104BBA637DC` |
+| `ps.exe` | `284555ECDE7884C8987A24A0BE783BAF03718B7434CD83764E7F3E9FDF0628C7` |
+
+替换约束与结果：
+
+- `Stage.ps1` 明确跳过 `data/`；重建前后 `data/` 为 37,505 → 37,507 个文件、
+  2,172,670,614 → 2,173,171,114 字节（差额来自关闭前的一次落盘），基线索引未被删除。
+- `config.toml` 由脚本重新生成，`l2 = false` / `l2_clip = false` 与替换前一致，
+  `[search]` 仍固定 0.6 / 0.3；`data_dir` 指向 staging 内 `data`。
+- `cargo build -p ps-daemon -p ps-queryd -p ps-indexd -p ps-cli --release`
+  与 GUI 增量构建均通过；`manifest.json` 校验所有 staged 二进制与构建输出同哈希、同时间戳。
+- 重启后进程全部来自 staging 目录：GUI 98,904；`personal-searchd` 73,828；
+  `personal-indexd` 5,696；`personal-queryd` 76,620；`llama-server` 121,248。
+- 启动 `ping_ms = 5733`、`protocol 0.25`；`models ready 6/6`；`roots n=3` 原样保留。
+- 重启后 `duplicates 6 17944049434431001015 5` 仍为 `n=1`，`object_docs=140435`
+  与替换前一致 —— 旧索引无需重建，结构兼容。
+
+## 8. 阈值语义的代码证明（“绝对下限”）
+
+`Engine::admit_semantic_hits`（`crates/ps-engine/src/lib.rs:3980-3990`）：
+
+```rust
+let gate = if best.is_finite() && best > 0.0 {
+    floor.max(best * SEMANTIC_RELATIVE_RATIO)
+} else {
+    floor
+};
+```
+
+即配置值就是绝对下限：相对门（`best * 0.85`）只可能抬高门限，永远不会低于它。
+BGE 平面传入 `vector_min_similarity`（`lib.rs:4307-4361`），CLIP 平面传入
+`clip_min_similarity`（`lib.rs:4032-4075`），因此 0.6 / 0.3 就是两条向量通道
+的绝对准入下限；`lib.rs:11263-11295` 的单元测试分别覆盖“全部低于下限被丢弃”、
+“相对门更高时保留边界值”、“相对门更低时下限生效”三种分支。
+
