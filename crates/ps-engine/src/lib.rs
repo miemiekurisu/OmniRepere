@@ -10927,27 +10927,28 @@ impl Engine {
     /// the two ranges are disjoint. `saturated` means the count is a lower
     /// bound, matching the backlog census semantics.
     fn durable_heavy_done(&self) -> Result<(u64, bool), String> {
+        Self::durable_heavy_done_with(self.state.as_ref(), &self.heavy_done_cache)
+    }
+
+    /// Census body with the state plane and cache injected: the durable-scan
+    /// failure path is reachable from a fault-injection test without
+    /// corrupting real persistence (AGENTS §11 rare-failure boundary).
+    fn durable_heavy_done_with(
+        state: &dyn ps_engine_state::EngineStateStore,
+        cache: &Mutex<Option<HeavyDoneSnapshot>>,
+    ) -> Result<(u64, bool), String> {
         {
-            let cache = self
-                .heavy_done_cache
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if let Some(snapshot) = *cache
+            let cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(snapshot) = *cached
                 && snapshot.at.elapsed() < HEAVY_DONE_STATUS_CACHE_TTL
             {
                 return Ok((snapshot.count, snapshot.saturated));
             }
         }
-        let (count, saturated) = Self::count_heavy_done_paged(
-            self.state.as_ref(),
-            HEAVY_STATUS_PAGE,
-            HEAVY_STATUS_MAX_PAGES,
-        )?;
-        let mut cache = self
-            .heavy_done_cache
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        *cache = Some(HeavyDoneSnapshot {
+        let (count, saturated) =
+            Self::count_heavy_done_paged(state, HEAVY_STATUS_PAGE, HEAVY_STATUS_MAX_PAGES)?;
+        let mut cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        *cached = Some(HeavyDoneSnapshot {
             at: Instant::now(),
             count,
             saturated,
@@ -17900,6 +17901,91 @@ mod tests {
 
     // KI-2026-11-08: the completion census must be bounded and exact up to
     // the page budget, so the heavy denominator is never a truncated lie.
+    /// Fault-injection state wrapper (AGENTS §11 rare-failure boundary):
+    /// delegates to a real store but fails `scan_range` on demand, so the
+    /// durable-census error branch is reachable without corrupting any
+    /// actual persistence.
+    struct FailScanStore {
+        inner: Box<dyn ps_engine_state::EngineStateStore>,
+        fail_scan: std::sync::atomic::AtomicBool,
+    }
+
+    impl ps_engine_state::EngineStateStore for FailScanStore {
+        fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+            self.inner.put_batch(batch)
+        }
+        fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+            self.inner.remove_batch(keys)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            max_items: usize,
+        ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            if self.fail_scan.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ps_engine_state::StateError::Other(
+                    "injected scan failure".into(),
+                ));
+            }
+            self.inner.scan_range(start, end, max_items)
+        }
+        fn entry_count(&self) -> ps_engine_state::Result<u64> {
+            self.inner.entry_count()
+        }
+    }
+
+    // The completion census runs on the 1 Hz status path: a broken state scan
+    // must surface as an error (never a silent zero), and a snapshot inside
+    // the TTL must shield the poll from a store that just started failing.
+    timed_test!(
+        heavy_done_status_scan_failure_propagates_then_is_cached,
+        60,
+        {
+            let dir = tmp_dir("ps-engine", "heavy-done-scan-failure");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            let failing = FailScanStore {
+                inner: store,
+                fail_scan: std::sync::atomic::AtomicBool::new(true),
+            };
+            let cache: Mutex<Option<HeavyDoneSnapshot>> = Mutex::new(None);
+
+            let err = Engine::durable_heavy_done_with(&failing, &cache)
+                .expect_err("a failed census must not be reported as zero");
+            assert!(err.contains("heavy done status scan failed"), "{err}");
+            assert!(
+                cache
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .is_none(),
+                "a failed census caches nothing"
+            );
+
+            failing
+                .fail_scan
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                Engine::durable_heavy_done_with(&failing, &cache).expect("census"),
+                (0, false)
+            );
+            failing
+                .fail_scan
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                Engine::durable_heavy_done_with(&failing, &cache).expect("cached snapshot"),
+                (0, false),
+                "a snapshot inside the TTL shields the poll from a broken scan"
+            );
+        }
+    );
+
     timed_test!(heavy_done_census_is_exact_up_to_the_page_budget, 60, {
         let dir = tmp_dir("ps-engine", "heavy-done-census-budget");
         let store = ps_engine_state::open_state_store(

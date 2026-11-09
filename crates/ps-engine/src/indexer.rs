@@ -1122,6 +1122,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Some(CANCELLED_PASS.to_string())
     }
 
+    /// `?`-shaped form of [`Self::cancelled_pass`]. Both the per-file check
+    /// and the post-yield check abort through this one seam, so the abort
+    /// semantics stay identical and are testable without a real sweep
+    /// racing a cancellation.
+    fn abort_if_cancelled(&self) -> Result<(), String> {
+        if let Some(cancelled) = self.cancelled_pass() {
+            return Err(cancelled);
+        }
+        Ok(())
+    }
+
     /// Hands `upsert_lock` to a queued heavy job at a committed chunk
     /// boundary. Yields only when a heavy worker actually declared itself a
     /// waiter: releasing for nobody would cost a handoff and a sleep per
@@ -3107,9 +3118,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         for plan in upserts {
             // Cancellation is checked per FILE, before any decode/probe work:
             // unregister must not wait for a whole media pass to finish.
-            if let Some(cancelled) = self.cancelled_pass() {
-                return Err(cancelled);
-            }
+            self.abort_if_cancelled()?;
             seen += 1;
             if seen == OCR_BATCH_MIN {
                 crate::OCR_BATCH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3231,9 +3240,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // The pass held nothing while it yielded, so a cancel that
                 // landed in that window must abort here before the next
                 // decode starts.
-                if let Some(cancelled) = self.cancelled_pass() {
-                    return Err(cancelled);
-                }
+                self.abort_if_cancelled()?;
             }
         }
         self.flush(
@@ -13963,5 +13970,72 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "a permanently broken file must not pin the cursor"
         );
         assert!(cursor.done, "the sweep finished past the only row");
+    }
+
+    #[test]
+    fn abort_if_cancelled_returns_the_pass_error_only_after_cancellation() {
+        let root = tmp_dir("upsert-yield", "abort-seam");
+        let indexer = make_indexer("upsert-yield-abort-seam", &root);
+        assert_eq!(indexer.abort_if_cancelled(), Ok(()));
+        assert!(!indexer.reconcile_requested.load(Ordering::SeqCst));
+
+        indexer.cancel_maintenance();
+        assert_eq!(indexer.abort_if_cancelled().unwrap_err(), CANCELLED_PASS);
+        assert!(
+            indexer.reconcile_requested.load(Ordering::SeqCst),
+            "aborting a pass must re-arm reconcile"
+        );
+    }
+
+    #[test]
+    fn apply_upserts_locked_aborts_before_reading_a_planned_file() {
+        let root = tmp_dir("upsert-yield", "cancel-per-file");
+        std::fs::create_dir_all(&root).expect("root");
+        let indexer = make_indexer("upsert-yield-cancel-per-file", &root);
+        indexer.cancel_maintenance();
+
+        // The plan points at a file that does not exist: the pass must abort
+        // on the per-file cancellation check, so no stat/decode ever runs and
+        // the missing path can never surface as a different error.
+        let missing = root.join("never-written.bin");
+        let plan = PlanUpsert {
+            object_id: path_object_id(&missing),
+            path: missing,
+            size: 0,
+            mtime_ms: 0,
+            old: None,
+        };
+        let mut guard = Some(indexer.lock_upsert());
+        let err = indexer
+            .apply_upserts_locked(std::iter::once(plan), 1, &mut guard)
+            .expect_err("a cancelled pass must abort");
+        assert_eq!(err, CANCELLED_PASS);
+        assert!(
+            guard.is_some(),
+            "the aborted pass still owns the guard it was handed"
+        );
+    }
+
+    #[test]
+    fn reconcile_treats_a_local_root_replaced_by_a_file_as_missing() {
+        let dir = tmp_dir("ps-engine", "root-replaced-by-file");
+        let not_a_dir = dir.join("root-is-a-regular-file");
+        std::fs::write(&not_a_dir, b"not a directory").expect("fixture");
+        let indexer = make_indexer("root-replaced-by-file", &not_a_dir);
+
+        let report = indexer
+            .reconcile()
+            .expect("a file-shaped LOCAL root is a missing root, not a scan fault");
+        assert_eq!(report.files_seen, 0);
+        assert_eq!(report.upserted, 0);
+        assert_eq!(report.deleted, 0, "no tracked rows, nothing to tombstone");
+        assert!(
+            !report.deferred,
+            "nothing was scanned, so nothing is deferred"
+        );
+        assert!(
+            !report.offline,
+            "a local root is missing, never marked as an offline source"
+        );
     }
 }
