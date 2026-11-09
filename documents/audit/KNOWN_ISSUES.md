@@ -1189,6 +1189,20 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
   `ps-engine` crate 100%**。`content.rs` / `heavy.rs` / `indexer.rs` legacy 区域
   仍有约 2000+ 条零命中 `DA`，属历史代码，未纳入本轮范围；若要求 legacy 全量
   覆盖，需要单独立项。
+- 覆盖终复核（2026-11-09 15:37 CST，HEAD `8415d47`，lcov
+  `_tmp/coverage/ps-engine-final-2026-11-09.lcov` 为本提交后重新生成，
+  **取代 13:34 的旧 `ps-engine-verify-2026-11-09b.lcov`**）：
+  `cargo llvm-cov -p ps-engine --lib`（`RUST_TEST_THREADS=4`）→
+  **828 passed / 0 failed**（110.79 s）；`identity.rs`
+  `LF=1043 / LH=1043`、`FNF=94 / FNH=94`、零命中 `DA` = 0。
+  以 HEAD 实际未覆盖行做 `git blame` 反查（不再用 diff 粗算）：8 个 KI-13
+  提交中 `395bc4c` / `4f66033` / `873cca9` / `95bf194` / `a13db37`
+  未覆盖行均为 0；`3205d1a` 的 19 行全部是 `indexer.rs` 的 `FailGetStore`
+  测试替身委托方法，`8e57015` 的 1 行是 `lib.rs:16907` 测试闭包的
+  `return false` 分支，`1f6590c` 的 13 行全部是 `FailScanStore` 测试替身与
+  断言闭包；三者均位于 `#[cfg(test)]`（`indexer.rs` 5410 / `lib.rs` 11194
+  之后），因此 **KI-13 新增 production 行覆盖结论维持 100%**，
+  不存在新增生产逻辑漏测。
 - 关键接缝命中次数已核验：`abort_if_cancelled` 233/233/2/231/231（Err 分支
   真实取消与单测各走一次）、`NotADirectory` 分支 1、per-file 取消检查 222、
   post-yield 取消检查 181、`durable_heavy_done_with` 105 且 `?` 失败传播与
