@@ -5,8 +5,12 @@
 读数与 `data/logs` 现场日志，不含推测值；无法精确复原的量在正文中明确标注。
 
 **报告时间**：2026-11-09 16:31 CST
-**源码 HEAD**：`629a0f1`（= `origin/master`）
+**源码 HEAD**：`629a0f1`（= `origin/master`，报告时刻）
 **运行制品代码基线**：`e9ab003`（`e9ab003..HEAD` 仅有 `documents/` 变更，二进制未变）
+
+> 追加验收：`UAT_Addendum_Dedupe_Thresholds_2026-11-09.md`
+> （HEAD `b55717c`，阈值 0.6/0.3 与 >64 MiB 三层去重的现场证据；
+> 索引结构未变，无需重索引）
 
 ---
 
