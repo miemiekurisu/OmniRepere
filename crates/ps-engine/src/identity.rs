@@ -1224,7 +1224,7 @@ pub fn sample_hash_into(
     // Zero work never touches the filesystem: a caller may probe a path that
     // vanished between stat and open and still get a well-formed empty sample.
     if window_bytes == 0 || size == 0 {
-        return sample_hash_reader(std::io::Cursor::new(Vec::new()), size, window_bytes, buf);
+        return Ok(empty_sample(size, window_bytes));
     }
     sample_hash_reader(
         File::open(path).map_err(HashError::Open)?,
@@ -1232,6 +1232,31 @@ pub fn sample_hash_into(
         window_bytes,
         buf,
     )
+}
+
+/// The zero-work layout: a well-formed sample for a vanished file or a zero
+/// window, built without touching the filesystem. It intentionally does not
+/// reuse the generic [`sample_hash_reader`] seam — constructing a reader just
+/// to hit its own early return would monomorphize the whole read path for a
+/// branch that never executes.
+fn empty_sample(size: u64, window_bytes: usize) -> TailSample {
+    let window = u64::try_from(window_bytes).unwrap_or(u64::MAX);
+    TailSample {
+        version: SAMPLE_VERSION,
+        size,
+        digest: xxh3_sample_digest(&sample_header(size, window)),
+    }
+}
+
+/// Versioned XXH3 header shared by both sample layouts, so the streaming and
+/// zero-work digests cannot drift apart.
+fn sample_header(size: u64, window: u64) -> Xxh3 {
+    let mut hasher = Xxh3::new();
+    hasher.update(b"ps-sample-v2\0");
+    hasher.update(&[SAMPLE_VERSION]);
+    hasher.update(&size.to_le_bytes());
+    hasher.update(&window.to_le_bytes());
+    hasher
 }
 
 /// Reader seam for [`sample_hash_into`]; see `content_hash_reader`.
@@ -1247,11 +1272,7 @@ fn sample_hash_reader<R: Read + Seek>(
         size,
         digest: [0u8; 32],
     };
-    let mut hasher = Xxh3::new();
-    hasher.update(b"ps-sample-v2\0");
-    hasher.update(&[SAMPLE_VERSION]);
-    hasher.update(&size.to_le_bytes());
-    hasher.update(&window.to_le_bytes());
+    let mut hasher = sample_header(size, window);
     if window == 0 || size == 0 {
         sample.digest = xxh3_sample_digest(&hasher);
         return Ok(sample);
@@ -2855,6 +2876,18 @@ mod tests {
         assert_eq!(sample.version, SAMPLE_VERSION);
         let sample = sample_hash_into(&missing, 123, 0, &mut buf).unwrap();
         assert_eq!(sample.size, 123);
+
+        // The reader seam keeps the same zero-work contract for direct callers,
+        // and both layouts must produce byte-identical digests. A scripted
+        // reader with no chunks proves neither call touches the stream.
+        for (size, window_bytes) in [(0u64, SAMPLE_WINDOW_BYTES), (123u64, 0usize)] {
+            let via_into = sample_hash_into(&missing, size, window_bytes, &mut buf).unwrap();
+            let via_reader =
+                sample_hash_reader(ScriptedIo::new(Vec::new()), size, window_bytes, &mut buf)
+                    .unwrap();
+            assert_eq!(via_reader, via_into, "size={size} window={window_bytes}");
+            assert_eq!(via_reader, empty_sample(size, window_bytes));
+        }
 
         // Real work on a missing path is an open error.
         let err = sample_hash_into(&missing, 100, SAMPLE_WINDOW_BYTES, &mut buf).unwrap_err();
