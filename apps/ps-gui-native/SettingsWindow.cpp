@@ -81,6 +81,10 @@ namespace winrt::OmniRepere::implementation
             // switches are one policy (a partial write would be a lie about the panel),
             // and the worker re-reads IndexStatus after the write to prove it landed.
             SetAnalysisLanes,
+            // Prompt-only commit.  The caption box has its own button because a wording
+            // change is not a lane change: re-sending the lane widgets would restate
+            // values from the panel that the user did not touch.
+            SetCaptionPrompt,
             // Service state strip.  ServiceProbe is the 1 Hz poll behind the lamp;
             // ServiceToggle is the single operator control next to it.  Each is its own queue
             // key, so the poll cannot displace a control the user asked for and a control
@@ -752,7 +756,7 @@ namespace winrt::OmniRepere::implementation
     {
         InitializeComponent();
         if (StatusBar() == nullptr) {
-            const std::array<const wchar_t*, 59> controlNames{
+            const std::array<const wchar_t*, 60> controlNames{
                 L"StatusBar", L"ServiceDot", L"StatusText", L"IndexProgressText",
                 L"LightProgressBar", L"HeavyLanePanel", L"HeavyProgressText",
                 L"HeavyProgressBar",
@@ -772,6 +776,7 @@ namespace winrt::OmniRepere::implementation
                 L"AnalysisVideoFramesToggle", L"AnalysisAsrBox", L"AnalysisConceptsToggle",
                 L"AnalysisCaptionPromptBox",
                 L"SaveAnalysisLanesButton",
+                L"SaveAnalysisPromptButton",
                 L"PreviewDefaultToggle", L"PreviewRememberToggle", L"PreviewHoverDelayCombo",
                 L"BlurHideToggle", L"InvokeSelectAllToggle", L"HotkeySummaryText"
             };
@@ -1389,6 +1394,43 @@ namespace winrt::OmniRepere::implementation
                         }
                         break;
                     }
+                    case ActionKind::SetCaptionPrompt:
+                    {
+                        // Prompt only: no lane is written, so a wording edit cannot restate a
+                        // switch the user did not touch.  An empty draft is committed as a
+                        // delete, because the daemon refuses a blank value and the absent row
+                        // is what restores the shipped default.
+                        if (!action.captionPrompt.has_value()) {
+                            isError = true;
+                            status = L"提示词保存请求缺少内容，已拒绝。";
+                            break;
+                        }
+                        if (action.captionPrompt->empty()) {
+                            if (insights::CaptionPromptNeedsDelete(
+                                    client.GetSetting(insights::CaptionPromptSetting))) {
+                                client.DeleteSetting(insights::CaptionPromptSetting);
+                            }
+                        }
+                        else {
+                            client.PutSetting(insights::CaptionPromptSetting,
+                                *action.captionPrompt);
+                        }
+                        // The read-back is the authority, exactly like the combined save: an
+                        // ack that did not land must not render as a satisfied checkmark.
+                        const std::wstring storedPrompt =
+                            client.GetSetting(insights::CaptionPromptSetting);
+                        captionPrompt = storedPrompt.empty()
+                            ? std::wstring{ insights::DefaultCaptionPrompt }
+                            : storedPrompt;
+                        if (storedPrompt == *action.captionPrompt) {
+                            status = L"分析提示词已保存；只影响之后索引的文件，已有文件请重新扫描。";
+                        }
+                        else {
+                            isError = true;
+                            status = L"后台没有接受分析提示词，已回读当前提示词。";
+                        }
+                        break;
+                    }
                     case ActionKind::ServiceProbe:
                     {
                         // A poll reports its own failure as a red lamp.  It must not also
@@ -1871,6 +1913,29 @@ namespace winrt::OmniRepere::implementation
             std::move(prompt));
     }
 
+    void SettingsWindow::OnSaveAnalysisPromptClick(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation) {
+            return;
+        }
+        // The same validation as the combined save, because the daemon enforces the same
+        // bound: a rejected draft never leaves the panel, and a blank draft means "restore
+        // the default", which is committed as a delete rather than as an empty value.
+        std::wstring prompt;
+        const insights::CaptionPromptDraft draft = insights::NormalizeCaptionPrompt(
+            std::wstring{ AnalysisCaptionPromptBox().Text().c_str() }, prompt);
+        if (draft == insights::CaptionPromptDraft::TooLong) {
+            RenderStatus(L"提示词超过 2048 字节（UTF-8），没有保存。", true);
+            return;
+        }
+        if (draft == insights::CaptionPromptDraft::InvalidUnicode) {
+            RenderStatus(L"提示词含有无法编码的字符，没有保存。", true);
+            return;
+        }
+        SubmitSetCaptionPrompt(std::move(prompt));
+    }
+
     void SettingsWindow::OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
@@ -2348,6 +2413,14 @@ namespace winrt::OmniRepere::implementation
         SettingsSubmitHelper::Submit(*this, std::move(action), L"正在应用高级分析设置…");
     }
 
+    void SettingsWindow::SubmitSetCaptionPrompt(std::wstring captionPrompt)
+    {
+        PendingAction action;
+        action.kind = ActionKind::SetCaptionPrompt;
+        action.captionPrompt = std::move(captionPrompt);
+        SettingsSubmitHelper::Submit(*this, std::move(action), L"正在保存分析提示词…");
+    }
+
     bool SettingsWindow::ExportDiagnosticsText(std::wstring const& text, std::wstring const& folder,
         std::wstring& path, std::wstring& failure)
     {
@@ -2713,6 +2786,7 @@ namespace winrt::OmniRepere::implementation
         AnalysisCaptionPromptBox().IsEnabled(!busy);
         AnalysisConceptsToggle().IsEnabled(lanesEditable);
         SaveAnalysisLanesButton().IsEnabled(!busy);
+        SaveAnalysisPromptButton().IsEnabled(!busy);
         if (busy) {
             ToggleRootButton().IsEnabled(false);
             RemoveRootButton().IsEnabled(false);
@@ -2952,6 +3026,10 @@ namespace winrt::OmniRepere::implementation
         else if (name == L"SaveAnalysisLanesButton") {
             SaveAnalysisLanesButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
             SaveAnalysisLanesButton().Click({ self, &SettingsWindow::OnSaveAnalysisLanesClick });
+        }
+        else if (name == L"SaveAnalysisPromptButton") {
+            SaveAnalysisPromptButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            SaveAnalysisPromptButton().Click({ self, &SettingsWindow::OnSaveAnalysisPromptClick });
         }
         else if (name == L"DiagnosticsBox") {
             DiagnosticsBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());

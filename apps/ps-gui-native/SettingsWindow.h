@@ -124,6 +124,7 @@ namespace winrt::OmniRepere::implementation
         void OnExportDiagnosticsClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnRebuildIndexClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSaveAnalysisLanesClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnSaveAnalysisPromptClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceControlClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceRestartClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -165,6 +166,9 @@ namespace winrt::OmniRepere::implementation
         // until the user opts in here; video ASR is disabled by the number zero.
         void SubmitSetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
             std::uint64_t videoAsrSeconds, bool concepts, std::wstring captionPrompt);
+        // The prompt box owns its own save button, so a wording change does not have to
+        // ride on a lanes write that would restate values the user may not have looked at.
+        void SubmitSetCaptionPrompt(std::wstring captionPrompt);
         void SubmitServiceProbe();
         // Two operator controls: the primary button means start while disconnected and
         // stop while connected; the restart button is only offered while connected and
