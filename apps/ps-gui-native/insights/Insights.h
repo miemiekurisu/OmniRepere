@@ -129,6 +129,12 @@ namespace omni::insights
     // capped so a pathological deep path cannot produce an unbounded strip.
     std::vector<BreadcrumbSegment> Breadcrumb(std::wstring const& path);
 
+    // RC doc preview PR-1: the evidence label shown by both the result row and the
+    // inspector.  A body hit is named after the document family the backend parsed
+    // ("PDF 正文"), while a name/path/extension/OCR hit keeps its own label.  An empty
+    // label stays empty unless a snippet exists and the extension names a document.
+    std::wstring EvidenceSourceLabel(omni::ipc::SearchResult const& hit);
+
     // Doc 59.2/60: ordered match list derived from the evidence already carried by the
     // result plus any media scenes.  The primary hit comes first, then one entry per
     // scene, then a summary entry when the backend reported further matches.

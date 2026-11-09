@@ -5066,11 +5066,14 @@ namespace winrt::OmniRepere::implementation
         // kind keeps its type label even when there is no quotable snippet body (a name,
         // path or extension match has nothing to quote), and extra matches are read out
         // as "另有 N 处匹配".
-        std::wstring evidence = hit.evidenceLabel;
+        // RC doc preview PR-1: the row names the document family the excerpt came from and
+        // reads the same label the inspector uses, so the two surfaces cannot disagree.
+        std::wstring const evidenceLabel = omni::insights::EvidenceSourceLabel(hit);
+        std::wstring evidence = evidenceLabel;
         if (!hit.evidenceSnippet.empty()) {
-            evidence = evidence.empty()
+            evidence = evidenceLabel.empty()
                 ? hit.evidenceSnippet
-                : hit.evidenceLabel + L" · “" + hit.evidenceSnippet + L"”";
+                : evidenceLabel + L" · “" + hit.evidenceSnippet + L"”";
         }
         if (hit.extraMatches != 0) {
             if (!evidence.empty()) {

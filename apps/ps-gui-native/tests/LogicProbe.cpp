@@ -2430,7 +2430,7 @@ namespace
         paged.evidenceSnippet = L"a matched sentence";
         paged.page = 7u;
         auto const pagedEntries = BuildMatches(paged);
-        Check(!pagedEntries.empty() && pagedEntries[0].source == L"\x6b63\x6587"
+        Check(!pagedEntries.empty() && pagedEntries[0].source == L"PDF 正文"
             && pagedEntries[0].locator.find(L"7") != std::wstring::npos,
             L"matches.page_locator");
         CheckEq(pagedEntries.empty() ? std::wstring{} : pagedEntries[0].snippet,
@@ -2479,6 +2479,145 @@ namespace
         huge.evidenceSnippet = std::wstring(5000u, L'x');
         Check(BuildMatches(huge).front().snippet.size() <= MaxSnippetChars,
             L"matches.snippet_clamped");
+    }
+
+    // RC doc preview PR-1: a body excerpt is re-typed after the container the backend
+    // actually parsed, and every non-body label survives untouched.  The result row and
+    // the inspector both read EvidenceSourceLabel, so naming is decided in exactly one
+    // place and cannot drift between the two surfaces.
+    void RunDocumentEvidence()
+    {
+        auto bodyHit = [](std::wstring const& name) {
+            SearchResult hit = MakeHit(L"file", name, L"C:\\Docs\\" + name);
+            hit.evidenceLabel = L"正文";
+            hit.evidenceSnippet = L"a matched sentence";
+            return hit;
+        };
+
+        auto paged = bodyHit(L"book.pdf");
+        paged.page = 17u;
+        auto const pagedEntries = BuildMatches(paged);
+        Check(!pagedEntries.empty() && pagedEntries[0].source == L"PDF 正文",
+            L"docevidence.pdf_body_is_typed");
+        Check(!pagedEntries.empty() && pagedEntries[0].locator == L"第 17 页",
+            L"docevidence.pdf_page_locator_preserved");
+
+        auto const slideEntries = BuildMatches(bodyHit(L"deck.pptx"));
+        Check(!slideEntries.empty() && slideEntries[0].source == L"演示文稿文本",
+            L"docevidence.pptx_body_is_typed");
+        Check(!slideEntries.empty() && slideEntries[0].locator.empty(),
+            L"docevidence.pptx_invents_no_slide");
+
+        CheckEq(EvidenceSourceLabel(bodyHit(L"memo.docx")), L"Word 文档正文",
+            L"docevidence.docx_body_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"legacy.doc")), L"Word 文档正文",
+            L"docevidence.legacy_doc_body_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"sheet.xlsx")), L"电子表格内容",
+            L"docevidence.xlsx_body_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"legacy.xls")), L"电子表格内容",
+            L"docevidence.legacy_xls_body_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"book.epub")), L"电子书正文",
+            L"docevidence.epub_body_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"page.html")), L"网页正文",
+            L"docevidence.html_body_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"page.htm")), L"网页正文",
+            L"docevidence.htm_body_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"notes.txt")), L"正文",
+            L"docevidence.txt_keeps_plain_label");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"readme.md")), L"正文",
+            L"docevidence.md_keeps_plain_label");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"trace.log")), L"正文",
+            L"docevidence.log_keeps_plain_label");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"movie.srt")), L"正文",
+            L"docevidence.srt_keeps_plain_label");
+
+        // Case-insensitive extensions: Windows hands us whatever the file was named.
+        CheckEq(EvidenceSourceLabel(bodyHit(L"A.PDF")), L"PDF 正文",
+            L"docevidence.uppercase_pdf_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"B.Docx")), L"Word 文档正文",
+            L"docevidence.mixedcase_docx_is_typed");
+
+        // Unknown or absent extensions are never dressed up as a document.
+        CheckEq(EvidenceSourceLabel(bodyHit(L"blob.bin")), L"正文",
+            L"docevidence.unknown_extension_keeps_label");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"no_extension")), L"正文",
+            L"docevidence.missing_extension_keeps_label");
+        auto const dotted = MakeHit(L"file", L"nested", L"C:\\Docs\\a.pdf\\nested");
+        CheckEq(EvidenceSourceLabel(dotted), std::wstring{},
+            L"docevidence.dot_directory_is_not_a_pdf");
+
+        // only a body hit is re-typed; other provenance labels are evidence in themselves
+        for (wchar_t const* label : { L"文件名", L"路径", L"OCR", L"扩展名",
+                L"文件夹匹配", L"章节", L"相关内容" }) {
+            auto hit = MakeHit(L"file", L"book.pdf", L"C:\\Docs\\book.pdf");
+            hit.evidenceLabel = label;
+            hit.evidenceSnippet = L"a matched sentence";
+            std::wstring const labelText =
+                std::wstring{ L"docevidence.non_body_label_kept:" } + label;
+            CheckEq(EvidenceSourceLabel(hit), std::wstring{ label }, labelText.c_str());
+        }
+
+        // empty label counts as a body hit only when there is an excerpt to attribute
+        auto silent = MakeHit(L"file", L"book.pdf", L"C:\\Docs\\book.pdf");
+        silent.evidenceSnippet = L"a matched sentence";
+        CheckEq(EvidenceSourceLabel(silent), L"PDF 正文",
+            L"docevidence.empty_label_with_snippet_is_typed");
+        CheckEq(EvidenceSourceLabel(MakeHit(L"file", L"book.pdf", L"C:\\Docs\\book.pdf")),
+            std::wstring{}, L"docevidence.empty_label_without_snippet_stays_empty");
+
+        // a document with a body label but no excerpt says so without inventing a snippet
+        auto unquoted = MakeHit(L"file", L"book.pdf", L"C:\\Docs\\book.pdf");
+        unquoted.evidenceLabel = L"正文";
+        auto const unquotedEntries = BuildMatches(unquoted);
+        CheckCount(unquotedEntries.size(), 1u, L"docevidence.no_snippet_yields_one_row");
+        Check(!unquotedEntries.empty()
+            && unquotedEntries[0].snippet.rfind(L"PDF 正文命中", 0u) == 0u,
+            L"docevidence.no_snippet_explains_with_typed_label");
+
+        // The row keeps the excerpt and the typed label in separate fields, so the excerpt
+        // spends the whole body budget on its own and the label never eats into it.
+        auto flooded = bodyHit(L"book.pdf");
+        flooded.evidenceSnippet = std::wstring(5000u, L'x');
+        auto const floodedEntries = BuildMatches(flooded);
+        Check(!floodedEntries.empty() && floodedEntries[0].source == L"PDF 正文",
+            L"docevidence.flooded_row_keeps_typed_label");
+        Check(!floodedEntries.empty()
+            && floodedEntries[0].snippet.size() == MaxSnippetChars,
+            L"docevidence.snippet_budget_is_the_full_body_limit");
+        Check(!floodedEntries.empty() && floodedEntries[0].snippet.size() <= MaxSnippetChars,
+            L"docevidence.snippet_stays_inside_bound");
+
+        // QuickLook: the inspector body opens with the same typed label and stays bounded
+        auto const looked = BuildQuickLook(paged, std::wstring{}, false);
+        Check(looked.body.rfind(L"PDF 正文：“", 0u) == 0u,
+            L"docevidence.quicklook_body_opens_with_label");
+        Check(looked.body.size() <= MaxSnippetChars,
+            L"docevidence.quicklook_body_stays_inside_bound");
+        Check(looked.imagePath.empty(), L"docevidence.quicklook_document_has_no_bitmap");
+        Check(looked.body.find(L"a matched sentence") != std::wstring::npos,
+            L"docevidence.quicklook_body_carries_the_excerpt");
+
+        auto const floodedLook = BuildQuickLook(flooded, std::wstring{}, false);
+        Check(floodedLook.body.size() <= MaxSnippetChars,
+            L"docevidence.quicklook_clamped_body_stays_inside_bound");
+        Check(floodedLook.body.rfind(L"PDF 正文：“", 0u) == 0u,
+            L"docevidence.quicklook_clamped_body_opens_with_label");
+
+        // an empty body label keeps the raw excerpt, unchanged from the previous behaviour
+        auto bare = MakeHit(L"file", L"blob.bin", L"C:\\Docs\\blob.bin");
+        bare.evidenceSnippet = L"raw excerpt";
+        CheckEq(BuildQuickLook(bare, std::wstring{}, false).body, L"raw excerpt",
+            L"docevidence.quicklook_untyped_body_is_verbatim");
+
+        // a document with nothing indexed explains the gap instead of pretending it is empty
+        auto const docSilent = MakeHit(L"file", L"book.pdf", L"C:\\Docs\\book.pdf");
+        CheckEq(BuildQuickLook(docSilent, std::wstring{}, false).body,
+            L"这个文档还没有可显示的正文片段。",
+            L"docevidence.quicklook_document_without_body_explains");
+        CheckEq(BuildQuickLook(MakeHit(L"file", L"a.bin", L"C:\\Data\\a.bin"), std::wstring{},
+            false).body,
+            L"这个项目没有可显示的预览内容。",
+            L"docevidence.quicklook_non_document_wording_unchanged");
     }
 
     void RunInfo()
@@ -10798,6 +10937,7 @@ namespace omni::diagnostics
         matched = run(L"appearance", TestAppearanceLogic) || matched;
         matched = run(L"preferences", TestPreferencesLogic) || matched;
         matched = run(L"matches", RunMatches) || matched;
+        matched = run(L"docevidence", RunDocumentEvidence) || matched;
         matched = run(L"info", RunInfo) || matched;
         matched = run(L"pathpresentation", RunPathPresentation) || matched;
         matched = run(L"related", RunRelated) || matched;
@@ -10843,6 +10983,7 @@ namespace omni::diagnostics
             TestPreferencesLogic();
             TestServiceStatusLine();
             RunMatches();
+            RunDocumentEvidence();
             RunInfo();
             RunPathPresentation();
             RunRelated();

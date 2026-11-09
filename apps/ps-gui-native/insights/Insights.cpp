@@ -40,6 +40,39 @@ namespace omni::insights
             return extension;
         }
 
+        // RC doc preview PR-1: the document families the backend actually parses
+        // (ps-engine content.rs plaintext list plus the office/pdf/epub adapters).  A
+        // body excerpt is named after the container it came from, so the inspector can
+        // say "PDF 正文" where the backend only sent the generic evidence kind.  An
+        // unknown extension returns nullptr: a plain file is never dressed up as a
+        // document.
+        wchar_t const* DocumentBodyLabel(std::wstring const& path)
+        {
+            std::wstring const extension = FileExtension(path);
+            if (extension == L"pdf") {
+                return L"PDF 正文";
+            }
+            if (extension == L"doc" || extension == L"docx") {
+                return L"Word 文档正文";
+            }
+            if (extension == L"ppt" || extension == L"pptx") {
+                return L"演示文稿文本";
+            }
+            if (extension == L"xls" || extension == L"xlsx") {
+                return L"电子表格内容";
+            }
+            if (extension == L"epub") {
+                return L"电子书正文";
+            }
+            if (extension == L"htm" || extension == L"html") {
+                return L"网页正文";
+            }
+            if (extension == L"txt" || extension == L"md" || extension == L"log" || extension == L"srt") {
+                return L"正文";
+            }
+            return nullptr;
+        }
+
         wchar_t const* KindLabel(std::wstring const& kind, std::wstring const& path)
         {
             if (IsDirectoryHit(kind, path)) return L"文件夹";
@@ -373,12 +406,30 @@ namespace omni::insights
         return segments;
     }
 
+    std::wstring EvidenceSourceLabel(omni::ipc::SearchResult const& hit)
+    {
+        // Only a body hit is re-typed.  A name/path/extension/OCR hit keeps its own label:
+        // calling it "PDF 正文" would claim the excerpt came from the page body when it did
+        // not.  An empty label counts as a body hit only when a snippet exists, so a silent
+        // hit never invents a provenance it does not have.
+        const bool bodyKind = hit.evidenceLabel == L"正文"
+            || (hit.evidenceLabel.empty() && !hit.evidenceSnippet.empty());
+        if (!bodyKind) {
+            return hit.evidenceLabel;
+        }
+        wchar_t const* const typed = DocumentBodyLabel(hit.path);
+        return typed != nullptr ? std::wstring{ typed } : hit.evidenceLabel;
+    }
+
     std::vector<MatchEntry> BuildMatches(omni::ipc::SearchResult const& hit)
     {
         std::vector<MatchEntry> entries;
         if (!hit.evidenceSnippet.empty()) {
             MatchEntry entry;
-            entry.source = hit.evidenceLabel.empty() ? std::wstring{ L"内容" } : hit.evidenceLabel;
+            entry.source = EvidenceSourceLabel(hit);
+            if (entry.source.empty()) {
+                entry.source = L"内容";
+            }
             if (hit.page.has_value()) {
                 entry.locator = L"第 " + std::to_wstring(*hit.page) + L" 页";
             }
@@ -415,9 +466,10 @@ namespace omni::insights
 
         if (entries.empty()) {
             MatchEntry entry;
-            entry.snippet = hit.evidenceLabel.empty()
+            std::wstring const label = EvidenceSourceLabel(hit);
+            entry.snippet = label.empty()
                 ? std::wstring{ L"这个结果没有可展示的正文命中。" }
-                : hit.evidenceLabel + L"命中，没有保存正文片段。";
+                : label + L"命中，没有保存正文片段。";
             entries.push_back(std::move(entry));
         }
         return entries;
@@ -678,14 +730,31 @@ namespace omni::insights
             }
         }
         if (content.body.empty() && !hit.evidenceSnippet.empty()) {
-            AppendLimited(content.body, Clamp(hit.evidenceSnippet, MaxSnippetChars), BodyLimit);
+            // RC doc preview PR-1: the excerpt is introduced by the same label the result row
+            // shows, so the list and the inspector never disagree about where the text came
+            // from.  The prefix and the quotes spend part of the snippet budget instead of
+            // growing the body past MaxSnippetChars.
+            std::wstring const label = EvidenceSourceLabel(hit);
+            if (label.empty()) {
+                AppendLimited(content.body, Clamp(hit.evidenceSnippet, MaxSnippetChars), BodyLimit);
+            }
+            else {
+                const std::size_t overhead = label.size() + 3u;
+                const std::size_t budget = MaxSnippetChars > overhead
+                    ? MaxSnippetChars - overhead : 0u;
+                AppendLimited(content.body, label + L"：“", BodyLimit);
+                AppendLimited(content.body, Clamp(hit.evidenceSnippet, budget), BodyLimit);
+                AppendLimited(content.body, L"”", BodyLimit);
+            }
         }
         if (content.body.empty() && content.imagePath.empty()) {
             content.body = picture
                 ? std::wstring{ L"这张图片还没有可用的缓存预览。" }
                 : video
                     ? std::wstring{ L"这个视频还没有可用的首帧预览。" }
-                    : std::wstring{ L"这个项目没有可显示的预览内容。" };
+                    : DocumentBodyLabel(hit.path) != nullptr
+                        ? std::wstring{ L"这个文档还没有可显示的正文片段。" }
+                        : std::wstring{ L"这个项目没有可显示的预览内容。" };
         }
         if (content.footnote.empty()) {
             std::wstring const parent = ParentDirectory(hit.path);
