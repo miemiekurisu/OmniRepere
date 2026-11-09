@@ -1119,6 +1119,13 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
 - 覆盖率：`cargo llvm-cov -p ps-engine --lib`，`identity.rs` 行 **1043/1043**、
   函数 **94/94**；剩余 4 个未覆盖 region 均无缺失行，是 `assert!`/`assert_eq!`
   展开的失败分支（与 `content_group.rs`、`text_fp.rs` 等 100% 行覆盖文件同型）。
+- 复核（2026-11-09 12:46 CST，HEAD `815e1ef`，crates/apps 与 `789a3f9` 逐字节相同）：
+- lcov `_tmp/coverage/ps-engine-verify-2026-11-09.lcov` 对 `identity.rs` 仍为
+  `LF=1043 / LH=1043 / FNF=94 / FNH=94`；1020 条 `DA` 记录中零命中数为 0。
+- lcov 额外列出的 3 个 0 命中 `_RINv`/`_RNCINv` 符号是编译器内联泛型实例
+  （`hash_exact_chunks::<Cursor<Vec<u8>>>`、`sample_hash_reader` 的两个实例），
+  不对应任何缺失源码行，llvm-cov 汇总仍为 94/94。
+- 同一次 `--lib` 运行：**824 passed / 0 failed**（62.39 s）。
 - 死代码清理：零工作量采样原先借 `Cursor<Vec<u8>>` 走泛型 reader，导致
   `hash_exact_chunks` 为其死单态化并计入未覆盖行；现改用共享 header helper
   直接构造 digest（commit `a13db37`），并新增测试断言两条路径摘要逐字节相同。
