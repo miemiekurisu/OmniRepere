@@ -1137,11 +1137,13 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
   XXH3-128）。理由：同名同大小不同内容在真实素材库中确实存在（另存副本、
   同长度转码、占位文件），若按三要素直接判同，用户在"删除其他重复"里会
   删掉真实数据；b 层每次只多读 128 KiB，成本远低于误合并的代价。
-- staging 制品：`_tmp/staging/OmniRepere/Release` 的四个 Rust 二进制构建于
-  2026-11-09 10:08–10:09（`a13db37`），与 HEAD `789a3f9` 的 release 构建
-  SHA-256 不一致；当前运行实例仍用旧二进制跑 OneDrive 重建，按"不打断压测"
-  原则，切换在下次 staging 重启时执行（`Build-Staging.ps1 -SkipGui`，`data/`
-  保持不变）。该差异只影响网络根瞬断处理，不改变去重或索引格式。
+- staging 制品：已于 2026-11-09 12:33 CST 用
+  `Build-Staging.ps1 -Configuration Release` 重建至 HEAD `6d2692b`。
+  四个 Rust 二进制 SHA-256 与 `_tmp/target/release` 逐字节一致；GUI 为本次
+  重新编译，包含 `eb511d5` 的高级设置滚动与提示词保存修复。`data/` 原样
+  保留（31,342 文件 / 1.27 GB），重启后 `object_docs=63670`、
+  `content_docs=579907`、`pending=0`，无需重索引。实测
+  `duplicates 6 17944049434431001015 5` → `n=1`，215.15 MiB 视频仍正确折叠。
 - 仍待实施：视频**近似**折叠（非同一文件）、`sample_hash_bytes` /
   `verify_duplicates` 配置项、GUI 折叠展开交互。
 
