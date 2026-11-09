@@ -1178,6 +1178,13 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
   `apply_upserts_locked_aborts_before_reading_a_planned_file`、
   `reconcile_treats_a_local_root_replaced_by_a_file_as_missing`、
   `heavy_done_status_scan_failure_propagates_then_is_cached`。
+- staging 制品状态（2026-11-09 13:50 CST）：仍在运行 `6d2692b` 构建的实例
+  （GUI 67844 / indexd 113624 / searchd 82728 / queryd 29348，12:34 启动），
+  大目录 UAT 正在推进（`object_docs` 86,401 → 88,229、采样哈希 26,204 → 27,630、
+  heavy backlog 11,576、`pending=0`）。`1f6590c` + `61539e9` 只含测试接缝、
+  等价重构与文档，二进制行为与 `6d2692b` 一致，因此**不为这批提交重启实例**，
+  以免打断在做的 heavy 分析；待该轮压测结束后再重建 staging 并与
+  `_tmp/target/release` 做 SHA-256 对齐核验。
 
 ### 明确不做
 
