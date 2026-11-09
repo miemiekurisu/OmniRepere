@@ -1113,7 +1113,9 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
 
 ### 验证记录（2026-11-09）
 
-- 单测：`cargo test -p ps-engine --lib` → **823 passed / 0 failed**（63.09 s）。
+- 单测：`cargo test -p ps-engine --lib` → **824 passed / 0 failed**（65.32 s，
+  HEAD `789a3f9`）；同一套用例在 `a13db37` 上为 823 passed / 63.09 s，多出的
+  一条是 `reconcile` 网络根瞬断回归用例。
 - 覆盖率：`cargo llvm-cov -p ps-engine --lib`，`identity.rs` 行 **1043/1043**、
   函数 **94/94**；剩余 4 个未覆盖 region 均无缺失行，是 `assert!`/`assert_eq!`
   展开的失败分支（与 `content_group.rs`、`text_fp.rs` 等 100% 行覆盖文件同型）。
@@ -1129,6 +1131,17 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
   （深度分析仍在后台推进，与精确去重无关）。
 - 兼容性：**不需要重索引**。v1 采样可解码，`TAIL_SAMPLE = 7` 为可选尾，
   `run_sample_backfill_lane` 为旧记录逐行补齐 v2 采样。
+- a 层语义定案（与需求原文措辞的差异，显式记录）：文件名完全一致、文本
+  SimHash 相同、文件大小完全一致这三项只作为**筛查信号**，不单独判定"同一
+  文件"；判定权始终归 b 层（全量 BLAKE3，或 size + version + 头/尾 64 KiB
+  XXH3-128）。理由：同名同大小不同内容在真实素材库中确实存在（另存副本、
+  同长度转码、占位文件），若按三要素直接判同，用户在"删除其他重复"里会
+  删掉真实数据；b 层每次只多读 128 KiB，成本远低于误合并的代价。
+- staging 制品：`_tmp/staging/OmniRepere/Release` 的四个 Rust 二进制构建于
+  2026-11-09 10:08–10:09（`a13db37`），与 HEAD `789a3f9` 的 release 构建
+  SHA-256 不一致；当前运行实例仍用旧二进制跑 OneDrive 重建，按"不打断压测"
+  原则，切换在下次 staging 重启时执行（`Build-Staging.ps1 -SkipGui`，`data/`
+  保持不变）。该差异只影响网络根瞬断处理，不改变去重或索引格式。
 - 仍待实施：视频**近似**折叠（非同一文件）、`sample_hash_bytes` /
   `verify_duplicates` 配置项、GUI 折叠展开交互。
 
