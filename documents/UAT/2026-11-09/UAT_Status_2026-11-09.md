@@ -7,12 +7,12 @@
 
 | 项 | 值 |
 |---|---|
-| 源码 HEAD | `e9ab003`（文档提交 `0956350` 之后无未推送提交） |
-| 运行中的 staging 制品 | `6d2692b`（`_tmp/staging/OmniRepere/Release`，`data/` 为压测基线索引） |
+| 源码 HEAD | `9abeceb`（`origin/master`，无未推送提交） |
+| 运行中的 staging 制品 | `9abeceb`（`_tmp/staging/OmniRepere/Release`，`data/` 为压测基线索引，未重索引） |
 | HEAD release 构建 | `cargo build -p ps-daemon -p ps-queryd -p ps-indexd -p ps-cli --release -j 1`，Idle 优先级，**12m34s** |
 | 构建产物时间（CST） | `ps.exe` 14:17:24、`personal-indexd.exe` 14:23:43、`personal-queryd.exe` 14:27:33、`personal-searchd.exe` 14:28:30 |
 
-SHA-256（HEAD `e9ab003` 构建）：
+SHA-256（HEAD `9abeceb`；`9abeceb` 为纯文档提交，二进制与 `e9ab003` 构建逐字节一致，已与 `_tmp/target/release` 比对）：
 
 ```text
 ps.exe                33B75B9655779275633D486FAD6B21F9C23FB24DF7F7664496DB59B1E4B63C75
@@ -77,8 +77,92 @@ personal-searchd.exe  D70AAA22939CC7D3BB4CF5A5572848FA2843A35A5F62A04632ABD9F090
    `6d2692b` 服务执行 `duplicates 6 17944049434431001015 5` → `n=1`，
    证明 b 层去重判定与索引持久化格式兼容，**不需要重索引**。
 
-## 4. 后续步骤
+## 4. staging 制品替换与免重索引验证（2026-11-09 14:5x CST）
 
-- 普查收敛后重建 staging 制品（`Stage.ps1` 跳过 `data/`，压测基线索引保留），
-  启动前后端，确认 `models ready 6/6`、索引计数未归零、抽样查询可用。
-- 索引完全收敛后汇总完整 UAT 报告（索引时长、各平面进度、资源曲线、问题清单）。
+- `Stage.ps1` 按"跳过 `data/`"重新布置 `_tmp/staging/OmniRepere/Release`，源码 HEAD
+  由 `6d2692b` 提升到 `9abeceb`；`data/`（压测基线索引）原样保留，**未重索引**。
+- 二进制 SHA-256 与 `_tmp/target/release` 逐一比对一致（4 个 exe 全部相同），
+  说明 staging 内没有混杂旧制品。
+- 重启后 5 个进程齐全：`OmniRepere`(GUI)、`personal-searchd`、`personal-indexd`、
+  `personal-queryd`、`llama-server`；`models` 输出 `ready 6/6`，
+  `lanes l2=on clip=on frames=on asr_seconds=600 concepts=on`。
+- 重启后索引计数未归零（`object_docs≈114,000 / content_docs≈1,010,000`），
+  `census_settled=true`，证明索引持久化格式与当前二进制兼容。
+
+## 5. 语义检索"零命中"的定性结论：阈值门控，不是缺陷
+
+用独立只读 probe（临时 endpoint `ps-trace-probe` + `PS_QUERY_TRACE`，不影响主实例）
+抓取 gate 级 trace：
+
+BGE 文本塔（`vector_min_similarity=0.6`）：
+
+```text
+stream "日落"      bge_gate raw=12 top1=0.525 top3=0.517 p50=0.506 min=0.501 floor=0.600
+stream "海边日落"  bge_gate raw=12 top1=0.538 top3=0.536 p50=0.522 min=0.513 floor=0.600
+                   bge_kept kept=0 dropped=12
+```
+
+CLIP 图像塔（`clip_min_similarity=0.3`，打开 clip lane 后测得）：
+
+```text
+stream "日落"           clip_gate raw=12 top1=0.274 top3=0.267 p50=0.260 min=0.255 floor=0.300
+stream "beach sunset"   clip_gate raw=96 top1=0.298 / 0.282（AND 集合两叶子各 96）
+                        kept=0 dropped=12 / 96
+```
+
+结论：
+
+1. 两条语义通道都在运行、模型都已装载、候选集都非空（raw=12 / 96），
+   但 top1 相似度低于既定绝对下限，因此全部被 gate 丢弃。
+2. 这是**阈值门控**行为，不是索引缺失、模型未加载或查询解析失败。
+3. 词法通道正常：`search "海滩"`、`search "日落"` 均有命中。
+4. 语义查询的 natural-language 解析正确：`"海边日落"` → `whole`；
+   `"海滩 黄昏"` → `sets`（AND 两叶）；带数字/扩展名的词形 → `blocked`。
+5. 由于 objective 明确要求 `vector_min_similarity=0.6` / `clip_min_similarity=0.3`
+   固定不变，本轮**不修改阈值**，只登记为待用户决策项（见 KNOWN_ISSUES 新增条目）。
+
+probe 已完全清理：queryd 探针进程已退出；`_tmp/trace-probe/` 与
+`Release/config.trace.toml` 均已删除。
+
+## 6. 最新快照（2026-11-09 15:06 CST）
+
+```text
+index paused=false object_docs=114244 content_docs=1011242 pending=0
+      heavy=15587 heavy_in_flight=16 heavy_saturated=false heavy_done=184
+      heavy_enabled=true census_settled=true
+scan  expected_total=140566 skipped_total=136 (roots may nest)
+#6 Z:\Library\电影\Other\zhcn   files=15522 / 15658 skipped=136 hashes=0c/0r
+#9 z:\OneDrive\                files=98722 / 124906 skipped=0  hashes=5047c/0r  (reconcile 进行中)
+#10 scanprobe                  files=2 / 2
+models ready 6/6（bge 已装载、ocr 就绪、picodet 已装载、clip 就绪、vlm 就绪、asr 已装载）
+lanes  l2=on clip=on frames=on asr_seconds=600 concepts=on
+```
+
+资源（Private / WorkingSet）：
+
+| 进程 | Private | WorkingSet | 累计 CPU 秒 |
+|---|---:|---:|---:|
+| `llama-server` | 1,297 MB | 1,046 MB | 698 |
+| `personal-indexd` | 1,376 MB | 1,124 MB | 538 |
+| `personal-queryd` | 158 MB | 186 MB | 3 |
+| `OmniRepere` (GUI) | 80 MB | 79 MB | 1.3 |
+| `personal-searchd` | 2 MB | 8 MB | 0 |
+
+合计 Private ≈ **2.91 GB**（较 14:42 的 3.49 GB 回落约 0.58 GB，主要是
+`personal-indexd` 从 2,013 MB 降到 1,376 MB）。
+
+heavy 排空速率修正：`heavy_done` 14:42:53 = 138 → 15:06:25 = 185，即
+**47 个 / 23.5 min ≈ 2.0 /min**，明显快于早前 0.48 /min 的窗口。说明此前
+0.48 /min 的样本受当时批次构成（视频/ASR 重任务）影响，不能作为稳态结论；
+需要按对象类型分别统计（照片 vs 视频 vs 音频）后再定并发方案。
+
+#9 reconcile 的推进形态（15:06→15:10）：files 99,259 → 100,097（+838 / 3.7 min ≈ 226 files/min），
+随后 1 分钟内 files 不变而 hashes 从 6,093 → 6,427（+334），即先枚举、再批量哈希的两段式推进，
+单点采样会看到“忽快忽慢”。按 226 files/min 估算，剩余约 24,800 文件需约 1.8 h 完成枚举，哈希阶段另计。
+
+## 7. 后续步骤
+
+- staging 制品替换与免重索引验证：**已完成**（见第 4 节）。
+- 等 #9 reconcile 与 heavy 队列进一步收敛后汇总完整 UAT 报告（索引时长、
+  各平面进度、资源曲线、问题清单、语义阈值决策项）。
+- 语义检索阈值（BGE 0.6 / CLIP 0.3）是否下探，待用户决策后再改配置并重测。
