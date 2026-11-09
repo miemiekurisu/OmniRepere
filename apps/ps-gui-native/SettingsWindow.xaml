@@ -540,12 +540,7 @@
 
             <PivotItem Header="高级">
                 <Grid>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="*" />
-                        <RowDefinition Height="Auto" />
-                    </Grid.RowDefinitions>
                     <ScrollViewer
-                        Grid.Row="0"
                         VerticalScrollBarVisibility="Auto"
                         HorizontalScrollBarVisibility="Disabled">
                         <StackPanel Spacing="10">
@@ -665,19 +660,32 @@
                                 <Button x:Name="ExportDiagnosticsButton" AutomationProperties.AutomationId="ExportDiagnosticsButton" Content="导出诊断文件" Click="OnExportDiagnosticsClick" />
                                 <Button x:Name="RebuildIndexButton" AutomationProperties.AutomationId="RebuildIndexButton" Content="重建全部索引" Click="OnRebuildIndexClick" />
                             </StackPanel>
+                            <!--
+                                The log pane belongs to the diagnostics buttons directly above it:
+                                it is the answer to that click, not a separate section.  It stays
+                                folded by default and SettingsWindow.cpp expands it when a snapshot
+                                lands, so the advanced pane does not spend permanent height on
+                                machine text the operator only wants on demand.
+                            -->
+                            <Expander
+                                x:Name="DiagnosticsExpander"
+                                AutomationProperties.AutomationId="DiagnosticsExpander"
+                                Header="诊断输出（日志）"
+                                IsExpanded="False">
+                                <TextBox
+                                    x:Name="DiagnosticsBox"
+                                    AutomationProperties.AutomationId="DiagnosticsBox"
+                                    Height="220"
+                                    Margin="0,8,0,0"
+                                    IsReadOnly="True"
+                                    AcceptsReturn="True"
+                                    TextWrapping="NoWrap"
+                                    FontFamily="Consolas"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto" />
+                            </Expander>
                         </StackPanel>
                     </ScrollViewer>
-                    <TextBox
-                        x:Name="DiagnosticsBox"
-                        AutomationProperties.AutomationId="DiagnosticsBox"
-                        Grid.Row="1"
-                        Height="200"
-                        Margin="0,12,0,0"
-                        IsReadOnly="True"
-                        AcceptsReturn="True"
-                        FontFamily="Consolas"
-                        ScrollViewer.VerticalScrollBarVisibility="Auto"
-                        ScrollViewer.HorizontalScrollBarVisibility="Auto" />
                 </Grid>
             </PivotItem>
         </Pivot>

@@ -756,7 +756,7 @@ namespace winrt::OmniRepere::implementation
     {
         InitializeComponent();
         if (StatusBar() == nullptr) {
-            const std::array<const wchar_t*, 60> controlNames{
+            const std::array<const wchar_t*, 61> controlNames{
                 L"StatusBar", L"ServiceDot", L"StatusText", L"IndexProgressText",
                 L"LightProgressBar", L"HeavyLanePanel", L"HeavyProgressText",
                 L"HeavyProgressBar",
@@ -770,7 +770,8 @@ namespace winrt::OmniRepere::implementation
                 L"ThemeCombo", L"DensityCombo",
                 L"GlobalIndexButton", L"SavePreferencesButton", L"HoverDelayCombo", L"ReducedMotionToggle",
                 L"HistoryToggle", L"HistoryRetentionCombo", L"ClearHistoryButton",
-                L"ClearPreviewCacheButton", L"DiagnosticsButton", L"DiagnosticsBox",
+                L"ClearPreviewCacheButton", L"DiagnosticsButton", L"DiagnosticsExpander",
+                L"DiagnosticsBox",
                 L"ExportDiagnosticsButton", L"RebuildIndexButton",
                 L"AnalysisMasterToggle", L"AnalysisLlmToggle", L"AnalysisClipToggle",
                 L"AnalysisVideoFramesToggle", L"AnalysisAsrBox", L"AnalysisConceptsToggle",
@@ -1686,6 +1687,11 @@ namespace winrt::OmniRepere::implementation
                     if (!serviceProbe) {
                         if (diagnostics) {
                             window->DiagnosticsBox().Text(winrt::hstring{ *diagnostics });
+                            // The pane is folded by default; a completed read is the one event
+                            // that should reveal it, otherwise the click looks like a no-op.
+                            if (auto expander = window->DiagnosticsExpander(); expander != nullptr) {
+                                expander.IsExpanded(true);
+                            }
                         }
                         window->RenderStatus(status, isError);
                         window->SetBusy(false);
@@ -3030,6 +3036,9 @@ namespace winrt::OmniRepere::implementation
         else if (name == L"SaveAnalysisPromptButton") {
             SaveAnalysisPromptButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
             SaveAnalysisPromptButton().Click({ self, &SettingsWindow::OnSaveAnalysisPromptClick });
+        }
+        else if (name == L"DiagnosticsExpander") {
+            DiagnosticsExpander(target.as<Microsoft::UI::Xaml::Controls::Expander>());
         }
         else if (name == L"DiagnosticsBox") {
             DiagnosticsBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
