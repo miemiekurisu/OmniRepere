@@ -1153,6 +1153,31 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
   `duplicates 6 17944049434431001015 5` → `n=1`，215.15 MiB 视频仍正确折叠。
 - 仍待实施：视频**近似**折叠（非同一文件）、`sample_hash_bytes` /
   `verify_duplicates` 配置项、GUI 折叠展开交互。
+- 覆盖收尾复核（2026-11-09 13:34 CST，commit `1f6590c`）：为消除上一轮遗留的
+  5 处未覆盖 production 行，新增两个最小可测接缝，而不是测试专用分支——
+  `Indexer::abort_if_cancelled()`（`crates/ps-engine/src/indexer.rs:1129`）统一
+  per-file 取消检查与 `yield_upsert_lock` 后的再次检查；
+  `Engine::durable_heavy_done_with(state, cache)`（`crates/ps-engine/src/lib.rs:10936`）
+  把 heavy 完成普查的 state/cache 注入出来，使 durable scan 失败分支可测。
+- 覆盖率口径：`cargo llvm-cov -p ps-engine --lib`
+  （`_tmp/coverage/ps-engine-verify-2026-11-09b.lcov`）→ **828 passed / 0 failed**
+  （62.68 s）。以 `661c4d2` 为基线对当前工作树做新增行 diff 统计：
+  `identity.rs` 新增 1686 行未覆盖 0；`indexer.rs` 新增 1566 行未覆盖 22 行、
+  `lib.rs` 新增 702 行未覆盖 15 行，逐行核对后**全部位于 `#[cfg(test)]`**
+  （`FailGetStore` / `FailScanStore` 等 fault-injection helper 与其断言分支），
+  即**本轮新增 production 代码行覆盖 100%**。
+- 口径说明（避免夸大）：上述结论只覆盖本轮新增 production 行，**不等于整个
+  `ps-engine` crate 100%**。`content.rs` / `heavy.rs` / `indexer.rs` legacy 区域
+  仍有约 2000+ 条零命中 `DA`，属历史代码，未纳入本轮范围；若要求 legacy 全量
+  覆盖，需要单独立项。
+- 关键接缝命中次数已核验：`abort_if_cancelled` 233/233/2/231/231（Err 分支
+  真实取消与单测各走一次）、`NotADirectory` 分支 1、per-file 取消检查 222、
+  post-yield 取消检查 181、`durable_heavy_done_with` 105 且 `?` 失败传播与
+  TTL 缓存命中分支均非零。
+- 新增回归用例：`abort_if_cancelled_returns_the_pass_error_only_after_cancellation`、
+  `apply_upserts_locked_aborts_before_reading_a_planned_file`、
+  `reconcile_treats_a_local_root_replaced_by_a_file_as_missing`、
+  `heavy_done_status_scan_failure_propagates_then_is_cached`。
 
 ### 明确不做
 
