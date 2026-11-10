@@ -2716,6 +2716,16 @@ namespace
         CheckEq(FormatDocumentPreview(unlabeled), L"only text",
             L"docpreview.labeless_section_writes_no_prefix");
 
+        // The RC body-prefix fallback says it is the file opening, not the verified hit.
+        omni::ipc::DocumentPreviewContent prefix = content(DocumentPreviewStatus::Ok);
+        prefix.source = omni::ipc::DocumentPreviewSource::BodyPrefix;
+        prefix.segments = { plain };
+        CheckEq(FormatDocumentPreview(prefix),
+            L"正文开头（未定位命中片段）\n\nplain delta",
+            L"docpreview.body_prefix_is_labelled");
+        Check(FormatDocumentPreview(prefix).find(L"\u53e6\u6709") == std::wstring::npos,
+            L"docpreview.body_prefix_claims_no_extra_matches");
+
         // Ok with nothing to show is a sentence, not an empty column.
         CheckEq(FormatDocumentPreview(content(DocumentPreviewStatus::Ok)),
             L"该文档没有可显示的正文片段。", L"docpreview.ok_without_segments_explains");

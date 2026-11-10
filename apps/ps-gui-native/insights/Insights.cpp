@@ -802,6 +802,14 @@ namespace omni::insights
         }
         std::wstring body;
         bool wrote = false;
+        // PR-2 fallback honesty: the RC daemon can only read a bounded body prefix, which is
+        // not proven to contain the matched passage.  Say so instead of presenting the first
+        // page of the file as the hit context.
+        if (content.source.has_value()
+            && *content.source == omni::ipc::DocumentPreviewSource::BodyPrefix) {
+            body = L"正文开头（未定位命中片段）";
+            wrote = true;
+        }
         for (omni::ipc::DocumentPreviewSegment const& segment : content.segments) {
             if (segment.text.empty()) {
                 continue;

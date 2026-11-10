@@ -1411,7 +1411,7 @@ namespace omni::ipc
             const std::uint8_t sourceTag = reader.Byte();
             if (sourceTag == 1) {
                 const std::uint64_t source = reader.Varint();
-                if (source > 2) {
+                if (source > 3) {
                     throw std::invalid_argument{ "invalid IPC document preview source" };
                 }
                 content.source = static_cast<DocumentPreviewSource>(source);

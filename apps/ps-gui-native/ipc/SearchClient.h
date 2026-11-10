@@ -345,6 +345,7 @@ namespace omni::ipc
         Segment,
         Reparse,
         Evidence,
+        BodyPrefix,
     };
 
     struct DocumentPreviewSegment

@@ -1232,11 +1232,19 @@ pub enum PreviewMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreviewSource {
     /// The exact indexed segment, read back through the TextStore.
+    ///
+    /// Reserved until the index carries a segment->byte-range map (PR-5);
+    /// a daemon must not use this label for a whole-body read.
     Segment,
     /// A bounded on-demand re-parse of a file whose identity still matches.
     Reparse,
     /// The bounded snippet the search hit already carried (last resort).
     Evidence,
+    /// The beginning of the object's indexed body, read back from the
+    /// TextStore. The text is real and belongs to this object, but it is not
+    /// proven to contain the matched passage, so every segment carries
+    /// [`PreviewLocator::None`] and `more_segments` stays 0 (unknown).
+    BodyPrefix,
 }
 
 /// Terminal state of one document preview request.
@@ -5487,6 +5495,25 @@ mod tests {
         assert_eq!(
             postcard::from_bytes::<Response>(&bytes).expect("decode document preview reply"),
             ok
+        );
+
+        let body_prefix = Response::DocumentPreviewContent {
+            content: DocumentPreviewContent {
+                object_id: 42,
+                path: String::from("D:/docs/报告.docx"),
+                status: PreviewStatus::Ok,
+                source: Some(PreviewSource::BodyPrefix),
+                segments: vec![DocumentPreviewSegment {
+                    locator: PreviewLocator::None,
+                    text: String::from("正文开头"),
+                }],
+                more_segments: 0,
+            },
+        };
+        let bytes = postcard::to_allocvec(&body_prefix).expect("encode body-prefix reply");
+        assert_eq!(
+            postcard::from_bytes::<Response>(&bytes).expect("decode body-prefix reply"),
+            body_prefix
         );
 
         let not_indexed = Response::DocumentPreviewContent {

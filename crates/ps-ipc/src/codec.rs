@@ -58,7 +58,9 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// `parse_failures_saturated` / `extract_errors_session`, the durable
 /// parse-failure evidence behind KI-DOC-OBS-1. Additive: v26 peers ignore
 /// the tail, and a v26 daemon leaves the fields at their defaults.
-pub const PROTOCOL_MINOR: u16 = 27;
+/// v28: adds `PreviewSource::BodyPrefix`, the honest label for a bounded
+/// whole-body prefix read that has no verified segment mapping.
+pub const PROTOCOL_MINOR: u16 = 28;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -314,7 +316,8 @@ mod tests {
     // v23 adds the heavy-backlog status tail and `Request::ObjectStatus`;
     // v24 adds the heavy-completion status tail; v25 adds the census-settled
     // status tail; v26 adds the bounded document preview message family;
-    // v27 adds the parse-failure status tail (KI-DOC-OBS-1).
+    // v27 adds the parse-failure status tail (KI-DOC-OBS-1); v28 adds the
+    // `PreviewSource::BodyPrefix` variant.
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -326,7 +329,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x1B, 0x00, // protocol_minor = 27 (v27: parse-failure status tail), LE
+                0x1C, 0x00, // protocol_minor = 28 (v28: PreviewSource::BodyPrefix), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

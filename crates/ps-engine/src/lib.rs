@@ -9239,9 +9239,11 @@ impl Engine {
     /// `Stale`, never the text of the renamed/replaced file on disk.
     ///
     /// The RC TextStore keeps ONE joined body per object (`indexer.rs`), so
-    /// there is no segment->byte-range map yet. The reply therefore labels
-    /// its text `PreviewLocator::None` ("body related") and never echoes a
-    /// requested page/slide it cannot verify; PR-5 adds that mapping.
+    /// there is no segment->byte-range map yet. The reply therefore reads the
+    /// bounded body prefix, labels it `PreviewSource::BodyPrefix`, marks the
+    /// passage `PreviewLocator::None` ("body related") and reports zero
+    /// `more_segments` (unknown), never echoing a page/slide or match count it
+    /// cannot verify; PR-5 adds that mapping.
     #[allow(clippy::too_many_arguments)]
     fn document_preview(
         &self,
@@ -9324,9 +9326,11 @@ impl Engine {
             object_id,
             path: path.to_owned(),
             status: PreviewStatus::Ok,
-            source: Some(PreviewSource::Segment),
+            source: Some(PreviewSource::BodyPrefix),
             segments,
-            more_segments: record.seg_count.saturating_sub(1),
+            // The prefix is not proven to contain any matched passage, so the
+            // number of further matches is unknown rather than seg_count - 1.
+            more_segments: 0,
         })
     }
 
@@ -20502,11 +20506,11 @@ mod tests {
         assert_eq!(content.status, PreviewStatus::Ok);
         assert_eq!(content.object_id, object_id);
         assert_eq!(content.path, "D:\\docs\\年度报告.docx");
-        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
         assert_eq!(content.segments.len(), 1);
         assert_eq!(content.segments[0].locator, PreviewLocator::None);
         assert_eq!(content.segments[0].text, "第一段正文。\n第二段正文。");
-        assert_eq!(content.more_segments, 2);
+        assert_eq!(content.more_segments, 0);
     }
 
     #[test]
@@ -20895,7 +20899,8 @@ mod tests {
         .expect("root 0 resolves");
         assert_eq!(content.status, PreviewStatus::Ok);
         assert_eq!(content.segments[0].text, "根解析正文");
-        assert_eq!(content.more_segments, 2);
+        // A body prefix reports no match count: it cannot prove further hits.
+        assert_eq!(content.more_segments, 0);
     }
 
     #[test]
@@ -20911,9 +20916,10 @@ mod tests {
             "ids ascend with registration"
         );
         // `outer` owns nothing; `inner` and `deep` both own the same object
-        // with different segment counts, so the answer proves which root won.
+        // with different indexed sizes, so the identity guard proves which
+        // root answered.
         forge_doc_row(&engine, inner, path, 10, 10, 1);
-        forge_doc_row(&engine, deep, path, 10, 10, 4);
+        forge_doc_row(&engine, deep, path, 20, 10, 4);
         engine
             .textstore
             .put(ps_search::ContentId(object_id), "重叠正文".as_bytes())
@@ -20923,30 +20929,32 @@ mod tests {
             &engine,
             0,
             object_id,
-            None,
-            None,
+            Some(10),
+            Some(10),
             ps_ipc::PreviewMode::TextContext,
             MAX_PREVIEW_CHARS as u32,
         )
         .expect("root 0 resolves");
-        assert_eq!(content.status, PreviewStatus::Ok);
         assert_eq!(
-            content.more_segments, 0,
+            content.status,
+            PreviewStatus::Ok,
             "the lowest owning root id wins deterministically"
         );
 
-        // An explicit root id still reads exactly that root's row.
+        // An explicit root id still reads exactly that root's row, whose size
+        // does not match the caller's identity: proof that root 0 did not
+        // simply reuse the deepest row.
         let explicit = doc_preview(
             &engine,
             deep,
             object_id,
-            None,
-            None,
+            Some(10),
+            Some(10),
             ps_ipc::PreviewMode::TextContext,
             MAX_PREVIEW_CHARS as u32,
         )
         .expect("explicit root reads its own row");
-        assert_eq!(explicit.more_segments, 3);
+        assert_eq!(explicit.status, PreviewStatus::Stale);
     }
 
     #[test]
