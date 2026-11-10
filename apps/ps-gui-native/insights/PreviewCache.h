@@ -85,10 +85,18 @@ namespace omni::insights
         std::wstring path;
         std::uint64_t stamp{};
         std::uint32_t decodeWidth{};
+        // 0 means an image decode; a 1-based page number means a rasterised document page.  Two
+        // entries for the same file therefore cannot collide on the same width, which is the
+        // exact bug this field exists to prevent: page 2 reopened must not draw page 1's pixels.
+        std::uint32_t page{};
+        // 0 for the image decoder, PdfRendererVersion for the PDF rasteriser.  Bumping the
+        // renderer invalidates every cached page without touching the file's stamp.
+        std::uint32_t rendererVersion{};
 
         bool operator==(PreviewCacheKey const& other) const
         {
-            return path == other.path && stamp == other.stamp && decodeWidth == other.decodeWidth;
+            return path == other.path && stamp == other.stamp && decodeWidth == other.decodeWidth
+                && page == other.page && rendererVersion == other.rendererVersion;
         }
     };
 

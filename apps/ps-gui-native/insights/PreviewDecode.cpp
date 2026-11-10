@@ -1,7 +1,6 @@
 #include "pch.h"
 #include "insights/PreviewDecode.h"
 #include <wincodec.h>
-#include <wincodec.h>
 #include <ole2.h>
 #include <utility>
 

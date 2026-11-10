@@ -157,6 +157,13 @@ namespace omni::insights
         return HasVideoExtensionPath(std::filesystem::path{ path });
     }
 
+    bool IsPdfPath(std::wstring const& path)
+    {
+        // Same table the glyph reads, so a row that says "PDF" is exactly a row the inspector
+        // will let the page rasteriser open.
+        return HasExtension(std::filesystem::path{ path }, { L".pdf" });
+    }
+
     wchar_t const* ResultGlyph(std::wstring const& kind, std::wstring const& path)
     {
         switch (Classify(kind, path)) {

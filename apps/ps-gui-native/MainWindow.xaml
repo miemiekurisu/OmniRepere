@@ -846,9 +846,19 @@
                                 VerticalAlignment="Stretch"
                                 Background="{ThemeResource LauncherPreviewFillBrush}">
                                 <Grid>
+                                    <!-- Two columns for a PDF page hit: the evidence text keeps the
+                                         left band and the rendered page takes the right one.  A hit
+                                         without a page leaves both controls spanning the full width,
+                                         so the image and the text still never share the box. -->
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="3*" />
+                                        <ColumnDefinition Width="2*" />
+                                    </Grid.ColumnDefinitions>
                                     <ScrollViewer
                                         x:Name="DetailsPreviewScroll"
                                         AutomationProperties.AutomationId="DetailsPreviewScroll"
+                                        Grid.Column="0"
+                                        Grid.ColumnSpan="2"
                                         VerticalScrollBarVisibility="Auto">
                                         <TextBlock
                                             x:Name="DetailsPreview"
@@ -861,6 +871,20 @@
                                     <Image
                                         x:Name="DetailsPreviewImage"
                                         AutomationProperties.AutomationId="DetailsPreviewImage"
+                                        Grid.Column="0"
+                                        Grid.ColumnSpan="2"
+                                        Stretch="Uniform"
+                                        HorizontalAlignment="Stretch"
+                                        VerticalAlignment="Stretch"
+                                        Visibility="Collapsed" />
+                                    <!-- PR-3: the rasterised page of a PDF hit.  It takes the
+                                         narrow right band while the excerpt keeps the left one; a
+                                         row without a page never shows it and the excerpt spans
+                                         the whole box again. -->
+                                    <Image
+                                        x:Name="DetailsPdfPage"
+                                        AutomationProperties.AutomationId="DetailsPdfPage"
+                                        Grid.Column="1"
                                         Stretch="Uniform"
                                         HorizontalAlignment="Stretch"
                                         VerticalAlignment="Stretch"

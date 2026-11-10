@@ -3,6 +3,7 @@
 #include "insights/FileMeta.h"
 #include "insights/MenuAnchor.h"
 #include "insights/PreviewDecode.h"
+#include "insights/PdfPageRender.h"
 #include "insights/Marquee.h"
 #include "platform/ShellIcons.h"
 #include "MainWindow.g.h"
@@ -217,6 +218,22 @@ namespace winrt::OmniRepere::implementation
         // painted onto another row.
         void PresentDocumentPreview(std::uint64_t generation, omni::ipc::SearchResult const& hit,
             omni::ipc::DocumentPreviewContent const& content, bool ok);
+        // PR-3: the page raster lane.  A PDF hit carries a 1-based page number, and the inspector
+        // draws that page beside the excerpt.  The request is newest-wins exactly like the document
+        // lane; the worker renders off the UI thread and the UI thread only copies pixels.
+        void RequestPdfPage(std::uint64_t generation, omni::ipc::SearchResult const& hit,
+            std::uint32_t page);
+        void PdfPageWorker();
+        // Adopts a rendered page for the row the column still describes.  A late page for a row the
+        // person left is dropped rather than painted, the same identity check the document body uses.
+        void PresentPdfPage(std::uint64_t generation, omni::ipc::SearchResult const& hit,
+            std::uint32_t page, omni::insights::PdfPageOutcome outcome);
+        // Replays a rasterised page the cache already holds, so reopening a PDF row costs a lookup
+        // rather than a render.  Answers whether it painted.
+        bool ReuseCachedPdfPage(std::uint64_t generation, std::uint32_t page);
+        // Records a page raster against the same bounded ledger the image previews use.
+        void RememberPdfPage(omni::ipc::SearchResult const& hit, std::uint32_t page,
+            Microsoft::UI::Xaml::Media::ImageSource const& bitmap, std::size_t bytes);
         // The rows around the Active Result are the pictures the person reaches for next, so the
         // daemon is asked for them while the current row is still being answered.  The window is a
         // hard bound, and a row the cache already holds is never asked for twice.

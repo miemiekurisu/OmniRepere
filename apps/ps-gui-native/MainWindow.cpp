@@ -20,6 +20,7 @@
 #include "insights/FileMeta.h"
 #include "insights/Preferences.h"
 #include "insights/PreviewCache.h"
+#include "insights/PdfPageRender.h"
 #include "insights/ResultDedupe.h"
 #include "insights/ResultRowNavigation.h"
 #include "insights/RenderPacing.h"
@@ -324,6 +325,21 @@ namespace winrt::OmniRepere::implementation
             key.path = insights::PreviewCachePathKey(path);
             key.stamp = stamp;
             key.decodeWidth = static_cast<std::uint32_t>(PreviewDecodePixelWidth);
+            return key;
+        }
+
+        // The page form of the same key.  A raster of page 12 and a raster of page 13 of one file
+        // share a path, a stamp and a width, so the page and the renderer version have to be part
+        // of the identity or the second page would be handed the first one's pixels.  The plain
+        // form above stays exactly as it was (page 0, renderer 0) so every image decode keeps the
+        // key it always had.
+        insights::PreviewCacheKey PreviewCacheKeyFor(std::wstring const& path, std::uint64_t stamp,
+            std::uint32_t renderWidth, std::uint32_t page, std::uint32_t rendererVersion)
+        {
+            insights::PreviewCacheKey key = PreviewCacheKeyFor(path, stamp);
+            key.decodeWidth = renderWidth;
+            key.page = page;
+            key.rendererVersion = rendererVersion;
             return key;
         }
 
@@ -1834,6 +1850,26 @@ namespace winrt::OmniRepere::implementation
         std::wstring documentPreviewPath;
         std::wstring documentPreviewBody;
         bool documentPreviewShown{};
+        // PR-3: the page raster lane.  A PDF hit names a 1-based page, and the inspector draws that
+        // page in the right band while the excerpt keeps the left one.  The hand-off is the same
+        // single-entry newest-wins queue as the body lane: bounded by construction, and the hit that
+        // travels with it is what lets a late answer prove it still describes the row on screen.
+        struct PdfPageRequest
+        {
+            std::uint64_t generation{};
+            SearchResult hit;
+            std::uint32_t page{};
+            // Owned by the request, not by the window: the worker polls this token for the whole
+            // render, so a request that has already left the queue still has a live token to stop.
+            std::shared_ptr<std::atomic<bool>> cancel;
+        };
+        std::deque<PdfPageRequest> pdfPageRequests;
+        std::optional<std::thread> pdfPageWorker;
+        // The cancellation token of the render in flight, shared with the request that armed it.
+        // A new request or a closed preview flips it; the worker still owns the local reference it
+        // is polling, so the token stays alive until that render returns.
+        std::shared_ptr<std::atomic<bool>> pdfPageCancel;
+        Microsoft::UI::Dispatching::DispatcherQueueTimer pdfPageTimer{ nullptr };
         // The preview trace for the current Active Result; 0 means none is open.  A preview is timed
         // from the keystroke to the frame the picture reaches the screen, which is a different end
         // point from the one the list uses, so it needs a trace of its own.
@@ -1868,6 +1904,18 @@ namespace winrt::OmniRepere::implementation
             {
                 std::lock_guard lock{ mutex };
                 exitRequested = true;
+                if (pdfPageCancel) {
+                    // A render already inside the PDF runtime cannot be asked to stop any other way;
+                    // the token makes the worker abandon the page as soon as the call returns instead
+                    // of holding the window open for the whole timeout.
+                    pdfPageCancel->store(true, std::memory_order_relaxed);
+                }
+                for (PdfPageRequest& request : pdfPageRequests) {
+                    if (request.cancel) {
+                        request.cancel->store(true, std::memory_order_relaxed);
+                    }
+                }
+                pdfPageRequests.clear();
             }
             signal.notify_all();
             if (worker) {
@@ -1884,6 +1932,9 @@ namespace winrt::OmniRepere::implementation
             }
             if (documentPreviewWorker) {
                 documentPreviewWorker->join();
+            }
+            if (pdfPageWorker) {
+                pdfPageWorker->join();
             }
             if (metaWorker) {
                 metaWorker->join();
@@ -1917,6 +1968,7 @@ namespace winrt::OmniRepere::implementation
             refineTimer = nullptr;
             previewTimer = nullptr;
             documentPreviewTimer = nullptr;
+            pdfPageTimer = nullptr;
             previewMeasureTimer = nullptr;
             geometryHoldTimer = nullptr;
 
@@ -1937,7 +1989,8 @@ namespace winrt::OmniRepere::implementation
                 L"DetailsPathText", L"DetailsModifiedText", L"DetailsSizeText", L"DetailsTypeText",
                 L"DetailsMediaLabel", L"DetailsStatusLabel", L"DetailsMediaText", L"DetailsStatusText",
                 L"DetailsOpenButton", L"DetailsRevealButton", L"DetailsPreview", L"DetailsPreviewScroll",
-                L"DetailsPreviewImage", L"DetailsIcon", L"DetailsChip", L"DetailsShellIcon",
+                L"DetailsPreviewImage", L"DetailsPdfPage", L"DetailsIcon", L"DetailsChip",
+                L"DetailsShellIcon",
                 L"DetailsTitle", L"DetailsSubtitle", L"ResultHeader", L"ResultList",
                 L"NoMatchPanel", L"NoMatchText", L"StatusText",
                 L"ResultTray", L"ResultTrayText", L"ResultTrayLoadMore",
@@ -2032,6 +2085,30 @@ namespace winrt::OmniRepere::implementation
                 return;
             }
             RequestDocumentPreview(generation, hit);
+        });
+        // PR-3: the same settle pause in front of the page raster.  The timer reads the hit and the
+        // generation at fire time, so a pointer that moved on before the pause expired never renders
+        // a page for a row the person has left.
+        implementation->pdfPageTimer = CreateTimer(PreviewEnrichDelayMs, false, [this]
+        {
+            if (!implementation || !implementation->previewActive) {
+                return;
+            }
+            SearchResult hit;
+            std::uint64_t generation = 0;
+            {
+                std::lock_guard lock{ implementation->mutex };
+                if (!implementation->previewActive) {
+                    return;
+                }
+                generation = implementation->previewGeneration;
+                hit = implementation->previewHit;
+            }
+            if (hit.objectId == 0 || !hit.page || *hit.page == 0
+                || !omni::insights::IsPdfPath(hit.path)) {
+                return;
+            }
+            RequestPdfPage(generation, hit, *hit.page);
         });
         implementation->announceTimer = CreateTimer(AnnounceDelayMs, false, [this] { FlushAnnouncement(); });
         implementation->revealTimer = CreateTimer(RevealTickMs, true, [this] { AdvanceReveal(); });
@@ -6523,12 +6600,26 @@ namespace winrt::OmniRepere::implementation
             implementation->documentPreviewPath.clear();
             implementation->documentPreviewBody.clear();
             implementation->documentPreviewShown = false;
+            // PR-3: the page lane is cancelled the same way.  The token of the render in flight and
+            // the token of anything still queued are both flipped, so neither survives the column.
+            if (implementation->pdfPageCancel) {
+                implementation->pdfPageCancel->store(true, std::memory_order_relaxed);
+            }
+            for (Implementation::PdfPageRequest& request : implementation->pdfPageRequests) {
+                if (request.cancel) {
+                    request.cancel->store(true, std::memory_order_relaxed);
+                }
+            }
+            implementation->pdfPageRequests.clear();
         }
         if (implementation->previewTimer) {
             implementation->previewTimer.Stop();
         }
         if (implementation->documentPreviewTimer) {
             implementation->documentPreviewTimer.Stop();
+        }
+        if (implementation->pdfPageTimer) {
+            implementation->pdfPageTimer.Stop();
         }
         if (auto image = DetailsPreviewImage()) {
             // 73: dropping the source releases the surface from the visual tree.  The cache next to it
@@ -6547,6 +6638,14 @@ namespace winrt::OmniRepere::implementation
         }
         if (auto text = DetailsPreviewScroll()) {
             text.Visibility(Visibility::Visible);
+            Grid::SetColumnSpan(text, 2);
+        }
+        if (auto image = DetailsPreviewImage()) {
+            Grid::SetColumnSpan(image, 2);
+        }
+        if (auto page = DetailsPdfPage()) {
+            page.Source(nullptr);
+            page.Visibility(Visibility::Collapsed);
         }
     }
 
@@ -6571,8 +6670,25 @@ namespace winrt::OmniRepere::implementation
         if (implementation->documentPreviewTimer) {
             implementation->documentPreviewTimer.Stop();
         }
+        if (implementation->pdfPageTimer) {
+            implementation->pdfPageTimer.Stop();
+        }
+        if (auto page = DetailsPdfPage()) {
+            page.Source(nullptr);
+            page.Visibility(Visibility::Collapsed);
+        }
+        // A row without a raster takes the whole box again; the page column is empty rather than
+        // leaving the excerpt squeezed into the left band of a box that has nothing beside it.
+        if (auto scroll = DetailsPreviewScroll()) {
+            Grid::SetColumnSpan(scroll, 2);
+        }
+        if (auto image = DetailsPreviewImage()) {
+            Grid::SetColumnSpan(image, 2);
+        }
         bool wantsImage = false;
         bool wantsDocument = false;
+        bool wantsPdfPage = false;
+        std::uint32_t pdfPage = 0;
         {
             std::lock_guard lock{ implementation->mutex };
             if (!implementation->previewActive || generation != implementation->previewGeneration) {
@@ -6608,6 +6724,16 @@ namespace winrt::OmniRepere::implementation
                     implementation->previewHit.kind, implementation->previewHit.path)
                     && implementation->previewHit.objectId != 0
                     && !implementation->previewPath.empty();
+                // PR-3: a PDF hit carries a 1-based page.  The object id is required because the
+                // cache and the present path both re-verify the row by identity, and the extension
+                // keeps a non-PDF document that happens to carry a page from reaching the renderer.
+                wantsPdfPage = implementation->previewHit.page
+                    && *implementation->previewHit.page > 0
+                    && implementation->previewHit.objectId != 0
+                    && omni::insights::IsPdfPath(implementation->previewPath);
+                if (wantsPdfPage) {
+                    pdfPage = *implementation->previewHit.page;
+                }
             }
         }
         // 73: the surface for this row may already be in the cache -- reopening the column on the row
@@ -6683,6 +6809,28 @@ namespace winrt::OmniRepere::implementation
                 implementation->documentPreviewTimer.Start();
             }
         }
+        // PR-3: the page raster obeys the same hover rule as the body -- a disabled hover refresh
+        // leaves only the excerpt, and a live hover delay is the settle pause.  A cached page is
+        // painted here, in the frame the row was selected in, and never waits for the renderer.
+        const bool pdfReplayed = wantsPdfPage && ReuseCachedPdfPage(generation, pdfPage);
+        if (wantsPdfPage && !pdfReplayed && !hoverRefreshDisabled) {
+            const std::uint32_t delayMs = fromHover && implementation->previewHoverDelayMs > 0
+                ? implementation->previewHoverDelayMs
+                : static_cast<std::uint32_t>(PreviewEnrichDelayMs);
+            if (delayMs == 0) {
+                SearchResult armed;
+                {
+                    std::lock_guard lock{ implementation->mutex };
+                    armed = implementation->previewHit;
+                }
+                RequestPdfPage(generation, armed, pdfPage);
+            }
+            else if (implementation->pdfPageTimer) {
+                implementation->pdfPageTimer.Interval(std::chrono::milliseconds{
+                    static_cast<int>(delayMs) });
+                implementation->pdfPageTimer.Start();
+            }
+        }
         ApplyPreview(generation);
     }
 
@@ -6755,6 +6903,20 @@ namespace winrt::OmniRepere::implementation
         // image pipeline declined.
         if (auto text = DetailsPreviewScroll()) {
             text.Visibility(showImage ? Visibility::Collapsed : Visibility::Visible);
+        }
+        // PR-3: a page that is already up owns the narrow right band.  ApplyPreview runs after the
+        // cached-page replay and after every text/image paint, so without this the two-column
+        // geometry a page established would be flattened back to one full-width column and the
+        // excerpt would paint underneath the page.  The page control itself is never touched here:
+        // PresentPdfPage and ReuseCachedPdfPage own its source and visibility.
+        if (auto page = DetailsPdfPage()) {
+            const bool pageVisible = page.Visibility() == Visibility::Visible;
+            if (auto text = DetailsPreviewScroll()) {
+                Grid::SetColumnSpan(text, pageVisible && !showImage ? 1 : 2);
+            }
+            if (auto imageElement = DetailsPreviewImage()) {
+                Grid::SetColumnSpan(imageElement, pageVisible ? 1 : 2);
+            }
         }
         // A bitmap and a snippet ask for different bands, and this is the first moment the column
         // knows which of the two it holds.  Without this the image half of the box never grows past
@@ -7415,6 +7577,273 @@ namespace winrt::OmniRepere::implementation
         }
         ApplyPreview(generation);
         RequestPreviewMeasurement();
+    }
+
+    void MainWindow::RequestPdfPage(std::uint64_t generation, SearchResult const& hit,
+        std::uint32_t page)
+    {
+        // The row has to prove three things before a renderer is allowed to open it: an identity the
+        // daemon re-verifies, a 1-based page the hit actually carries, and an extension that agrees
+        // with the one the glyph table draws.  Anything else would either render another file's page
+        // or claim a page for a document the backend never parsed.
+        if (!implementation || hit.objectId == 0 || hit.path.empty() || page == 0
+            || !hit.page || *hit.page != page || !omni::insights::IsPdfPath(hit.path)) {
+            return;
+        }
+        // The token belongs to this request, not to the window: a request that has already left the
+        // queue still has to be stoppable while its render is inside the PDF runtime.  The worker
+        // keeps its own reference, so the token lives exactly as long as that render does.
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        bool spawnFailed = false;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested || !implementation->previewActive
+                || generation != implementation->previewGeneration) {
+                return;
+            }
+            // Newest wins: the render already in flight and everything queued behind it describe a
+            // row the person has left.  Both tokens are flipped before the queue is replaced so the
+            // worker can abandon the old page at its next poll instead of finishing it.
+            if (implementation->pdfPageCancel) {
+                implementation->pdfPageCancel->store(true, std::memory_order_relaxed);
+            }
+            for (Implementation::PdfPageRequest& queued : implementation->pdfPageRequests) {
+                if (queued.cancel) {
+                    queued.cancel->store(true, std::memory_order_relaxed);
+                }
+            }
+            implementation->pdfPageRequests.clear();
+            Implementation::PdfPageRequest request;
+            request.generation = generation;
+            request.hit = hit;
+            request.page = page;
+            request.cancel = cancel;
+            implementation->pdfPageRequests.push_back(std::move(request));
+            implementation->pdfPageCancel = cancel;
+            if (!implementation->pdfPageWorker) {
+                try {
+                    implementation->pdfPageWorker = std::thread{ [this] { PdfPageWorker(); } };
+                }
+                catch (...) {
+                    implementation->pdfPageRequests.clear();
+                    implementation->pdfPageCancel.reset();
+                    omni::diag::RecordBoundaryThrow("request.pdfPage.spawn",
+                        std::current_exception());
+                    spawnFailed = true;
+                }
+            }
+        }
+        if (!spawnFailed) {
+            implementation->signal.notify_all();
+        }
+    }
+
+    void MainWindow::PdfPageWorker()
+    // A worker thread is a thread entry point: an exception that escapes becomes std::terminate and
+    // the launcher disappears.  The loop loses the page instead, and the log names the boundary.
+    try
+    {
+        while (true) {
+            Implementation::PdfPageRequest request;
+            {
+                std::unique_lock lock{ implementation->mutex };
+                implementation->signal.wait(lock, [this]
+                {
+                    return implementation->exitRequested
+                        || !implementation->pdfPageRequests.empty();
+                });
+                if (implementation->exitRequested) {
+                    return;
+                }
+                request = std::move(implementation->pdfPageRequests.front());
+                implementation->pdfPageRequests.pop_front();
+                // A row the person has already left is dropped rather than rendered: its page would
+                // be refused on arrival anyway, and the raster is the cost this check exists to avoid.
+                if (!implementation->previewActive
+                    || request.generation != implementation->previewGeneration
+                    || (request.cancel && request.cancel->load(std::memory_order_relaxed))) {
+                    continue;
+                }
+            }
+            const auto started = std::chrono::steady_clock::now();
+            omni::insights::PdfPageOutcome outcome = omni::insights::RenderPdfPage(
+                request.hit.path, request.page, omni::insights::PdfRenderMaxWidth,
+                request.cancel.get());
+            omni::diag::LatencyLog::Instance().Phase("preview.pdf.render",
+                std::chrono::steady_clock::now() - started, outcome.ok ? 1u : 0u);
+            PostToUi([this, generation = request.generation, hit = std::move(request.hit),
+                page = request.page, outcome = std::move(outcome)]() mutable
+            {
+                // The surface can be a megapixel, so it travels into the UI call by move rather than
+                // being copied through the dispatcher capture.
+                PresentPdfPage(generation, hit, page, std::move(outcome));
+            });
+        }
+    }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.pdfPage", std::current_exception());
+    }
+
+    void MainWindow::PresentPdfPage(std::uint64_t generation, SearchResult const& hit,
+        std::uint32_t page, omni::insights::PdfPageOutcome outcome)
+    {
+        if (!implementation) {
+            return;
+        }
+        // A page cancelled by a newer request or a closed preview must not repaint the column: the
+        // answer that replaces it owns the pixels, and this one would only flicker them away first.
+        if (outcome.cancelled) {
+            return;
+        }
+        // The identity is checked before the raster is painted: a surface that belongs to a row the
+        // person has left would otherwise pay for a megapixel upload it then throws away.
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested
+                || !implementation->previewActive
+                || generation != implementation->previewGeneration) {
+                return;
+            }
+            // The worker may finish after the Active Result moved; the object id, the path and the
+            // page number together are the proof that this raster still describes the row on screen.
+            if (implementation->previewHit.objectId != hit.objectId
+                || implementation->previewPath != hit.path
+                || !implementation->previewHit.page
+                || *implementation->previewHit.page != page) {
+                return;
+            }
+        }
+        Media::ImageSource painted{ nullptr };
+        if (outcome.ok && !outcome.surface.IsEmpty()) {
+            omni::diag::ScopedPhase paint("preview.pdf.paint");
+            painted = PaintPreviewSurface(outcome.surface);
+            paint.Detail(outcome.surface.width);
+        }
+        if (painted != nullptr) {
+            if (auto image = DetailsPdfPage()) {
+                image.Source(painted);
+                image.Visibility(Visibility::Visible);
+            }
+            // The excerpt keeps the left band: the page is the second half of one answer, not a
+            // replacement for the text that names what was matched.
+            if (auto scroll = DetailsPreviewScroll()) {
+                Grid::SetColumnSpan(scroll, 1);
+            }
+            if (auto image = DetailsPreviewImage()) {
+                Grid::SetColumnSpan(image, 1);
+            }
+            RememberPdfPage(hit, page, painted,
+                omni::insights::PreviewDecodedBytes(outcome.surface.width, outcome.surface.height));
+        }
+        else {
+            // A page the renderer declined leaves the excerpt the whole box instead of squeezing it
+            // into a band beside nothing.
+            if (auto image = DetailsPdfPage()) {
+                image.Source(nullptr);
+                image.Visibility(Visibility::Collapsed);
+            }
+            if (auto scroll = DetailsPreviewScroll()) {
+                Grid::SetColumnSpan(scroll, 2);
+            }
+            if (auto image = DetailsPreviewImage()) {
+                Grid::SetColumnSpan(image, 2);
+            }
+        }
+        RequestPreviewMeasurement();
+    }
+
+    bool MainWindow::ReuseCachedPdfPage(std::uint64_t generation, std::uint32_t page)
+    {
+        // detail 1 means the column painted a cached page and the person waited for no render.
+        omni::diag::ScopedPhase replay("preview.pdf.replay");
+        if (!implementation || page == 0) {
+            return false;
+        }
+        SearchResult hit;
+        std::wstring path;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested || !implementation->previewActive
+                || generation != implementation->previewGeneration) {
+                return false;
+            }
+            hit = implementation->previewHit;
+            path = implementation->previewPath;
+            if (hit.objectId == 0 || !hit.page || *hit.page != page) {
+                return false;
+            }
+        }
+        if (path.empty()) {
+            return false;
+        }
+        const std::uint64_t stamp = PreviewStampFor(hit);
+        if (stamp == 0) {
+            return false;
+        }
+        auto* const entry = implementation->previewCache.Find(
+            PreviewCacheKeyFor(path, stamp, omni::insights::PdfRenderMaxWidth, page,
+                omni::insights::PdfRendererVersion));
+        // A page entry carries no `source`: it is not a preview file the daemon named but pixels this
+        // window rasterised itself, so only the bitmap has to prove the entry is usable.
+        if (entry == nullptr || entry->value.bitmap == nullptr) {
+            return false;
+        }
+        const Media::ImageSource bitmap = entry->value.bitmap;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested || !implementation->previewActive
+                || generation != implementation->previewGeneration
+                || implementation->previewPath != path
+                || !implementation->previewHit.page
+                || *implementation->previewHit.page != page) {
+                return false;
+            }
+        }
+        if (auto image = DetailsPdfPage()) {
+            image.Source(bitmap);
+            image.Visibility(Visibility::Visible);
+        }
+        if (auto scroll = DetailsPreviewScroll()) {
+            Grid::SetColumnSpan(scroll, 1);
+        }
+        if (auto image = DetailsPreviewImage()) {
+            Grid::SetColumnSpan(image, 1);
+        }
+        replay.Detail(1);
+        RequestPreviewMeasurement();
+        return true;
+    }
+
+    void MainWindow::RememberPdfPage(omni::ipc::SearchResult const& hit, std::uint32_t page,
+        Microsoft::UI::Xaml::Media::ImageSource const& bitmap, std::size_t bytes)
+    {
+        // detail 1 = a page entered the ledger, 0 = it was declined or could not be named.
+        omni::diag::ScopedPhase record("preview.pdf.record");
+        if (!implementation || bitmap == nullptr || page == 0 || hit.path.empty()) {
+            return;
+        }
+        const std::uint64_t stamp = PreviewStampFor(hit);
+        if (stamp == 0) {
+            return;
+        }
+        const omni::insights::PreviewCacheKey key = PreviewCacheKeyFor(hit.path, stamp,
+            omni::insights::PdfRenderMaxWidth, page, omni::insights::PdfRendererVersion);
+        Implementation::PreviewCacheEntries evicted;
+        implementation->previewCache.Reconcile(
+            [](Implementation::PreviewCacheMap::Entry const& entry)
+            {
+                return PreviewSurfaceBytes(entry.value.bitmap);
+            }, evicted);
+        Implementation::PreviewValue value;
+        value.bitmap = bitmap;
+        // `source` stays empty on purpose: the page is not the daemon's preview file, and leaving it
+        // empty is what keeps ReuseCachedPreview from mistaking a page for an image decode.
+        if (implementation->previewCache.Insert(key,
+            bytes == 0 ? omni::insights::PreviewCacheReservationBytes : bytes,
+            std::move(value), evicted)) {
+            record.Detail(1);
+        }
     }
 
     // The identity a cached surface is keyed by.  The presentation cache is asked first because it is
@@ -8149,6 +8578,13 @@ namespace winrt::OmniRepere::implementation
                     UpdatePreviewBodyDp();
                     return;
                 }
+                // A page raster spreads the same way a picture does: it is a constant demand, not a
+                // measurement of text, so the deferred pass is skipped for it too.
+                if (const auto page = DetailsPdfPage();
+                    page && page.Visibility() == Visibility::Visible) {
+                    UpdatePreviewBodyDp();
+                    return;
+                }
             }
         }
         implementation->previewMeasureTimer.Start();
@@ -8166,9 +8602,10 @@ namespace winrt::OmniRepere::implementation
         const auto panel = DetailsPanel();
         const auto box = PreviewBox();
         const auto image = DetailsPreviewImage();
+        const auto page = DetailsPdfPage();
         const auto scroll = DetailsPreviewScroll();
         const auto list = ResultList();
-        if (!panel || !box || !image || !scroll || !list) {
+        if (!panel || !box || !image || !page || !scroll || !list) {
             return;
         }
         implementation->measuringPreviewBody = true;
@@ -8177,7 +8614,8 @@ namespace winrt::OmniRepere::implementation
             && panel.Visibility() == Visibility::Visible;
         if (open && panel.ActualHeight() > 0.0) {
             int wantedDp = 0;
-            if (image.Visibility() == Visibility::Visible) {
+            if (image.Visibility() == Visibility::Visible
+                || page.Visibility() == Visibility::Visible) {
                 // A bitmap spreads into whatever it is given, so there is nothing to measure.  The box
                 // asks for the top of its band and the work area decides what it gets.
                 wantedDp = launcher::kPreviewBoxMaxDp;
@@ -10201,6 +10639,9 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"DetailsPreviewImage") {
             DetailsPreviewImage(target.as<Microsoft::UI::Xaml::Controls::Image>());
+        }
+        else if (name == L"DetailsPdfPage") {
+            DetailsPdfPage(target.as<Microsoft::UI::Xaml::Controls::Image>());
         }
         else if (name == L"DetailsTitle" || name == L"DetailsSubtitle"
             || name == L"DetailsPreview" || name == L"DetailsPathText"

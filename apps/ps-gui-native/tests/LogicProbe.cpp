@@ -20,6 +20,7 @@
 #include "insights/ServiceStatusLine.h"
 #include "insights/PreviewCache.h"
 #include "insights/PreviewDecode.h"
+#include "insights/PdfPageRender.h"
 #include "insights/ResultDedupe.h"
 #include "insights/ResultRowNavigation.h"
 #include "insights/RenderPacing.h"
@@ -10179,6 +10180,208 @@ namespace omni::diagnostics
                 L"preview_cache.clear_invalidates_every_lookup");
         }
     }
+    // The PDF lane is the one probe that needs a real document.  It is located the same way the
+    // wire fixtures are -- an explicit override first, then a bounded walk up from the module --
+    // so a harness can point the probe at its own page without touching the repository.
+    std::wstring PdfFixturePath()
+    {
+        constexpr wchar_t const* FixtureName = L"one-page.pdf";
+        constexpr wchar_t const* FixtureFileVariable = L"PS_GUI_PDF_FIXTURE";
+        constexpr wchar_t const* FixtureDirectoryVariable = L"PS_GUI_PDF_FIXTURE_DIR";
+        constexpr wchar_t const* RelativeRoot = L"\\apps\\ps-gui-native\\tests\\fixtures\\pdf";
+        constexpr unsigned MaxDirectoryHops = 8;
+
+        wchar_t buffer[4096] = {};
+        const DWORD declaredFile = GetEnvironmentVariableW(FixtureFileVariable, buffer,
+            static_cast<DWORD>(std::size(buffer) - 1u));
+        if (declaredFile > 0 && declaredFile < std::size(buffer) - 1u) {
+            std::wstring const override{ buffer, declaredFile };
+            if (protocol::PathExists(override)) {
+                return override;
+            }
+        }
+        const DWORD declaredDirectory = GetEnvironmentVariableW(FixtureDirectoryVariable, buffer,
+            static_cast<DWORD>(std::size(buffer) - 1u));
+        if (declaredDirectory > 0 && declaredDirectory < std::size(buffer) - 1u) {
+            std::wstring const override{ buffer, declaredDirectory };
+            std::wstring const candidate = override + L"\\" + FixtureName;
+            if (protocol::PathExists(candidate)) {
+                return candidate;
+            }
+        }
+        std::wstring module(4096, L'\0');
+        const DWORD written = GetModuleFileNameW(nullptr, module.data(),
+            static_cast<DWORD>(module.size()));
+        if (written == 0 || written >= module.size()) {
+            return std::wstring{};
+        }
+        module.resize(written);
+        const std::size_t separator = module.find_last_of(L"\\/");
+        if (separator == std::wstring::npos) {
+            return std::wstring{};
+        }
+        std::wstring directory = module.substr(0, separator);
+        for (unsigned hop = 0; hop < MaxDirectoryHops && !directory.empty(); ++hop) {
+            std::wstring const candidate = directory + RelativeRoot + L"\\" + FixtureName;
+            if (protocol::PathExists(candidate)) {
+                return candidate;
+            }
+            const std::size_t parent = directory.find_last_of(L"\\/");
+            if (parent == std::wstring::npos) {
+                break;
+            }
+            directory = directory.substr(0, parent);
+        }
+        return std::wstring{};
+    }
+
+    // PR-3: the pure half of the PDF page lane.  The renderer itself needs a file, WIC and the PDF
+    // runtime, but the three decisions that bound it -- which page number is legal, how large the
+    // raster may become, and when a render has spent its time -- are pure and pinned here.
+    void RunPdfPageRender()
+    {
+        // The renderer is also driven against a real file, because the arithmetic above cannot see
+        // the runtime choices inside it: the unit used to ask PdfPageRenderOptions for a PNG
+        // encoder id, and this Windows build answers E_FAIL for every encoder id it is given,
+        // which made every page render fail while every pure check still passed.
+        const std::wstring fixture = PdfFixturePath();
+        Check(!fixture.empty(), L"pdfpage.fixture_is_reachable");
+        if (!fixture.empty()) {
+            std::atomic<bool> cancel{ false };
+            PdfPageOutcome rendered = RenderPdfPage(fixture, 1, PdfRenderMaxWidth, &cancel);
+            Check(rendered.ok, L"pdfpage.fixture_page_renders");
+            Check(rendered.step == 0, L"pdfpage.fixture_renders_without_a_failed_step");
+            CheckCount(rendered.surface.width, PdfRenderMaxWidth,
+                L"pdfpage.fixture_keeps_the_requested_width");
+            Check(rendered.surface.height > 0 && rendered.surface.height <= MaxPreviewSurfaceEdge,
+                L"pdfpage.fixture_height_is_inside_the_ceiling");
+            Check(rendered.surface.Stride() == static_cast<std::size_t>(PdfRenderMaxWidth) * 4u,
+                L"pdfpage.fixture_stride_is_four_bytes_a_pixel");
+            Check(rendered.surface.pixels.size()
+                == rendered.surface.Stride() * rendered.surface.height,
+                L"pdfpage.fixture_surface_is_one_bounded_buffer");
+            // A white page would prove only that a raster exists; the fixture has text and a box,
+            // so at least one pixel must differ from white or the decode dropped the content.
+            bool inked = false;
+            const auto& pixels = rendered.surface.pixels;
+            for (std::size_t index = 0; index + 3 < pixels.size(); index += 4) {
+                if (pixels[index] != 255 || pixels[index + 1] != 255 || pixels[index + 2] != 255) {
+                    inked = true;
+                    break;
+                }
+            }
+            Check(inked, L"pdfpage.fixture_surface_keeps_its_content");
+            // The fixture is one page: the second page is refused by the document's own count.
+            PdfPageOutcome past = RenderPdfPage(fixture, 2, PdfRenderMaxWidth, &cancel);
+            Check(!past.ok && past.step == 3,
+                L"pdfpage.fixture_page_past_the_end_is_refused");
+            // A token that was flipped before the call must abandon the render, not wait it out.
+            std::atomic<bool> dead{ true };
+            PdfPageOutcome stopped = RenderPdfPage(fixture, 1, PdfRenderMaxWidth, &dead);
+            Check(!stopped.ok && stopped.cancelled, L"pdfpage.fixture_precancel_is_cancelled");
+            // A missing source has to fail at the open step rather than throw out of the call.
+            PdfPageOutcome absent = RenderPdfPage(L"Z:\\__omni_absent__.pdf", 1,
+                PdfRenderMaxWidth, &cancel);
+            Check(!absent.ok && absent.step == 1, L"pdfpage.absent_source_fails_at_open");
+        }
+        // A hit's page is 1-based and page count zero means the document was never parsed.
+        Check(!PdfPageNumberValid(0, 1), L"pdfpage.page_zero_is_invalid");
+        Check(PdfPageNumberValid(1, 1), L"pdfpage.first_page_is_valid");
+        Check(PdfPageNumberValid(1, 7), L"pdfpage.page_inside_the_document_is_valid");
+        Check(PdfPageNumberValid(7, 7), L"pdfpage.last_page_is_valid");
+        Check(!PdfPageNumberValid(8, 7), L"pdfpage.page_past_the_document_is_invalid");
+        Check(!PdfPageNumberValid(1, 0), L"pdfpage.unparsed_document_has_no_pages");
+        Check(!PdfPageNumberValid(0, 0), L"pdfpage.zero_page_of_an_unparsed_document_is_invalid");
+
+        auto const size = [](double pageWidth, double pageHeight,
+            std::uint32_t requestedWidth, std::uint32_t& width, std::uint32_t& height)
+        {
+            width = 0;
+            height = 0;
+            return PdfRenderTargetSize(pageWidth, pageHeight, requestedWidth, width, height);
+        };
+        {
+            // Letter aspect at the floor: 640 wide, height follows 792/612 and truncates down.
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            Check(size(612.0, 792.0, 1, width, height), L"pdfpage.narrow_request_is_accepted");
+            CheckCount(width, PdfRenderMinWidth, L"pdfpage.narrow_request_is_raised_to_the_floor");
+            CheckCount(height, 828u, L"pdfpage.height_follows_the_page_aspect");
+        }
+        {
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            Check(size(612.0, 792.0, PdfRenderMinWidth, width, height),
+                L"pdfpage.request_at_the_floor_is_accepted");
+            CheckCount(width, PdfRenderMinWidth, L"pdfpage.request_at_the_floor_is_kept");
+            Check(size(612.0, 792.0, PdfRenderMaxWidth, width, height),
+                L"pdfpage.request_at_the_ceiling_is_accepted");
+            CheckCount(width, PdfRenderMaxWidth, L"pdfpage.request_at_the_ceiling_is_kept");
+            Check(size(612.0, 792.0, 10000, width, height),
+                L"pdfpage.oversized_request_is_accepted");
+            CheckCount(width, PdfRenderMaxWidth, L"pdfpage.oversized_request_is_clamped_down");
+        }
+        {
+            // A long page cannot keep the requested width: both edges scale together until the
+            // raster fits the declared pixel ceiling.
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            Check(size(100.0, 200.0, PdfRenderMaxWidth, width, height),
+                L"pdfpage.tall_page_is_accepted");
+            Check(width > 0 && height > 0, L"pdfpage.tall_page_has_both_edges");
+            Check(static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height)
+                <= PdfRenderMaxPixels, L"pdfpage.raster_stays_inside_the_pixel_ceiling");
+            Check(width < PdfRenderMaxWidth, L"pdfpage.pixel_ceiling_scales_the_width");
+        }
+        {
+            // A sliver of a page still gets one row rather than a zero-height bitmap.
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            Check(size(1000000.0, 1.0, PdfRenderMaxWidth, width, height),
+                L"pdfpage.very_wide_page_is_accepted");
+            CheckCount(height, 1u, L"pdfpage.very_wide_page_keeps_one_row");
+            CheckCount(width, PdfRenderMaxWidth, L"pdfpage.very_wide_page_keeps_the_width");
+        }
+        {
+            std::uint32_t width = 0;
+            std::uint32_t height = 0;
+            Check(!size(0.0, 792.0, PdfRenderMaxWidth, width, height),
+                L"pdfpage.zero_width_page_is_refused");
+            Check(!size(612.0, 0.0, PdfRenderMaxWidth, width, height),
+                L"pdfpage.zero_height_page_is_refused");
+            Check(!size(-1.0, 792.0, PdfRenderMaxWidth, width, height),
+                L"pdfpage.negative_width_page_is_refused");
+            Check(!size(612.0, -1.0, PdfRenderMaxWidth, width, height),
+                L"pdfpage.negative_height_page_is_refused");
+            const double nan = std::numeric_limits<double>::quiet_NaN();
+            Check(!size(nan, 792.0, PdfRenderMaxWidth, width, height),
+                L"pdfpage.nan_width_page_is_refused");
+            Check(!size(612.0, nan, PdfRenderMaxWidth, width, height),
+                L"pdfpage.nan_height_page_is_refused");
+            Check(!size(std::numeric_limits<double>::infinity(), 792.0,
+                PdfRenderMaxWidth, width, height), L"pdfpage.infinite_page_is_refused");
+            CheckCount(width, 0u, L"pdfpage.refusal_clears_the_width");
+            CheckCount(height, 0u, L"pdfpage.refusal_clears_the_height");
+        }
+        {
+            const auto started = std::chrono::steady_clock::time_point{
+                std::chrono::steady_clock::duration{1000000}};
+            Check(!PdfRenderTimedOut(started, started, PdfRenderTimeoutMs),
+                L"pdfpage.deadline_is_not_expired_at_start");
+            Check(!PdfRenderTimedOut(started,
+                started + std::chrono::milliseconds(PdfRenderTimeoutMs - 1), PdfRenderTimeoutMs),
+                L"pdfpage.deadline_is_not_expired_one_millisecond_early");
+            Check(PdfRenderTimedOut(started,
+                started + std::chrono::milliseconds(PdfRenderTimeoutMs), PdfRenderTimeoutMs),
+                L"pdfpage.deadline_expires_at_the_boundary");
+            Check(PdfRenderTimedOut(started,
+                started + std::chrono::milliseconds(PdfRenderTimeoutMs + 1), PdfRenderTimeoutMs),
+                L"pdfpage.deadline_expires_past_the_boundary");
+            Check(!PdfRenderTimedOut(started, started - std::chrono::milliseconds(1),
+                PdfRenderTimeoutMs), L"pdfpage.clock_rollback_is_not_a_deadline");
+            Check(PdfRenderTimedOut(started, started, 0), L"pdfpage.zero_timeout_is_immediately_due");
+        }
+    }
     // The display boundary must never paint one physical file twice. The daemon folds content
     // groups, but a nested configured root records the same object once per root; this probe pins
     // the fold that keeps such an answer from showing a file as its own duplicate.
@@ -11176,6 +11379,7 @@ namespace omni::diagnostics
         matched = run(L"indexstats", RunIndexStats) || matched;
         matched = run(L"previewsurface", RunPreviewSurface) || matched;
         matched = run(L"previewcache", RunPreviewCache) || matched;
+        matched = run(L"pdfpage", RunPdfPageRender) || matched;
         matched = run(L"resultdedupe", RunResultDedupe) || matched;
         matched = run(L"marquee", RunMarquee) || matched;
         matched = run(L"prompt", RunAnalysisPrompt) || matched;
@@ -11223,6 +11427,7 @@ namespace omni::diagnostics
             RunIndexStats();
             RunPreviewSurface();
             RunPreviewCache();
+            RunPdfPageRender();
             RunResultDedupe();
             RunMarquee();
             RunAnalysisPrompt();

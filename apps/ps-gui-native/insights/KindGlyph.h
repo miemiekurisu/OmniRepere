@@ -45,4 +45,9 @@ namespace omni::insights
     // first-frame cover, and the row glyph uses the same table, so the two
     // cannot disagree about what counts as a video.
     bool HasVideoExtension(std::wstring const& path);
+
+    // True when the path names a PDF.  The inspector asks this before it commits to a page
+    // raster: the backend reports a page for a PDF hit, but the same extension table that draws
+    // the row glyph has to agree, or a row would claim a page the rasteriser never opens.
+    bool IsPdfPath(std::wstring const& path);
 }
