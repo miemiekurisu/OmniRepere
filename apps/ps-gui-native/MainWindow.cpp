@@ -1817,6 +1817,23 @@ namespace winrt::OmniRepere::implementation
         // that wants a picture keep the one already on screen instead of folding to text and growing
         // back a moment later: the card resizes once, when the new surface arrives, not twice.
         bool previewImagePending{};
+        // PR-2: the document body lane.  previewHit and previewPath already name the row under the
+        // highlight, so this queue carries only the identity the worker must re-verify.  It is the
+        // same one-entry newest-wins hand-off as previewRequests and therefore bounded by
+        // construction.  The body and the identity it belongs to are UI-thread-only, and the
+        // identity is what keeps a late answer from describing a row the person has left.
+        struct DocumentPreviewRequest
+        {
+            std::uint64_t generation{};
+            SearchResult hit;
+        };
+        std::deque<DocumentPreviewRequest> documentPreviewRequests;
+        std::optional<std::thread> documentPreviewWorker;
+        Microsoft::UI::Dispatching::DispatcherQueueTimer documentPreviewTimer{ nullptr };
+        std::uint64_t documentPreviewObjectId{};
+        std::wstring documentPreviewPath;
+        std::wstring documentPreviewBody;
+        bool documentPreviewShown{};
         // The preview trace for the current Active Result; 0 means none is open.  A preview is timed
         // from the keystroke to the frame the picture reaches the screen, which is a different end
         // point from the one the list uses, so it needs a trace of its own.
@@ -1865,6 +1882,9 @@ namespace winrt::OmniRepere::implementation
             if (previewSpeculativeWorker) {
                 previewSpeculativeWorker->join();
             }
+            if (documentPreviewWorker) {
+                documentPreviewWorker->join();
+            }
             if (metaWorker) {
                 metaWorker->join();
             }
@@ -1896,6 +1916,7 @@ namespace winrt::OmniRepere::implementation
             refitTimer = nullptr;
             refineTimer = nullptr;
             previewTimer = nullptr;
+            documentPreviewTimer = nullptr;
             previewMeasureTimer = nullptr;
             geometryHoldTimer = nullptr;
 
@@ -1987,6 +2008,30 @@ namespace winrt::OmniRepere::implementation
                 return;
             }
             RequestPreviewImage(implementation->previewGeneration, implementation->previewPath);
+        });
+        // PR-2: the settle pause in front of the one document-body request.  With the enrich delay
+        // at 0 PreparePreview hands the row to the worker on its own call stack; this timer exists
+        // for the hover delay, where a pointer that keeps moving must not issue a round trip per row.
+        implementation->documentPreviewTimer = CreateTimer(PreviewEnrichDelayMs, false, [this]
+        {
+            if (!implementation || !implementation->previewActive) {
+                return;
+            }
+            SearchResult hit;
+            std::uint64_t generation = 0;
+            {
+                std::lock_guard lock{ implementation->mutex };
+                if (!implementation->previewActive) {
+                    return;
+                }
+                generation = implementation->previewGeneration;
+                hit = implementation->previewHit;
+            }
+            if (hit.objectId == 0
+                || !omni::insights::KindWantsDocumentPreview(hit.kind, hit.path)) {
+                return;
+            }
+            RequestDocumentPreview(generation, hit);
         });
         implementation->announceTimer = CreateTimer(AnnounceDelayMs, false, [this] { FlushAnnouncement(); });
         implementation->revealTimer = CreateTimer(RevealTickMs, true, [this] { AdvanceReveal(); });
@@ -5620,7 +5665,22 @@ namespace winrt::OmniRepere::implementation
             subtitleElement.Text(winrt::hstring{ subtitle });
         }
         if (preview) {
-            preview.Text(item.Evidence());
+            // PR-2: once the daemon has answered for this exact object, the body it sent is the
+            // column's text.  Every other repaint path -- a render pass, a metadata arrival -- used
+            // to overwrite it with the row's evidence sentence, so the identity is re-checked here
+            // instead of trusting that the last writer was the preview.
+            // A folded group puts several locations under one object id, and the answer was
+            // produced for one of them; both halves of the identity are compared so a status
+            // sentence about a stale copy cannot be painted onto a sibling copy.
+            if (implementation->documentPreviewShown
+                && implementation->documentPreviewObjectId != 0
+                && implementation->documentPreviewObjectId == hit->objectId
+                && implementation->documentPreviewPath == hit->path) {
+                preview.Text(winrt::hstring{ implementation->documentPreviewBody });
+            }
+            else {
+                preview.Text(item.Evidence());
+            }
         }
         if (pathText) {
             pathText.Text(item.Path());
@@ -6458,9 +6518,17 @@ namespace winrt::OmniRepere::implementation
             implementation->previewHit = SearchResult{};
             implementation->previewContent = omni::insights::QuickLookContent{};
             implementation->previewPath.clear();
+            implementation->documentPreviewRequests.clear();
+            implementation->documentPreviewObjectId = 0;
+            implementation->documentPreviewPath.clear();
+            implementation->documentPreviewBody.clear();
+            implementation->documentPreviewShown = false;
         }
         if (implementation->previewTimer) {
             implementation->previewTimer.Stop();
+        }
+        if (implementation->documentPreviewTimer) {
+            implementation->documentPreviewTimer.Stop();
         }
         if (auto image = DetailsPreviewImage()) {
             // 73: dropping the source releases the surface from the visual tree.  The cache next to it
@@ -6493,7 +6561,18 @@ namespace winrt::OmniRepere::implementation
             ClearPreview();
             return;
         }
+        // A new Active Result inherits nothing from the last one.  The body, the pending flag and
+        // the identity are the projection of exactly one row, so they are reset before that row is
+        // read; otherwise the repaint paths could keep describing the previous document.
+        implementation->documentPreviewShown = false;
+        implementation->documentPreviewBody.clear();
+        implementation->documentPreviewObjectId = 0;
+        implementation->documentPreviewPath.clear();
+        if (implementation->documentPreviewTimer) {
+            implementation->documentPreviewTimer.Stop();
+        }
         bool wantsImage = false;
+        bool wantsDocument = false;
         {
             std::lock_guard lock{ implementation->mutex };
             if (!implementation->previewActive || generation != implementation->previewGeneration) {
@@ -6521,6 +6600,13 @@ namespace winrt::OmniRepere::implementation
                 // get a bitmap request at all and the column is text for ever.
                 wantsImage = omni::insights::KindWantsPreviewImage(implementation->previewHit.kind,
                     implementation->previewHit.path)
+                    && !implementation->previewPath.empty();
+                // The row must be a document family the backend parses, and it must carry the
+                // object id the daemon re-verifies the text against.  A row without one can still
+                // show its evidence sentence; it cannot ask for a body it cannot identify.
+                wantsDocument = omni::insights::KindWantsDocumentPreview(
+                    implementation->previewHit.kind, implementation->previewHit.path)
+                    && implementation->previewHit.objectId != 0
                     && !implementation->previewPath.empty();
             }
         }
@@ -6574,6 +6660,27 @@ namespace winrt::OmniRepere::implementation
                         static_cast<int>(delayMs) });
                     implementation->previewTimer.Start();
                 }
+            }
+        }
+        // PR-2: the body obeys the same hover rule as a picture -- a disabled hover refresh leaves
+        // the evidence sentence in place, and a live hover delay is the settle pause.  A document
+        // and a picture are disjoint extension families, so the two lanes never run for one row.
+        if (wantsDocument && !hoverRefreshDisabled) {
+            const std::uint32_t delayMs = fromHover && implementation->previewHoverDelayMs > 0
+                ? implementation->previewHoverDelayMs
+                : static_cast<std::uint32_t>(PreviewEnrichDelayMs);
+            if (delayMs == 0) {
+                SearchResult armed;
+                {
+                    std::lock_guard lock{ implementation->mutex };
+                    armed = implementation->previewHit;
+                }
+                RequestDocumentPreview(generation, armed);
+            }
+            else if (implementation->documentPreviewTimer) {
+                implementation->documentPreviewTimer.Interval(std::chrono::milliseconds{
+                    static_cast<int>(delayMs) });
+                implementation->documentPreviewTimer.Start();
             }
         }
         ApplyPreview(generation);
@@ -7164,6 +7271,150 @@ namespace winrt::OmniRepere::implementation
         if (repaint) {
             ApplyPreview(generation);
         }
+    }
+
+    void MainWindow::RequestDocumentPreview(std::uint64_t generation, SearchResult const& hit)
+    {
+        if (!implementation || hit.objectId == 0 || hit.path.empty()) {
+            return;
+        }
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested || !implementation->previewActive
+                || generation != implementation->previewGeneration) {
+                return;
+            }
+            Implementation::DocumentPreviewRequest request;
+            request.generation = generation;
+            request.hit = hit;
+            implementation->documentPreviewRequests.assign(1u, std::move(request));
+            if (!implementation->documentPreviewWorker) {
+                // A launcher that cannot create one more thread still has rows to draw.  The body
+                // degrades to the evidence sentence the column already holds instead of letting a
+                // std::system_error escape into the XAML callback that asked for the preview.
+                try {
+                    implementation->documentPreviewWorker =
+                        std::thread{ [this] { DocumentPreviewWorker(); } };
+                }
+                catch (...) {
+                    implementation->documentPreviewRequests.clear();
+                    omni::diag::RecordBoundaryThrow("request.docPreview.spawn",
+                        std::current_exception());
+                    return;
+                }
+            }
+        }
+        implementation->signal.notify_all();
+    }
+
+    void MainWindow::DocumentPreviewWorker()
+    // A worker thread is a thread entry point: an exception that escapes becomes std::terminate and
+    // the launcher disappears.  The loop loses the body instead, and the log names the boundary.
+    try
+    {
+        SearchClient client;
+        while (true) {
+            Implementation::DocumentPreviewRequest request;
+            {
+                std::unique_lock lock{ implementation->mutex };
+                implementation->signal.wait(lock, [this]
+                {
+                    return implementation->exitRequested
+                        || !implementation->documentPreviewRequests.empty();
+                });
+                if (implementation->exitRequested) {
+                    return;
+                }
+                request = std::move(implementation->documentPreviewRequests.front());
+                implementation->documentPreviewRequests.pop_front();
+                // A row the person has already left is dropped rather than asked for: its body
+                // would be refused on arrival anyway, and the round trip is the cost this check
+                // exists to avoid.
+                if (!implementation->previewActive
+                    || request.generation != implementation->previewGeneration) {
+                    continue;
+                }
+            }
+            omni::ipc::DocumentPreviewRequest wire;
+            wire.objectId = request.hit.objectId;
+            wire.path = request.hit.path;
+            wire.expectedSize = request.hit.indexedSize;
+            if (request.hit.indexedMtimeMs
+                && *request.hit.indexedMtimeMs
+                    <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                wire.expectedMtimeMs = static_cast<std::int64_t>(*request.hit.indexedMtimeMs);
+            }
+            // A page number the hit actually carries is the only position worth naming.  The
+            // daemon answers None when it cannot prove one, and the formatter then writes no prefix.
+            if (request.hit.page && *request.hit.page > 0) {
+                wire.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Page;
+                wire.locator.page = *request.hit.page;
+            }
+            wire.mode = omni::ipc::DocumentPreviewMode::TextContext;
+            wire.maxChars = omni::ipc::MaxDocumentPreviewChars;
+            omni::ipc::DocumentPreviewContent content;
+            std::wstring error;
+            bool ok = false;
+            const auto ipcAt = std::chrono::steady_clock::now();
+            try {
+                ok = client.RequestDocumentPreview(wire, content, error);
+            }
+            catch (...) {
+                // The column falls back to a fixed sentence; a transport failure is a missing
+                // body, not an error dialog in the middle of a search.
+                ok = false;
+                content = omni::ipc::DocumentPreviewContent{};
+            }
+            omni::diag::LatencyLog::Instance().Phase("preview.document.ipc",
+                std::chrono::steady_clock::now() - ipcAt, ok ? 1u : 0u);
+            PostToUi([this, generation = request.generation, hit = std::move(request.hit),
+                content = std::move(content), ok]
+            {
+                PresentDocumentPreview(generation, hit, content, ok);
+            });
+        }
+    }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.docPreview", std::current_exception());
+    }
+
+    void MainWindow::PresentDocumentPreview(std::uint64_t generation, SearchResult const& hit,
+        omni::ipc::DocumentPreviewContent const& content, bool ok)
+    {
+        if (!implementation) {
+            return;
+        }
+        // A transport failure and a daemon status are both "no body", but they read differently to
+        // a person, and the status vocabulary is fixed by FormatDocumentPreview.
+        std::wstring body = ok
+            ? omni::insights::FormatDocumentPreview(content)
+            : std::wstring{ L"文档预览暂时不可用。" };
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested) {
+                return;
+            }
+            if (!implementation->previewActive
+                || generation != implementation->previewGeneration) {
+                return;
+            }
+            if (implementation->previewHit.objectId != hit.objectId
+                || implementation->previewPath != hit.path) {
+                return;
+            }
+            implementation->documentPreviewBody = body;
+            implementation->documentPreviewObjectId = hit.objectId;
+            implementation->documentPreviewPath = hit.path;
+            implementation->documentPreviewShown = true;
+        }
+        if (auto preview = DetailsPreview()) {
+            // The body goes in through the element the XAML already declares rather than through
+            // ApplyPreview, whose contract is a picture; the column measures itself afterwards.
+            preview.Text(winrt::hstring{ body });
+        }
+        ApplyPreview(generation);
+        RequestPreviewMeasurement();
     }
 
     // The identity a cached surface is keyed by.  The presentation cache is asked first because it is

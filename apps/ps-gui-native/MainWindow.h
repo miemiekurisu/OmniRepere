@@ -205,6 +205,18 @@ namespace winrt::OmniRepere::implementation
         void PreparePreview(std::uint64_t generation, bool fromHover);
         void ApplyPreview(std::uint64_t generation);
         void RequestPreviewImage(std::uint64_t generation, std::wstring const& path);
+        // PR-2: the document half of the inspector.  A document body lives in the daemon's text
+        // store, not in the hit already in memory, so it needs one bounded round trip of its own.
+        // The slot is newest-wins exactly like previewRequests: a fast arrow through a list of
+        // PDFs replaces the request instead of growing a queue behind the row being read.
+        void RequestDocumentPreview(std::uint64_t generation, omni::ipc::SearchResult const& hit);
+        void DocumentPreviewWorker();
+        // Adopts the answer for the row the column still describes.  The object id and path are
+        // re-checked here because the worker may finish after the Active Result moved, and a folded
+        // group may hold several paths under one object id; a stale body is dropped rather than
+        // painted onto another row.
+        void PresentDocumentPreview(std::uint64_t generation, omni::ipc::SearchResult const& hit,
+            omni::ipc::DocumentPreviewContent const& content, bool ok);
         // The rows around the Active Result are the pictures the person reaches for next, so the
         // daemon is asked for them while the current row is still being answered.  The window is a
         // hard bound, and a row the cache already holds is never asked for twice.

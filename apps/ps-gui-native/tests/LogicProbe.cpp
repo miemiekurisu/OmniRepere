@@ -2620,6 +2620,125 @@ namespace
             L"docevidence.quicklook_non_document_wording_unchanged");
     }
 
+    // PR-2: the document-body lane.  The inspector asks the daemon for a body only for the
+    // families the backend parses, and renders the answer with one fixed sentence per status
+    // and a bounded body, so a wire answer can never grow the column or be called a document
+    // the index cannot hold.
+    void RunDocumentPreview()
+    {
+        for (wchar_t const* name : { L"a.pdf", L"a.doc", L"a.docx", L"a.ppt", L"a.pptx",
+                L"a.xls", L"a.xlsx", L"a.epub", L"a.htm", L"a.html", L"a.txt", L"a.md",
+                L"a.log", L"a.srt" }) {
+            std::wstring const label = std::wstring{ L"docpreview.wants_body:" } + name;
+            Check(KindWantsDocumentPreview(L"file", std::wstring{ L"C:\\Docs\\" } + name),
+                label.c_str());
+        }
+        // Windows hands back whatever case the file was named with.
+        Check(KindWantsDocumentPreview(L"file", L"C:\\Docs\\A.PDF"),
+            L"docpreview.uppercase_extension_wants_body");
+        Check(KindWantsDocumentPreview(L"document", L"C:\\Docs\\B.Docx"),
+            L"docpreview.document_kind_wants_body");
+        Check(!KindWantsDocumentPreview(L"file", L"C:\\Docs\\blob.bin"),
+            L"docpreview.unknown_extension_wants_nothing");
+        Check(!KindWantsDocumentPreview(L"file", L"C:\\Docs\\no_extension"),
+            L"docpreview.missing_extension_wants_nothing");
+        // A directory is never asked for text, however its name ends.
+        Check(!KindWantsDocumentPreview(L"folder", L"C:\\Docs\\notes.txt"),
+            L"docpreview.folder_named_like_a_document_wants_nothing");
+        Check(!KindWantsDocumentPreview(L"file", L"C:\\Docs\\notes.txt\\"),
+            L"docpreview.trailing_separator_is_a_directory");
+        Check(!KindWantsDocumentPreview(L"file", std::wstring{}),
+            L"docpreview.empty_path_wants_nothing");
+        Check(!KindWantsDocumentPreview(L"file", L"C:\\Docs\\a.pdf\\nested"),
+            L"docpreview.dot_directory_is_not_a_document");
+
+        auto content = [](omni::ipc::DocumentPreviewStatus status) {
+            omni::ipc::DocumentPreviewContent value;
+            value.objectId = 42u;
+            value.path = L"C:\\Docs\\book.pdf";
+            value.status = status;
+            return value;
+        };
+        using omni::ipc::DocumentPreviewStatus;
+        CheckEq(FormatDocumentPreview(content(DocumentPreviewStatus::NotIndexed)),
+            L"该文件不在当前索引中。", L"docpreview.not_indexed_sentence");
+        CheckEq(FormatDocumentPreview(content(DocumentPreviewStatus::Stale)),
+            L"文件已变化，索引内容已过期；请稍后重试或重新索引。",
+            L"docpreview.stale_sentence");
+        CheckEq(FormatDocumentPreview(content(DocumentPreviewStatus::NoText)),
+            L"该格式没有可提取的正文。", L"docpreview.no_text_sentence");
+        CheckEq(FormatDocumentPreview(content(DocumentPreviewStatus::Unsupported)),
+            L"暂不支持该预览模式。", L"docpreview.unsupported_sentence");
+
+        // Ok with every locator shape: each prefix is the verified position and nothing else.
+        omni::ipc::DocumentPreviewContent body = content(DocumentPreviewStatus::Ok);
+        body.source = omni::ipc::DocumentPreviewSource::Segment;
+        omni::ipc::DocumentPreviewSegment page;
+        page.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Page;
+        page.locator.page = 3u;
+        page.text = L"page alpha";
+        omni::ipc::DocumentPreviewSegment slide;
+        slide.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Slide;
+        slide.locator.slide = 2u;
+        slide.text = L"slide beta";
+        omni::ipc::DocumentPreviewSegment section;
+        section.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Section;
+        section.locator.section = L"第 2 章";
+        section.text = L"section gamma";
+        omni::ipc::DocumentPreviewSegment plain;
+        plain.locator.kind = omni::ipc::DocumentPreviewLocatorKind::None;
+        plain.text = L"plain delta";
+        body.segments = { page, slide, section, plain };
+        body.moreSegments = 2u;
+        CheckEq(FormatDocumentPreview(body),
+            L"第 3 页 · page alpha\n\n第 2 张幻灯片 · slide beta\n\n第 2 章 · section gamma\n\nplain delta"
+            L"\n另有 2 处相关片段",
+            L"docpreview.ok_body_carries_prefixes_and_trailer");
+
+        // An empty segment is skipped whole: no blank paragraph and no dangling separator.
+        omni::ipc::DocumentPreviewContent holed = content(DocumentPreviewStatus::Ok);
+        holed.source = omni::ipc::DocumentPreviewSource::Segment;
+        omni::ipc::DocumentPreviewSegment silent;
+        silent.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Page;
+        silent.locator.page = 9u;
+        holed.segments = { silent, page };
+        CheckEq(FormatDocumentPreview(holed), L"第 3 页 · page alpha",
+            L"docpreview.empty_segment_is_skipped");
+
+        // A section with no label names no position rather than an empty one.
+        omni::ipc::DocumentPreviewContent unlabeled = content(DocumentPreviewStatus::Ok);
+        unlabeled.source = omni::ipc::DocumentPreviewSource::Segment;
+        omni::ipc::DocumentPreviewSegment bare;
+        bare.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Section;
+        bare.text = L"only text";
+        unlabeled.segments = { bare };
+        CheckEq(FormatDocumentPreview(unlabeled), L"only text",
+            L"docpreview.labeless_section_writes_no_prefix");
+
+        // Ok with nothing to show is a sentence, not an empty column.
+        CheckEq(FormatDocumentPreview(content(DocumentPreviewStatus::Ok)),
+            L"该文档没有可显示的正文片段。", L"docpreview.ok_without_segments_explains");
+
+        // The daemon's text budget plus our own prefixes and trailer still have a hard cap.
+        omni::ipc::DocumentPreviewContent flooded = content(DocumentPreviewStatus::Ok);
+        flooded.source = omni::ipc::DocumentPreviewSource::Segment;
+        omni::ipc::DocumentPreviewSegment wall;
+        wall.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Page;
+        wall.locator.page = 1u;
+        wall.text = std::wstring(20000u, L'x');
+        flooded.segments = { wall };
+        flooded.moreSegments = 999u;
+        std::wstring const clamped = FormatDocumentPreview(flooded);
+        Check(clamped.size() <= omni::ipc::MaxDocumentPreviewChars + 256u,
+            L"docpreview.body_stays_inside_hard_bound");
+        Check(clamped.rfind(L"第 1 页 · x", 0u) == 0u,
+            L"docpreview.clamped_body_keeps_its_prefix");
+
+        // A body the daemon proved is the last line, so a trailer is never cut from it alone.
+        Check(clamped.find(L"另有 999 处相关片段") != std::wstring::npos,
+            L"docpreview.clamped_body_keeps_the_trailer");
+    }
+
     void RunInfo()
     {
         auto hit = MakeHit(L"file", L"report.md", L"C:\\Work\\report.md");
@@ -11028,6 +11147,7 @@ namespace omni::diagnostics
         matched = run(L"preferences", TestPreferencesLogic) || matched;
         matched = run(L"matches", RunMatches) || matched;
         matched = run(L"docevidence", RunDocumentEvidence) || matched;
+        matched = run(L"docpreview", RunDocumentPreview) || matched;
         matched = run(L"info", RunInfo) || matched;
         matched = run(L"pathpresentation", RunPathPresentation) || matched;
         matched = run(L"related", RunRelated) || matched;
@@ -11074,6 +11194,7 @@ namespace omni::diagnostics
             TestServiceStatusLine();
             RunMatches();
             RunDocumentEvidence();
+            RunDocumentPreview();
             RunInfo();
             RunPathPresentation();
             RunRelated();

@@ -772,6 +772,85 @@ namespace omni::insights
         return PresentsAsImage(kind, path) || HasVideoExtension(path);
     }
 
+    bool KindWantsDocumentPreview(std::wstring const& kind, std::wstring const& path)
+    {
+        // A directory can be named anything, including "notes.txt", and the daemon has no text
+        // store row for it.  The extension table is the same one the Quick Look body uses, so the
+        // two can never disagree about which families are actually parsed by the backend.
+        return !IsDirectoryHit(kind, path) && DocumentBodyLabel(path) != nullptr;
+    }
+
+    std::wstring FormatDocumentPreview(omni::ipc::DocumentPreviewContent const& content)
+    {
+        using omni::ipc::DocumentPreviewLocatorKind;
+        using omni::ipc::DocumentPreviewStatus;
+        switch (content.status) {
+        case DocumentPreviewStatus::NotIndexed:
+            return L"该文件不在当前索引中。";
+        case DocumentPreviewStatus::Stale:
+            return L"文件已变化，索引内容已过期；请稍后重试或重新索引。";
+        case DocumentPreviewStatus::NoText:
+            return L"该格式没有可提取的正文。";
+        case DocumentPreviewStatus::Unsupported:
+            return L"暂不支持该预览模式。";
+        case DocumentPreviewStatus::Ok:
+            break;
+        default:
+            // A newer peer's status this build does not know is not a body; it degrades to the
+            // same sentence as an unsupported mode instead of rendering an empty column.
+            return L"暂不支持该预览模式。";
+        }
+        std::wstring body;
+        bool wrote = false;
+        for (omni::ipc::DocumentPreviewSegment const& segment : content.segments) {
+            if (segment.text.empty()) {
+                continue;
+            }
+            if (wrote) {
+                body += L"\n\n";
+            }
+            // Only a locator the engine proved is rendered.  A page or slide number invented from
+            // the row order would be worse than no position at all, which is why None is silence.
+            switch (segment.locator.kind) {
+            case DocumentPreviewLocatorKind::Page:
+                body += L"第 " + std::to_wstring(segment.locator.page) + L" 页 · ";
+                break;
+            case DocumentPreviewLocatorKind::Slide:
+                body += L"第 " + std::to_wstring(segment.locator.slide) + L" 张幻灯片 · ";
+                break;
+            case DocumentPreviewLocatorKind::Section:
+                if (!segment.locator.section.empty()) {
+                    body += Clamp(segment.locator.section, 128u) + L" · ";
+                }
+                break;
+            case DocumentPreviewLocatorKind::None:
+                break;
+            default:
+                break;
+            }
+            body += segment.text;
+            wrote = true;
+        }
+        if (!wrote) {
+            return L"该文档没有可显示的正文片段。";
+        }
+        // The wire budget bounds the text the daemon sent; the prefixes and the trailer are ours,
+        // so the rendered value is clamped again rather than trusting the sum of the parts.  The
+        // trailer is reserved out of the budget before the body is cut: a long body truncates in
+        // the middle and still says how much more the daemon held, instead of the count vanishing
+        // with the tail of the text.
+        std::wstring trailer;
+        if (content.moreSegments > 0) {
+            trailer = L"\n另有 " + std::to_wstring(content.moreSegments) + L" 处相关片段";
+        }
+        const std::size_t budget = omni::ipc::MaxDocumentPreviewChars + 256u;
+        const std::size_t bodyBudget = budget > trailer.size() ? budget - trailer.size() : 0u;
+        if (body.size() > bodyBudget) {
+            body = Clamp(body, bodyBudget);
+        }
+        return body + trailer;
+    }
+
     std::int64_t NeighborWindowMs(std::uint32_t scopeIndex)
     {
         switch (scopeIndex) {

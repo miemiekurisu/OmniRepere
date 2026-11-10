@@ -208,6 +208,17 @@ namespace omni::insights
     // scene/transcript text and never decodes them (doc 22, doc 90.1 item 14).
     bool KindWantsPreviewImage(std::wstring const& kind, std::wstring const& path);
 
+    // PR-2: whether the inspector should ask the daemon for this hit's document body.  The
+    // predicate mirrors the extensions the backend parses (DocumentBodyLabel) and refuses
+    // directories, so a folder whose name ends in .txt is never asked for text it cannot hold
+    // and a picture named report.txt.pdf is still asked once, as a document.
+    bool KindWantsDocumentPreview(std::wstring const& kind, std::wstring const& path);
+
+    // PR-2: renders one bounded document preview answer as inspector text.  Every status has a
+    // fixed sentence, each segment carries only a verified locator prefix, and the whole body is
+    // clamped to the wire budget, so a daemon answer can never grow the column without bound.
+    std::wstring FormatDocumentPreview(omni::ipc::DocumentPreviewContent const& content);
+
     // Doc 17.3: the half-window in milliseconds for the three documented time scopes.
     // 0 means "no scope", the other three are the only values the backend may be asked
     // for, so an unknown scope degrades to no scope instead of a full index scan.
