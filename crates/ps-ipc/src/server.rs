@@ -509,6 +509,9 @@ mod tests {
                     heavy_done: 0,
                     heavy_done_saturated: false,
                     census_settled: true,
+                    parse_failures: 0,
+                    parse_failures_saturated: false,
+                    extract_errors_session: 0,
                 },
             },
             Request::ObjectStatus { root_id, object_id } => Response::ObjectStatus {

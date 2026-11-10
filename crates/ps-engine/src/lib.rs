@@ -68,6 +68,10 @@ const HEAVY_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_se
 /// refreshed far less often than the backlog: a 1 Hz GUI poll must not turn
 /// into a full state walk on every tick.
 const HEAVY_DONE_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+/// KI-DOC-OBS-1: durable parse-failure census TTL. Failed rows change only
+/// when a file is re-attempted, so the status poll can reuse a snapshot for
+/// far longer than the heavy backlog without hiding a fresh failure for long.
+const PARSE_FAIL_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 /// Point-in-time durable heavy-backlog census. Cached so a 1 Hz
 /// `IndexStatus` poll cannot turn into repeated state walks.
 #[derive(Debug, Clone, Copy)]
@@ -80,11 +84,15 @@ struct HeavyPendingSnapshot {
 /// the backlog so the two scans never share a TTL and neither can starve the
 /// other. `saturated` means the count is a lower bound (KI-2026-11-01-02).
 #[derive(Debug, Clone, Copy)]
-struct HeavyDoneSnapshot {
+struct DurableCountSnapshot {
     at: Instant,
     count: u64,
     saturated: bool,
 }
+/// Bounded census entry point shared by durable status planes. Kept as a
+/// named alias so the cached wrapper signature stays readable.
+type PlaneCensus =
+    fn(&dyn ps_engine_state::EngineStateStore, usize, usize) -> Result<(u64, bool), String>;
 /// Operator lever: default on, `PS_HEAVY_LANES=0` forces synchronous lanes.
 const HEAVY_GATE_ENV: &str = "PS_HEAVY_LANES";
 pub mod identity;
@@ -1679,7 +1687,10 @@ pub struct Engine {
     heavy_pending_cache: Mutex<Option<HeavyPendingSnapshot>>,
     /// KI-2026-11-08: cached durable completion census. A separate TTL so
     /// the growing `b'D'` range is not walked on every backlog poll.
-    heavy_done_cache: Mutex<Option<HeavyDoneSnapshot>>,
+    heavy_done_cache: Mutex<Option<DurableCountSnapshot>>,
+    /// KI-DOC-OBS-1: cached durable parse-failure census. A separate snapshot
+    /// so the failed-parse plane never shares a TTL with the heavy scans.
+    parse_fail_cache: Mutex<Option<DurableCountSnapshot>>,
     /// Whether this plane can run deep-analysis lanes. The ingest plane
     /// reports the artifact/gate outcome; the read-only query mirror reports
     /// `true` because it describes the owning ingest plane, not itself.
@@ -3079,6 +3090,7 @@ impl Engine {
             heavy_router,
             heavy_pending_cache: Mutex::new(None),
             heavy_done_cache: Mutex::new(None),
+            parse_fail_cache: Mutex::new(None),
             heavy_enabled: heavy_available,
             clip_reaper_stop: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             clip_reaper_join: Mutex::new(None),
@@ -3444,6 +3456,7 @@ impl Engine {
             heavy_router: Arc::new(HeavyRouter::new()),
             heavy_pending_cache: Mutex::new(None),
             heavy_done_cache: Mutex::new(None),
+            parse_fail_cache: Mutex::new(None),
             heavy_enabled: true,
             clip_reaper_stop,
             clip_reaper_join,
@@ -8966,6 +8979,10 @@ impl Engine {
         // how many objects already finished. It is cached separately because
         // the `b'D'` range only grows, while the backlog shrinks.
         let (heavy_done, heavy_done_saturated) = self.durable_heavy_done()?;
+        // KI-DOC-OBS-1: failed extractions have their own durable plane. It is
+        // censused separately so a corrupt or large parse-failure set cannot
+        // change the heavy progress denominators.
+        let (parse_failures, parse_failures_saturated) = self.durable_parse_failures()?;
         let heavy_in_flight = self.heavy_queue.as_ref().map_or(0, |queue| {
             u64::try_from(queue.in_flight_len()).unwrap_or(u64::MAX)
         });
@@ -9042,6 +9059,14 @@ impl Engine {
             .values()
             .map(|runtime| runtime.indexer.pending_len())
             .sum();
+        // KI-DOC-OBS-1: session-wide extraction failures. This is a process
+        // counter, not a durable plane: it answers "did this run hit parse
+        // errors?" even when the durable row was already cleared or the
+        // failure was transient and a later retry succeeded.
+        let extract_errors_session = registry
+            .values()
+            .map(|runtime| runtime.indexer.extract_errors())
+            .fold(0u64, u64::saturating_add);
         let object_docs = self
             .object
             .backend()
@@ -9097,6 +9122,9 @@ impl Engine {
             heavy_in_flight,
             heavy_enabled: self.heavy_enabled,
             census_settled,
+            parse_failures,
+            parse_failures_saturated,
+            extract_errors_session,
             object_generation,
             content_generation,
             l2: self.l2.load(Ordering::SeqCst),
@@ -11036,64 +11064,30 @@ impl Engine {
     ///
     /// Returns `(count, saturated)`. Only rows whose key and stored path
     /// both decode are counted: a corrupt row cannot prove work exists and
-    /// must never keep convergence waiting forever. Pagination advances past
-    /// every row it reads (including corrupt ones), so a damaged prefix can
-    /// delay a page but never stall the census. `saturated` is true when at
-    /// least one more row exists beyond the page budget, letting callers
-    /// report "at least `count`" instead of presenting a truncated depth as
-    /// exact (KI-2026-11-01-02).
+    /// must never keep convergence waiting forever (KI-2026-11-01-02).
     fn count_heavy_pending_paged(
         state: &dyn ps_engine_state::EngineStateStore,
         page_size: usize,
         max_pages: usize,
     ) -> Result<(u64, bool), String> {
-        let start_bound = state::heavy_pending_scan_start().to_vec();
-        let end_bound = state::heavy_pending_scan_end().to_vec();
-        if page_size == 0 || max_pages == 0 {
-            let probe = state
-                .scan_range(&start_bound, &end_bound, 1)
-                .map_err(|e| format!("heavy pending status scan failed: {e}"))?;
-            return Ok((0, !probe.is_empty()));
-        }
-        let mut cursor = start_bound;
-        let mut count: u64 = 0;
-        for _ in 0..max_pages {
-            let rows = state
-                .scan_range(&cursor, &end_bound, page_size)
-                .map_err(|e| format!("heavy pending status scan failed: {e}"))?;
-            if rows.is_empty() {
-                return Ok((count, false));
-            }
-            for (key, value) in &rows {
-                if state::heavy_pending_parse_key(key).is_some()
+        Self::count_key_range_paged(
+            state,
+            state::heavy_pending_scan_start(),
+            state::heavy_pending_scan_end(),
+            page_size,
+            max_pages,
+            "heavy pending status",
+            |key, value| {
+                state::heavy_pending_parse_key(key).is_some()
                     && state::heavy_pending_decode_path(value).is_some()
-                {
-                    count = count.saturating_add(1);
-                }
-            }
-            if rows.len() < page_size {
-                return Ok((count, false));
-            }
-            // `rows` is non-empty (checked above), so the last row exists.
-            let last_key = &rows[rows.len() - 1].0;
-            cursor = last_key.clone();
-            cursor.push(0);
-        }
-        // The page budget is spent. One probe row separates "exactly at the
-        // cap" (nothing left, not saturated) from "more remained".
-        let probe = state
-            .scan_range(&cursor, &end_bound, 1)
-            .map_err(|e| format!("heavy pending status scan failed: {e}"))?;
-        Ok((count, !probe.is_empty()))
+            },
+        )
     }
-
     /// Durable deep-analysis completions plus whether the census saturated.
     ///
-    /// The heavy denominator is `done + pending` (never `+ in_flight`): the
-    /// durable pending row survives until the job finishes, and a completion
-    /// marker and a pending row for the same object+kind never coexist, so
-    /// the two ranges are disjoint. `saturated` means the count is a lower
-    /// bound, matching the backlog census semantics.
+    /// Unlike the backlog, this range only grows, so its TTL is longer: an
+    /// expensive walk on every status poll would contend with indexing. The
+    /// saturation flag follows the backlog census semantics.
     fn durable_heavy_done(&self) -> Result<(u64, bool), String> {
         Self::durable_heavy_done_with(self.state.as_ref(), &self.heavy_done_cache)
     }
@@ -11103,25 +11097,14 @@ impl Engine {
     /// corrupting real persistence (AGENTS §11 rare-failure boundary).
     fn durable_heavy_done_with(
         state: &dyn ps_engine_state::EngineStateStore,
-        cache: &Mutex<Option<HeavyDoneSnapshot>>,
+        cache: &Mutex<Option<DurableCountSnapshot>>,
     ) -> Result<(u64, bool), String> {
-        {
-            let cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-            if let Some(snapshot) = *cached
-                && snapshot.at.elapsed() < HEAVY_DONE_STATUS_CACHE_TTL
-            {
-                return Ok((snapshot.count, snapshot.saturated));
-            }
-        }
-        let (count, saturated) =
-            Self::count_heavy_done_paged(state, HEAVY_STATUS_PAGE, HEAVY_STATUS_MAX_PAGES)?;
-        let mut cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
-        *cached = Some(HeavyDoneSnapshot {
-            at: Instant::now(),
-            count,
-            saturated,
-        });
-        Ok((count, saturated))
+        Self::durable_count_with(
+            state,
+            cache,
+            HEAVY_DONE_STATUS_CACHE_TTL,
+            Self::count_heavy_done_paged,
+        )
     }
 
     /// Counts durable heavy-completion markers without an unbounded walk.
@@ -11135,25 +11118,120 @@ impl Engine {
         page_size: usize,
         max_pages: usize,
     ) -> Result<(u64, bool), String> {
-        let start_bound = state::heavy_done_scan_start().to_vec();
-        let end_bound = state::heavy_done_scan_end().to_vec();
+        Self::count_key_range_paged(
+            state,
+            state::heavy_done_scan_start(),
+            state::heavy_done_scan_end(),
+            page_size,
+            max_pages,
+            "heavy done status",
+            |key, _value| state::heavy_done_parse_key(key).is_some(),
+        )
+    }
+
+    /// KI-DOC-OBS-1: durable parse-failure rows plus census saturation.
+    ///
+    /// Ingest records one `b'f'` row per document it could not extract. The
+    /// row is authoritative ("this file is searchable by name only"), so the
+    /// Settings diagnostics can explain a missing content hit instead of
+    /// leaving the user to grep debug logs.
+    fn durable_parse_failures(&self) -> Result<(u64, bool), String> {
+        Self::durable_parse_failures_with(self.state.as_ref(), &self.parse_fail_cache)
+    }
+
+    /// Parse-failure census body with the state plane and cache injected, so
+    /// the scan-failure path is testable without corrupting persistence.
+    fn durable_parse_failures_with(
+        state: &dyn ps_engine_state::EngineStateStore,
+        cache: &Mutex<Option<DurableCountSnapshot>>,
+    ) -> Result<(u64, bool), String> {
+        Self::durable_count_with(
+            state,
+            cache,
+            PARSE_FAIL_STATUS_CACHE_TTL,
+            Self::count_parse_fail_paged,
+        )
+    }
+
+    fn count_parse_fail_paged(
+        state: &dyn ps_engine_state::EngineStateStore,
+        page_size: usize,
+        max_pages: usize,
+    ) -> Result<(u64, bool), String> {
+        Self::count_key_range_paged(
+            state,
+            state::parse_fail_scan_start(),
+            state::parse_fail_scan_end(),
+            page_size,
+            max_pages,
+            "parse fail status",
+            |key, _value| state::parse_fail_parse_key(key).is_some(),
+        )
+    }
+
+    /// Shared cached census wrapper: reuses a snapshot inside `ttl`, otherwise
+    /// walks the plane through `census` and stores the result. A failed scan
+    /// leaves the cache untouched, so a broken store surfaces as an error
+    /// instead of a stale number.
+    fn durable_count_with(
+        state: &dyn ps_engine_state::EngineStateStore,
+        cache: &Mutex<Option<DurableCountSnapshot>>,
+        ttl: std::time::Duration,
+        census: PlaneCensus,
+    ) -> Result<(u64, bool), String> {
+        {
+            let cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(snapshot) = *cached
+                && snapshot.at.elapsed() < ttl
+            {
+                return Ok((snapshot.count, snapshot.saturated));
+            }
+        }
+        let (count, saturated) = census(state, HEAVY_STATUS_PAGE, HEAVY_STATUS_MAX_PAGES)?;
+        let mut cached = cache.lock().unwrap_or_else(|poison| poison.into_inner());
+        *cached = Some(DurableCountSnapshot {
+            at: Instant::now(),
+            count,
+            saturated,
+        });
+        Ok((count, saturated))
+    }
+
+    /// Generic bounded range census shared by every durable status plane.
+    ///
+    /// The plane supplies a half-open key range and a predicate that decides
+    /// whether a row is well formed enough to count. Pagination advances past
+    /// every row it reads (including rejected ones), so a damaged prefix can
+    /// cost a page but never stall the census. Spending the page budget probes
+    /// one more row to report `saturated` instead of presenting a truncated
+    /// depth as exact (KI-2026-11-01-02).
+    fn count_key_range_paged(
+        state: &dyn ps_engine_state::EngineStateStore,
+        range_start: &[u8],
+        range_end: &[u8],
+        page_size: usize,
+        max_pages: usize,
+        label: &str,
+        countable: impl Fn(&[u8], &[u8]) -> bool,
+    ) -> Result<(u64, bool), String> {
+        let mut cursor = range_start.to_vec();
+        let end_bound = range_end.to_vec();
         if page_size == 0 || max_pages == 0 {
             let probe = state
-                .scan_range(&start_bound, &end_bound, 1)
-                .map_err(|e| format!("heavy done status scan failed: {e}"))?;
+                .scan_range(&cursor, &end_bound, 1)
+                .map_err(|e| format!("{label} scan failed: {e}"))?;
             return Ok((0, !probe.is_empty()));
         }
-        let mut cursor = start_bound;
         let mut count: u64 = 0;
         for _ in 0..max_pages {
             let rows = state
                 .scan_range(&cursor, &end_bound, page_size)
-                .map_err(|e| format!("heavy done status scan failed: {e}"))?;
+                .map_err(|e| format!("{label} scan failed: {e}"))?;
             if rows.is_empty() {
                 return Ok((count, false));
             }
-            for (key, _value) in &rows {
-                if state::heavy_done_parse_key(key).is_some() {
+            for (key, value) in &rows {
+                if countable(key, value) {
                     count = count.saturating_add(1);
                 }
             }
@@ -11169,10 +11247,9 @@ impl Engine {
         // cap" (nothing left, not saturated) from "more remained".
         let probe = state
             .scan_range(&cursor, &end_bound, 1)
-            .map_err(|e| format!("heavy done status scan failed: {e}"))?;
+            .map_err(|e| format!("{label} scan failed: {e}"))?;
         Ok((count, !probe.is_empty()))
     }
-
     /// Re-arm the durable heavy backlog, but only when the queue is idle in
     /// the strong sense: nothing pending AND nothing handed to the worker.
     /// `is_empty()` alone was not enough - `pop_batch` empties the queue for
@@ -18123,7 +18200,7 @@ mod tests {
                 inner: store,
                 fail_scan: std::sync::atomic::AtomicBool::new(true),
             };
-            let cache: Mutex<Option<HeavyDoneSnapshot>> = Mutex::new(None);
+            let cache: Mutex<Option<DurableCountSnapshot>> = Mutex::new(None);
 
             let err = Engine::durable_heavy_done_with(&failing, &cache)
                 .expect_err("a failed census must not be reported as zero");
@@ -18256,6 +18333,150 @@ mod tests {
         assert_eq!(observe(&engine), (0, 1, 0));
     });
 
+    // KI-DOC-OBS-1: the parse-failure census is a bounded walk of the
+    // `b'f'` plane and reports saturation instead of truncating silently.
+    timed_test!(parse_fail_census_is_exact_up_to_the_page_budget, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-census-budget");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        let census = |page: usize, pages: usize| {
+            Engine::count_parse_fail_paged(store.as_ref(), page, pages).expect("census")
+        };
+        for n in 0..=5u64 {
+            if n > 0 {
+                state::parse_fail_put(store.as_ref(), 1, n, &state::ParseFailRecord::ZERO).unwrap();
+            }
+            let expected = if n <= 4 { (n, false) } else { (4, true) };
+            assert_eq!(census(2, 2), expected, "rows={n}");
+        }
+        assert_eq!(census(2, 3), (5, false));
+    });
+
+    // A damaged key must cost a page slot but neither inflate the count nor
+    // stall pagination: every row read advances the cursor.
+    timed_test!(parse_fail_census_skips_corrupt_rows_without_stalling, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-census-corrupt");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        state::parse_fail_put(store.as_ref(), 1, 1, &state::ParseFailRecord::ZERO).unwrap();
+        store
+            .put_batch(&[
+                (b"fbad".to_vec(), Vec::new()),
+                (vec![b'f'; 18], Vec::new()),
+                (vec![b'g'; 17], Vec::new()),
+            ])
+            .unwrap();
+        assert_eq!(
+            Engine::count_parse_fail_paged(store.as_ref(), 1, 8).expect("census"),
+            (1, false)
+        );
+    });
+
+    timed_test!(parse_fail_census_zero_budget_probes_without_counting, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-census-zero");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        for (page, pages) in [(0usize, 8usize), (8, 0), (0, 0)] {
+            assert_eq!(
+                Engine::count_parse_fail_paged(store.as_ref(), page, pages).expect("census"),
+                (0, false),
+                "empty failures page={page} pages={pages}"
+            );
+        }
+        state::parse_fail_put(store.as_ref(), 1, 1, &state::ParseFailRecord::ZERO).unwrap();
+        for (page, pages) in [(0usize, 8usize), (8, 0), (0, 0)] {
+            assert_eq!(
+                Engine::count_parse_fail_paged(store.as_ref(), page, pages).expect("census"),
+                (0, true),
+                "non-empty failures page={page} pages={pages}"
+            );
+        }
+    });
+
+    // Same fault-injection contract as the completion census: a broken scan
+    // surfaces an error and a snapshot inside the TTL shields the 1 Hz poll.
+    timed_test!(
+        parse_fail_status_scan_failure_propagates_then_is_cached,
+        60,
+        {
+            let dir = tmp_dir("ps-engine", "parse-fail-scan-failure");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            let failing = FailScanStore {
+                inner: store,
+                fail_scan: std::sync::atomic::AtomicBool::new(true),
+            };
+            let cache: Mutex<Option<DurableCountSnapshot>> = Mutex::new(None);
+
+            let err = Engine::durable_parse_failures_with(&failing, &cache)
+                .expect_err("a failed census must not be reported as zero");
+            assert!(err.contains("parse fail status scan failed"), "{err}");
+            assert!(
+                cache
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .is_none(),
+                "a failed census caches nothing"
+            );
+
+            failing
+                .fail_scan
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                Engine::durable_parse_failures_with(&failing, &cache).expect("census"),
+                (0, false)
+            );
+            failing
+                .fail_scan
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                Engine::durable_parse_failures_with(&failing, &cache).expect("cached snapshot"),
+                (0, false),
+                "a snapshot inside the TTL shields the poll from a broken scan"
+            );
+        }
+    );
+
+    timed_test!(index_status_reports_durable_parse_failures, 60, {
+        let engine = make_engine("parse-fail-status");
+        let observe = |engine: &Engine| {
+            *engine
+                .parse_fail_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = None;
+            match engine.handle(Request::IndexStatus) {
+                Response::IndexInfo { status } => {
+                    (status.parse_failures, status.parse_failures_saturated)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(observe(&engine), (0, false));
+
+        let record = state::ParseFailRecord {
+            parser_ver: 1,
+            class: state::ParseErrorClass::Permanent,
+            attempt_count: 1,
+            retry_after_ms: 0,
+        };
+        state::parse_fail_put(engine.state.as_ref(), 1, 42, &record).unwrap();
+        assert_eq!(observe(&engine), (1, false));
+
+        state::parse_fail_remove(engine.state.as_ref(), 1, 42).unwrap();
+        assert_eq!(observe(&engine), (0, false));
+    });
     #[test]
     fn index_status_default_reports_heavy_enabled() {
         let status = IndexStatus::default();

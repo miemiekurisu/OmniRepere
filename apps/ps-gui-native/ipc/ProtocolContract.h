@@ -456,8 +456,10 @@ namespace omni::ipc::wire
     // the status frame before it, which SearchClient treats as zero. v25 adds
     // the trailing census_settled byte, which says whether every enabled root
     // has published a complete census denominator. v26 adds DocumentPreview
-    // (MSG_DOCUMENT_PREVIEW / MSG_DOCUMENT_PREVIEW_REPLY).
-    inline constexpr std::uint16_t ProtocolMinor = 26;
+    // (MSG_DOCUMENT_PREVIEW / MSG_DOCUMENT_PREVIEW_REPLY). v27 adds the
+    // trailing parse-failure tail (KI-DOC-OBS-1); a v26 daemon ends the frame
+    // before it and the decoder leaves the fields at their defaults.
+    inline constexpr std::uint16_t ProtocolMinor = 27;
 
     inline constexpr std::size_t MaxStreamFrames = 16;
 }

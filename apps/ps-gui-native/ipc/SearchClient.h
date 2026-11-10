@@ -209,6 +209,13 @@ namespace omni::ipc
         // watcher/offline heuristic instead of trusting the default.
         bool censusSettledKnown{};
         bool censusSettled{};
+        // KI-DOC-OBS-1: durable parse-failure evidence. A v26 daemon ends the
+        // frame before this group, so `parseFailureKnown` stays false and the
+        // diagnostics pane never claims "no failures" from a missing field.
+        bool parseFailureKnown{};
+        std::uint64_t parseFailures{};
+        bool parseFailuresSaturated{};
+        std::uint64_t extractErrorsSession{};
     };
 
     struct SearchRequest

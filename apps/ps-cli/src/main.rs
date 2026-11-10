@@ -1006,6 +1006,12 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
     if status.heavy_pending > 0 && !status.heavy_enabled {
         problems.push("heavy-disabled-backlog");
     }
+    if status.parse_failures > 0 {
+        problems.push("parse-failures");
+    }
+    if status.parse_failures_saturated {
+        problems.push("parse-failures-saturated");
+    }
     if status.roots.iter().any(|root| root.needs_reconcile) {
         problems.push("reconcile");
     }
@@ -1027,7 +1033,7 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
 
 fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
     let mut out = format!(
-        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_done={} heavy_done_saturated={} heavy_enabled={} census_settled={}\n",
+        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_done={} heavy_done_saturated={} heavy_enabled={} census_settled={} parse_failures={} parse_failures_saturated={} extract_errors_session={}\n",
         status.paused,
         status.object_docs,
         status.content_docs,
@@ -1039,6 +1045,9 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         status.heavy_done_saturated,
         status.heavy_enabled,
         status.census_settled,
+        status.parse_failures,
+        status.parse_failures_saturated,
+        status.extract_errors_session,
     );
     out.push_str(&format!(
         "generations object={} content={}\n",

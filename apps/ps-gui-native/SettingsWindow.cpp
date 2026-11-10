@@ -247,6 +247,19 @@ namespace winrt::OmniRepere::implementation
             AppendDiagnosticsLine(text, L"内容段: " + std::to_wstring(status.contentDocs));
             AppendDiagnosticsLine(text, L"待处理变更: " + std::to_wstring(status.pendingChanges));
             AppendDiagnosticsLine(text, L"深度索引待处理: " + std::to_wstring(status.heavyPending));
+            // KI-DOC-OBS-1: a v27 daemon reports durable parse failures.  A
+            // v26 daemon has no answer, and printing "0" for it would be a
+            // false all-clear, so the line appears only when known.
+            if (status.parseFailureKnown) {
+                std::wstring parseLine = L"文档解析失败（可按文件名检索，无正文）: "
+                    + std::to_wstring(status.parseFailures);
+                if (status.parseFailuresSaturated) {
+                    parseLine += L"+（计数饱和）";
+                }
+                AppendDiagnosticsLine(text, parseLine);
+                AppendDiagnosticsLine(text, L"本次进程抽取错误累计: "
+                    + std::to_wstring(status.extractErrorsSession));
+            }
             AppendDiagnosticsLine(text, L"排除目录: "
                 + std::to_wstring(static_cast<unsigned long long>(status.excludeDirs.size())) + L" 项");
             AppendDiagnosticsLine(text, L"扫描位置: "

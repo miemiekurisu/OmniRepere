@@ -710,6 +710,21 @@ pub struct IndexStatus {
     /// additive field (ADR-IPC-WIRE-003).
     #[serde(default)]
     pub census_settled: bool,
+    /// KI-DOC-OBS-1: durable rows for documents ingest could not extract.
+    /// Non-zero means those files are searchable by name only; the Settings
+    /// diagnostics surface it so the cause is visible without debug logs.
+    /// Trailing additive field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub parse_failures: u64,
+    /// `true` when the parse-failure census hit its page budget, so
+    /// `parse_failures` is a lower bound ("at least N"). Trailing field.
+    #[serde(default)]
+    pub parse_failures_saturated: bool,
+    /// KI-DOC-OBS-1: extraction failures accumulated by this daemon process.
+    /// Unlike `parse_failures` this counter is not durable: a transient
+    /// failure that a later retry recovered still counts for the session.
+    #[serde(default)]
+    pub extract_errors_session: u64,
 }
 
 /// `heavy_enabled` defaults to `true`: an all-zero status must never read as
@@ -741,6 +756,9 @@ impl Default for IndexStatus {
             heavy_done: 0,
             heavy_done_saturated: false,
             census_settled: false,
+            parse_failures: 0,
+            parse_failures_saturated: false,
+            extract_errors_session: 0,
         }
     }
 }
@@ -3935,6 +3953,9 @@ mod tests {
                 heavy_done: 7,
                 heavy_done_saturated: false,
                 census_settled: true,
+                parse_failures: 2,
+                parse_failures_saturated: false,
+                extract_errors_session: 3,
             },
         };
         let resp_back: Response =
@@ -3983,6 +4004,9 @@ mod tests {
             heavy_done: u64::MAX,
             heavy_done_saturated: true,
             census_settled: true,
+            parse_failures: u64::MAX,
+            parse_failures_saturated: true,
+            extract_errors_session: u64::MAX,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);

@@ -399,6 +399,27 @@ pub fn parse_fail_remove(
     store.remove_batch(&[parse_fail_key(root_id, object_id)])
 }
 
+/// Range over every durable parse-failure row (`b'f' + be(root) + be(obj)`).
+pub fn parse_fail_scan_start() -> &'static [u8] {
+    b"f"
+}
+
+pub fn parse_fail_scan_end() -> &'static [u8] {
+    b"g"
+}
+
+/// Parses a well-formed parse-failure key. A damaged row cannot prove a file
+/// is still failed, so the status census skips it and never inflates the
+/// count (KI-DOC-OBS-1).
+pub fn parse_fail_parse_key(key: &[u8]) -> Option<(u64, u64)> {
+    if key.len() != 17 || key.first() != Some(&b'f') {
+        return None;
+    }
+    let root_id = u64::from_be_bytes(key[1..9].try_into().ok()?);
+    let object_id = u64::from_be_bytes(key[9..17].try_into().ok()?);
+    Some((root_id, object_id))
+}
+
 /// §59 backoff: Retryable grows `60s * 2^(attempt-1)` capped at 24h;
 /// Permanent/Config rows re-arm only on parser upgrade, so their window is
 /// a long horizon (7 days) that the upgrade check overrides anyway.
@@ -1167,6 +1188,34 @@ mod tests {
             };
             assert_eq!(ParseFailRecord::decode(&r.encode()).unwrap(), r);
         }
+    });
+
+    timed_test!(parse_fail_key_shape_and_scan_range, 30, {
+        let key = parse_fail_key(u64::MAX, u64::MAX);
+        assert_eq!(parse_fail_parse_key(&key), Some((u64::MAX, u64::MAX)));
+        assert!(parse_fail_scan_start() <= key.as_slice());
+        assert!(key.as_slice() < parse_fail_scan_end());
+        assert!(parse_fail_scan_start() < parse_fail_scan_end());
+        assert_eq!(
+            parse_fail_parse_key(&parse_fail_key(0, 0)),
+            Some((0, 0)),
+            "the smallest key is well formed"
+        );
+        assert_eq!(parse_fail_parse_key(b""), None);
+        assert_eq!(parse_fail_parse_key(b"f"), None);
+        assert_eq!(parse_fail_parse_key(b"fshort"), None);
+        assert_eq!(
+            parse_fail_parse_key(&[b'f'; 17]),
+            Some((0x6666_6666_6666_6666, 0x6666_6666_6666_6666))
+        );
+        let mut overlong = key.clone();
+        overlong.push(0);
+        assert_eq!(parse_fail_parse_key(&overlong), None);
+        let mut wrong_prefix = key.clone();
+        wrong_prefix[0] = b'e';
+        assert_eq!(parse_fail_parse_key(&wrong_prefix), None);
+        // An adjacent plane's key must never be counted as a parse failure.
+        assert!(parse_fail_parse_key(&crate::state::heavy_pending_key(1, 2)).is_none());
     });
 
     timed_test!(parse_fail_class_and_stale_semantics, 30, {

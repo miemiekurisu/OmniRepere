@@ -1884,6 +1884,16 @@ namespace omni::ipc
         }
         status.censusSettled = reader.Byte() != 0;
         status.censusSettledKnown = true;
+        // KI-DOC-OBS-1 parse-failure tail. A v26 daemon ends right here; a
+        // frame that stops inside the group trips the reader's truncation
+        // check instead of being mistaken for an older peer.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.parseFailures = reader.Varint();
+        status.parseFailuresSaturated = reader.Byte() != 0;
+        status.extractErrorsSession = reader.Varint();
+        status.parseFailureKnown = true;
         return status;
     }
 
