@@ -5764,14 +5764,25 @@ impl Engine {
                                 &self.business_path,
                             ));
                         }
-                        if let Some(record) = Self::indexed_file_record(
+                        match Self::indexed_file_record(
                             self.state.as_ref(),
                             root_paths.as_ref().unwrap_or(&HashMap::new()),
                             object_id,
                             &path,
                         ) {
-                            indexed_size = Some(record.size);
-                            indexed_mtime_ms = Some(record.mtime_ms);
+                            Ok(Some(record)) => {
+                                indexed_size = Some(record.size);
+                                indexed_mtime_ms = Some(record.mtime_ms);
+                            }
+                            Ok(None) => {}
+                            // Display metadata is optional, but a failing state
+                            // store must never be swallowed silently: surface it
+                            // so log and doctor evidence can see it.
+                            Err(error) => tracing::debug!(
+                                object_id,
+                                error = %error,
+                                "indexed file metadata lookup failed; hit rendered without indexed size/mtime"
+                            ),
                         }
                     }
                 }
@@ -5813,15 +5824,14 @@ impl Engine {
         root_paths: &HashMap<String, u64>,
         object_id: u64,
         path: &str,
-    ) -> Option<crate::state::FileRecord> {
+    ) -> Result<Option<crate::state::FileRecord>, String> {
         let normalized = ps_fs::lexical_normalize(std::path::Path::new(path));
-        let root_id = root_paths
-            .iter()
-            .find(|(root_path, _)| normalized.starts_with(std::path::Path::new(root_path.as_str())))
-            .map(|(_, root_id)| *root_id)?;
-        crate::state::state_get(store, root_id, object_id)
-            .ok()
-            .flatten()
+        let Some((_, root_id)) = root_paths.iter().find(|(root_path, _)| {
+            normalized.starts_with(std::path::Path::new(root_path.as_str()))
+        }) else {
+            return Ok(None);
+        };
+        crate::state::state_get(store, *root_id, object_id).map_err(|e| e.to_string())
     }
 
     /// Builds the bounded wire evidence for one merged hit. `snippet_budget`
@@ -18187,6 +18197,107 @@ mod tests {
         }
     }
 
+    /// Fault-injection state wrapper (AGENTS §11 rare-failure boundary):
+    /// delegates to a real store but fails `get` on demand, so the hit
+    /// display-metadata error branch is reachable without corrupting any
+    /// actual persistence.
+    struct FailGetStore {
+        inner: Box<dyn ps_engine_state::EngineStateStore>,
+        fail_get: std::sync::atomic::AtomicBool,
+    }
+
+    impl ps_engine_state::EngineStateStore for FailGetStore {
+        fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+            if self.fail_get.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ps_engine_state::StateError::Other(
+                    "injected get failure".into(),
+                ));
+            }
+            self.inner.get(key)
+        }
+        fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+            self.inner.put_batch(batch)
+        }
+        fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+            self.inner.remove_batch(keys)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            max_items: usize,
+        ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.scan_range(start, end, max_items)
+        }
+        fn entry_count(&self) -> ps_engine_state::Result<u64> {
+            self.inner.entry_count()
+        }
+    }
+
+    // The indexed size/mtime on a hit is best-effort display metadata, but a
+    // failing state store must surface as an error instead of collapsing to a
+    // silent `None` (the old `.ok().flatten()` hid it).
+    timed_test!(
+        indexed_file_record_resolves_root_and_surfaces_store_errors,
+        60,
+        {
+            let dir = tmp_dir("ps-engine", "indexed-file-record");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            let root_id = 9u64;
+            let object_id = 42u64;
+            store
+                .put_batch(&[(
+                    crate::state::file_key(root_id, object_id),
+                    crate::state::FileRecord {
+                        size: 1_234,
+                        mtime_ms: 5_678,
+                        ..crate::state::FileRecord::ZERO
+                    }
+                    .encode()
+                    .to_vec(),
+                )])
+                .expect("seed file row");
+
+            let mut roots = HashMap::new();
+            roots.insert("C:/lib".to_string(), root_id);
+            let hit_path = "C:\\lib\\a.txt";
+
+            let record = Engine::indexed_file_record(store.as_ref(), &roots, object_id, hit_path)
+                .expect("a matching root succeeds")
+                .expect("the seeded file row is returned");
+            assert_eq!((record.size, record.mtime_ms), (1_234, 5_678));
+
+            assert_eq!(
+                Engine::indexed_file_record(store.as_ref(), &roots, 999, hit_path).expect("lookup"),
+                None,
+                "an unknown object is absent, not an error"
+            );
+            assert_eq!(
+                Engine::indexed_file_record(store.as_ref(), &roots, object_id, "D:\\other\\a.txt")
+                    .expect("lookup"),
+                None,
+                "a path outside every registered root is absent, not an error"
+            );
+            assert_eq!(
+                Engine::indexed_file_record(store.as_ref(), &HashMap::new(), object_id, hit_path)
+                    .expect("lookup"),
+                None,
+                "an empty root map is absent, not an error"
+            );
+
+            let failing = FailGetStore {
+                inner: store,
+                fail_get: std::sync::atomic::AtomicBool::new(true),
+            };
+            let error = Engine::indexed_file_record(&failing, &roots, object_id, hit_path)
+                .expect_err("a failing state store must not be swallowed");
+            assert!(error.contains("injected get failure"), "{error}");
+        }
+    );
     // The completion census runs on the 1 Hz status path: a broken state scan
     // must surface as an error (never a silent zero), and a snapshot inside
     // the TTL must shield the poll from a store that just started failing.
