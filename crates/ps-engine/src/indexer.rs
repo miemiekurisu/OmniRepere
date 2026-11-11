@@ -5027,6 +5027,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                 }
                 state_keys.push(file_key(self.root_id, plan.object_id));
+                // KI-DOC-OBS-3: the durable parse-failure row shares the
+                // object lifecycle. Leaving it behind turns the status
+                // census into a graveyard of rows whose file_key is gone --
+                // the count would claim documents are failing that no
+                // longer exist.
+                state_keys.push(crate::state::parse_fail_key(self.root_id, plan.object_id));
                 let identity_key = crate::identity::identity_key(self.root_id, plan.object_id);
                 if self.config.content_groups.is_some()
                     && let Ok(Some(identity)) = crate::identity::identity_get(
@@ -13090,6 +13096,76 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .expect("state read")
             .expect("row persists");
         assert_eq!(row2.attempt_count, 1, "gate does not count attempts");
+    });
+
+    // KI-DOC-OBS-3: the durable failure row shares the file row's lifecycle.
+    // Deletes, renames and purge all route through `apply_removes`, so a
+    // removed file can never leave the failure plane counting a dead object.
+    timed_test!(parse_failure_row_follows_file_removal_paths, 60, {
+        let root = tmp_dir("parse-fail-lifecycle", "root");
+        let indexer = make_indexer("parse-fail-lifecycle", &root);
+        let bad = root.join("broken.pdf");
+        std::fs::write(&bad, b"%PDF-1.4 this xref is garbage").expect("write");
+        // Keep one healthy file so no pass turns into an empty scan, which
+        // the §53 confirmation window defers by design.
+        write_file(&root, "stable.txt", "keep me");
+        indexer.reconcile().expect("first");
+        let obj_id = crate::path_object_id(&bad);
+        assert_eq!(
+            crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+                .expect("state read")
+                .map(|row| row.class),
+            Some(crate::state::ParseErrorClass::Permanent)
+        );
+
+        // rename: the old object id's failure must not outlive its file row
+        let moved = root.join("renamed.pdf");
+        std::fs::rename(&bad, &moved).expect("rename");
+        indexer.mark_needs_reconcile();
+        indexer.reconcile().expect("rename reconcile");
+        assert!(
+            crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+                .expect("state read")
+                .is_none(),
+            "the renamed file's old object id keeps no failure row"
+        );
+        let moved_id = crate::path_object_id(&moved);
+        assert!(
+            crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, moved_id)
+                .expect("state read")
+                .is_some(),
+            "the renamed file is reparsed and recorded under its new id"
+        );
+
+        // delete: the row goes with the file row
+        std::fs::remove_file(&moved).expect("remove");
+        indexer.mark_needs_reconcile();
+        indexer.reconcile().expect("delete reconcile");
+        assert!(
+            crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, moved_id)
+                .expect("state read")
+                .is_none(),
+            "a deleted file leaves no failure row behind"
+        );
+
+        // purge: the explicit destructive root flow retires it too
+        let again = root.join("purged.pdf");
+        std::fs::write(&again, b"%PDF-1.4 still garbage").expect("write");
+        indexer.mark_needs_reconcile();
+        indexer.reconcile().expect("purge seed reconcile");
+        let purged_id = crate::path_object_id(&again);
+        assert!(
+            crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, purged_id)
+                .expect("state read")
+                .is_some()
+        );
+        assert_eq!(indexer.purge().expect("purge"), 2);
+        assert!(
+            crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, purged_id)
+                .expect("state read")
+                .is_none(),
+            "purge retires the root's failure rows with everything else"
+        );
     });
 
     timed_test!(offline_source_skips_scan_inside_backoff_and_recovers, 30, {

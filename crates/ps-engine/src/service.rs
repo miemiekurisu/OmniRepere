@@ -558,6 +558,7 @@ fn maintenance_loop(
 ) {
     let mut dup_clock: Option<std::time::Instant> = None;
     let mut compact_clock: Option<std::time::Instant> = None;
+    let mut parse_gc_clock: Option<std::time::Instant> = None;
     // Watcher-attach retries are clocked relative to the loop start so the
     // gate is a plain integer comparison (deterministic, unit-testable).
     let loop_started = std::time::Instant::now();
@@ -574,6 +575,7 @@ fn maintenance_loop(
             tick_step(&engine, &queue);
             dup_plane_step(&engine, &mut dup_clock);
             compact_step(&engine, &mut compact_clock);
+            parse_fail_gc_step(&engine, &mut parse_gc_clock);
         }
         std::thread::sleep(config.tick);
     }
@@ -592,6 +594,29 @@ fn compact_step(engine: &Arc<crate::Engine>, clock: &mut Option<std::time::Insta
     }
     // Both outcomes re-arm the clock, so a persistent failure cannot turn
     // into a merge attempt every tick.
+    *clock = Some(std::time::Instant::now());
+}
+
+/// Parse-failure orphan sweep cadence (KI-DOC-OBS-3). The sweep is a bounded
+/// state walk whose input only appears through deletes and renames, so it runs
+/// on a far slower clock than the ingest tick. The first pass runs right after
+/// startup, which retires rows left behind by older builds.
+const PARSE_FAIL_GC_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// Runs one bounded orphan sweep per [`PARSE_FAIL_GC_INTERVAL`]. Failures are
+/// warn-and-retry: a stale failure count is diagnostics-only and the next
+/// interval converges, so this must never disturb indexing.
+fn parse_fail_gc_step(engine: &Arc<crate::Engine>, clock: &mut Option<std::time::Instant>) {
+    if clock.is_some_and(|at| at.elapsed() < PARSE_FAIL_GC_INTERVAL) {
+        return;
+    }
+    match engine.gc_orphan_parse_fail_step() {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "retired orphaned parse-failure rows"),
+        Err(e) => tracing::warn!(error = %e, "parse-failure orphan sweep deferred"),
+    }
+    // Both outcomes re-arm the clock, so a persistent failure cannot turn
+    // into a plane walk on every tick.
     *clock = Some(std::time::Instant::now());
 }
 
@@ -857,6 +882,65 @@ mod tests {
             "the interval gate must not re-arm mid-window"
         );
         assert!(armed.elapsed() < COMPACT_INTERVAL);
+    }
+
+    // KI-DOC-OBS-3: both success shapes and the failure path re-arm the
+    // hourly sweep clock. A removed row must take the info branch, a poisoned
+    // registry must take the warn branch, and neither may leave the clock
+    // unarmed -- otherwise a persistent failure would walk the plane on every
+    // 200 ms tick.
+    #[test]
+    fn parse_fail_gc_step_covers_removal_and_failure_arms_the_clock() {
+        let engine = make_engine("service-parse-gc-clock");
+        let root = tmp_dir("ps-engine", "service-parse-gc-clock-root");
+        std::fs::create_dir_all(&root).expect("root dir");
+        // `handle(AddRoot)` only files the business row; the service registry
+        // attaches roots, so the test registers the runtime root directly.
+        let rid = 1u64;
+        Arc::clone(&engine)
+            .register_root(
+                rid,
+                root,
+                WatchMode::Native,
+                8,
+                crate::indexer::IndexerConfig::default(),
+            )
+            .expect("register root");
+        crate::state::parse_fail_put(
+            engine.state.as_ref(),
+            rid,
+            4_242,
+            &crate::state::ParseFailRecord::ZERO,
+        )
+        .expect("seed failure row");
+
+        let mut clock: Option<Instant> = None;
+        parse_fail_gc_step(&engine, &mut clock);
+        assert!(
+            crate::state::parse_fail_get(engine.state.as_ref(), rid, 4_242)
+                .expect("probe")
+                .is_none(),
+            "the seeded orphan is retired in the first pass"
+        );
+        let armed = clock.expect("first pass arms the clock");
+        // Inside the interval the step is a no-op and must not re-arm.
+        parse_fail_gc_step(&engine, &mut clock);
+        assert_eq!(clock.expect("clock stays armed"), armed);
+
+        // Force the window open, then poison the registry so the step takes
+        // the failure branch instead of touching state.
+        clock = Some(Instant::now() - PARSE_FAIL_GC_INTERVAL - Duration::from_millis(1));
+        let doomed = Arc::clone(&engine);
+        let _ = std::thread::spawn(move || {
+            let _guard = doomed.indexers.lock().expect("registry lock");
+            panic!("poison the registry lock on purpose");
+        })
+        .join();
+        parse_fail_gc_step(&engine, &mut clock);
+        assert!(
+            clock.is_some_and(|at| at.elapsed() < PARSE_FAIL_GC_INTERVAL),
+            "a failed sweep re-arms the clock instead of retrying every tick"
+        );
     }
 
     #[test]

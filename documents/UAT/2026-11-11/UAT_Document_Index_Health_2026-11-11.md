@@ -73,9 +73,38 @@ scan expected_total=140566 skipped_total=136 (roots may nest)
 | DP-L1 | 引擎每对象只存一份合并正文，无 segment→byte-range 映射，`DocumentPreview` 恒返回 `PreviewLocator::None` | 命中位置（第 N 页 / 幻灯片 N）无法在正文预览中显示 |
 | PR-4 待办 | PPTX 按 ZIP 顺序读 `ppt/slides/*.xml`，未走 `p:sldIdLst` + rels 真实放映顺序，因此没有 `slide-N` 定位；DOCX/XLSX 无 section 语义 | 文档定位与多片段预览未达设计 Tier 1 |
 
+状态更新：KI-DOC-OBS-1 已在 `5d2eeff` 修复（`index-status` / doctor 暴露 `parse_failures`）；
+KI-DOC-OBS-3（parse-fail 残行）见 §6。§4 其余条目仍开放。
+
 **PR-4 的索引影响（需决策，未执行）**：修正 PPTX 放映顺序与 section 分块后，若同时提升 `PARSER_VERSION`（当前 3），
 所有已入库文档会在下一次 reconcile 时被判为 `Stale` 并**重新抽取正文**（文档面，不含媒体面），
 届时 staging 压测基线索引的正文分片会整体重写。当前代码保持 `PARSER_VERSION = 3`，未触发任何重索引。
+
+## 6. KI-DOC-OBS-3：删除/重命名/清空后残留的 parse-fail 行
+
+**现象**：`parse_failures=318` 中全部 318 行在 `engine.redb` 里都找不到对应的 `file_key`。
+
+**根因**：删除、重命名、`purge()` 统一走 `Indexer::apply_removes`，它会同时清理 object / content / textstore /
+identity / heavy 行，但没有清理 `b'f' + be(root) + be(obj)` 的 parse-fail 行。于是状态普查把已不存在的文件
+继续算作“解析失败”，而用户看到的是“318 个文档报错”，实际上这些文件早已不在索引内。
+
+**修复**：
+- `apply_removes` 在 `state_keys` 中追加 `parse_fail_key(root, object)`，失败行与文件行同生命周期；
+  删除、重命名、`purge()` 三条路径都被覆盖。
+- 新增 `Engine::gc_orphan_parse_fail`：只判定**已注册 root**（未挂载/离线的盘按 doc §53 保留失败记忆，
+  回到在线后重新判定），每页 256 行、单趟上限 4096 次检查，损坏 key 永不删除。
+- `maintenance_loop` 以 1 小时节拍运行 sweep（`PARSE_FAIL_GC_INTERVAL`），重启后首趟立即执行；
+  有删除时同步失效状态快照，Settings 下一次轮询即反映真实值。
+- **未修改磁盘布局，也未提升 `PARSER_VERSION`（仍为 3）**，因此不需要重索引；staging 压测基线索引继续沿用。
+
+**验证**：
+- `cargo test -p ps-engine`：863 个 lib 测试 + 3 个集成测试全部通过；新增 10 个 parse-fail 用例
+  （删除/重命名/purge 生命周期、离线 root、预算分趟、零预算/空 root、损坏 key、步进快照失效、
+  维护节拍门控与故障重臂、scan/get 故障注入），并扩展了 per-root 前缀边界用例。
+- `cargo fmt --all -- --check` 与 `cargo clippy -p ps-engine --all-targets -- -D warnings` 通过。
+
+**部署注意**：staging 二进制构建于 2026-11-11 06:15，早于本修复。在重新构建并重启 `personal-indexd` 之前，
+运行实例里那 318 行仍会保留，sweep 不会执行。首次重启后的第一趟 sweep 会一次性收敛（318 行远小于单趟预算）。
 
 ## 5. 临时产物
 

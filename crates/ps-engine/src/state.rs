@@ -408,6 +408,27 @@ pub fn parse_fail_scan_end() -> &'static [u8] {
     b"g"
 }
 
+/// Inclusive start of one root's parse-failure rows: `b'f' + be(root)`.
+/// Nine bytes, so it sorts before every 17-byte row key of that root.
+pub fn parse_fail_prefix_start(root_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(b'f');
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key
+}
+
+/// Exclusive end of one root's parse-failure rows. `u64::MAX` has no
+/// successor root, so it falls back to the plane end.
+pub fn parse_fail_prefix_end(root_id: u64) -> Vec<u8> {
+    if root_id == u64::MAX {
+        return parse_fail_scan_end().to_vec();
+    }
+    let mut key = Vec::with_capacity(9);
+    key.push(b'f');
+    key.extend_from_slice(&root_id.saturating_add(1).to_be_bytes());
+    key
+}
+
 /// Parses a well-formed parse-failure key. A damaged row cannot prove a file
 /// is still failed, so the status census skips it and never inflates the
 /// count (KI-DOC-OBS-1).
@@ -1216,6 +1237,26 @@ mod tests {
         assert_eq!(parse_fail_parse_key(&wrong_prefix), None);
         // An adjacent plane's key must never be counted as a parse failure.
         assert!(parse_fail_parse_key(&crate::state::heavy_pending_key(1, 2)).is_none());
+
+        // Per-root sweep bounds: start is the bare 9-byte prefix, end is the
+        // next root's prefix (exclusive), so one root's rows never include a
+        // neighbour's and the whole plane stays reachable.
+        let lo = parse_fail_prefix_start(1);
+        assert_eq!(lo, vec![b'f', 0, 0, 0, 0, 0, 0, 0, 1]);
+        let hi = parse_fail_prefix_end(1);
+        assert_eq!(hi, vec![b'f', 0, 0, 0, 0, 0, 0, 0, 2]);
+        assert!(lo.as_slice() <= parse_fail_key(1, 0).as_slice());
+        assert!(parse_fail_key(1, u64::MAX).as_slice() < hi.as_slice());
+        assert!(parse_fail_key(0, u64::MAX).as_slice() < lo.as_slice());
+        assert!(hi.as_slice() <= parse_fail_key(2, 0).as_slice());
+        // u64::MAX has no successor root: the bound is the plane end.
+        assert_eq!(
+            parse_fail_prefix_end(u64::MAX),
+            parse_fail_scan_end().to_vec()
+        );
+        let top = parse_fail_key(u64::MAX, u64::MAX);
+        assert!(parse_fail_prefix_start(u64::MAX).as_slice() <= top.as_slice());
+        assert!(top.as_slice() < parse_fail_prefix_end(u64::MAX).as_slice());
     });
 
     timed_test!(parse_fail_class_and_stale_semantics, 30, {

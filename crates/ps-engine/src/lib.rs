@@ -72,6 +72,11 @@ const HEAVY_DONE_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::fr
 /// when a file is re-attempted, so the status poll can reuse a snapshot for
 /// far longer than the heavy backlog without hiding a fresh failure for long.
 const PARSE_FAIL_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+/// KI-DOC-OBS-3: one orphan-GC pass inspects at most this many rows, in pages
+/// of this size. A real library holds a few hundred failure rows, so one pass
+/// normally finishes; the cap only protects against a pathological plane.
+const PARSE_FAIL_GC_PAGE: usize = 256;
+const PARSE_FAIL_GC_MAX_CHECKS: usize = 4096;
 /// Point-in-time durable heavy-backlog census. Cached so a 1 Hz
 /// `IndexStatus` poll cannot turn into repeated state walks.
 #[derive(Debug, Clone, Copy)]
@@ -11183,6 +11188,89 @@ impl Engine {
         )
     }
 
+    /// KI-DOC-OBS-3: retires durable parse-failure rows whose file row is
+    /// gone. Deletes and renames used to drop the file row (and every other
+    /// artifact) while leaving the `b'f'` row behind, so the status census
+    /// kept reporting documents that no longer existed.
+    ///
+    /// Only roots in `roots` are judged. An unregistered root is offline,
+    /// disabled, or deleted, and §53 forbids forgetting its failure state
+    /// while it is away; when the root comes back its rows are judged again.
+    /// A damaged key proves nothing, so it is never removed. `max_checks`
+    /// bounds one pass; the remainder is picked up by the next interval
+    /// instead of stretching a single maintenance tick.
+    pub(crate) fn gc_orphan_parse_fail(
+        state: &dyn ps_engine_state::EngineStateStore,
+        roots: &[u64],
+        max_checks: usize,
+    ) -> Result<u64, String> {
+        if roots.is_empty() || max_checks == 0 {
+            return Ok(0);
+        }
+        let mut ordered: Vec<u64> = roots.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
+        let mut checks_left = max_checks;
+        let mut removed: u64 = 0;
+        for root in ordered {
+            let end = state::parse_fail_prefix_end(root);
+            let mut cursor = state::parse_fail_prefix_start(root);
+            while checks_left > 0 {
+                let page = PARSE_FAIL_GC_PAGE.min(checks_left);
+                let rows = state
+                    .scan_range(&cursor, &end, page)
+                    .map_err(|e| format!("parse fail gc scan failed: {e}"))?;
+                if rows.is_empty() {
+                    break;
+                }
+                checks_left = checks_left.saturating_sub(rows.len());
+                let mut orphans: Vec<Vec<u8>> = Vec::new();
+                for (key, _value) in &rows {
+                    let Some((row_root, object_id)) = state::parse_fail_parse_key(key) else {
+                        continue;
+                    };
+                    match state.get(&state::file_key(row_root, object_id)) {
+                        Ok(None) => orphans.push(key.clone()),
+                        Ok(Some(_)) => {}
+                        Err(e) => return Err(format!("parse fail gc probe failed: {e}")),
+                    }
+                }
+                if !orphans.is_empty() {
+                    state
+                        .remove_batch(&orphans)
+                        .map_err(|e| format!("parse fail gc remove failed: {e}"))?;
+                    removed =
+                        removed.saturating_add(u64::try_from(orphans.len()).unwrap_or(u64::MAX));
+                }
+                if rows.len() < page {
+                    break;
+                }
+                // `rows` was non-empty above and a full page keeps it so; a
+                // missing row here would be a store contract violation.
+                let last = rows.last().expect("scan page is non-empty");
+                cursor = last.0.clone();
+                cursor.push(0);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Maintenance entry point for [`Self::gc_orphan_parse_fail`]: judges only
+    /// live roots and drops the status snapshot when a row was retired, so the
+    /// next Settings poll reports the surviving failures.
+    pub(crate) fn gc_orphan_parse_fail_step(&self) -> Result<u64, String> {
+        let roots = self.registered_roots()?;
+        let removed =
+            Self::gc_orphan_parse_fail(self.state.as_ref(), &roots, PARSE_FAIL_GC_MAX_CHECKS)?;
+        if removed > 0 {
+            *self
+                .parse_fail_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = None;
+        }
+        Ok(removed)
+    }
+
     /// Shared cached census wrapper: reuses a snapshot inside `ttl`, otherwise
     /// walks the plane through `census` and stores the result. A failed scan
     /// leaves the cache untouched, so a broken store surfaces as an error
@@ -18592,6 +18680,272 @@ mod tests {
         state::parse_fail_remove(engine.state.as_ref(), 1, 42).unwrap();
         assert_eq!(observe(&engine), (0, false));
     });
+
+    // KI-DOC-OBS-3: the durable failure row follows its file row's lifecycle.
+    // Historical orphans (deleted before the fix) are retired by a bounded
+    // pass that only judges registered roots, so an offline root keeps its
+    // failure memory (§53).
+    timed_test!(parse_fail_gc_retires_only_rows_without_a_file_row, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-gc-orphans");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        store
+            .put_batch(&[(
+                state::file_key(1, 1),
+                state::FileRecord::ZERO.encode().to_vec(),
+            )])
+            .unwrap();
+        state::parse_fail_put(store.as_ref(), 1, 1, &state::ParseFailRecord::ZERO).unwrap();
+        state::parse_fail_put(store.as_ref(), 1, 2, &state::ParseFailRecord::ZERO).unwrap();
+
+        assert_eq!(
+            Engine::gc_orphan_parse_fail(store.as_ref(), &[1], 64).expect("gc"),
+            1
+        );
+        assert!(
+            state::parse_fail_get(store.as_ref(), 1, 1)
+                .expect("probe")
+                .is_some(),
+            "a live file keeps its failure memory"
+        );
+        assert!(
+            state::parse_fail_get(store.as_ref(), 1, 2)
+                .expect("probe")
+                .is_none(),
+            "a row whose file row is gone is retired"
+        );
+    });
+
+    timed_test!(parse_fail_gc_never_judges_an_unregistered_root, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-gc-offline-root");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        state::parse_fail_put(store.as_ref(), 7, 9, &state::ParseFailRecord::ZERO).unwrap();
+
+        // Root 7 is not in the judged set: its row survives even though no
+        // file row exists, because the volume may simply be unplugged.
+        assert_eq!(
+            Engine::gc_orphan_parse_fail(store.as_ref(), &[1], 64).expect("gc"),
+            0
+        );
+        assert!(
+            state::parse_fail_get(store.as_ref(), 7, 9)
+                .expect("probe")
+                .is_some()
+        );
+        // Once the root is live again the same row is judged and retired.
+        assert_eq!(
+            Engine::gc_orphan_parse_fail(store.as_ref(), &[7], 64).expect("gc"),
+            1
+        );
+        assert!(
+            state::parse_fail_get(store.as_ref(), 7, 9)
+                .expect("probe")
+                .is_none()
+        );
+    });
+
+    timed_test!(parse_fail_gc_budget_defers_the_rest_to_the_next_pass, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-gc-budget");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        for n in 1..=6u64 {
+            state::parse_fail_put(store.as_ref(), 1, n, &state::ParseFailRecord::ZERO).unwrap();
+        }
+
+        // A two-row budget must retire two rows and leave the plane readable.
+        assert_eq!(
+            Engine::gc_orphan_parse_fail(store.as_ref(), &[1], 2).expect("gc"),
+            2
+        );
+        assert_eq!(
+            Engine::gc_orphan_parse_fail(store.as_ref(), &[1], 64).expect("gc"),
+            4,
+            "the next pass drains the remainder"
+        );
+        assert_eq!(
+            Engine::gc_orphan_parse_fail(store.as_ref(), &[1], 64).expect("gc"),
+            0,
+            "a drained plane costs nothing"
+        );
+    });
+
+    timed_test!(parse_fail_gc_skips_damaged_keys, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-gc-damaged");
+        let store = ps_engine_state::open_state_store(
+            ps_engine_state::StateBackend::Redb,
+            &dir.join("state"),
+        )
+        .expect("state opens");
+        // A key that really falls inside root 1's sweep range but cannot be
+        // decoded proves nothing about its file, so the sweep must leave it.
+        let mut damaged_inside = state::parse_fail_prefix_start(1);
+        damaged_inside.push(0xAB);
+        store
+            .put_batch(&[
+                (b"fbad".to_vec(), Vec::new()),
+                (vec![b'f'; 18], Vec::new()),
+                (vec![b'g'; 17], Vec::new()),
+                (damaged_inside.clone(), Vec::new()),
+            ])
+            .unwrap();
+
+        assert_eq!(
+            Engine::gc_orphan_parse_fail(store.as_ref(), &[1], 64).expect("gc"),
+            0,
+            "a damaged key cannot prove its file is gone"
+        );
+        assert!(store.get(b"fbad").expect("probe").is_some());
+        assert!(
+            store
+                .get(damaged_inside.as_slice())
+                .expect("probe")
+                .is_some(),
+            "an undecodable row inside the sweep range survives"
+        );
+    });
+
+    timed_test!(
+        parse_fail_gc_zero_budget_and_empty_root_set_are_noops,
+        60,
+        {
+            let dir = tmp_dir("ps-engine", "parse-fail-gc-noop");
+            let store = ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens");
+            state::parse_fail_put(store.as_ref(), 1, 5, &state::ParseFailRecord::ZERO).unwrap();
+
+            assert_eq!(
+                Engine::gc_orphan_parse_fail(store.as_ref(), &[], 64).expect("gc"),
+                0
+            );
+            assert_eq!(
+                Engine::gc_orphan_parse_fail(store.as_ref(), &[1], 0).expect("gc"),
+                0
+            );
+            assert!(
+                state::parse_fail_get(store.as_ref(), 1, 5)
+                    .expect("probe")
+                    .is_some()
+            );
+        }
+    );
+
+    timed_test!(
+        parse_fail_gc_step_judges_live_roots_and_drops_the_status_snapshot,
+        60,
+        {
+            let dir = tmp_dir("ps-engine", "parse-fail-gc-step");
+            std::fs::create_dir_all(dir.join("root")).expect("root dir");
+            let engine = Arc::new(Engine::open(&dir).expect("engine opens"));
+            state::parse_fail_put(engine.state.as_ref(), 1, 9, &state::ParseFailRecord::ZERO)
+                .unwrap();
+            // A warm status snapshot must not survive a retired row, but a
+            // pass that retires nothing must leave it untouched.
+            *engine
+                .parse_fail_cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()) = Some(DurableCountSnapshot {
+                at: Instant::now(),
+                count: 1,
+                saturated: false,
+            });
+
+            // Nothing is registered yet, so the row belongs to an absent root
+            // and the offline policy must preserve it.
+            assert_eq!(engine.gc_orphan_parse_fail_step().expect("gc"), 0);
+            assert!(
+                state::parse_fail_get(engine.state.as_ref(), 1, 9)
+                    .expect("probe")
+                    .is_some()
+            );
+            assert!(
+                engine
+                    .parse_fail_cache
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .is_some(),
+                "a zero-removal pass keeps the warmed snapshot"
+            );
+
+            Arc::clone(&engine)
+                .register_root(
+                    1,
+                    dir.join("root"),
+                    WatchMode::Native,
+                    8,
+                    indexer::IndexerConfig::default(),
+                )
+                .expect("register");
+
+            assert_eq!(engine.gc_orphan_parse_fail_step().expect("gc"), 1);
+            assert!(
+                state::parse_fail_get(engine.state.as_ref(), 1, 9)
+                    .expect("probe")
+                    .is_none(),
+                "the live root's orphan is retired"
+            );
+            assert!(
+                engine
+                    .parse_fail_cache
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .is_none(),
+                "a removal invalidates the status snapshot"
+            );
+        }
+    );
+
+    // The sweep runs inside the maintenance tick, so both store faults must
+    // surface as an error (warn-and-retry) instead of silently retiring or
+    // keeping orphan rows.
+    timed_test!(parse_fail_gc_surfaces_scan_failures, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-gc-scan-error");
+        let store = FailScanStore {
+            inner: ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens"),
+            fail_scan: std::sync::atomic::AtomicBool::new(false),
+        };
+        state::parse_fail_put(&store, 1, 5, &state::ParseFailRecord::ZERO).unwrap();
+        store
+            .fail_scan
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = Engine::gc_orphan_parse_fail(&store, &[1], 64).expect_err("scan error");
+        assert!(err.contains("parse fail gc scan failed"), "{err}");
+    });
+
+    timed_test!(parse_fail_gc_surfaces_probe_failures, 60, {
+        let dir = tmp_dir("ps-engine", "parse-fail-gc-get-error");
+        let store = FailGetStore {
+            inner: ps_engine_state::open_state_store(
+                ps_engine_state::StateBackend::Redb,
+                &dir.join("state"),
+            )
+            .expect("state opens"),
+            fail_get: std::sync::atomic::AtomicBool::new(false),
+        };
+        state::parse_fail_put(&store, 1, 5, &state::ParseFailRecord::ZERO).unwrap();
+        store
+            .fail_get
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = Engine::gc_orphan_parse_fail(&store, &[1], 64).expect_err("probe error");
+        assert!(err.contains("parse fail gc probe failed"), "{err}");
+    });
+
     #[test]
     fn index_status_default_reports_heavy_enabled() {
         let status = IndexStatus::default();
