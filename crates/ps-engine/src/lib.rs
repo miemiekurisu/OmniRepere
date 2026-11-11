@@ -2630,28 +2630,94 @@ fn section_label_for_wire(section: Option<&str>) -> Option<String> {
 ///
 /// Page and section chunks arrive in extraction order, and the first runs are
 /// often page numbers, running heads, or footers while the substantive body
-/// sits further down. Ranking by trimmed length spends the small segment budget
-/// on the densest text, then restores reading order so the answer still reads
-/// top-to-bottom. Equal lengths keep the earlier chunk, so the choice is
-/// deterministic and never depends on hash or sort instability.
-fn select_preview_segments(segments: &[String], matches: &[usize], cap: usize) -> Vec<usize> {
+/// sits further down. Ranking by trimmed length would then spend the small
+/// budget on table-of-contents leader dots, which are long but carry no words.
+/// Rank by informative characters (letters and CJK, i.e. what a reader can
+/// actually use), break ties by trimmed length, then restore reading order so
+/// the answer still reads top-to-bottom. Ties keep the earlier chunk, so the
+/// choice is deterministic and never depends on hash or sort instability.
+fn select_preview_segments(
+    segments: &[String],
+    matches: &[usize],
+    cap: usize,
+    repeated: Option<&HashSet<String>>,
+) -> Vec<usize> {
     if cap == 0 || matches.is_empty() {
         return Vec::new();
     }
-    let mut ranked: Vec<(usize, usize)> = matches
+    let mut ranked: Vec<(u8, usize, usize, usize)> = matches
         .iter()
         .map(|index| {
-            let length = segments
-                .get(*index)
-                .map_or(0, |text| text.trim().chars().count());
-            (*index, length)
+            let text = segments.get(*index).map_or("", String::as_str).trim();
+            let informative = text.chars().filter(|c| c.is_alphanumeric()).count();
+            let unique: u8 = match repeated {
+                Some(table) if table.contains(text) => 0,
+                _ => 1,
+            };
+            (unique, informative, text.chars().count(), *index)
         })
         .collect();
-    ranked.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    ranked.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then(right.1.cmp(&left.1))
+            .then(right.2.cmp(&left.2))
+            .then(left.3.cmp(&right.3))
+    });
     ranked.truncate(cap.min(matches.len()));
-    let mut selected: Vec<usize> = ranked.into_iter().map(|(index, _)| index).collect();
+    let mut selected: Vec<usize> = ranked.into_iter().map(|(_, _, _, index)| index).collect();
     selected.sort_unstable();
     selected
+}
+
+/// How many distinct sections a text must appear in before it counts as page
+/// furniture (running heads, footers, disclaimers) instead of content.
+const REPEATED_SECTION_TEXT_MIN: u32 = 3;
+
+/// Hard cap on distinct texts tracked while looking for furniture.
+const MAX_REPEATED_TEXT_TRACKED: usize = 262_144;
+
+/// Collect segment texts that repeat across several sections.
+///
+/// A PDF text layer repeats the same disclaimer footer on every page. Those
+/// lines contain real letters, so a substance ranking would otherwise spend the
+/// preview budget on them. Only exact repeats count, and the table is capped, so
+/// a pathological document cannot grow it without bound.
+fn repeated_section_texts(sections: &[String], segments: &[String]) -> HashSet<String> {
+    let mut seen: HashMap<&str, (u32, usize)> = HashMap::new();
+    let mut current_label: Option<&str> = None;
+    let mut ordinal = 0usize;
+    for (index, segment) in segments.iter().enumerate() {
+        let Some(label) = sections.get(index) else {
+            continue;
+        };
+        if current_label != Some(label.as_str()) {
+            ordinal = ordinal.saturating_add(1);
+            current_label = Some(label.as_str());
+        }
+        let text = segment.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match seen.get_mut(text) {
+            Some((count, last)) => {
+                if *last != ordinal {
+                    *count = count.saturating_add(1);
+                    *last = ordinal;
+                }
+            }
+            None => {
+                if seen.len() < MAX_REPEATED_TEXT_TRACKED {
+                    seen.insert(text, (1, ordinal));
+                }
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, (count, _))| *count >= REPEATED_SECTION_TEXT_MIN)
+        .map(|(text, _)| text.to_owned())
+        .collect()
 }
 
 /// Display priority for evidence kinds: the most explanatory field wins
@@ -9607,7 +9673,13 @@ impl Engine {
             // existing "no text" answer through the prefix path.
             return Ok(PreviewReparse::Fallback);
         }
-        let selected = select_preview_segments(&extracted.segments, &matches, MAX_PREVIEW_SEGMENTS);
+        let repeated = repeated_section_texts(&extracted.sections, &extracted.segments);
+        let selected = select_preview_segments(
+            &extracted.segments,
+            &matches,
+            MAX_PREVIEW_SEGMENTS,
+            Some(&repeated),
+        );
         let mut segments: Vec<DocumentPreviewSegment> = Vec::new();
         let mut used = 0usize;
         let mut truncated_segments = 0u32;
@@ -21696,7 +21768,7 @@ mod tests {
     }
 
     #[test]
-    fn select_preview_segments_ranks_by_length_then_keeps_reading_order() {
+    fn select_preview_segments_ranks_by_substance_then_keeps_reading_order() {
         let segments = vec![
             "2".to_owned(),
             "请仔细阅读在本报告尾部的重要声明".to_owned(),
@@ -21705,28 +21777,118 @@ mod tests {
             "正文第二段也较长，说明产业图谱产品的竞争格局".to_owned(),
         ];
         let matches = vec![0usize, 1, 2, 3, 4];
-        let selected = select_preview_segments(&segments, &matches, 3);
+        let selected = select_preview_segments(&segments, &matches, 3, None);
         assert_eq!(selected, vec![1, 3, 4]);
     }
 
     #[test]
+    fn select_preview_segments_ignores_long_runs_of_leader_dots() {
+        // A table-of-contents page: the dot rows are the longest strings on the
+        // page but carry no words, so a length-only ranking would spend the
+        // whole budget on them (observed on a real PDF page:2 preview).
+        let dots = format!("{} {}", "目录条目".to_owned(), ".".repeat(100));
+        let segments = vec![
+            "2".to_owned(),
+            dots,
+            "第一部分 研究背景与方法论".to_owned(),
+            "1.1 知识图谱的技术演进路径".to_owned(),
+        ];
+        let matches = vec![0usize, 1, 2, 3];
+        let selected = select_preview_segments(&segments, &matches, 2, None);
+        assert_eq!(selected, vec![2, 3]);
+    }
+
+    #[test]
+    fn select_preview_segments_breaks_informative_ties_by_length() {
+        let segments = vec!["aa".to_owned(), "  aaaa  ".to_owned(), "aaaa".to_owned()];
+        let matches = vec![0usize, 1, 2];
+        assert_eq!(
+            select_preview_segments(&segments, &matches, 2, None),
+            vec![1, 2],
+            "trimmed length breaks an equal informative count, then index order"
+        );
+    }
+    #[test]
+    fn repeated_section_texts_finds_furniture_and_ignores_body() {
+        let sections: Vec<String> = ["page-1", "page-1", "page-2", "page-3", "page-4"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let segments: Vec<String> = [
+            "请仔细阅读在本报告尾部的重要声明",
+            "第一页正文内容",
+            "请仔细阅读在本报告尾部的重要声明",
+            "请仔细阅读在本报告尾部的重要声明",
+            "另一个正文段落",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let repeated = repeated_section_texts(&sections, &segments);
+        assert_eq!(repeated.len(), 1);
+        assert!(repeated.contains("请仔细阅读在本报告尾部的重要声明"));
+        assert!(!repeated.contains("第一页正文内容"));
+    }
+
+    #[test]
+    fn repeated_section_texts_needs_distinct_sections_and_is_bounded() {
+        let sections: Vec<String> = ["page-1", "page-1", "page-2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let segments: Vec<String> = ["同一页重复行", "同一页重复行", "同一页重复行"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            repeated_section_texts(&sections, &segments).is_empty(),
+            "two distinct sections are below the furniture threshold"
+        );
+        assert!(repeated_section_texts(&[], &segments).is_empty());
+        let blanks: Vec<String> = ["  ", ""].into_iter().map(str::to_owned).collect();
+        let one: Vec<String> = vec!["page-1".to_owned()];
+        assert!(repeated_section_texts(&one, &blanks).is_empty());
+    }
+
+    #[test]
+    fn select_preview_segments_demotes_repeated_furniture() {
+        let furniture = "请仔细阅读在本报告尾部的重要声明";
+        let segments = vec![furniture.to_owned(), "（二）图谱分类与技术应用".to_owned()];
+        let matches = vec![0usize, 1];
+        let mut table: HashSet<String> = HashSet::new();
+        table.insert(furniture.to_owned());
+        assert_eq!(
+            select_preview_segments(&segments, &matches, 1, Some(&table)),
+            vec![1],
+            "a longer footer loses to unique page content"
+        );
+        assert_eq!(
+            select_preview_segments(&segments, &matches, 1, None),
+            vec![0],
+            "without the table the longer text still wins"
+        );
+    }
+    #[test]
     fn select_preview_segments_is_bounded_and_deterministic_on_ties() {
         let segments = vec!["aa".to_owned(), "bb".to_owned(), "c".to_owned()];
         let matches = vec![0usize, 1, 2];
-        assert_eq!(select_preview_segments(&segments, &matches, 2), vec![0, 1]);
         assert_eq!(
-            select_preview_segments(&segments, &matches, 9),
+            select_preview_segments(&segments, &matches, 2, None),
+            vec![0, 1]
+        );
+        assert_eq!(
+            select_preview_segments(&segments, &matches, 9, None),
             vec![0, 1, 2]
         );
-        assert!(select_preview_segments(&segments, &matches, 0).is_empty());
-        assert!(select_preview_segments(&segments, &[], 3).is_empty());
+        assert!(select_preview_segments(&segments, &matches, 0, None).is_empty());
+        assert!(select_preview_segments(&segments, &[], 3, None).is_empty());
         assert_eq!(
-            select_preview_segments(&segments, &[2usize], 3),
+            select_preview_segments(&segments, &[2usize], 3, None),
             vec![2],
             "a shorter single match is still the answer"
         );
         assert_eq!(
-            select_preview_segments(&segments, &[0usize, 7], 2),
+            select_preview_segments(&segments, &[0usize, 7], 2, None),
             vec![0, 7],
             "an out-of-range index counts as empty text but never panics"
         );
