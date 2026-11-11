@@ -1568,24 +1568,92 @@ fn find_preview_hit<'a>(
         })
 }
 
+/// Upper bound on lookup tokens derived from one file name: a diagnostic probe
+/// must never turn a pathological name into an unbounded query.
+const MAX_PREVIEW_LOOKUP_TOKENS: usize = 8;
+
+/// Split a file stem into the word-ish tokens a lexical backend can match.
+///
+/// `合同--续保模型` and `三化子项目-XX项目进展模板` are ordinary real names, but
+/// the query grammar reads the punctuation-laden stem as a single term and
+/// returns nothing. Splitting on every non-alphanumeric run (CJK counts as
+/// alphanumeric) yields terms the index actually holds.
+fn preview_lookup_tokens(stem: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for token in stem.split(|c: char| !c.is_alphanumeric()) {
+        if token.is_empty() || tokens.iter().any(|seen| seen == token) {
+            continue;
+        }
+        if tokens.len() >= MAX_PREVIEW_LOOKUP_TOKENS {
+            break;
+        }
+        tokens.push(token.to_owned());
+    }
+    tokens
+}
+
+fn push_preview_query(queries: &mut Vec<String>, candidate: &str) {
+    if !candidate.is_empty() && !queries.iter().any(|seen| seen == candidate) {
+        queries.push(candidate.to_owned());
+    }
+}
+
+/// Ordered fallbacks that make the indexed row for `path` reachable.
+///
+/// Identity is still decided by `object_id`; these queries only have to surface
+/// the row. The raw stem comes first (it is the most precise), then the
+/// token-joined form (space means AND, which narrows a 200-row page), then the
+/// single longest token as a last resort.
+fn preview_lookup_queries(path: &str) -> Vec<String> {
+    let stem = preview_lookup_query(path);
+    let tokens = preview_lookup_tokens(&stem);
+    let mut queries: Vec<String> = Vec::new();
+    if stem.chars().any(char::is_alphanumeric) {
+        push_preview_query(&mut queries, &stem);
+    }
+    match tokens.len() {
+        0 => {}
+        1 => push_preview_query(&mut queries, &tokens[0]),
+        _ => {
+            push_preview_query(&mut queries, &tokens.join(" "));
+            let mut longest = 0usize;
+            for (index, token) in tokens.iter().enumerate() {
+                if token.chars().count() > tokens[longest].chars().count() {
+                    longest = index;
+                }
+            }
+            push_preview_query(&mut queries, &tokens[longest]);
+        }
+    }
+    queries
+}
+
 fn resolve_preview_hit(
     conn: &mut ps_ipc::Connection,
     path: &str,
 ) -> anyhow::Result<ps_ipc::SearchHit> {
-    let query = preview_lookup_query(path);
-    if query.is_empty() {
-        bail!("doc-preview needs a file path, got {path:?}");
+    let queries = preview_lookup_queries(path);
+    if queries.is_empty() {
+        bail!("doc-preview could not derive a lexical lookup from {path:?}");
     }
-    match conn.request(Request::Search {
-        query: query.clone(),
-        top_k: DOC_PREVIEW_LOOKUP_TOP_K,
-    })? {
-        Response::SearchFound { hits, .. } => match find_preview_hit(&hits, path) {
-            Some(hit) => Ok(hit.clone()),
-            None => bail!("no indexed row matches {path:?} (lookup query {query:?})"),
-        },
-        Response::Error { message } => bail!("doc-preview lookup rejected: {message}"),
-        _ => bail!("unexpected response to doc-preview lookup"),
+    let mut rejected: Option<String> = None;
+    for query in &queries {
+        match conn.request(Request::Search {
+            query: query.clone(),
+            top_k: DOC_PREVIEW_LOOKUP_TOP_K,
+        })? {
+            Response::SearchFound { hits, .. } => {
+                if let Some(hit) = find_preview_hit(&hits, path) {
+                    return Ok(hit.clone());
+                }
+            }
+            Response::Error { message } => rejected = Some(message),
+            _ => bail!("unexpected response to doc-preview lookup"),
+        }
+    }
+    match rejected {
+        Some(message) => bail!("doc-preview lookup rejected: {message}"),
+        None => bail!("no indexed row matches {path:?} (lookup queries {queries:?})"),
     }
 }
 
@@ -2633,6 +2701,56 @@ mod tests {
         assert_eq!(preview_lookup_query("dir\\"), "dir");
         assert_eq!(preview_lookup_query("\\\\"), "");
         assert_eq!(preview_lookup_query(""), "");
+    }
+
+    #[test]
+    fn preview_lookup_tokens_split_on_punctuation_and_cap_the_count() {
+        assert_eq!(preview_lookup_tokens("报告"), vec!["报告".to_owned()]);
+        assert_eq!(
+            preview_lookup_tokens("合同--续保模型"),
+            vec!["合同".to_owned(), "续保模型".to_owned()]
+        );
+        assert_eq!(
+            preview_lookup_tokens("三化子项目-XX项目进展模板"),
+            vec!["三化子项目".to_owned(), "XX项目进展模板".to_owned()]
+        );
+        assert_eq!(preview_lookup_tokens("a__a"), vec!["a".to_owned()]);
+        assert!(preview_lookup_tokens("").is_empty());
+        assert!(preview_lookup_tokens("---__ ---").is_empty());
+        assert_eq!(
+            preview_lookup_tokens(".gitignore"),
+            vec!["gitignore".to_owned()]
+        );
+        let many = (0..12)
+            .map(|index| format!("t{index}"))
+            .collect::<Vec<_>>()
+            .join("-");
+        assert_eq!(
+            preview_lookup_tokens(&many).len(),
+            MAX_PREVIEW_LOOKUP_TOKENS
+        );
+    }
+
+    #[test]
+    fn preview_lookup_queries_fall_back_from_stem_to_tokens() {
+        assert_eq!(
+            preview_lookup_queries("C:\\a\\b\\report.pdf"),
+            vec!["report".to_owned()]
+        );
+        assert_eq!(
+            preview_lookup_queries("D:/a/合同--续保模型.docx"),
+            vec![
+                "合同--续保模型".to_owned(),
+                "合同 续保模型".to_owned(),
+                "续保模型".to_owned()
+            ]
+        );
+        assert_eq!(
+            preview_lookup_queries("/only/.gitignore"),
+            vec![".gitignore".to_owned(), "gitignore".to_owned()]
+        );
+        assert!(preview_lookup_queries("---__.txt").is_empty());
+        assert!(preview_lookup_queries("").is_empty());
     }
 
     #[test]
