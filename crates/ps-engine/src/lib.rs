@@ -21672,6 +21672,61 @@ mod tests {
         assert_eq!(content.segments[0].locator, PreviewLocator::None);
     }
 
+    #[test]
+    fn document_preview_request_answers_a_verified_slide_locator() {
+        // The engine-level reparse test proves playback order; this one proves the
+        // same answer survives the `Request::DocumentPreview` dispatch path the
+        // daemon actually serves, including the identity guard fields on the wire.
+        let engine = make_engine("document-preview-dispatch-slide");
+        let dir = tmp_dir("ps-engine", "document-preview-dispatch-slide-fixture");
+        // Member slide1.xml is played second; slide2.xml is played first.
+        let file = write_pptx_fixture(
+            &dir,
+            "dispatch.pptx",
+            &[("slide1.xml", "member one"), ("slide2.xml", "member two")],
+            &[1, 0],
+        );
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 2);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "member one member two".as_bytes(),
+            )
+            .expect("textstore put");
+        let (size, mtime) = preview_expectations(&file);
+
+        let Response::DocumentPreviewContent { content } =
+            engine.handle(Request::DocumentPreview {
+                root_id: root,
+                object_id,
+                path,
+                expected_size: size,
+                expected_mtime_ms: mtime,
+                segment_id: None,
+                locator: PreviewLocator::Slide(1),
+                mode: ps_ipc::PreviewMode::TextContext,
+                max_chars: 256,
+            })
+        else {
+            panic!("DocumentPreview must answer DocumentPreviewContent");
+        };
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(
+            content.source,
+            Some(PreviewSource::Reparse),
+            "a verified slide locator must be re-parsed, not served as a body prefix"
+        );
+        assert_eq!(content.segments[0].locator, PreviewLocator::Slide(1));
+        assert!(
+            content.segments[0].text.contains("member two"),
+            "first played slide must reach the client: {:?}",
+            content.segments[0].text
+        );
+    }
+
     // ---- PR-2: `root_id == 0` root resolution --------------------------
     //
     // The search wire carries no root id, so a document preview request may

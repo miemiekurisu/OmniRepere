@@ -85,11 +85,14 @@
 | 测试 | 命令 | 结果 |
 |---|---|---|
 | engine slide 单测 | `cargo test -p ps-engine --lib slide` | **13 passed / 0 failed**（881 filtered out） |
+| IPC dispatch 正向往返 | `cargo test -p ps-engine --lib document_preview_request` | **2 passed / 0 failed** |
 | IPC 全量 | `cargo test -p ps-ipc` | **102 + 4 passed / 0 failed** |
 | LogicProbe 证据链 | `--logic-probe --case docevidence` | **44 passed / 0 failed** |
 | LogicProbe 预览 | `--logic-probe --case docpreview` | **35 passed / 0 failed** |
 
 LogicProbe 在 XAML 初始化前执行，不创建窗口、不激活窗口、不连接 daemon，因此不干扰真实鼠标键盘与前台窗口。
+
+`document_preview_request_answers_a_verified_slide_locator` 覆盖 `engine.handle(Request::DocumentPreview)` 的真实分发路径：真实 PPTX fixture（放映顺序与成员编号相反）+ 身份守卫字段（size/mtime）→ `source=Reparse`、`segments[0].locator=Slide(1)`、正文为第一张放映内容。这补齐了「引擎层重解析正确、但 IPC 分发层未验证」的缺口。
 
 ```powershell
 $r = '_tmp\staging\OmniRepere\Release'
@@ -124,7 +127,7 @@ Get-Content $o | Select-Object -Last 1
 
 ## 6. 验证缺口（如实记录）
 
-1. **未做真实 daemon 的 `DocumentPreview(Slide)` 往返实测**。CLI `ps.exe search` 不打印 `slide` 字段，`apps/ps-cli/src/main.rs` 中无 `slide`/`section` 字样，因此无法从命令行直接观测端到端页号。当前页级标签的证据是 Rust 单元测试 + LogicProbe，不是 daemon 真实请求链路。
+1. **引擎内部 IPC 分发层已覆盖**（`document_preview_request_answers_a_verified_slide_locator`），但仍**未做真实 `personal-queryd` 进程的跨进程往返实测**：CLI `ps.exe search` 不打印 `slide` 字段，`apps/ps-cli/src/main.rs` 中无 `slide`/`section` 字样，无法从命令行直接观测端到端页号。剩余差一段是「真实 daemon 进程 + 真实命名管道的编解码」，不是引擎语义。
 2. 磁盘上的 section 不保证明文存储，未能直接从 `textstore` 二进制确认 `slide-N` 字面量。
 3. GUI 内肉眼确认“点第 2 页跳转到第 2 页幻灯片”尚未由人工完成。
 
