@@ -201,6 +201,20 @@ generations object=44487 content=44047
 2. 生成侧限制 `max_new_tokens`，并在重复检测命中时按空描述处理，不写入 content。
 3. 修复后只重算受影响图片的 caption 段，不做全量重索引；需先量出受影响对象数再决定。
 
+#### 受影响对象量化（2026-11-11，staging 索引 generation=44487）
+
+用 daemon 路径的 `search --top-k 500` 对两种污染形态分别取证，并按 `object_id` 去重：
+
+| 形态 | 查询 | 命中对象数 |
+|---|---|---:|
+| 提示词原样回显（`为搜索索引客观描述画面：`） | `为搜索索引客观描述画面` | 45 |
+| 退化重复（`搜索索引的搜索索引`） | `搜索索引的搜索索引` | 7 |
+| **去重并集** | — | **47** |
+
+补充：`data/textstore`（351.3 MB / 25061 个小文件）中 39 个文件含提示词回显串，与上面的 45 个 content 命中
+部分重叠（textstore 只保存长正文，短 caption 只在 content 索引里）。结论是污染面很小，**按对象定点重算
+caption 段即可，不需要全量重索引**；这也把修复成本从小时级降到分钟级。
+
 ### 6.6 遗留问题定性：`parse_failures=318`（KI-2026-11-11-OBS-4）
 
 重启后的首个维护节拍执行了 parse-fail orphan sweep（单趟预算 4096 行，远大于 318），`indexd.log` 没有出现 `retired orphaned parse-failure rows`，即 `removed=0`。
