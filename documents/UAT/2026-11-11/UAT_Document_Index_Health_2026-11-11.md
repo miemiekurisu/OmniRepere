@@ -146,3 +146,26 @@ extract_errors_session=0
 `object-index/` 297.0 MB（124 文件）；`content-index/` 1.169 GB（258 文件）。
 
 磁盘余量：D: 4.80 GB、C: 8.79 GB。`content-index` 下一次大合并约需 1.1 GiB 临时空间，D: 仍在警戒区。
+
+## 8. 19:08 CST 稳态确认（首轮索引已结束）
+
+采样来源：`_tmp/e2e-measure/staging-watch.jsonl`（300 s 节拍），三次连续读数与 `ps.exe index-status` 复核。
+
+| 时刻 (CST) | OmniRepere Private/WS | indexd Private/WS/CPU s | queryd Private/WS/CPU s | searchd Private/WS |
+|---|---|---|---|---|
+| 18:54:37 | 78.6 / 57.3 MB | 159.4 / 57.1 MB / 99.0 | 163.4 / 88.0 MB / 1.4 | 2.1 / 21.6 MB |
+| 18:59:37 | 78.6 / 57.3 MB | 159.4 / 57.3 MB / 101.5 | 163.4 / 88.0 MB / 1.4 | 2.1 / 21.6 MB |
+| 19:04:38 | 78.6 / 57.3 MB | 159.4 / 57.3 MB / 105.7 | 163.4 / 30.4 MB / 1.4 | 2.1 / 21.6 MB |
+
+1. **索引确已结束**：三轮 `index-status` 完全一致 —— `object_docs=140436 content_docs=1289208 pending=0
+   heavy=0 heavy_in_flight=0 heavy_done=19865 census_settled=true parse_failures=318
+   extract_errors_session=0`；`generations object=44490 content=44048`。
+2. **写入已停**：`data/logs/indexd.log` 最后写入 17:48:46，`data/engine-state/engine.redb` 最后写入 18:23:05；
+   33 分钟内无新增文件写入。
+3. **静置 CPU**：18:54→19:04 的 600 s 内 indexd CPU 秒 99.0→105.7，约 **0.011 核**，来自每小时维护 tick；
+   GUI 1.3→1.4 s（约 0.0002 核）。无后台重扫迹象。
+4. **内存**：queryd Working Set 88.0→30.4 MiB 属系统工作集修剪，Private 无变化；四个进程 Private 合计
+   约 **403.5 MB**，与 §8 的 687 MiB WS 基线（缓存仍热）相比更接近真实静置。
+5. **日志**：每轮 `log_deltas` 为空，会话内（`^2026-11-11T`）无 ERROR/WARN。
+6. **磁盘**：D: 余量 4.80 GB，仍在警戒区；`content-index` 下一次大合并约需 1.1 GiB 临时空间，
+   未观察到索引侧继续吃盘。
