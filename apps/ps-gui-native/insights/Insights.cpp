@@ -433,6 +433,9 @@ namespace omni::insights
             if (hit.page.has_value()) {
                 entry.locator = L"第 " + std::to_wstring(*hit.page) + L" 页";
             }
+            else if (hit.slide.has_value()) {
+                entry.locator = L"第 " + std::to_wstring(*hit.slide) + L" 张幻灯片";
+            }
             else if (hit.bestTimestampSeconds.has_value()) {
                 entry.locator = FormatSeconds(*hit.bestTimestampSeconds);
             }

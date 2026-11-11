@@ -498,6 +498,11 @@ pub struct MatchEvidence {
     /// "第 N 页" line.
     #[serde(default)]
     pub page_no: Option<u32>,
+    /// PR-4: 1-based PPTX slide in verified playback order (`slide-N`
+    /// section). `None` for non-PPTX and flat-fallback decks — the row then
+    /// honestly omits the "第 N 张幻灯片" line.
+    #[serde(default)]
+    pub slide_no: Option<u32>,
 }
 
 /// One matched video scene over the wire (doc §40.2): the start second
@@ -5101,6 +5106,7 @@ mod tests {
             extra_matches: 2,
             best_ts_secs: Some(1_114),
             page_no: None,
+            slide_no: None,
             scenes: vec![
                 SceneView {
                     start_s: 1_114,
@@ -5126,6 +5132,7 @@ mod tests {
             snippet: "保险".into(),
             extra_matches: 0,
             page_no: Some(17),
+            slide_no: None,
             ..Default::default()
         };
         let bytes = postcard::to_allocvec(&paged).unwrap();
@@ -5135,6 +5142,7 @@ mod tests {
         );
         let plain = MatchEvidence {
             page_no: None,
+            slide_no: None,
             ..Default::default()
         };
         let bytes = postcard::to_allocvec(&plain).unwrap();

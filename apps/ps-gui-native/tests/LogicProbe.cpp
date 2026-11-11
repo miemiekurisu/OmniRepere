@@ -2508,6 +2508,11 @@ namespace
             L"docevidence.pptx_body_is_typed");
         Check(!slideEntries.empty() && slideEntries[0].locator.empty(),
             L"docevidence.pptx_invents_no_slide");
+        auto positionedSlide = bodyHit(L"deck.pptx");
+        positionedSlide.slide = 3u;
+        auto const positionedEntries = BuildMatches(positionedSlide);
+        Check(!positionedEntries.empty() && positionedEntries[0].locator == L"第 3 张幻灯片",
+            L"docevidence.pptx_slide_locator_preserved");
 
         CheckEq(EvidenceSourceLabel(bodyHit(L"memo.docx")), L"Word 文档正文",
             L"docevidence.docx_body_is_typed");
@@ -4097,6 +4102,7 @@ namespace
                 writer.String(L"text");
             }
             writer.Byte(0u);
+            writer.Byte(0u);
             return writer.Bytes();
         };
         // Named locals, not temporaries: ByteReader borrows the buffer, so a payload that dies at
@@ -4113,6 +4119,51 @@ namespace
             SearchResult result;
             DecodeEvidence(reader, result);
         }), L"wire.scene_count_at_max_is_accepted");
+
+        auto const slideProbe = [](std::uint64_t slide)
+        {
+            ByteWriter writer;
+            writer.Byte(1u);
+            writer.String(L"body");
+            writer.String(L"slide text");
+            writer.Varint(0u);
+            writer.Byte(0u);
+            writer.Varint(0u);
+            writer.Byte(0u);
+            if (slide != 0u) {
+                writer.Byte(1u);
+                writer.Varint(slide);
+            }
+            else {
+                writer.Byte(0u);
+            }
+            return writer.Bytes();
+        };
+        const std::vector<std::uint8_t> slidePayload = slideProbe(7u);
+        ByteReader slideReader{ slidePayload };
+        SearchResult slideResult;
+        DecodeEvidence(slideReader, slideResult);
+        Check(slideResult.slide.has_value() && *slideResult.slide == 7u,
+            L"wire.slide_number_decodes");
+        const std::vector<std::uint8_t> invalidSlidePayload =
+            [] {
+                ByteWriter writer;
+                writer.Byte(1u);
+                writer.String(L"body");
+                writer.String(L"slide text");
+                writer.Varint(0u);
+                writer.Byte(0u);
+                writer.Varint(0u);
+                writer.Byte(0u);
+                writer.Byte(1u);
+                writer.Varint(0u);
+                return writer.Bytes();
+            }();
+        Check(Throws([&invalidSlidePayload]() {
+            ByteReader reader{ invalidSlidePayload };
+            SearchResult result;
+            DecodeEvidence(reader, result);
+        }), L"wire.zero_slide_number_is_rejected");
 
         ByteWriter grouped;
         grouped.Varint(29u);

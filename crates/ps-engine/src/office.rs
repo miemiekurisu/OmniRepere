@@ -15,6 +15,7 @@
 //! (.doc/.ppt/.xls) and macro variants (.docm/…) stay object-only:
 //! macros and obfuscation make them a separate later surface.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 use flate2::read::DeflateDecoder;
@@ -108,16 +109,17 @@ pub fn format_for(ext: &str) -> Option<&'static DocumentFormat> {
         .find(|format| format.ext == lowered.as_str())
 }
 
-/// True when no archive member's path elements traverse (`..`) or live
-/// in a relationship directory (`_rels`). Path-safety applies to every
-/// kind uniformly.
-fn member_path_is_plain(name: &[u8]) -> bool {
+/// True when no archive member's path element traverses `..`; `_rels`
+/// relationship parts are rejected too unless the caller reads them by
+/// name (PPTX playback order). Relationship parts are only ever read,
+/// never written, so allowing them adds no zip-slip surface.
+fn member_path_is_safe(name: &[u8], allow_rels: bool) -> bool {
     let mut segment = Vec::new();
     for &b in name {
         match b {
             b'\\' => return false,
             b'/' => {
-                if segment == b".." || segment.starts_with(b"_rels") {
+                if !segment_is_safe(&segment, allow_rels) {
                     return false;
                 }
                 segment.clear();
@@ -125,7 +127,11 @@ fn member_path_is_plain(name: &[u8]) -> bool {
             _ => segment.push(b),
         }
     }
-    !(segment == b".." || segment.starts_with(b"_rels"))
+    segment_is_safe(&segment, allow_rels)
+}
+
+fn segment_is_safe(segment: &[u8], allow_rels: bool) -> bool {
+    !segment.eq(b"..") && (allow_rels || !segment.starts_with(b"_rels"))
 }
 
 /// Extracts normalized plain text from an OOXML container. Returns the
@@ -135,9 +141,56 @@ pub fn extract_office(
     ext: &str,
     max_text_chars: usize,
 ) -> Result<(String, bool), OfficeError> {
+    let (sections, truncated) = extract_office_sections(bytes, ext, max_text_chars)?;
+    let mut out = String::new();
+    for section in sections {
+        out.push_str(&section.text);
+    }
+    Ok((out, truncated))
+}
+
+/// One ordered text unit of an OOXML container. `section` is the verified
+/// locator (`slide-N`, 1-based presentation order) or empty for flat kinds
+/// (docx/xlsx, and a pptx whose presentation order cannot be proven);
+/// `text` is its body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfficeSection {
+    pub section: String,
+    pub text: String,
+}
+
+/// Extracts ordered text sections from an OOXML container. PPTX follows the
+/// presentation part's playback order; every other kind — and a PPTX whose
+/// order cannot be verified — returns one flat, label-less section, so a
+/// corrupt manifest degrades to text recall instead of a fabricated `slide-N`.
+pub fn extract_office_sections(
+    bytes: &[u8],
+    ext: &str,
+    max_text_chars: usize,
+) -> Result<(Vec<OfficeSection>, bool), OfficeError> {
     let format = format_for(ext).ok_or_else(|| {
         OfficeError::Unsupported(format!("no registered OOXML format for .{ext}"))
     })?;
+    if format.ext == "pptx"
+        && let Some(ordered) = extract_pptx_sections(bytes, format, max_text_chars)?
+    {
+        return Ok(ordered);
+    }
+    let (text, truncated) = extract_office_flat(bytes, format, max_text_chars)?;
+    Ok((
+        vec![OfficeSection {
+            section: String::new(),
+            text,
+        }],
+        truncated,
+    ))
+}
+
+fn extract_office_flat(
+    bytes: &[u8],
+    format: &DocumentFormat,
+    max_text_chars: usize,
+) -> Result<(String, bool), OfficeError> {
     let entries = target_entries(bytes, format)?;
     // Exact-member kinds REQUIRE their part: a docx/xlsx without it is a
     // corrupt container, not empty text. Slide kinds may legibly have
@@ -170,6 +223,360 @@ pub fn extract_office(
     Ok((out, truncated))
 }
 
+// -- PPTX presentation order (PR-4) --------------------------------------
+//
+// `ppt/slides/slideN.xml` numbering is NOT playback order: PowerPoint may
+// reorder, hide, or duplicate slides without renumbering parts. Playback
+// order lives in `ppt/presentation.xml` (`p:sldIdLst`) as relationship ids
+// that `ppt/_rels/presentation.xml.rels` maps to slide parts. Only that
+// mapping mints `slide-N`; when it cannot be proven the file falls back to
+// flat archive-order text, never to a guessed position.
+
+/// Presentation manifest cap: the part holds ids only, never slide text.
+const PRESENTATION_PART_CAP: u64 = 4 * 1024 * 1024;
+/// Presentation relationship-part cap (one record per package part).
+const PRESENTATION_RELS_CAP: u64 = 4 * 1024 * 1024;
+/// Hard cap on ordered slides carried out of one manifest.
+const MAX_SLIDES: usize = 4_096;
+
+/// Reads the presentation manifest and returns ordered slide sections, or
+/// `None` when the order cannot be verified (missing/oversized manifest or
+/// relationship part, unmapped id, unsafe target, missing slide member).
+fn extract_pptx_sections(
+    bytes: &[u8],
+    format: &DocumentFormat,
+    max_text_chars: usize,
+) -> Result<Option<(Vec<OfficeSection>, bool)>, OfficeError> {
+    let entries = all_zip_entries_allow_rels(bytes)?;
+    let (Some(presentation), Some(rels)) = (
+        find_zip_entry(&entries, "ppt/presentation.xml"),
+        find_zip_entry(&entries, "ppt/_rels/presentation.xml.rels"),
+    ) else {
+        return Ok(None);
+    };
+    let (presentation_body, presentation_cut) =
+        entry_bytes(bytes, presentation, PRESENTATION_PART_CAP)?;
+    let (rels_body, rels_cut) = entry_bytes(bytes, rels, PRESENTATION_RELS_CAP)?;
+    if presentation_cut || rels_cut {
+        return Ok(None);
+    }
+    let presentation_xml = String::from_utf8_lossy(&presentation_body);
+    let rels_xml = String::from_utf8_lossy(&rels_body);
+    let Some(ids) = slide_relationship_ids(&presentation_xml) else {
+        return Ok(None);
+    };
+    if ids.is_empty() {
+        // A presentation with no slides is legible: zero sections, no text.
+        return Ok(Some((Vec::new(), false)));
+    }
+    let targets = slide_relationship_targets(&rels_xml);
+    let mut ordered: Vec<&ZipEntry<'_>> = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let Some(target) = targets.get(id.as_str()) else {
+            return Ok(None);
+        };
+        let Some(path) = resolve_slide_target(target) else {
+            return Ok(None);
+        };
+        let Some(entry) = find_zip_entry(&entries, &path) else {
+            return Ok(None);
+        };
+        ordered.push(entry);
+    }
+    let mut out: Vec<OfficeSection> = Vec::with_capacity(ordered.len());
+    let mut truncated = false;
+    let mut used = 0usize;
+    for (index, entry) in ordered.iter().enumerate() {
+        let budget = max_text_chars.saturating_sub(used);
+        let body_budget = budget.saturating_add(usize::try_from(XML_SLACK).unwrap_or(usize::MAX));
+        let (body, cut) =
+            entry_bytes(bytes, entry, u64::try_from(body_budget).unwrap_or(u64::MAX))?;
+        let xml = String::from_utf8_lossy(&body);
+        let mut scanner = XmlScanner::new(&xml, budget);
+        scanner.scan_text(format.break_tags);
+        let (text, capped) = scanner.into_text();
+        used = used.saturating_add(text.chars().count());
+        // An empty slide keeps its slot: dropping it would renumber every
+        // later `slide-N` and the locator would name the wrong slide
+        // (the PDF page lane keeps empty pages the same way).
+        out.push(OfficeSection {
+            section: format!("slide-{}", index.saturating_add(1)),
+            text,
+        });
+        if capped || cut {
+            truncated = true;
+            break;
+        }
+        if used >= max_text_chars && index.saturating_add(1) < ordered.len() {
+            // Budget spent with slides left: later slides keep no slot, so
+            // report truncation rather than pretending the deck ended.
+            truncated = true;
+            break;
+        }
+    }
+    Ok(Some((out, truncated)))
+}
+
+/// `p:sldIdLst/p:sldId` relationship ids in manifest order. The prefixed
+/// `r:id` attribute is the relationship reference; the bare numeric `id`
+/// attribute on the same element is not. Returns `None` when the manifest
+/// exceeds [`MAX_SLIDES`]; duplicate ids are collapsed (a duplicated
+/// playlist entry would otherwise mint the same slide twice).
+fn slide_relationship_ids(xml: &str) -> Option<Vec<String>> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut list_seen = false;
+    let mut in_list = false;
+    let mut pos = 0usize;
+    while let Some(tag) = next_tag(xml, &mut pos) {
+        let local = local_name(tag.name);
+        if local == "sldIdLst" {
+            // <p:sldIdLst/>, <p:sldIdLst></p:sldIdLst> and an opening
+            // tag with entries all prove the manifest's slide list exists:
+            // only a *missing* list means the order is unverifiable.
+            if !tag.closing {
+                list_seen = true;
+            }
+            in_list = !tag.closing && !tag.self_closing;
+            continue;
+        }
+        if !in_list || tag.closing || local != "sldId" {
+            continue;
+        }
+        let mut attr_pos = 0usize;
+        let mut id: Option<&str> = None;
+        while let Some((name, value)) = next_attribute(tag.attrs, &mut attr_pos) {
+            if relationship_attr(name) {
+                id = Some(value);
+                break;
+            }
+        }
+        // A `sldId` without a relationship reference names no part: the
+        // manifest does not describe this position, so the caller must
+        // fall back instead of emitting a slide slot with missing text.
+        let id = id?;
+        if id.is_empty() {
+            return None;
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            if ids.len() >= MAX_SLIDES {
+                return None;
+            }
+            ids.push(id.to_owned());
+        }
+    }
+    // No `sldIdLst` means no proven positions (an empty list is an explicit
+    // zero-slide deck; a missing list may hide unlisted slide parts).
+    if !list_seen {
+        return None;
+    }
+    Some(ids)
+}
+
+/// Slide relationships from `presentation.xml.rels`: `Id` → `Target` for
+/// every `Type` ending in `/slide`.
+fn slide_relationship_targets(xml: &str) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut pos = 0usize;
+    while let Some(tag) = next_tag(xml, &mut pos) {
+        if tag.closing || local_name(tag.name) != "Relationship" || out.len() >= MAX_SLIDES {
+            continue;
+        }
+        let mut id = None;
+        let mut target = None;
+        let mut is_slide = false;
+        let mut attr_pos = 0usize;
+        while let Some((name, value)) = next_attribute(tag.attrs, &mut attr_pos) {
+            match name {
+                "Id" => id = Some(value.to_owned()),
+                "Target" => target = Some(value.to_owned()),
+                "Type" => is_slide = value.ends_with("/slide"),
+                _ => {}
+            }
+        }
+        if is_slide && let (Some(id), Some(target)) = (id, target) {
+            out.entry(id).or_insert(target);
+        }
+    }
+    out
+}
+
+/// Resolves an OPC relationship target into a plain `ppt/slides/<name>.xml`
+/// member path. Targets are relative to the part's directory (`ppt/`);
+/// absolute package paths are allowed by OPC and resolved from the root.
+/// Anything outside the slide shape — `..` traversal, `_rels` parts, nested
+/// directories, other extensions — is unverifiable and yields `None`.
+fn resolve_slide_target(target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty() || target.contains('\\') || target.contains(':') {
+        return None;
+    }
+    let absolute = target.starts_with('/');
+    let mut segments: Vec<&str> = if absolute { Vec::new() } else { vec!["ppt"] };
+    for segment in target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return None,
+            part if part.starts_with("_rels") => return None,
+            part => segments.push(part),
+        }
+    }
+    if segments.len() != 3 || segments[0] != "ppt" || segments[1] != "slides" {
+        return None;
+    }
+    let name = segments[2];
+    if name.len() <= 4 || !name.ends_with(".xml") {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+/// One XML element tag without its text nodes.
+struct RawTag<'a> {
+    name: &'a str,
+    closing: bool,
+    self_closing: bool,
+    attrs: &'a str,
+}
+
+/// Quote-aware search for the `>` that closes a tag.
+fn find_tag_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Reads the next element tag at or after `*pos`, skipping comments and
+/// declarations. `None` at end of input or when the input ends inside a
+/// tag — callers treat an unreadable manifest as unverified order.
+fn next_tag<'a>(src: &'a str, pos: &mut usize) -> Option<RawTag<'a>> {
+    let bytes = src.as_bytes();
+    while *pos < bytes.len() {
+        if bytes[*pos] != b'<' {
+            *pos += 1;
+            continue;
+        }
+        let mut i = *pos + 1;
+        if i >= bytes.len() {
+            *pos = bytes.len();
+            return None;
+        }
+        if bytes[i] == b'!' {
+            if bytes.get(i + 1) == Some(&b'-') && bytes.get(i + 2) == Some(&b'-') {
+                let close = bytes[i + 3..]
+                    .windows(3)
+                    .position(|window| window == b"-->")
+                    .map(|offset| i + 3 + offset + 3)?;
+                *pos = close;
+                continue;
+            }
+            let end = find_tag_end(bytes, i)?;
+            *pos = end + 1;
+            continue;
+        }
+        if bytes[i] == b'?' {
+            let end = find_tag_end(bytes, i)?;
+            *pos = end + 1;
+            continue;
+        }
+        let closing = bytes[i] == b'/';
+        if closing {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>') {
+            i += 1;
+        }
+        let name_end = i;
+        let end = find_tag_end(bytes, i)?;
+        let self_closing = end > name_end && bytes[end - 1] == b'/';
+        let attrs_end = if self_closing { end - 1 } else { end };
+        *pos = end + 1;
+        if name_end == name_start {
+            continue;
+        }
+        return Some(RawTag {
+            name: &src[name_start..name_end],
+            closing,
+            self_closing,
+            attrs: &src[name_end..attrs_end],
+        });
+    }
+    None
+}
+
+/// Reads one `name="value"` / `name='value'` / `name=value` attribute from
+/// a raw tag-attribute slice. Values stay raw — slide targets are compared
+/// byte-for-byte and never need entity decoding.
+fn next_attribute<'a>(attrs: &'a str, pos: &mut usize) -> Option<(&'a str, &'a str)> {
+    let bytes = attrs.as_bytes();
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n' | b'/') {
+        *pos += 1;
+    }
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let name_start = *pos;
+    while *pos < bytes.len() && !matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n' | b'=') {
+        *pos += 1;
+    }
+    let name = &attrs[name_start..*pos];
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+    if *pos >= bytes.len() || bytes[*pos] != b'=' {
+        return if name.is_empty() {
+            None
+        } else {
+            Some((name, ""))
+        };
+    }
+    *pos += 1;
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+    if *pos >= bytes.len() {
+        return Some((name, ""));
+    }
+    let quote = bytes[*pos];
+    if quote != b'"' && quote != b'\'' {
+        let value_start = *pos;
+        while *pos < bytes.len() && !matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+            *pos += 1;
+        }
+        return Some((name, &attrs[value_start..*pos]));
+    }
+    *pos += 1;
+    let value_start = *pos;
+    while *pos < bytes.len() && bytes[*pos] != quote {
+        *pos += 1;
+    }
+    let value = &attrs[value_start..*pos];
+    if *pos < bytes.len() {
+        *pos += 1;
+    }
+    Some((name, value))
+}
+
+/// True for a prefixed `*:id` attribute (`r:id`); the bare numeric `id`
+/// on `p:sldId` is deliberately excluded.
+fn relationship_attr(name: &str) -> bool {
+    match name.rsplit_once(':') {
+        Some((prefix, local)) => !prefix.is_empty() && local == "id",
+        None => false,
+    }
+}
 /// Locates EOCD; returns (cd offset, cd size, entry count). ZIP64 is
 /// rejected explicitly rather than partially guessed.
 fn eocd(bytes: &[u8]) -> Result<(usize, usize, usize), OfficeError> {
@@ -238,6 +645,16 @@ pub(crate) struct ZipEntry<'a> {
 /// order. The Office reader filters this list to its own parts; ebook
 /// extraction needs names for manifest-driven lookup.
 pub(crate) fn all_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry<'_>>, OfficeError> {
+    zip_entries(bytes, false)
+}
+
+/// Like [`all_zip_entries`] but keeps `_rels` relationship parts, which the
+/// PPTX manifest resolver must read by name.
+fn all_zip_entries_allow_rels(bytes: &[u8]) -> Result<Vec<ZipEntry<'_>>, OfficeError> {
+    zip_entries(bytes, true)
+}
+
+fn zip_entries(bytes: &[u8], allow_rels: bool) -> Result<Vec<ZipEntry<'_>>, OfficeError> {
     let (cd_offset, cd_size, count) = eocd(bytes)?;
     let cd_end = cd_offset
         .checked_add(cd_size)
@@ -284,7 +701,7 @@ pub(crate) fn all_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry<'_>>, OfficeE
         {
             return Err(OfficeError::Unsupported("zip64".into()));
         }
-        if member_path_is_plain(name) {
+        if member_path_is_safe(name, allow_rels) {
             entries.push(ZipEntry {
                 name,
                 method,
@@ -618,6 +1035,66 @@ mod tests {
         r#"</w:body></w:document>"#
     );
 
+    const PPTX_REL_TYPE: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+
+    fn pptx_slide_xml(text: &str) -> String {
+        format!(
+            "<p:sld xmlns:p=\"ns\" xmlns:a=\"ns\"><p:cSld><p:spTree><p:txBody>\
+             <a:p><a:t>{text}</a:t></a:p></p:txBody></p:spTree></p:cSld></p:sld>"
+        )
+    }
+
+    /// One-slide deck with a caller-chosen relationship `Target`, so the
+    /// resolver's rejection paths can be exercised directly.
+    fn pptx_deck_one(target: &str) -> Vec<u8> {
+        let presentation = "<p:presentation xmlns:p=\"ns\" xmlns:r=\"ns\">\
+                            <p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst>\
+                            </p:presentation>";
+        let rels = format!(
+            "<Relationships xmlns=\"ns\"><Relationship Id=\"rId1\" \
+             Type=\"{PPTX_REL_TYPE}\" Target=\"{target}\"/></Relationships>"
+        );
+        ZipWriter::new()
+            .add_deflated(
+                "ppt/slides/slide1.xml",
+                pptx_slide_xml("guarded").as_bytes(),
+            )
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated("ppt/_rels/presentation.xml.rels", rels.as_bytes())
+            .finish()
+    }
+
+    /// Deck whose playback order is `order` (indices into `parts`), so the
+    /// manifest order can differ from the ZIP member numbers.
+    fn pptx_deck(parts: &[(&str, &str)], order: &[usize]) -> Vec<u8> {
+        let mut ids = String::new();
+        let mut rels = String::new();
+        for (slot, part) in order.iter().enumerate() {
+            let rid = format!("rId{}", slot + 1);
+            ids.push_str(&format!("<p:sldId id=\"{}\" r:id=\"{rid}\"/>", 256 + slot));
+            rels.push_str(&format!(
+                "<Relationship Id=\"{rid}\" Type=\"{PPTX_REL_TYPE}\" \
+                 Target=\"slides/{}\"/>",
+                parts[*part].0
+            ));
+        }
+        let presentation = format!(
+            "<p:presentation xmlns:p=\"ns\" xmlns:r=\"ns\">\
+             <p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"
+        );
+        let rels_xml = format!("<Relationships xmlns=\"ns\">{rels}</Relationships>");
+        let mut builder = ZipWriter::new();
+        for (member, text) in parts {
+            let path = format!("ppt/slides/{member}");
+            builder = builder.add_deflated(&path, pptx_slide_xml(text).as_bytes());
+        }
+        builder
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated("ppt/_rels/presentation.xml.rels", rels_xml.as_bytes())
+            .finish()
+    }
+
     fn corrupt_crc_byte(container: &mut [u8]) {
         // flip one payload byte inside the FIRST local-entry data region
         let search = b"PK\x03\x04";
@@ -770,5 +1247,234 @@ mod tests {
             extract_office(&container, "docx", 65536),
             Err(OfficeError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn pptx_playback_order_wins_over_part_numbers() {
+        // slide10.xml is the FIRST slide of the deck: the manifest decides,
+        // not the file name and not the ZIP order.
+        let container = pptx_deck(
+            &[("slide2.xml", "alpha skin"), ("slide10.xml", "zulu bone")],
+            &[1, 0],
+        );
+        let (sections, truncated) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].section, "slide-1");
+        assert!(sections[0].text.contains("zulu bone"), "{sections:?}");
+        assert_eq!(sections[1].section, "slide-2");
+        assert!(sections[1].text.contains("alpha skin"), "{sections:?}");
+    }
+
+    #[test]
+    fn pptx_hidden_slides_keep_manifest_slots() {
+        // A hidden slide is still a playback position, and skipped part
+        // numbers must not renumber the deck.
+        let container = pptx_deck(
+            &[
+                ("slide1.xml", "one"),
+                ("slide9.xml", "nine"),
+                ("slide5.xml", "five"),
+            ],
+            &[2, 0, 1],
+        );
+        let (sections, truncated) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert!(!truncated);
+        let labels: Vec<&str> = sections.iter().map(|s| s.section.as_str()).collect();
+        assert_eq!(labels, ["slide-1", "slide-2", "slide-3"]);
+        assert!(sections[0].text.contains("five"), "{sections:?}");
+        assert!(sections[1].text.contains("one"), "{sections:?}");
+        assert!(sections[2].text.contains("nine"), "{sections:?}");
+    }
+
+    #[test]
+    fn pptx_duplicate_relationship_id_is_collapsed() {
+        let presentation = "<p:presentation xmlns:p=\"ns\" xmlns:r=\"ns\">\
+                            <p:sldIdLst>\
+                            <p:sldId id=\"256\" r:id=\"rId1\"/>\
+                            <p:sldId id=\"257\" r:id=\"rId1\"/>\
+                            </p:sldIdLst></p:presentation>";
+        let rels = format!(
+            "<Relationships xmlns=\"ns\"><Relationship Id=\"rId1\" \
+             Type=\"{PPTX_REL_TYPE}\" Target=\"slides/slide1.xml\"/></Relationships>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated("ppt/slides/slide1.xml", pptx_slide_xml("once").as_bytes())
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated("ppt/_rels/presentation.xml.rels", rels.as_bytes())
+            .finish();
+        let (sections, _) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert_eq!(sections[0].section, "slide-1");
+    }
+
+    #[test]
+    fn pptx_manifest_scanner_is_quote_aware() {
+        // `>` inside an attribute value must not terminate the tag; a naive
+        // scanner would lose the rest of the manifest and drop the order.
+        let presentation = "<p:presentation xmlns:p=\"ns\" xmlns:r=\"ns\">\
+                            <p:sldIdLst note=\"a>b\">\
+                            <p:sldId id=\"256\" r:id=\"rId1\"/>\
+                            </p:sldIdLst></p:presentation>";
+        let rels = format!(
+            "<Relationships xmlns=\"ns\"><Relationship Id=\"rId1\" \
+             Type=\"{PPTX_REL_TYPE}\" Target=\"slides/slide1.xml\"/></Relationships>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated("ppt/slides/slide1.xml", pptx_slide_xml("quoted").as_bytes())
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated("ppt/_rels/presentation.xml.rels", rels.as_bytes())
+            .finish();
+        let (sections, _) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert_eq!(sections[0].section, "slide-1");
+        assert!(sections[0].text.contains("quoted"), "{sections:?}");
+    }
+
+    #[test]
+    fn pptx_missing_manifest_falls_back_to_flat_text() {
+        let container = ZipWriter::new()
+            .add_deflated("ppt/slides/slide7.xml", pptx_slide_xml("only").as_bytes())
+            .finish();
+        let (sections, _) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert!(sections[0].section.is_empty(), "{sections:?}");
+        assert!(sections[0].text.contains("only"), "{sections:?}");
+    }
+
+    #[test]
+    fn pptx_sld_id_without_relationship_reference_falls_back() {
+        let presentation = "<p:presentation xmlns:p=\"ns\">\
+                            <p:sldIdLst><p:sldId id=\"256\"/></p:sldIdLst></p:presentation>";
+        let container = ZipWriter::new()
+            .add_deflated(
+                "ppt/slides/slide1.xml",
+                pptx_slide_xml("unmapped").as_bytes(),
+            )
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated(
+                "ppt/_rels/presentation.xml.rels",
+                b"<Relationships xmlns=\"ns\"/>",
+            )
+            .finish();
+        let (sections, _) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert!(sections[0].section.is_empty(), "{sections:?}");
+        assert!(sections[0].text.contains("unmapped"), "{sections:?}");
+    }
+
+    #[test]
+    fn pptx_empty_slide_list_is_zero_sections() {
+        let presentation = "<p:presentation xmlns:p=\"ns\">\
+                            <p:sldIdLst></p:sldIdLst></p:presentation>";
+        let container = ZipWriter::new()
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated(
+                "ppt/_rels/presentation.xml.rels",
+                b"<Relationships xmlns=\"ns\"/>",
+            )
+            .finish();
+        let (sections, truncated) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert!(sections.is_empty(), "{sections:?}");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn pptx_self_closing_slide_list_is_zero_sections() {
+        // Same deck as above, spelled <p:sldIdLst/>: the self-closing form
+        // must not be mistaken for a missing list and fall back to flat text.
+        let presentation = r#"<p:presentation xmlns:p="ns"><p:sldIdLst/></p:presentation>"#;
+        let container = ZipWriter::new()
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated(
+                "ppt/_rels/presentation.xml.rels",
+                b"<Relationships xmlns=\"ns\"/>",
+            )
+            .finish();
+        let (sections, truncated) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert!(sections.is_empty(), "{sections:?}");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn pptx_unsafe_relationship_targets_fall_back() {
+        for target in [
+            "../slides/slide1.xml",
+            "_rels/slide1.xml",
+            "/ppt/slides/_rels/slide1.xml",
+            "/ppt/media/slide1.xml",
+            "/ppt/slides/nested/slide1.xml",
+            "slides/slide1.xml.exe",
+            "C:/ppt/slides/slide1.xml",
+            "",
+        ] {
+            let container = pptx_deck_one(target);
+            let (sections, _) = extract_office_sections(&container, "pptx", 65536).unwrap();
+            assert_eq!(sections.len(), 1, "target {target:?}: {sections:?}");
+            assert!(
+                sections[0].section.is_empty(),
+                "target {target:?} must not mint a locator: {sections:?}"
+            );
+            assert!(sections[0].text.contains("guarded"), "target {target:?}");
+        }
+    }
+
+    #[test]
+    fn pptx_absolute_relationship_target_resolves() {
+        let container = pptx_deck_one("/ppt/slides/slide1.xml");
+        let (sections, _) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert_eq!(sections[0].section, "slide-1");
+        assert!(sections[0].text.contains("guarded"));
+    }
+
+    #[test]
+    fn pptx_budget_truncation_reports_and_stops() {
+        let container = pptx_deck(
+            &[("slide1.xml", "first body"), ("slide2.xml", "second body")],
+            &[0, 1],
+        );
+        let (sections, truncated) = extract_office_sections(&container, "pptx", 6).unwrap();
+        assert!(truncated);
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert_eq!(sections[0].section, "slide-1");
+        assert!(sections[0].text.chars().count() <= 6, "{sections:?}");
+    }
+
+    #[test]
+    fn pptx_zero_budget_mints_an_empty_slot_and_reports_truncation() {
+        let container = pptx_deck(&[("slide1.xml", "text")], &[0]);
+        let (sections, truncated) = extract_office_sections(&container, "pptx", 0).unwrap();
+        assert!(truncated);
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert_eq!(sections[0].section, "slide-1");
+        assert!(sections[0].text.is_empty(), "{sections:?}");
+    }
+
+    #[test]
+    fn pptx_zip_slip_member_is_skipped_not_read() {
+        let presentation = "<p:presentation xmlns:p=\"ns\" xmlns:r=\"ns\">\
+                            <p:sldIdLst><p:sldId id=\"256\" r:id=\"rId1\"/></p:sldIdLst>\
+                            </p:presentation>";
+        let rels = format!(
+            "<Relationships xmlns=\"ns\"><Relationship Id=\"rId1\" \
+             Type=\"{PPTX_REL_TYPE}\" Target=\"slides/slide1.xml\"/></Relationships>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated(
+                "ppt/slides/../evil.xml",
+                pptx_slide_xml("evil body").as_bytes(),
+            )
+            .add_deflated(
+                "ppt/slides/slide1.xml",
+                pptx_slide_xml("safe body").as_bytes(),
+            )
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated("ppt/_rels/presentation.xml.rels", rels.as_bytes())
+            .finish();
+        let (sections, _) = extract_office_sections(&container, "pptx", 65536).unwrap();
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert_eq!(sections[0].section, "slide-1");
+        assert_eq!(sections[0].text.trim(), "safe body");
     }
 }

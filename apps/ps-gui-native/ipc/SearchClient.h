@@ -78,6 +78,9 @@ namespace omni::ipc
         std::uint16_t extraMatches{};
         std::optional<std::uint32_t> bestTimestampSeconds;
         std::optional<std::uint32_t> page;
+        // 1-based PPTX slide in verified playback order (PR-4).  Independent
+        // of `page`: only PDFs carry a page anchor.
+        std::optional<std::uint32_t> slide;
         // Bounded matched-scene list; a wire peer that declares more than the
         // engine's hard cap is rejected by the decoder.
         std::vector<SceneHit> scenes;

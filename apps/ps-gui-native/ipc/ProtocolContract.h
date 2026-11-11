@@ -459,7 +459,7 @@ namespace omni::ipc::wire
     // (MSG_DOCUMENT_PREVIEW / MSG_DOCUMENT_PREVIEW_REPLY). v27 adds the
     // trailing parse-failure tail (KI-DOC-OBS-1); a v26 daemon ends the frame
     // before it and the decoder leaves the fields at their defaults.
-    inline constexpr std::uint16_t ProtocolMinor = 28;
+    inline constexpr std::uint16_t ProtocolMinor = 29;
 
     inline constexpr std::size_t MaxStreamFrames = 16;
 }

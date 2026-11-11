@@ -685,6 +685,13 @@ namespace omni::ipc
             if (reader.Byte() != 0) {
                 result.page = static_cast<std::uint32_t>(reader.Varint());
             }
+            if (reader.Byte() != 0) {
+                const std::uint64_t slide = reader.Varint();
+                if (slide == 0 || slide > std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::invalid_argument{ "invalid IPC slide number" };
+                }
+                result.slide = static_cast<std::uint32_t>(slide);
+            }
             if (kind == L"name") result.evidenceLabel = L"文件名";
             else if (kind == L"path") result.evidenceLabel = L"路径";
             else if (kind == L"extension") result.evidenceLabel = L"扩展名";

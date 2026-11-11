@@ -151,6 +151,7 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
     // each PDF page's text starts (1-based page N at index N-1), so the
     // page lane can mint `page-N` sections and the GUI can show the hit
     // page (doc §12.2/§18.3). Other lanes chunk hierarchically as before.
+    let mut office_ordered: Option<Vec<HiChunk>> = None;
     let (plain, text_truncated, page_starts) = if lowered == "htm" || lowered == "html" {
         let text = String::from_utf8_lossy(&bytes);
         (html_to_text(&text), false, None)
@@ -163,19 +164,48 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
         let extracted = crate::ebook::extract_epub(&bytes, budget)?;
         (extracted.text, extracted.truncated, None)
-    } else if let Some(_format) = crate::office::format_for(&lowered) {
-        // registry-driven container kinds: budget = the same鲜 cap as the
+    } else if let Some(format) = crate::office::format_for(&lowered) {
+        // registry-driven container kinds: budget = the same cap as the
         // container read, chars (not bytes) since output is text
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
-        let (text, truncated) = crate::office::extract_office(&bytes, &lowered, budget)?;
-        (text, truncated, None)
+        let (sections, truncated) =
+            crate::office::extract_office_sections(&bytes, &lowered, budget)?;
+        if format.ext == "pptx" && sections.iter().any(|section| !section.section.is_empty()) {
+            // Verified playback order: each slide is chunked on its own so
+            // no chunk crosses a slide boundary, and every chunk carries the
+            // exact `slide-N` locator (empty slides mint no chunks but keep
+            // their slot in the numbering).
+            let mut ordered: Vec<HiChunk> = Vec::new();
+            for section in sections {
+                ordered.extend(
+                    chunk_paragraphs(&section.text, limits.chunk_chars)
+                        .into_iter()
+                        .map(|body| HiChunk {
+                            section: section.section.clone(),
+                            body,
+                        }),
+                );
+            }
+            office_ordered = Some(ordered);
+            (String::new(), truncated, None)
+        } else {
+            let mut text = String::new();
+            for section in &sections {
+                text.push_str(&section.text);
+            }
+            (text, truncated, None)
+        }
     } else {
         let text = String::from_utf8_lossy(&bytes);
         (text.into_owned(), false, None)
     };
-    let hierarchical = match page_starts {
-        Some(starts) => pdf_page_chunks(&plain, &starts, limits.chunk_chars),
-        None => chunk_hierarchical(&plain, limits.chunk_chars),
+    let hierarchical = if let Some(ordered) = office_ordered {
+        ordered
+    } else {
+        match page_starts {
+            Some(starts) => pdf_page_chunks(&plain, &starts, limits.chunk_chars),
+            None => chunk_hierarchical(&plain, limits.chunk_chars),
+        }
     };
     let (segments, sections): (Vec<String>, Vec<String>) = hierarchical
         .into_iter()
@@ -787,6 +817,117 @@ mod tests {
             got.segments
         );
         assert!(!got.truncated);
+    });
+
+    // ---- PPTX playback-order lane (PR-4) ------------------------------
+
+    const PPTX_REL_TYPE: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+
+    fn pptx_slide_xml(text: &str) -> String {
+        format!(
+            "<p:sld xmlns:p=\"ns\" xmlns:a=\"ns\"><p:cSld><p:spTree><p:txBody>\
+             <a:p><a:t>{text}</a:t></a:p></p:txBody></p:spTree></p:cSld></p:sld>"
+        )
+    }
+
+    /// Deck whose slides are given in playback order; `slide-N` members are
+    /// numbered in the same order, so only locators are under test here.
+    fn pptx_deck(slides: &[&str]) -> Vec<u8> {
+        let mut ids = String::new();
+        let mut rels = String::new();
+        for slot in 0..slides.len() {
+            let rid = format!("rId{}", slot + 1);
+            ids.push_str(&format!("<p:sldId id=\"{}\" r:id=\"{rid}\"/>", 256 + slot));
+            rels.push_str(&format!(
+                "<Relationship Id=\"{rid}\" Type=\"{PPTX_REL_TYPE}\" \
+                 Target=\"slides/slide{}.xml\"/>",
+                slot + 1
+            ));
+        }
+        let presentation = format!(
+            "<p:presentation xmlns:p=\"ns\" xmlns:r=\"ns\">\
+             <p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"
+        );
+        let rels_xml = format!("<Relationships xmlns=\"ns\">{rels}</Relationships>");
+        let mut builder = crate::test_support::TestZipBuilder::new();
+        for (slot, text) in slides.iter().enumerate() {
+            builder = builder.add_deflated(
+                &format!("ppt/slides/slide{}.xml", slot + 1),
+                pptx_slide_xml(text).as_bytes(),
+            );
+        }
+        builder
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated("ppt/_rels/presentation.xml.rels", rels_xml.as_bytes())
+            .finish()
+    }
+
+    timed_test!(pptx_slides_get_playback_order_locators, 30, {
+        let bytes = pptx_deck(&["first slide", "second slide"]);
+        let file = tmp_file("deck.pptx", &bytes);
+        let got = extract(&file, "pptx", &limits(4096, 200)).unwrap();
+        assert_eq!(
+            got.sections,
+            vec!["slide-1".to_string(), "slide-2".to_string()]
+        );
+        assert!(
+            got.segments[0].contains("first slide"),
+            "{:?}",
+            got.segments
+        );
+        assert!(
+            got.segments[1].contains("second slide"),
+            "{:?}",
+            got.segments
+        );
+    });
+
+    timed_test!(pptx_chunks_never_cross_slide_boundaries, 30, {
+        let first = "alpha ".repeat(40);
+        let second = "beta ".repeat(40);
+        let bytes = pptx_deck(&[&first, &second]);
+        let file = tmp_file("long.pptx", &bytes);
+        let got = extract(&file, "pptx", &limits(4096, 40)).unwrap();
+        assert!(got.segments.len() >= 4, "{:?}", got.segments);
+        assert_eq!(got.segments.len(), got.sections.len());
+        for (segment, section) in got.segments.iter().zip(got.sections.iter()) {
+            match section.as_str() {
+                "slide-1" => assert!(!segment.contains("beta"), "{segment}"),
+                "slide-2" => assert!(!segment.contains("alpha"), "{segment}"),
+                other => panic!("unexpected section {other}"),
+            }
+        }
+    });
+
+    timed_test!(pptx_without_manifest_falls_back_to_flat_text, 30, {
+        let bytes = crate::test_support::TestZipBuilder::new()
+            .add_deflated(
+                "ppt/slides/slide1.xml",
+                pptx_slide_xml("orphan slide").as_bytes(),
+            )
+            .finish();
+        let file = tmp_file("orphan.pptx", &bytes);
+        let got = extract(&file, "pptx", &limits(4096, 200)).unwrap();
+        assert_eq!(got.sections.len(), 1);
+        assert!(got.sections[0].is_empty(), "{:?}", got.sections);
+        assert!(
+            got.segments.join(" ").contains("orphan slide"),
+            "{:?}",
+            got.segments
+        );
+    });
+
+    timed_test!(pptx_empty_slide_keeps_later_numbering, 30, {
+        let bytes = pptx_deck(&["one", "", "three"]);
+        let file = tmp_file("emptyslide.pptx", &bytes);
+        let got = extract(&file, "pptx", &limits(4096, 200)).unwrap();
+        assert_eq!(
+            got.sections,
+            vec!["slide-1".to_string(), "slide-3".to_string()]
+        );
+        assert!(got.segments[0].contains("one"), "{:?}", got.segments);
+        assert!(got.segments[1].contains("three"), "{:?}", got.segments);
     });
 
     timed_test!(corrupt_pdf_degrades_without_panicking, 30, {

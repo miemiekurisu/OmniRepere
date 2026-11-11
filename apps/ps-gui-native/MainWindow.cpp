@@ -5301,6 +5301,10 @@ namespace winrt::OmniRepere::implementation
             item.MediaHint(std::wstring{ L"页 " } + std::to_wstring(*hit.page));
             item.MediaHintVisibility(Visibility::Visible);
         }
+        else if (hit.slide) {
+            item.MediaHint(std::wstring{ L"幻灯片 " } + std::to_wstring(*hit.slide));
+            item.MediaHintVisibility(Visibility::Visible);
+        }
         else if (hit.bestTimestampSeconds) {
             item.MediaHint(L"字幕 " + FormatMediaTimestamp(*hit.bestTimestampSeconds));
             item.MediaHintVisibility(Visibility::Visible);
@@ -5799,6 +5803,10 @@ namespace winrt::OmniRepere::implementation
         if (hit->page) {
             mediaLabel = L"匹配页码";
             mediaText = std::wstring{ L"第 " } + std::to_wstring(*hit->page) + L" 页";
+        }
+        else if (hit->slide) {
+            mediaLabel = L"匹配幻灯片";
+            mediaText = std::wstring{ L"第 " } + std::to_wstring(*hit->slide) + L" 张幻灯片";
         }
         else if (hit->bestTimestampSeconds) {
             mediaLabel = L"匹配时间点";
@@ -7511,6 +7519,10 @@ namespace winrt::OmniRepere::implementation
             if (request.hit.page && *request.hit.page > 0) {
                 wire.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Page;
                 wire.locator.page = *request.hit.page;
+            }
+            else if (request.hit.slide && *request.hit.slide > 0) {
+                wire.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Slide;
+                wire.locator.slide = *request.hit.slide;
             }
             wire.mode = omni::ipc::DocumentPreviewMode::TextContext;
             wire.maxChars = omni::ipc::MaxDocumentPreviewChars;

@@ -2472,6 +2472,10 @@ struct HitEvidence {
     /// when the content plane carried a page section (doc §12.2/§18.3).
     /// `None` for non-PDF lanes and unstored-section indexes.
     page_no: Option<u32>,
+    /// 1-based PPTX slide of the front-most content hit (`slide-N` section),
+    /// when the content plane carried a verified playback-order section.
+    /// `None` for non-PPTX lanes, flat fallbacks and old indexes.
+    slide_no: Option<u32>,
     /// Other content segments of the same object that also matched.
     extra_matches: u32,
     /// Content-segment ids that matched indexed TEXT on this object
@@ -2506,8 +2510,13 @@ impl HitEvidence {
         section: Option<String>,
     ) {
         self.snippet_key = Some(snippet_key);
+        let page_no = section.as_deref().and_then(page_no_from_section);
+        let slide_no = section.as_deref().and_then(slide_no_from_section);
         if self.page_no.is_none() {
-            self.page_no = section.and_then(|s| page_no_from_section(&s));
+            self.page_no = page_no;
+        }
+        if self.slide_no.is_none() {
+            self.slide_no = slide_no;
         }
         for field in matched {
             self.push_field(*field);
@@ -2575,6 +2584,16 @@ struct FetchLaneRequest<'a> {
 /// malicious label simply yields `None`.
 fn page_no_from_section(section: &str) -> Option<u32> {
     let digits = section.strip_prefix("page-")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Parses a `slide-<N>` section label into its 1-based slide number. Any
+/// other label yields `None`; parse failure (overflow) is honest `None`.
+fn slide_no_from_section(section: &str) -> Option<u32> {
+    let digits = section.strip_prefix("slide-")?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -5913,6 +5932,7 @@ impl Engine {
             best_ts_secs,
             scenes,
             page_no: evidence.page_no,
+            slide_no: evidence.slide_no,
         })
     }
 
@@ -9423,17 +9443,28 @@ impl Engine {
         requested_locator: &PreviewLocator,
         max_chars: u32,
     ) -> Result<PreviewReparse, String> {
-        let (locator, page, section_label) = match requested_locator {
-            PreviewLocator::Page(page) => (PreviewLocator::Page(*page), Some(*page), None),
-            PreviewLocator::Section(label) => (
-                PreviewLocator::Section(label.clone()),
-                None,
-                Some(label.as_str()),
-            ),
-            // Slide order needs the PPTX fix (PR-4) plus a parser version
-            // bump; a plain body request already has its TextStore answer.
-            PreviewLocator::Slide(_) | PreviewLocator::None => return Ok(PreviewReparse::Fallback),
-        };
+        let (locator, page, section_label): (PreviewLocator, Option<u32>, Option<String>) =
+            match requested_locator {
+                PreviewLocator::Page(page) => (PreviewLocator::Page(*page), Some(*page), None),
+                PreviewLocator::Section(label) => (
+                    PreviewLocator::Section(label.clone()),
+                    None,
+                    Some(label.clone()),
+                ),
+                // Verified playback order: re-parse the deck and return the
+                // chunks whose stored section is `slide-N`.
+                PreviewLocator::Slide(slide) => {
+                    if *slide == 0 {
+                        return Ok(PreviewReparse::Fallback);
+                    }
+                    (
+                        PreviewLocator::Slide(*slide),
+                        None,
+                        Some(format!("slide-{slide}")),
+                    )
+                }
+                PreviewLocator::None => return Ok(PreviewReparse::Fallback),
+            };
         // Page numbers are 1-based: zero can never name a page.
         if page == Some(0) {
             return Ok(PreviewReparse::Fallback);
@@ -9454,6 +9485,15 @@ impl Engine {
         // Only PDF extraction emits `page-N`, so a Page request on any other
         // format would pay a full parse just to prove it has no pages.
         if page.is_some() && ext != "pdf" {
+            return Ok(PreviewReparse::Fallback);
+        }
+        // Only the PPTX lane emits `slide-N`; any other format has no verified
+        // playback order to re-parse.
+        if section_label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("slide-"))
+            && ext != "pptx"
+        {
             return Ok(PreviewReparse::Fallback);
         }
         if !content::ext_supported(&ext) {
@@ -9494,15 +9534,12 @@ impl Engine {
             return Ok(PreviewReparse::Fallback);
         };
         let page_label = page.map(|page| format!("page-{page}"));
+        let wanted_label = page_label.as_deref().or(section_label.as_deref());
         let matches: Vec<usize> = extracted
             .sections
             .iter()
             .enumerate()
-            .filter(|(_, section)| match (&page_label, section_label) {
-                (Some(label), _) => section.as_str() == label,
-                (None, Some(label)) => section.as_str() == label,
-                (None, None) => false,
-            })
+            .filter(|(_, section)| wanted_label.is_some_and(|label| section.as_str() == label))
             .map(|(index, _)| index)
             .collect();
         if matches.is_empty() {
@@ -15513,6 +15550,7 @@ mod tests {
             extra_matches: 2,
             timeline_seg_ids: Vec::new(),
             page_no: None,
+            slide_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15541,6 +15579,7 @@ mod tests {
             extra_matches: 0,
             timeline_seg_ids: Vec::new(),
             page_no: None,
+            slide_no: None,
         };
         // Budget already spent: kind stays honest, snippet degrades to empty,
         // and the budget is never decremented below zero.
@@ -15565,6 +15604,24 @@ mod tests {
         assert_eq!(page_no_from_section(""), None);
         assert_eq!(page_no_from_section("page-99999999999999999999"), None);
         assert_eq!(page_no_from_section("  page-7"), None, "no leading spaces");
+    }
+
+    #[test]
+    fn slide_no_from_section_parses_pptx_slides_only() {
+        assert_eq!(slide_no_from_section("slide-1"), Some(1));
+        assert_eq!(slide_no_from_section("slide-99"), Some(99));
+        assert_eq!(slide_no_from_section("page-3"), None);
+        assert_eq!(slide_no_from_section("chapter-2"), None);
+        assert_eq!(slide_no_from_section("slide-"), None);
+        assert_eq!(slide_no_from_section("slide-abc"), None);
+        assert_eq!(slide_no_from_section("slide-12x"), None);
+        assert_eq!(slide_no_from_section(""), None);
+        assert_eq!(slide_no_from_section("slide-99999999999999999999"), None);
+        assert_eq!(
+            slide_no_from_section("  slide-7"),
+            None,
+            "no leading spaces"
+        );
     }
 
     #[test]
@@ -15637,6 +15694,73 @@ mod tests {
     }
 
     #[test]
+    fn pptx_slide_section_rides_content_evidence() {
+        let engine = make_engine("pptx-slide-anchor");
+        let obj = 0x70_02u64;
+        let mut object_fields = HashMap::new();
+        object_fields.insert(LexicalField::Name, "汇报.pptx".to_owned());
+        object_fields.insert(LexicalField::Path, "/docs/汇报.pptx".to_owned());
+        object_fields.insert(LexicalField::Extension, "pptx".to_owned());
+        apply_chunked(
+            engine.object.backend(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(obj),
+                parent_object_id: None,
+                fields: object_fields,
+            })],
+            "object doc",
+        )
+        .expect("object upsert");
+        let slides = [
+            (0u64, "slide-1", "封面：年度回顾。"),
+            (1u64, "slide-4", "年度项目超过250个，追回金额超过65万元。"),
+        ];
+        for (seg_no, section, body) in slides {
+            let seg = indexer::seg_doc_id(obj, seg_no);
+            let mut seg_fields = HashMap::new();
+            seg_fields.insert(LexicalField::Name, "汇报.pptx".to_owned());
+            seg_fields.insert(LexicalField::Path, "/docs/汇报.pptx".to_owned());
+            seg_fields.insert(LexicalField::Extension, "pptx".to_owned());
+            seg_fields.insert(LexicalField::Body, body.to_owned());
+            seg_fields.insert(LexicalField::Section, section.to_owned());
+            apply_chunked(
+                engine.content.backend(),
+                &[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(seg),
+                    parent_object_id: Some(ObjectId(obj)),
+                    fields: seg_fields,
+                })],
+                "content doc",
+            )
+            .expect("content upsert");
+        }
+        let body = slides
+            .iter()
+            .map(|(_, _, text)| *text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        engine
+            .textstore
+            .put(ps_search::ContentId(obj), body.as_bytes())
+            .expect("textstore put");
+        let Response::SearchFound { hits, evidence, .. } = engine.handle(Request::Search {
+            query: "追回金额".into(),
+            top_k: 10,
+        }) else {
+            panic!("search must answer SearchFound");
+        };
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let ev = evidence
+            .into_iter()
+            .flatten()
+            .next()
+            .expect("evidence present");
+        assert_eq!(ev.kind, ps_ipc::evidence_kind::BODY, "{ev:?}");
+        assert_eq!(ev.slide_no, Some(4), "{ev:?}");
+        assert!(ev.snippet.contains("追回金额"), "{ev:?}");
+    }
+
+    #[test]
     fn evidence_for_fetches_bounded_snippet_and_decrements_budget() {
         let engine = make_engine("evidence-snippet-fetch");
         let body = "年度项目超过250个，追回金额超过65万元，覆盖全部省份。";
@@ -15651,6 +15775,7 @@ mod tests {
             extra_matches: 0,
             timeline_seg_ids: Vec::new(),
             page_no: None,
+            slide_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15665,6 +15790,7 @@ mod tests {
             extra_matches: 0,
             timeline_seg_ids: Vec::new(),
             page_no: None,
+            slide_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15684,6 +15810,7 @@ mod tests {
             extra_matches: u32::MAX,
             timeline_seg_ids: Vec::new(),
             page_no: None,
+            slide_no: None,
         };
         let wire = engine
             .evidence_for(&saturated, false, "x", &mut budget)
@@ -15769,6 +15896,7 @@ mod tests {
             extra_matches: 2,
             timeline_seg_ids: vec![5_002, 5_001, 5_003],
             page_no: None,
+            slide_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15792,6 +15920,7 @@ mod tests {
             extra_matches: 0,
             timeline_seg_ids: Vec::new(),
             page_no: None,
+            slide_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15815,6 +15944,7 @@ mod tests {
             extra_matches: 0,
             timeline_seg_ids: vec![1],
             page_no: None,
+            slide_no: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -21560,6 +21690,52 @@ mod tests {
         file
     }
 
+    /// Writes a real PPTX container whose playback order is `order` (indices
+    /// into `members`), so tests can prove locators follow the manifest rather
+    /// than the `slideN.xml` member numbers.
+    fn write_pptx_fixture(
+        dir: &Path,
+        name: &str,
+        members: &[(&str, &str)],
+        order: &[usize],
+    ) -> PathBuf {
+        const REL_TYPE: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
+        let slide_xml = |text: &str| {
+            format!(
+                "<p:sld xmlns:p=\"ns\" xmlns:a=\"ns\"><p:cSld><p:spTree><p:txBody>\
+                 <a:p><a:t>{text}</a:t></a:p></p:txBody></p:spTree></p:cSld></p:sld>"
+            )
+        };
+        let mut ids = String::new();
+        let mut rels = String::new();
+        for (slot, member) in order.iter().enumerate() {
+            let rid = format!("rId{}", slot + 1);
+            ids.push_str(&format!("<p:sldId id=\"{}\" r:id=\"{rid}\"/>", 256 + slot));
+            rels.push_str(&format!(
+                "<Relationship Id=\"{rid}\" Type=\"{REL_TYPE}\" Target=\"slides/{}\"/>",
+                members[*member].0
+            ));
+        }
+        let presentation = format!(
+            "<p:presentation xmlns:p=\"ns\" xmlns:r=\"ns\">\
+             <p:sldIdLst>{ids}</p:sldIdLst></p:presentation>"
+        );
+        let rels_xml = format!("<Relationships xmlns=\"ns\">{rels}</Relationships>");
+        let mut builder = crate::test_support::TestZipBuilder::new();
+        for (member, text) in members {
+            builder =
+                builder.add_deflated(&format!("ppt/slides/{member}"), slide_xml(text).as_bytes());
+        }
+        let bytes = builder
+            .add_deflated("ppt/presentation.xml", presentation.as_bytes())
+            .add_deflated("ppt/_rels/presentation.xml.rels", rels_xml.as_bytes())
+            .finish();
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).expect("pptx fixture writes");
+        file
+    }
+
     fn forge_real_row(engine: &Engine, root_id: u64, file: &Path, seg_count: u32) -> (String, u64) {
         let text = file.to_string_lossy().into_owned();
         let meta = std::fs::metadata(file).expect("fixture metadata");
@@ -21710,6 +21886,143 @@ mod tests {
             "only PDF extraction can prove a page"
         );
         assert_eq!(content.segments[0].text, "plain text body");
+    }
+
+    #[test]
+    fn document_preview_reparses_the_requested_slide_in_playback_order() {
+        let engine = make_engine("document-preview-reparse-slide-order");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-slide-order-fixture");
+        // Member slide1.xml is played second; slide2.xml is played first.
+        let file = write_pptx_fixture(
+            &dir,
+            "reordered.pptx",
+            &[("slide1.xml", "member one"), ("slide2.xml", "member two")],
+            &[1, 0],
+        );
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 2);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "member one member two".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Slide(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::Reparse));
+        assert_eq!(content.segments[0].locator, PreviewLocator::Slide(1));
+        assert!(
+            content.segments[0].text.contains("member two"),
+            "first played slide: {:?}",
+            content.segments[0].text
+        );
+        assert!(
+            !content.segments[0].text.contains("member one"),
+            "member numbering must not leak into playback order"
+        );
+    }
+
+    #[test]
+    fn document_preview_reparse_falls_back_when_the_slide_does_not_exist() {
+        let engine = make_engine("document-preview-reparse-missing-slide");
+        let dir = tmp_dir(
+            "ps-engine",
+            "document-preview-reparse-missing-slide-fixture",
+        );
+        let file = write_pptx_fixture(
+            &dir,
+            "one-slide.pptx",
+            &[("slide1.xml", "only slide")],
+            &[0],
+        );
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "only slide".as_bytes())
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Slide(9),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+        assert_eq!(content.segments[0].locator, PreviewLocator::None);
+        assert_eq!(content.segments[0].text, "only slide");
+    }
+
+    #[test]
+    fn document_preview_reparse_falls_back_for_a_non_pptx_slide_request() {
+        let engine = make_engine("document-preview-reparse-non-pptx");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-non-pptx-fixture");
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "plain text body").expect("text fixture writes");
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "plain text body".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Slide(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+        assert_eq!(content.segments[0].text, "plain text body");
+    }
+
+    #[test]
+    fn document_preview_reparse_rejects_slide_zero_without_parsing() {
+        let engine = make_engine("document-preview-reparse-slide-zero");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-slide-zero-fixture");
+        let file = write_pptx_fixture(&dir, "deck.pptx", &[("slide1.xml", "slide body")], &[0]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "slide body".as_bytes())
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Slide(0),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+        assert_eq!(content.segments[0].locator, PreviewLocator::None);
     }
 
     #[test]

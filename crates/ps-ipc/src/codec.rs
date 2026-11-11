@@ -60,7 +60,9 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// the tail, and a v26 daemon leaves the fields at their defaults.
 /// v28: adds `PreviewSource::BodyPrefix`, the honest label for a bounded
 /// whole-body prefix read that has no verified segment mapping.
-pub const PROTOCOL_MINOR: u16 = 28;
+/// v29: adds trailing `MatchEvidence.slide_no` (PR-4 PPTX playback order).
+/// Additive: v28 peers ignore the tail.
+pub const PROTOCOL_MINOR: u16 = 29;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -317,7 +319,8 @@ mod tests {
     // v24 adds the heavy-completion status tail; v25 adds the census-settled
     // status tail; v26 adds the bounded document preview message family;
     // v27 adds the parse-failure status tail (KI-DOC-OBS-1); v28 adds the
-    // `PreviewSource::BodyPrefix` variant.
+    // `PreviewSource::BodyPrefix` variant; v29 adds trailing
+    // `MatchEvidence.slide_no`.
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -329,7 +332,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x1C, 0x00, // protocol_minor = 28 (v28: PreviewSource::BodyPrefix), LE
+                0x1D, 0x00, // protocol_minor = 29 (v29: MatchEvidence.slide_no), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE
