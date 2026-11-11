@@ -176,12 +176,44 @@ Release 二进制 `_tmp/target/release/ps.exe`，配置 `_tmp/staging/OmniRepere
 | 同上 `page:10` | 109.347 ms | 134.244 ms | `more=8` |
 | 同上 `page:30` / `page:60` | — | — | 页不存在或为空，诚实回落 BodyPrefix |
 
-### 6.4 尚未验证
+### 6.4 daemon 侧验证（20:27–21:05，三次重启）
 
-**5.2 的修复尚未在真实进程上生效**：它位于 `ps-engine`，属于 daemon 侧代码，
-必须重建并重启 `personal-queryd`（或 `personal-indexd`）后才会生效。
-当前 staging 进程仍在提供旧行为。重启需要用户授权，因此本节只记录到
-“代码 + 单测/质量门已完成，实机待验证”。
+`ps-engine` 的改动必须重启 daemon 才生效。每次重启前先确认
+`pending=0 heavy=0`（索引已收敛），因此重启只是重新打开索引，**没有触发任何重扫描**；
+重启后 `object_docs=140436 content_docs=1289208` 立即恢复，只有 `census_settled`
+由 false 再走一次普查。重启前后资源快照均写入 `_tmp/e2e-measure/staging-watch.csv`
+（标记 `restart-pre` / `restart-round2-pre` / `restart-round3-pre`）。
+
+同时观察到：关闭 `OmniRepere` 后 3 个 daemon 在 3–4 秒内自动退出，
+符合“前端关闭后台跟随关闭”的产品要求。
+
+**第二次重启后（只按段长排序）**：`page:2` 从“3 段页脚样板”变成
+“3 段目录点引导线”（122 字符全为 `.`），仍未命中正文 → 说明单纯按长度排序不够。
+
+**第三次重启后（按有效字符数 + 跨页重复降权，提交 `209f967`）**：
+
+| 目标 | 结果 |
+|---|---|
+| `知识图谱深度调研报告.pdf` `page:2` | **`一、知识图谱概述` / `（二）图谱分类与技术应用` / `（一）行业发展趋势`**，p50 117.3 ms / p95 538.1 ms，`more=33` |
+| 同上 `page:10` | 3 段真实正文（249 / 360 / 590 字节），p50 108.7 ms / p95 164.4 ms，`more=8` |
+| `合同--续保模型.docx`（body） | p50 2.94 ms / p95 3.31 ms，BodyPrefix，无回归 |
+
+### 6.5 第三处修复：跨页重复文本降权（提交 `209f967`）
+
+`page:2` 的页脚 `请仔细阅读在本报告尾部的重要声明` 含 17 个汉字，比目录行“字母更多”，
+因此按有效字符数排序仍会把它排在第一。这类文本的特征是**在多页重复出现**，
+可以机械识别，不需要硬编码词表：
+
+| 项 | 内容 |
+|---|---|
+| `repeated_section_texts(sections, segments)` | 逐段统计 trim 后精确文本出现的**不同 section 数**；`>= REPEATED_SECTION_TEXT_MIN(3)` 视为页面装饰 |
+| 排序键 | `(是否重复, 有效字符数, trim 后字符数, 原序)` 降序 → 重复文本永远排在唯一内容之后，同分保持原序 |
+| 上界 | `MAX_REPEATED_TEXT_TRACKED = 262_144` 个不同文本；超出后不再登记，只影响降权覆盖率，不影响正确性 |
+| 代价 | 一次 O(n) 扫描 + HashMap，n = 全书分段数，本次重解析本身已经是整份文档解析，相对开销可忽略 |
+| 新增测试 | `repeated_section_texts_finds_furniture_and_ignores_body`、`repeated_section_texts_needs_distinct_sections_and_is_bounded`、`select_preview_segments_demotes_repeated_furniture` |
+
+质量门：`cargo test -p ps-engine --lib` **907 passed**、`cargo clippy -p ps-engine --all-targets
+--all-features -- -D warnings` clean、`cargo fmt --all -- --check` 通过。
 
 ## 7. 变更边界声明
 
