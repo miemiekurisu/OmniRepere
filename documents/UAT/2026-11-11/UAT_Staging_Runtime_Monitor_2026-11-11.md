@@ -227,3 +227,53 @@ caption 段即可，不需要全量重索引**；这也把修复成本从小时�
 2. 或在显式删除根时同步删除该根的 parse-fail/文件行残留（需与 §53 离线语义对齐）。
 
 本轮不改代码，避免在最终测试阶段改动诊断口径。
+
+## 7. 查询负载资源探针（2026-11-11，两次独立运行）
+
+目的：回答“索引静置低占用”之外的问题——**用户连续搜索时**后台进程的真实 CPU / RAM / I/O 代价。
+方法：`Measure-Resources.ps1`（1 s 采样）与 CLI 查询循环并发执行，查询经 daemon 路径（`ps.exe search`），
+16 个中英文词轮转，`--top-k 20`，每次间隔 300 ms。产物：
+
+- `_tmp/bench-results/resource-queryload-20261111/summary.json`（90 s，237 次查询，约 2.6 qps）
+- `_tmp/bench-results/resource-queryload-20261111/run2/summary.json`（60 s，155 次查询，约 2.6 qps）
+- 两次均 `models 6/6`、`generation=44487`、`pending=0 heavy=0`，索引账本全程未变。
+
+### 7.1 进程资源
+
+| 进程 | Run A CPU 秒 / 平均核 | Run A WS 峰值 / 结束 | Run B CPU 秒 / 平均核 | Run B WS 结束 |
+|---|---:|---:|---:|---:|
+| personal-queryd | 8.594 s / 0.095 | 443.8 → 263.0 MiB | 5.484 s / 0.090 | 265.4 MiB |
+| personal-indexd | 0.875 s / 0.010 | 302.8 MiB | 0.406 s / 0.007 | 302.8 MiB |
+| OmniRepere (GUI) | 0.016 s / 0.000 | 79.0 MiB | 0.000 s / 0.000 | 79.0 MiB |
+| personal-searchd | 0.000 s / 0.000 | 7.7 MiB | 0.000 s / 0.000 | 7.7 MiB |
+| **合计** | **9.484 s** | **峰值 833.2 / 结束 652.5 MiB** | **5.891 s** | **654.9 MiB** |
+
+### 7.2 I/O
+
+| 运行 | queryd 读 | queryd 写 | indexd 读 |
+|---|---:|---:|---:|
+| Run A（237 次查询） | 942.5 MiB | 1.32 MiB | 9.2 MiB |
+| Run B（155 次查询） | 521.9 MiB | 0.86 MiB | 6.0 MiB |
+
+按查询折算约 **3.4～4.0 MiB 读/查询**。这是 Tantivy 索引 mmap 页进入（1.29 M content docs 的 term/fst 与
+posting 页），不是每次重新打开索引文件；两次运行数值接近，说明是稳定的工作集补齐，而不是泄漏。
+
+### 7.3 端到端延迟（含 CLI 进程启动）
+
+| 运行 | 查询数 | empty | p50 | p95 | p99 | max |
+|---|---:|---:|---:|---:|---:|---:|
+| Run A | 237 | —（见说明） | 41.63 ms | 91.78 ms | 123.42 ms | 420.13 ms |
+| Run B | 155 | 0 | 42.57 ms | 93.54 ms | 110.07 ms | 117.04 ms |
+
+说明：Run A 的命中计数正则误匹配了首行 `generation=44487`，因此只采用其延迟与资源数据；
+Run B 修正解析后 16 个词全部有命中（empty=0）。该口径包含 `ps.exe` 进程启动（约 20～25 ms），
+**不是 daemon 查询延迟**；daemon 内延迟见 §6 基准：p50 14.7～18.5 ms（Top-K 20，20 轮 + 3 预热）。
+
+### 7.4 结论
+
+1. 连续搜索期间后台 CPU 只有约 **0.09 核**，其中 indexd 仅 0.007～0.01 核；GUI 进程几乎不耗 CPU。
+2. 内存增量集中在 queryd：查询期峰值 +180 MiB Working Set，负载结束后回落到约 265 MiB，
+   比静置基线（204.6 MiB）高约 60 MiB；两次运行结束后数值稳定（263.0 / 265.4 MiB），未见持续增长。
+3. 合计驻留在负载结束后约 **655 MiB Working Set**，相对静置基线 623 MiB 增加约 32 MiB，
+   属于 queryd 工作集补齐；仍远低于此前 10 GB 级的模型常驻问题。
+4. I/O 约 4 MiB/查询，在 NVMe 上无感知；若后续面向 HDD/NAS，需要评估 mmap 预读策略，本次不改。
