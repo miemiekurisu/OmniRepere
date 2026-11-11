@@ -56,3 +56,160 @@
    因此不需要重索引，但重启会触发 root census（`z:\OneDrive\` 124,906 文件）。
 2. 本次为 60 秒空闲窗口，未覆盖索引写入、查询高峰或模型按需装载。需要在真实使用期间重复采样。
 3. 重复采样命令已固定，输出目录按 UTC 时间戳命名，可直接做前后对比。
+
+---
+
+## 5. 查询负载窗口（2026-11-11 10:06–10:08 CST）
+
+**性质**：只读采样 + CLI benchmark 查询负载，未重启进程、未改动索引。
+**源码 HEAD**：`b62725c`
+**探针**：`tools/gui-verify/Measure-Resources.ps1 -Label load-query -DurationSeconds 60 -SampleMs 1000`
+**原始产物**：`_tmp/bench-results/resource-load-query-20261111/summary.json`、`samples.csv`
+**并发负载**：5 组查询各 `--rounds 20 --warmup 3 --top-k 20`，连续执行约 3.7 s
+
+### 5.1 查询延迟（daemon path，Top-K=20）
+
+| 查询 | 命中行 | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|
+| `中兴人物` | 0 | 16.33 ms | 18.41 ms | 18.57 ms |
+| `重型任务` | 0 | 18.39 ms | 21.90 ms | 22.34 ms |
+| `报告` | 20 | 17.96 ms | 22.31 ms | 24.73 ms |
+| `photo` | 20 | 16.85 ms | 22.28 ms | 24.37 ms |
+| `zhcn` | 2 | 17.14 ms | 18.55 ms | 19.95 ms |
+
+五组 `generation=44485` 一致，采样窗口内索引未换代。
+`中兴人物` / `重型任务` 返回 0 行属于词面（lexical）不命中，不是查询超时；后续需用语义/文件名路径复核。
+
+### 5.2 负载期资源读数（60.72 s，60 个采样点）
+
+| 进程 | WorkingSet | Private Commit | CPU 增量 | 平均占用 | 读字节增量 | 写字节增量 | 线程 | 句柄 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `personal-indexd` | 303.0 MiB | 287.8 MiB | 0.859 s | 0.014 核 | 6,435,384 | 0 | 31 | 516 |
+| `personal-queryd` | 358.9 MiB | 324.4 MiB | 3.125 s | 0.051 核 | 297,203,313 | 331,499 | 12 | 475 |
+| `personal-searchd` | 22.8 MiB | 2.1 MiB | 0.000 s | 0.000 核 | 0 | 0 | 3 | 88 |
+| **合计** | **684.7 MiB** | **614.4 MiB** | **3.984 s** | **0.065 核** | 283.4 MiB | 0.3 MiB | — | — |
+
+系统物理内存 63.6 GiB，窗口结束时可用 17.7 GiB。
+
+观察：
+
+1. `personal-queryd` 由空闲 87.8 MiB 涨到 358.9 MiB，私有提交 324.4 MiB，读 283.4 MiB。
+   这是查询期向量/文本索引按需装载与页缓存，采样窗口内无回收；需在 2–3 分钟静置后复核是否回落。
+2. `personal-indexd` 负载期仅增长约 0.2 MiB，查询不经过索引写入路径，符合 query/index 进程分离设计。
+3. 总 CPU 平均 0.065 核，查询 p50 约 16–18 ms，未观察到资源争抢或队列饱和。
+
+### 5.3 负载期日志
+
+`indexd.log` / `queryd.log` / `daemon.log` 在 10:06–10:08 窗口内新增 ERROR/WARN 均为 0，
+`extract_errors_session=0`，`pending=0`，`heavy=0`，`census_settled=true`。
+
+### 5.4 遗留风险
+
+1. 采样窗口只有 60 s，尚不足以判定 `queryd` 的 358.9 MiB 是否为稳态；需静置后复采样确认回落曲线。
+2. 本轮采样使用的是 `b62725c` 之前构建的 Release 二进制；Tier 1 重解析需重启后才生效。
+
+---
+ 
+## 6. 重建后复核窗口（2026-11-11 10:19–10:33 CST）
+
+**性质**：只读复核 + 静置资源采样 + 新二进制查询基准。未重建索引、未改动数据结构。
+**源码 HEAD**：`b62725c`
+**staging 实例**：10:19 启动（`OmniRepere` 107988、`personal-indexd` 123572、`personal-queryd` 51028、`personal-searchd` 101956）
+
+### 6.1 模型与 lane
+
+```
+models ready 6/6
+READY bge      已装载
+READY ocr      工件就绪，按需装载
+READY picodet  已装载
+READY clip     工件就绪，按需装载
+READY vlm      工件就绪，按需装载
+READY asr      已装载
+
+lanes l2=on clip=on frames=on asr_seconds=600 concepts=on
+```
+
+`-AdvancedAnalysis` 生效，6 个模型全部 ready，四个高级 lane 均为 on。
+
+### 6.2 索引账本（未重建，长期压测基线保留）
+
+```
+object_docs=140435 content_docs=1289206 pending=0 heavy=0 heavy_in_flight=0
+heavy_done=19865 census_settled=true parse_failures=318 extract_errors_session=0
+generations object=44487 content=44047
+```
+
+`generations` 相对上一窗口（44485）仅 +2，来自 dup/plane 发布，不是重索引。
+三个根目录的 census 均已 settle（#6 15522/15658、#9 124906、#10 2）。
+
+### 6.3 静置资源读数（120.6 s，120 个采样点）
+
+| 进程 | WorkingSet | Private Commit | CPU 增量 | 平均占用 | 读字节增量 |
+|---|---:|---:|---:|---:|---:|
+| `OmniRepere` | 79.1 MiB | 79.7 MiB | 0.031 s | 0.000 核 | 0 |
+| `personal-indexd` | 302.7 MiB | 287.5 MiB | 1.609 s | 0.013 核 | 12.4 MiB |
+| `personal-queryd` | 204.6 MiB | 173.6 MiB | 0.000 s | 0.000 核 | 0 |
+| `personal-searchd` | 7.7 MiB | 2.2 MiB | 0.000 s | 0.000 核 | 0 |
+| **合计** | **623.0 MiB** | **569.5 MiB** | **1.640 s** | **0.014 核** | — |
+
+原始产物：`_tmp/bench-results/resource-idle-post-rebuild-20261111/summary.json`、`samples.csv`。
+
+结论：
+
+1. `personal-queryd` 从查询期 358.9 MiB 回落到 214.6 MiB，并在 120 s 内保持平稳（峰值 214.6 MiB），说明查询期增长的主要部分已释放；剩余约 127 MiB 是查询路径按需装载的索引/向量工作集，窗口内未观察到持续增长。
+2. 空闲期四个进程合计 CPU 0.014 核；indexd 的 1.6 s CPU 增量来自后台维护节拍（dup plane、census 探针），不是扫描。
+3. 合计 WorkingSet 623 MiB、Private Commit 569.5 MiB，符合“后台几乎感觉不到”的目标区间下沿。
+
+### 6.4 新二进制查询基准（daemon path，Top-K=20，20 轮 + 3 预热）
+
+| 查询 | 命中行 | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|
+| `报告` | 20 | 18.14 ms | 22.18 ms | 27.14 ms |
+| `接口` | 20 | 18.51 ms | 20.85 ms | 21.55 ms |
+| `photo` | 20 | 17.02 ms | 21.61 ms | 32.74 ms |
+| `zhcn` | 2 | 16.51 ms | 20.04 ms | 53.57 ms |
+| `中兴人物` | 0 | 14.72 ms | 17.03 ms | 18.39 ms |
+
+五组均为 `generation=44487`。`中兴人物` 返回 0 行符合当前 AND 语义：`中兴` 与 `人物` 单独查询都有命中，但同文档同时包含两词的候选为 0。这是词面 AND 的预期结果，不是查询故障。
+
+正文证据抽查（`接口`、`索引`、`人物`、`中兴`）：文档正文证据可正常返回，例如 epub 与 txt 命中显示 `[正文]` 片段并标注“另有 N 处匹配”，说明正文投影在位。`接口` 的前 8 行全部为文件名命中，属于标题字段权重高于正文的正常排序结果。
+
+### 6.5 新发现：图片描述出现提示词回显与退化重复（KI-2026-11-11-CAP-1）
+
+查询 `索引` 时，正文证据里出现如下已入库描述：
+
+```
+[正文] "sthe where Var weights (1-0)8' : add up to one, and gbted 为搜索索引客观描述画面：
+        为搜索索引客观描述画面：  为搜索索引客观描述画面：  …"
+
+[正文] "…这是一张关于“二、二”的图文信息图，内容涉及“二、二”的搜索索引、
+        搜索索引的搜索索引、搜索索引的搜索索引、…"
+```
+
+现象：
+
+1. 部分图片的 caption 把提示词前缀“为搜索索引客观描述画面：”原样回显，且重复多次。
+2. 部分 caption 进入退化重复循环（`搜索索引的搜索索引的…`），不再是可检索的客观描述。
+3. 这些文本已经写入 content 索引，会污染正文召回与正文证据展示。
+
+定位：提示词为 2026-11-11 新配置的“为搜索索引客观描述画面：先写可辨认的主体与动作…”，小尺寸 VLM 在指令较长时回显指令并进入重复循环；旧 caption 也保留了同类污染。
+
+建议修复（待批准，涉及索引内容变更）：
+
+1. 入库前剥离固定的提示词前缀，并对 n-gram 循环/超长占用做拒绝或截断。
+2. 生成侧限制 `max_new_tokens`，并在重复检测命中时按空描述处理，不写入 content。
+3. 修复后只重算受影响图片的 caption 段，不做全量重索引；需先量出受影响对象数再决定。
+
+### 6.6 遗留问题定性：`parse_failures=318`（KI-2026-11-11-OBS-4）
+
+重启后的首个维护节拍执行了 parse-fail orphan sweep（单趟预算 4096 行，远大于 318），`indexd.log` 没有出现 `retired orphaned parse-failure rows`，即 `removed=0`。
+
+结合 `UAT_Document_Index_Health_2026-11-11.md` §6 的结论（318 行都找不到对应 `file_key`），可以判定这些行属于**已注销的旧测试根**：sweep 按 §53 只判定当前注册根（#6/#9/#10），不删除离线/注销根的失败状态，所以它们既不会被 GC，也不会被判定为当前索引的解析失败。
+
+因此 `index-status` / `doctor` 报出的 318 不是“当前 3 个根目录里有 318 个文件解析失败”，而是历史根留下的诊断残留。建议的修法（未实施）：
+
+1. 统计 `parse_failures` 时只计入 business DB 中仍存在且启用的根，注销根的残留不计入用户可见数字。
+2. 或在显式删除根时同步删除该根的 parse-fail/文件行残留（需与 §53 离线语义对齐）。
+
+本轮不改代码，避免在最终测试阶段改动诊断口径。
