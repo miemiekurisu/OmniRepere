@@ -140,6 +140,12 @@ $runStart = Get-Date
 $ids = Get-AttributedProcessIds
 $lastRefresh = Get-Date
 $samples = New-Object 'System.Collections.Generic.List[object]'
+$csvPath = Join-Path $OutDir 'samples.csv'
+$csvWriter = [System.IO.StreamWriter]::new($csvPath, $false, [System.Text.UTF8Encoding]::new($false))
+$csvWriter.AutoFlush = $true
+$csvWriter.WriteLine('elapsed_ms,sampled_at,process,pid,working_set_bytes,peak_working_set_bytes,private_commit_bytes,paged_memory_bytes,cpu_seconds,read_bytes,write_bytes,handles,threads,system_avail_phys_bytes,system_avail_pagefile_bytes')
+$invariant = [System.Globalization.CultureInfo]::InvariantCulture
+$lastLiveWrite = 0
 $watch = [System.Diagnostics.Stopwatch]::StartNew()
 $nextSample = 0
 while ($watch.Elapsed.TotalSeconds -lt $DurationSeconds) {
@@ -169,6 +175,29 @@ while ($watch.Elapsed.TotalSeconds -lt $DurationSeconds) {
                 system_avail_phys_bytes = [int64]$mem[1]
                 system_avail_pagefile_bytes = [int64]$mem[3]
             })
+            $csvWriter.WriteLine([string]::Format($invariant,
+                '{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12},{13},{14}',
+                $elapsed, $now.ToUniversalTime().ToString('o'), $row.ProcessName, $row.Pid,
+                $row.WorkingSetBytes, $row.PeakWorkingSetBytes, $row.PrivateCommitBytes,
+                $row.PagedMemoryBytes, ([double]$row.CpuSeconds).ToString('R', $invariant), $row.ReadBytes,
+                $row.WriteBytes, $row.Handles, $row.Threads, $mem[1], $mem[3]))
+        }
+        if (($elapsed - $lastLiveWrite) -ge 60000) {
+            $lastLiveWrite = $elapsed
+            $latestTick = ($samples | Measure-Object elapsed_ms -Maximum).Maximum
+            $latest = @($samples | Where-Object { $_.elapsed_ms -eq $latestTick })
+            $live = [ordered]@{
+                updated_at = $now.ToUniversalTime().ToString('o')
+                elapsed_ms = $elapsed
+                samples = $samples.Count
+                working_set_sum_bytes = [int64](($latest | Measure-Object working_set_bytes -Sum).Sum)
+                private_commit_sum_bytes = [int64](($latest | Measure-Object private_commit_bytes -Sum).Sum)
+                system_avail_phys_bytes = [int64]$mem[1]
+                processes = @($latest | ForEach-Object {
+                    [ordered]@{ process = $_.process; pid = $_.pid; working_set_bytes = $_.working_set_bytes; private_commit_bytes = $_.private_commit_bytes; cpu_seconds = $_.cpu_seconds; threads = $_.threads; handles = $_.handles }
+                })
+            }
+            [System.IO.File]::WriteAllText((Join-Path $OutDir 'summary-live.json'), ($live | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
         }
         $nextSample += $SampleMs
     }
@@ -178,7 +207,8 @@ $runEnd = Get-Date
 $endModels = Invoke-Cli @('models')
 $endStatus = Invoke-Cli @('index-status')
 
-$samples | Export-Csv -LiteralPath (Join-Path $OutDir 'samples.csv') -NoTypeInformation -Encoding utf8
+$csvWriter.Flush()
+$csvWriter.Dispose()
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'models-start.txt'), $startModels.text + "`n", [System.Text.UTF8Encoding]::new($false))
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'models-end.txt'), $endModels.text + "`n", [System.Text.UTF8Encoding]::new($false))
 [System.IO.File]::WriteAllText((Join-Path $OutDir 'index-status-start.txt'), $startStatus.text + "`n", [System.Text.UTF8Encoding]::new($false))
