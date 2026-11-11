@@ -182,6 +182,31 @@ enum Command {
     },
     /// Render a bounded photo preview from the ingest preview cache.
     Preview { path: String },
+    /// Time one bounded document text preview for an already-indexed path
+    /// (PR-2 acceptance probe: `preview_text_p95` plus the wall time a caller
+    /// waits between a search row and real text).
+    ///
+    /// The path is resolved to its indexed `SearchHit` first so the identity
+    /// guard (`object_id`/`size`/`mtime`) is exactly the one the GUI forwards;
+    /// the path itself is never treated as an authority.
+    DocPreview {
+        /// Indexed file path, as printed by `search`.
+        path: String,
+        /// Text budget in bytes (`1..=MAX_PREVIEW_CHARS`); defaults to the
+        /// protocol maximum.
+        #[arg(long, default_value_t = ps_ipc::MAX_PREVIEW_CHARS)]
+        max_chars: usize,
+        /// Where the caller believes the hit lives: `none`, `page:N`,
+        /// `slide:N`, or `section:TEXT`.
+        #[arg(long, default_value = "none")]
+        locator: String,
+        /// Timed rounds (1..=10000); defaults to 1 single probe.
+        #[arg(long, default_value_t = 1)]
+        rounds: usize,
+        /// Untimed warmup rounds (0..=10000); defaults to 0.
+        #[arg(long, default_value_t = 0)]
+        warmup: usize,
+    },
     /// Search photo identity metadata by capture time and/or GPS radius.
     Photos {
         root_id: u64,
@@ -772,6 +797,42 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::Error { message } => bail!("preview rejected: {message}"),
             _ => bail!("unexpected response to preview"),
         },
+        Command::DocPreview {
+            path,
+            max_chars,
+            locator,
+            rounds,
+            warmup,
+        } => {
+            let locator = parse_preview_locator(&locator)?;
+            if max_chars == 0 || max_chars > ps_ipc::MAX_PREVIEW_CHARS {
+                bail!(
+                    "doc-preview max_chars must be 1..={}",
+                    ps_ipc::MAX_PREVIEW_CHARS
+                );
+            }
+            validate_benchmark_requests("doc-preview rounds", rounds)?;
+            validate_benchmark_requests("doc-preview warmup", warmup)?;
+            if rounds == 0 {
+                bail!("doc-preview rounds must be at least 1");
+            }
+            let hit = resolve_preview_hit(&mut conn, &path)?;
+            for _ in 0..warmup {
+                run_doc_preview_round(&mut conn, &hit, &locator, max_chars)?;
+            }
+            let mut samples = Vec::with_capacity(rounds);
+            let mut last = None;
+            for _ in 0..rounds {
+                let (elapsed, content) =
+                    run_doc_preview_round(&mut conn, &hit, &locator, max_chars)?;
+                samples.push(elapsed);
+                last = Some(content);
+            }
+            let Some(content) = last else {
+                bail!("doc-preview produced no sample");
+            };
+            Ok(format_doc_preview(&path, &hit, &samples, &content))
+        }
         Command::Photos {
             root_id,
             after_ms,
@@ -1404,6 +1465,206 @@ fn run_benchmark_round(
         Response::Error { message } => bail!("benchmark search rejected: {message}"),
         _ => bail!("unexpected response to benchmark search"),
     }
+}
+
+/// Search page size used to resolve a path to its indexed row. The lookup is
+/// name-derived, so the row has to appear in that lexical page; 200 sits far
+/// above what one file name can legitimately return.
+const DOC_PREVIEW_LOOKUP_TOP_K: usize = 200;
+
+/// Characters of each preview segment echoed back in the probe report.
+const DOC_PREVIEW_SNIPPET_CHARS: usize = 160;
+
+/// Parse the `--locator` spec of `doc-preview`.
+fn parse_preview_locator(spec: &str) -> anyhow::Result<ps_ipc::PreviewLocator> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("none") {
+        return Ok(ps_ipc::PreviewLocator::None);
+    }
+    let Some((kind, value)) = spec.split_once(':') else {
+        bail!("locator must be none, page:N, slide:N, or section:TEXT (got {spec:?})");
+    };
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "page" => Ok(ps_ipc::PreviewLocator::Page(parse_preview_index(
+            "page", value,
+        )?)),
+        "slide" => Ok(ps_ipc::PreviewLocator::Slide(parse_preview_index(
+            "slide", value,
+        )?)),
+        "section" => {
+            let label = value.trim();
+            if label.is_empty() {
+                bail!("section locator needs a non-empty label");
+            }
+            if label.len() > ps_ipc::MAX_PREVIEW_SECTION_LEN {
+                bail!(
+                    "section locator is {} bytes; the protocol caps it at {}",
+                    label.len(),
+                    ps_ipc::MAX_PREVIEW_SECTION_LEN
+                );
+            }
+            Ok(ps_ipc::PreviewLocator::Section(label.to_owned()))
+        }
+        other => {
+            bail!("unknown locator kind {other:?}; use none, page:N, slide:N, or section:TEXT")
+        }
+    }
+}
+
+fn parse_preview_index(label: &str, value: &str) -> anyhow::Result<u32> {
+    let number = value
+        .trim()
+        .parse::<u32>()
+        .with_context(|| format!("invalid {label} locator {value:?}"))?;
+    if number == 0 {
+        bail!("{label} locator is 1-based");
+    }
+    Ok(number)
+}
+
+/// The lexical query that should surface the indexed row for `path`.
+///
+/// Identity is decided by `object_id`, so this query never chooses which row is
+/// previewed; it only has to make that row reachable. A leading dot is kept
+/// (`.gitignore` stays whole), and a separator-only path yields an empty query
+/// that callers reject instead of broadcasting.
+fn preview_lookup_query(path: &str) -> String {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _ext)) if !stem.is_empty() => stem,
+        _ => name,
+    };
+    stem.trim().to_owned()
+}
+
+/// Separator-insensitive, case-preserving form used to compare display paths.
+fn normalize_preview_path(path: &str) -> String {
+    path.trim_end_matches(['\\', '/']).replace('\\', "/")
+}
+
+fn preview_paths_match(hit_path: &str, wanted: &str) -> bool {
+    let hit = normalize_preview_path(hit_path);
+    let wanted = normalize_preview_path(wanted);
+    !hit.is_empty() && !wanted.is_empty() && hit.eq_ignore_ascii_case(&wanted)
+}
+
+/// Pick the row whose display path is the file the caller named. Exact
+/// (separator-normalised) equality wins; only then does ASCII case folding get
+/// a say, so two rows that differ by case can never be silently swapped.
+fn find_preview_hit<'a>(
+    hits: &'a [ps_ipc::SearchHit],
+    path: &str,
+) -> Option<&'a ps_ipc::SearchHit> {
+    let wanted = normalize_preview_path(path);
+    if wanted.is_empty() {
+        return None;
+    }
+    hits.iter()
+        .find(|hit| normalize_preview_path(&hit.path) == wanted)
+        .or_else(|| {
+            hits.iter()
+                .find(|hit| preview_paths_match(&hit.path, &wanted))
+        })
+}
+
+fn resolve_preview_hit(
+    conn: &mut ps_ipc::Connection,
+    path: &str,
+) -> anyhow::Result<ps_ipc::SearchHit> {
+    let query = preview_lookup_query(path);
+    if query.is_empty() {
+        bail!("doc-preview needs a file path, got {path:?}");
+    }
+    match conn.request(Request::Search {
+        query: query.clone(),
+        top_k: DOC_PREVIEW_LOOKUP_TOP_K,
+    })? {
+        Response::SearchFound { hits, .. } => match find_preview_hit(&hits, path) {
+            Some(hit) => Ok(hit.clone()),
+            None => bail!("no indexed row matches {path:?} (lookup query {query:?})"),
+        },
+        Response::Error { message } => bail!("doc-preview lookup rejected: {message}"),
+        _ => bail!("unexpected response to doc-preview lookup"),
+    }
+}
+
+fn run_doc_preview_round(
+    conn: &mut ps_ipc::Connection,
+    hit: &ps_ipc::SearchHit,
+    locator: &ps_ipc::PreviewLocator,
+    max_chars: usize,
+) -> anyhow::Result<(std::time::Duration, ps_ipc::DocumentPreviewContent)> {
+    let max_chars = u32::try_from(max_chars).context("doc-preview max_chars exceeds u32")?;
+    let request = Request::DocumentPreview {
+        // Zero asks the daemon to resolve the owning root from the object,
+        // exactly as the GUI does: the search wire carries no root id.
+        root_id: 0,
+        object_id: hit.object_id,
+        path: hit.path.clone(),
+        expected_size: hit.indexed_size,
+        expected_mtime_ms: hit.indexed_mtime_ms.and_then(|ms| i64::try_from(ms).ok()),
+        segment_id: None,
+        locator: locator.clone(),
+        mode: ps_ipc::PreviewMode::TextContext,
+        max_chars,
+    };
+    let started = std::time::Instant::now();
+    match conn.request(request)? {
+        Response::DocumentPreviewContent { content } => Ok((started.elapsed(), content)),
+        Response::Error { message } => bail!("doc-preview rejected: {message}"),
+        _ => bail!("unexpected response to doc-preview"),
+    }
+}
+
+fn format_preview_locator(locator: &ps_ipc::PreviewLocator) -> String {
+    match locator {
+        ps_ipc::PreviewLocator::Page(page) => format!("page-{page}"),
+        ps_ipc::PreviewLocator::Slide(slide) => format!("slide-{slide}"),
+        ps_ipc::PreviewLocator::Section(label) => format!("section:{label}"),
+        ps_ipc::PreviewLocator::None => "body".to_owned(),
+    }
+}
+
+fn format_doc_preview(
+    path: &str,
+    hit: &ps_ipc::SearchHit,
+    samples: &[std::time::Duration],
+    content: &ps_ipc::DocumentPreviewContent,
+) -> String {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let source = match content.source {
+        Some(source) => format!("{source:?}"),
+        None => "-".to_owned(),
+    };
+    let mut out = format!(
+        "doc-preview path=\"{}\" object=#{:x} n={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} status={:?} source={} segments={} more={}\n",
+        sanitize_cli_text(path),
+        hit.object_id,
+        sorted.len(),
+        percentile_ms(&sorted, 50),
+        percentile_ms(&sorted, 95),
+        percentile_ms(&sorted, 99),
+        content.status,
+        source,
+        content.segments.len(),
+        content.more_segments,
+    );
+    for segment in &content.segments {
+        let snippet: String = segment
+            .text
+            .chars()
+            .take(DOC_PREVIEW_SNIPPET_CHARS)
+            .collect();
+        out.push_str(&format!(
+            "  [{}] {} bytes \"{}\"\n",
+            format_preview_locator(&segment.locator),
+            segment.text.len(),
+            sanitize_cli_text(&snippet),
+        ));
+    }
+    out
 }
 
 fn sanitize_cli_text(value: &str) -> String {
@@ -2317,5 +2578,246 @@ mod tests {
             format_evidence_line(Some(with)),
             "      [正文] \"第一章\" 章节 chapter-2:初 另有 3 处匹配\n"
         );
+    }
+    #[test]
+    fn parse_preview_locator_accepts_every_wire_form_and_rejects_bad_ones() {
+        assert_eq!(
+            parse_preview_locator("none").expect("none"),
+            ps_ipc::PreviewLocator::None
+        );
+        assert_eq!(
+            parse_preview_locator("   ").expect("blank means none"),
+            ps_ipc::PreviewLocator::None
+        );
+        assert_eq!(
+            parse_preview_locator(" NONE ").expect("case-insensitive"),
+            ps_ipc::PreviewLocator::None
+        );
+        assert_eq!(
+            parse_preview_locator("page:1").expect("page"),
+            ps_ipc::PreviewLocator::Page(1)
+        );
+        assert_eq!(
+            parse_preview_locator("Slide: 2").expect("slide"),
+            ps_ipc::PreviewLocator::Slide(2)
+        );
+        assert_eq!(
+            parse_preview_locator("section: 第一章 ").expect("section"),
+            ps_ipc::PreviewLocator::Section("第一章".into())
+        );
+        assert!(parse_preview_locator("page:0").is_err());
+        assert!(parse_preview_locator("page:-1").is_err());
+        assert!(parse_preview_locator("page:x").is_err());
+        assert!(parse_preview_locator("page:").is_err());
+        assert!(parse_preview_locator("page").is_err());
+        assert!(parse_preview_locator("body:1").is_err());
+        assert!(parse_preview_locator("section:").is_err());
+        assert!(parse_preview_locator("section:    ").is_err());
+
+        let at_limit = "a".repeat(ps_ipc::MAX_PREVIEW_SECTION_LEN);
+        assert_eq!(
+            parse_preview_locator(&format!("section:{at_limit}")).expect("limit"),
+            ps_ipc::PreviewLocator::Section(at_limit.clone())
+        );
+        let over_limit = "a".repeat(ps_ipc::MAX_PREVIEW_SECTION_LEN + 1);
+        assert!(parse_preview_locator(&format!("section:{over_limit}")).is_err());
+    }
+
+    #[test]
+    fn preview_lookup_query_keeps_the_stem_and_leading_dot_names() {
+        assert_eq!(preview_lookup_query("C:\\a\\b\\report.pdf"), "report");
+        assert_eq!(preview_lookup_query("D:/a/b/报告.DOCX"), "报告");
+        assert_eq!(preview_lookup_query("/only/.gitignore"), ".gitignore");
+        assert_eq!(preview_lookup_query("a.b.c"), "a.b");
+        assert_eq!(preview_lookup_query("readme"), "readme");
+        assert_eq!(preview_lookup_query("dir\\"), "dir");
+        assert_eq!(preview_lookup_query("\\\\"), "");
+        assert_eq!(preview_lookup_query(""), "");
+    }
+
+    #[test]
+    fn preview_paths_normalize_separators_and_trim_trailing_ones() {
+        assert_eq!(normalize_preview_path("C:\\a\\b\\"), "C:/a/b");
+        assert_eq!(normalize_preview_path("C:/a/b"), "C:/a/b");
+        assert_eq!(normalize_preview_path("  x  "), "  x  ");
+        assert!(preview_paths_match("C:\\a\\b", "c:/A/B"));
+        assert!(!preview_paths_match("C:\\a\\b", "C:\\a\\bc"));
+        assert!(!preview_paths_match("", ""));
+    }
+
+    fn preview_hit(object_id: u64, path: &str) -> ps_ipc::SearchHit {
+        ps_ipc::SearchHit {
+            object_id,
+            score: 0.5,
+            kind: "file".into(),
+            name: path.rsplit(['\\', '/']).next().unwrap_or(path).into(),
+            path: path.into(),
+            duplicates: 0,
+            group_token: None,
+            duplicate_sample: Vec::new(),
+            evidence: None,
+            indexed_size: Some(42),
+            indexed_mtime_ms: Some(7),
+        }
+    }
+
+    #[test]
+    fn find_preview_hit_prefers_exact_then_case_folded() {
+        let hits = vec![
+            preview_hit(1, "C:\\A\\B.txt"),
+            preview_hit(2, "C:\\a\\b.txt"),
+        ];
+        assert_eq!(
+            find_preview_hit(&hits, "C:\\a\\b.txt").map(|hit| hit.object_id),
+            Some(2),
+            "the exact row must beat its case-folded twin"
+        );
+        assert_eq!(
+            find_preview_hit(&hits, "C:/a/b.txt").map(|hit| hit.object_id),
+            Some(2),
+            "separator style is display noise only"
+        );
+        assert_eq!(
+            find_preview_hit(&hits, "C:\\a\\B.txt").map(|hit| hit.object_id),
+            Some(1),
+            "without an exact row the first folded row wins"
+        );
+        assert!(find_preview_hit(&hits, "").is_none());
+        assert!(find_preview_hit(&[], "C:\\a\\b.txt").is_none());
+    }
+
+    #[test]
+    fn format_preview_locator_spells_each_variant() {
+        assert_eq!(
+            format_preview_locator(&ps_ipc::PreviewLocator::None),
+            "body"
+        );
+        assert_eq!(
+            format_preview_locator(&ps_ipc::PreviewLocator::Page(3)),
+            "page-3"
+        );
+        assert_eq!(
+            format_preview_locator(&ps_ipc::PreviewLocator::Slide(2)),
+            "slide-2"
+        );
+        assert_eq!(
+            format_preview_locator(&ps_ipc::PreviewLocator::Section("一".into())),
+            "section:一"
+        );
+    }
+
+    #[test]
+    fn format_doc_preview_renders_percentiles_and_clips_the_snippet() {
+        let long = "字".repeat(DOC_PREVIEW_SNIPPET_CHARS + 5);
+        let content = ps_ipc::DocumentPreviewContent {
+            object_id: 0x2a,
+            path: "C:\\a\\b.pdf".into(),
+            status: ps_ipc::PreviewStatus::Ok,
+            source: Some(ps_ipc::PreviewSource::Reparse),
+            segments: vec![
+                ps_ipc::DocumentPreviewSegment {
+                    locator: ps_ipc::PreviewLocator::Page(3),
+                    text: long,
+                },
+                ps_ipc::DocumentPreviewSegment {
+                    locator: ps_ipc::PreviewLocator::None,
+                    text: "line1\nline2".into(),
+                },
+            ],
+            more_segments: 1,
+        };
+        let samples = [
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+        ];
+        let text = format_doc_preview(
+            "C:/a/b.pdf",
+            &preview_hit(0x2a, "C:/a/b.pdf"),
+            &samples,
+            &content,
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "one header plus one line per segment");
+        assert!(lines[0].contains("object=#2a"));
+        assert!(lines[0].contains("n=3"));
+        assert!(lines[0].contains("p50_ms=20.000"));
+        assert!(lines[0].contains("p95_ms=30.000"));
+        assert!(lines[0].contains("p99_ms=30.000"));
+        assert!(lines[0].contains("status=Ok"));
+        assert!(lines[0].contains("source=Reparse"));
+        assert!(lines[0].contains("segments=2"));
+        assert!(lines[0].contains("more=1"));
+        assert!(lines[1].starts_with("  [page-3] 495 bytes \""));
+        assert_eq!(
+            lines[1].matches('字').count(),
+            DOC_PREVIEW_SNIPPET_CHARS,
+            "the echoed snippet must stay bounded"
+        );
+        assert_eq!(lines[2], "  [body] 11 bytes \"line1 line2\"");
+    }
+
+    #[test]
+    fn format_doc_preview_handles_missing_samples_and_source() {
+        let content = ps_ipc::DocumentPreviewContent {
+            object_id: 1,
+            path: "p".into(),
+            status: ps_ipc::PreviewStatus::NoText,
+            source: None,
+            segments: Vec::new(),
+            more_segments: 0,
+        };
+        let text = format_doc_preview("p", &preview_hit(1, "p"), &[], &content);
+        assert!(text.contains("n=0 p50_ms=0.000 p95_ms=0.000 p99_ms=0.000"));
+        assert!(text.contains("status=NoText"));
+        assert!(text.contains("source=-"));
+        assert!(text.contains("segments=0 more=0"));
+        assert_eq!(text.lines().count(), 1);
+    }
+
+    #[test]
+    fn doc_preview_command_parses_defaults_and_overrides() {
+        let cli = Cli::try_parse_from(["ps", "doc-preview", "D:/a/b.pdf"]).expect("defaults");
+        match cli.command {
+            Command::DocPreview {
+                path,
+                max_chars,
+                locator,
+                rounds,
+                warmup,
+            } => {
+                assert_eq!(path, "D:/a/b.pdf");
+                assert_eq!(max_chars, ps_ipc::MAX_PREVIEW_CHARS);
+                assert_eq!(locator, "none");
+                assert_eq!(rounds, 1);
+                assert_eq!(warmup, 0);
+            }
+            _ => panic!("doc-preview must parse into its own command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "ps",
+            "doc-preview",
+            "D:/a/b.pdf",
+            "--max-chars",
+            "64",
+            "--locator",
+            "page:3",
+            "--rounds",
+            "2",
+            "--warmup",
+            "1",
+        ])
+        .expect("overrides");
+        assert!(matches!(
+            cli.command,
+            Command::DocPreview {
+                max_chars: 64,
+                ref locator,
+                rounds: 2,
+                warmup: 1,
+                ..
+            } if locator == "page:3"
+        ));
     }
 }
