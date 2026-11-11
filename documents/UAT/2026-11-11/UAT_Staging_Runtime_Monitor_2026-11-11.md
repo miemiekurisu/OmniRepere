@@ -277,3 +277,46 @@ Run B 修正解析后 16 个词全部有命中（empty=0）。该口径包含 `p
 3. 合计驻留在负载结束后约 **655 MiB Working Set**，相对静置基线 623 MiB 增加约 32 MiB，
    属于 queryd 工作集补齐；仍远低于此前 10 GB 级的模型常驻问题。
 4. I/O 约 4 MiB/查询，在 NVMe 上无感知；若后续面向 HDD/NAS，需要评估 mmap 预读策略，本次不改。
+
+## 8. 空闲资源探针（2026-11-11 11:10–11:11 CST，90.7 s）
+
+目的：给长期压测基线补一份真正静置的读数，作为后续 UAT 的资源对照（与 §7 的查询负载窗口分开看）。
+方法：`Measure-Resources.ps1 -Label goal-continue-idle -DurationSeconds 90 -SampleMs 1000`，
+90 个采样点、360 条进程样本（4 个进程 × 90）。产物：
+`_tmp/bench-results/resource-idle-20261111c/summary.json`、`samples.csv`。
+
+探针前后 `ping` 均为 `protocol=0.28`，模型状态前后一致为 `models ready 6/6`
+（bge 已装载、picodet 已装载、asr 已装载；ocr/clip/vlm 工件就绪按需装载）。
+
+### 8.1 进程资源
+
+| 进程 | 结束 WS | Private Commit 峰值 | CPU 增量 | 平均核 |
+|---|---:|---:|---:|---:|
+| OmniRepere (GUI) | 82.8 MiB | 83.5 MiB | 0.031 s | 0.000 |
+| personal-indexd | 317.5 MiB | 301.6 MiB | 1.203 s | 0.013 |
+| personal-queryd | 278.3 MiB | 196.2 MiB | 0.000 s | 0.000 |
+| personal-searchd | 8.1 MiB | 2.3 MiB | 0.000 s | 0.000 |
+| **合计** | **686.7 MiB** | **583.6 MiB** | **1.234 s** | — |
+
+其中 indexd 的 1.203 s CPU 分布在 90 s 内，主要来自 USN/目录一致性例行检查与慢速内存回收，
+不是索引写入；queryd 在完全静置窗口内为 0 CPU、0 I/O。indexd 读增量 9.1 MiB、写增量为 0。
+
+### 8.2 索引账本与系统
+
+探针前后 `index-status` 完全一致：
+
+```text
+object_docs=140435 content_docs=1289206 pending=0 heavy=0 heavy_in_flight=0
+heavy_done=19865 census_settled=true parse_failures=318 extract_errors_session=0
+generations object=44487 content=44047
+```
+
+系统总物理内存 63.6 GiB，探针结束时可用 17.7 GiB。
+
+### 8.3 结论
+
+1. 完全静置时四个进程合计约 **687 MiB Working Set / 584 MiB Private Commit**，
+   相比缓存仍热的 §6.3 静置读数（623 MiB）高约 64 MiB，差异来自 indexd 的工作集未被系统修剪。
+2. indexd 平均 **0.013 核**、queryd 0 核，符合"后台常驻近乎零 CPU"的设计目标。
+3. 索引账本零变化，说明静置期没有隐性重扫或后台重算。
+4. 该读数作为后续 RC 版本的对照基线；任何版本空闲 WS 超出 687 MiB 的 15% 以上都应视为回归。
