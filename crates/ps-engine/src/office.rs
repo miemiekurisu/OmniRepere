@@ -1169,6 +1169,61 @@ mod tests {
         assert_eq!(text, "信贷 合同编号 ");
     }
 
+    /// PR-5 baseline. The xlsx lane reads exactly one member
+    /// (`xl/sharedStrings.xml`), so a workbook's sheet names, cell
+    /// references, inline strings and numeric cell values never reach the
+    /// index. Pinning the loss here gives the PR-5 `sheet-cell` locator a
+    /// measurable before-picture and turns an accidental behaviour change
+    /// into a failing test.
+    #[test]
+    fn xlsx_sheet_cells_are_invisible_to_the_shared_string_lane() {
+        let shared = "<sst><si><t>shared-only</t></si></sst>";
+        let sheet = concat!(
+            "<worksheet><sheetData><row r=\"1\">",
+            "<c r=\"A1\" t=\"s\"><v>0</v></c>",
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>inline-cell</t></is></c>",
+            "<c r=\"C1\"><v>12345</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let workbook = "<workbook><sheets><sheet name=\"sheet-name\" sheetId=\"1\" \
+                        r:id=\"rId1\"/></sheets></workbook>";
+        let container = ZipWriter::new()
+            .add_deflated("xl/sharedStrings.xml", shared.as_bytes())
+            .add_deflated("xl/worksheets/sheet1.xml", sheet.as_bytes())
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .finish();
+        let (text, truncated) = extract_office(&container, "xlsx", 65536).unwrap();
+        assert!(!truncated);
+        // Only the shared-string table survives.
+        assert_eq!(text, "shared-only ");
+        assert!(!text.contains("inline-cell"));
+        assert!(!text.contains("sheet-name"));
+        assert!(!text.contains("12345"));
+    }
+
+    /// PR-5 baseline. DOCX carries no page layout of its own; only an
+    /// explicit `w:br w:type="page"` marks a boundary, and the flat lane
+    /// joins both paragraphs into one label-less section. A truthful
+    /// `page-N` DOCX locator therefore needs a layout decision, not a
+    /// parser tweak.
+    #[test]
+    fn docx_explicit_page_break_yields_no_page_locator_today() {
+        let document = "<w:document><w:body>\
+            <w:p><w:r><w:t>first page</w:t></w:r></w:p>\
+            <w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>\
+            <w:p><w:r><w:t>second page</w:t></w:r></w:p>\
+            </w:body></w:document>";
+        let container = ZipWriter::new()
+            .add_deflated("word/document.xml", document.as_bytes())
+            .finish();
+        let (sections, truncated) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections.len(), 1, "docx must stay one flat section");
+        assert_eq!(sections[0].section, "");
+        assert!(sections[0].text.contains("first page"));
+        assert!(sections[0].text.contains("second page"));
+    }
+
     #[test]
     fn crc_mismatch_is_corrupt_error() {
         let mut container = ZipWriter::new()
