@@ -12,7 +12,7 @@
 
 | 问题 | 结论 |
 |---|---|
-| 文档索引有没有报错 | **INFO 及以上没有任何文档解析错误**。`indexd.log` 仅 2 条 ERROR + 7 条 WARN，全部是网络盘相关（UNC `ReadDirectoryChangesW` error 64、`z:\OneDrive` 瞬断 os error 53），与 docx/pptx/xlsx/pdf 无关。`queryd.log`、`daemon.log` 为 0 ERROR / 0 WARN。 |
+| 文档索引有没有报错 | **日志层面：INFO 及以上没有任何解析错误**。`indexd.log` 仅 2 条 ERROR + 7 条 WARN，全部是网络盘相关（UNC `ReadDirectoryChangesW` error 64、`z:\OneDrive` 瞬断 os error 53）。**状态层面：`doctor` 报告 `parse_failures=318`**，18:30 复核确认这 318 条对应的文件行仍然存在，是真实解析失败（不是孤儿行），具体路径/扩展名需新增诊断命令才能枚举，见 §6。 |
 | 但这个“没有报错”的证明力 | **受限**：抽取失败走 `tracing::debug!`（运行级别 INFO）+ `engine.redb` 的 `ParseFailRecord`，既不落日志也不上 `doctor`/`index-status`；`Indexer.extract_errors()` 无产线读取路径。盲区仍在（KI 见 §4）。 |
 | 已知失败的真实来源 | 2026-11-10 的实测抽样（`documents/UAT/2026-11-09/UAT_Status_2026-11-09.md` §10.4）：`Z:\OneDrive\文档` 1,735 个 OOXML 文件中 **8 个容器损坏（0.46%）**，2 个 0 字节、6 个缺 zip 目录尾记录；属于文件本身损坏，不是抽取器缺陷。 |
 | 索引库体积 | `data/` 合计 **51,042 文件 / 2.157 GiB**，已收敛（`pending=0`、`heavy=0`、`census_settled=true`），与 2026-11-10 收敛读数（2.16 GiB）基本一致，无异常膨胀。 |
@@ -80,36 +80,69 @@ KI-DOC-OBS-3（parse-fail 残行）见 §6。§4 其余条目仍开放。
 所有已入库文档会在下一次 reconcile 时被判为 `Stale` 并**重新抽取正文**（文档面，不含媒体面），
 届时 staging 压测基线索引的正文分片会整体重写。当前代码保持 `PARSER_VERSION = 3`，未触发任何重索引。
 
-## 6. KI-DOC-OBS-3：删除/重命名/清空后残留的 parse-fail 行
-
-**现象**：`parse_failures=318` 中全部 318 行在 `engine.redb` 里都找不到对应的 `file_key`。
-
-**根因**：删除、重命名、`purge()` 统一走 `Indexer::apply_removes`，它会同时清理 object / content / textstore /
-identity / heavy 行，但没有清理 `b'f' + be(root) + be(obj)` 的 parse-fail 行。于是状态普查把已不存在的文件
-继续算作“解析失败”，而用户看到的是“318 个文档报错”，实际上这些文件早已不在索引内。
-
-**修复**：
-- `apply_removes` 在 `state_keys` 中追加 `parse_fail_key(root, object)`，失败行与文件行同生命周期；
-  删除、重命名、`purge()` 三条路径都被覆盖。
-- 新增 `Engine::gc_orphan_parse_fail`：只判定**已注册 root**（未挂载/离线的盘按 doc §53 保留失败记忆，
-  回到在线后重新判定），每页 256 行、单趟上限 4096 次检查，损坏 key 永不删除。
-- `maintenance_loop` 以 1 小时节拍运行 sweep（`PARSE_FAIL_GC_INTERVAL`），重启后首趟立即执行；
-  有删除时同步失效状态快照，Settings 下一次轮询即反映真实值。
-- **未修改磁盘布局，也未提升 `PARSER_VERSION`（仍为 3）**，因此不需要重索引；staging 压测基线索引继续沿用。
-
-**验证**：
-- `cargo test -p ps-engine`：863 个 lib 测试 + 3 个集成测试全部通过；新增 10 个 parse-fail 用例
-  （删除/重命名/purge 生命周期、离线 root、预算分趟、零预算/空 root、损坏 key、步进快照失效、
-  维护节拍门控与故障重臂、scan/get 故障注入），并扩展了 per-root 前缀边界用例。
-- `cargo fmt --all -- --check` 与 `cargo clippy -p ps-engine --all-targets -- -D warnings` 通过。
-
-**部署注意（2026-11-11 17:40 更新）**：staging 的 `personal-indexd.exe` 构建于 17:06、进程启动于 17:08，
-已包含本修复；但 17:29 的 `doctor` 仍报告 `parse_failures=318`。根因是维护循环首趟 sweep 早于 registry
-附加 root（日志：17:08:38.17 首趟 tick，17:08:38.23 起注册 root #10/#6/#9），空 registry 也把 1 小时
-时钟上弦，孤儿行因此要等下一个周期。已在 `fix(engine): defer the parse-fail sweep until a root is registered`
-修复：无注册 root 时直接返回、不上弦，下一 tick 重试。该实例下一次 sweep 预计在 18:08 前后自然触发；
-不重启 indexd，观察该次采样即可确认 318 → 0（单趟预算 4096 检查，远大于 318）。
-
 ## 5. 临时产物
 
-无。本次全部为只读命令与目录统计，未生成任何中间文件。
+本轮全部为只读命令与目录统计；更正报告用的临时脚本位于 `_tmp/scripts/`，未在仓库内生成任何中间文件。
+
+## 6. KI-DOC-OBS-3：parse-fail 行生命周期与 318 条失败的定性
+
+> **2026-11-11 18:30 CST 更正**：本节早期版本写“318 行全部找不到 `file_key`，属于删除/重命名后的孤儿行”，
+> 该结论作废。那次“枚举”实际未能读取 `engine.redb`（redb 被 indexd 独占锁住，`Copy-Item` 与
+> `FileShare.ReadWrite` 打开均失败；非管理员无法创建 VSS 快照），因此没有任何逐行证据。
+
+### 6.1 运行实例证据（18:30 CST）
+
+`ps.exe config.toml doctor`：
+
+```text
+daemon ok server=0.1.0 protocol=0.30
+index paused=false object_docs=140436 content_docs=1289208 pending=0 heavy=0
+heavy_done=19865 census_settled=true parse_failures=318 parse_failures_saturated=false
+extract_errors_session=0
+```
+
+该实例 `personal-indexd` PID 124728 启动于 17:08:37，parse-fail 清扫时钟在首趟维护 tick（17:08:38.17）
+上弦，节拍 1 小时，第二趟约在 18:08:38 执行。`gc_orphan_parse_fail` 的删除条件只有一条：对应
+`file_key(root, object)` 不存在；并且仅在 `removed > 0` 时写 `retired orphaned parse-failure rows`。
+18:30 的 `indexd.log` 中没有该行，说明第二趟 `removed = 0`，即 **318 行的文件行全部存在**。
+
+**定性**：318 条是**真实的文档解析失败**（文件仍在索引内，抽取失败被持久化并处于退避期），
+不是删除/重命名后残留的孤儿行。具体路径、扩展名、失败类别在运行实例上仍不可枚举（见 §6.3）。
+
+### 6.2 KI-DOC-OBS-3 修复内容与部署状态
+
+- `apply_removes` 在 `state_keys` 中追加 `parse_fail_key(root, object)`，删除、重命名、`purge()` 三条路径
+  都让失败行与文件行同生命周期。
+- 新增 `Engine::gc_orphan_parse_fail`：只判定已注册 root（离线/禁用 root 按 doc §53 保留失败记忆），
+  每页 256 行、单趟上限 4096 次检查，损坏 key 永不删除。
+- `maintenance_loop` 以 1 小时节拍运行（`PARSE_FAIL_GC_INTERVAL`）。
+- `9748a4c` 追加：`registered_roots()` 为空时直接返回且**不上弦**，避免首趟空 registry 白白消耗
+  一小时的节流窗口。当前 staging 实例构建于 17:06，早于该提交，所以它的首趟清扫被空 registry 消耗；
+  但第二趟（18:08）已执行且 `removed = 0`，因此对 318 的定性不受影响。
+- 未修改磁盘布局，也未提升 `PARSER_VERSION`（仍为 3），不需要重索引。
+
+**验证**：`cargo test -p ps-engine` 863 lib + 3 集成全部通过；新增 10 个 parse-fail 用例；
+`cargo fmt --all -- --check`、`cargo clippy -p ps-engine --all-targets -- -D warnings` 通过。
+
+### 6.3 待补的观测能力
+
+| 缺口 | 影响 | 建议 |
+|---|---|---|
+| 无 `ps parse-failures` 命令 | 318 条失败无法列出路径/扩展名/失败类别，用户与审计都无法判断是哪些文件 | 新增有界分页诊断（≤500/页，字段 root/object/path/extension/class/attempts/retry_after），协议 0.30 需加请求类型，下次 staging 重建时一并验证 |
+| 抽取失败只写 `debug!` | INFO 级日志看不到失败原因，只能看到计数 | 保留计数 + 诊断命令，避免在 INFO 级打印每文件明细淹没日志 |
+
+## 7. 18:30 CST 复测快照（只读）
+
+进程内存：
+
+| 进程 | PID | Private | Working Set |
+|---|---:|---:|---:|
+| `OmniRepere` | 109000 | 78.6 MB | 56.6 MB |
+| `personal-indexd` | 124728 | 159.0 MB | 56.8 MB |
+| `personal-queryd` | 118804 | 163.4 MB | 88.0 MB |
+| `personal-searchd` | 104300 | 2.1 MB | 21.6 MB |
+
+索引库体积：`data/` 合计 **51,061 文件 / 2.158 GiB**；`engine.redb` 132,386,816 B（126.25 MiB）；
+`object-index/` 297.0 MB（124 文件）；`content-index/` 1.169 GB（258 文件）。
+
+磁盘余量：D: 4.80 GB、C: 8.79 GB。`content-index` 下一次大合并约需 1.1 GiB 临时空间，D: 仍在警戒区。
