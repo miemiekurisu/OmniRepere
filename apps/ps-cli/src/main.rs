@@ -151,6 +151,12 @@ enum Command {
     /// a durable completion marker: it may have been analysed before the v23
     /// markers existed, so it must not be read as "never analysed".
     Object { root_id: u64, object_id: ObjectKey },
+    /// Re-extract one already-indexed object in place (PR-5.0).
+    ///
+    /// The request is queued durably and drained by the background maintenance
+    /// lane; it never blocks search or ingest. Repeating it while pending is
+    /// idempotent; repeating a finished one re-arms it.
+    Reanalyze { root_id: u64, object_id: ObjectKey },
     /// List near-duplicate texts of one indexed object (SimHash 64-bit).
     SimilarTo {
         root_id: u64,
@@ -739,6 +745,16 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             Response::Error { message } => bail!("object-status rejected: {message}"),
             _ => bail!("unexpected response to object-status"),
         },
+        Command::Reanalyze { root_id, object_id } => {
+            match conn.request(Request::ReanalyzeObject {
+                root_id,
+                object_id: object_id.value(),
+            })? {
+                Response::ReanalyzeStatus { status } => Ok(format_reanalyze_status(&status)),
+                Response::Error { message } => bail!("reanalyze rejected: {message}"),
+                _ => bail!("unexpected response to reanalyze"),
+            }
+        }
         Command::SimilarTo {
             root_id,
             object_id,
@@ -1355,6 +1371,29 @@ fn format_object_status(status: &ps_ipc::ObjectHeavyStatus) -> String {
         status.done_photo,
         status.done_video,
         analysis,
+    )
+}
+
+/// One-line, grep-friendly re-analysis queue report: per-object verdict plus
+/// the per-root queue counters, so a caller can tell "not queued" from
+/// "queued, draining" and "finished".
+fn format_reanalyze_status(status: &ps_ipc::ReanalyzeJobStatus) -> String {
+    let state = match status.state {
+        ps_ipc::ReanalyzeJobState::Absent => "absent",
+        ps_ipc::ReanalyzeJobState::Pending => "pending",
+        ps_ipc::ReanalyzeJobState::Done => "done",
+        ps_ipc::ReanalyzeJobState::Failed => "failed",
+    };
+    format!(
+        "reanalyze root={} id={} queued={} state={} error_code={} root_pending={} root_done={} root_failed={}\n",
+        status.root_id,
+        status.object_id,
+        status.queued,
+        state,
+        status.error_code,
+        status.root_pending,
+        status.root_done,
+        status.root_failed,
     )
 }
 
@@ -2088,6 +2127,64 @@ mod tests {
             "object root=7 id=1234 indexed=true pending=false pending_photo=false \
              pending_video=false in_flight_photo=false in_flight_video=false \
              done_photo=false done_video=false analysis=unknown\n"
+        );
+    }
+
+    #[test]
+    fn reanalyze_command_parses_root_and_object_id() {
+        let cli = Cli::try_parse_from(["ps", "reanalyze", "7", "1234"]).expect("reanalyze");
+        assert!(matches!(
+            cli.command,
+            Command::Reanalyze {
+                root_id: 7,
+                object_id: ObjectKey(1234),
+            }
+        ));
+        let cli = Cli::try_parse_from(["ps", "reanalyze", "7", "0x10"]).expect("hex");
+        assert!(matches!(
+            cli.command,
+            Command::Reanalyze {
+                object_id: ObjectKey(16),
+                ..
+            }
+        ));
+        // Root 0 is the documented "resolve the owning live root" request.
+        assert!(Cli::try_parse_from(["ps", "reanalyze", "0", "1"]).is_ok());
+        assert!(Cli::try_parse_from(["ps", "reanalyze", "7"]).is_err());
+        assert!(Cli::try_parse_from(["ps", "reanalyze", "7", "nope"]).is_err());
+    }
+
+    #[test]
+    fn format_reanalyze_status_reports_queue_state() {
+        let status = |state, queued, error_code| ps_ipc::ReanalyzeJobStatus {
+            root_id: 7,
+            object_id: 1234,
+            queued,
+            state,
+            error_code,
+            root_pending: 2,
+            root_done: 3,
+            root_failed: 1,
+        };
+        assert_eq!(
+            format_reanalyze_status(&status(ps_ipc::ReanalyzeJobState::Absent, false, 0)),
+            "reanalyze root=7 id=1234 queued=false state=absent error_code=0 \
+             root_pending=2 root_done=3 root_failed=1\n"
+        );
+        assert_eq!(
+            format_reanalyze_status(&status(ps_ipc::ReanalyzeJobState::Pending, true, 0)),
+            "reanalyze root=7 id=1234 queued=true state=pending error_code=0 \
+             root_pending=2 root_done=3 root_failed=1\n"
+        );
+        assert_eq!(
+            format_reanalyze_status(&status(ps_ipc::ReanalyzeJobState::Done, true, 0)),
+            "reanalyze root=7 id=1234 queued=true state=done error_code=0 \
+             root_pending=2 root_done=3 root_failed=1\n"
+        );
+        assert_eq!(
+            format_reanalyze_status(&status(ps_ipc::ReanalyzeJobState::Failed, true, 5)),
+            "reanalyze root=7 id=1234 queued=true state=failed error_code=5 \
+             root_pending=2 root_done=3 root_failed=1\n"
         );
     }
 

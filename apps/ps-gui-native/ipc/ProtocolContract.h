@@ -88,6 +88,13 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t DocumentPreviewReplyMessageType = 103;
 
+    // v31 (PR-5.0 / KI-CAP-1): re-extract exactly one indexed object in place.
+    // The job is durable and idempotent; the reply reports queue state, not the
+    // extraction itself, so a slow scan never blocks the GUI pipe.
+    inline constexpr std::uint16_t ReanalyzeObjectRequestMessageType = 104;
+
+    inline constexpr std::uint16_t ReanalyzeObjectReplyMessageType = 105;
+
     inline constexpr std::uint16_t CancelSearchRequestMessageType = 53;
 
     inline constexpr std::uint16_t CapabilitiesRequestMessageType = 51;
@@ -350,6 +357,13 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint64_t ResponseDocumentPreviewContent = 34;
 
+    // Postcard variant index of Request::ReanalyzeObject / Response::ReanalyzeStatus
+    // (v31).  Both are appended after DocumentPreview, so these indices move only
+    // if a variant is added in front of them; the golden fixture catches that.
+    inline constexpr std::uint64_t RequestReanalyzeObject = 69;
+
+    inline constexpr std::uint64_t ResponseReanalyzeStatus = 35;
+
     inline constexpr std::uint64_t ResponseAck = 18;
 
     inline constexpr std::uint64_t ResponseRootList = 19;
@@ -460,8 +474,9 @@ namespace omni::ipc::wire
     // trailing parse-failure tail (KI-DOC-OBS-1). v30 adds the trailing
     // MatchEvidence.section label; the decoder gates it on the frame's own
     // protocol_minor, so a v29 daemon still decodes (and its evidence rows
-    // simply carry no section).
-    inline constexpr std::uint16_t ProtocolMinor = 30;
+    // simply carry no section). v31 adds the targeted re-analysis
+    // request/reply family (ReanalyzeObject / ReanalyzeStatus).
+    inline constexpr std::uint16_t ProtocolMinor = 31;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not

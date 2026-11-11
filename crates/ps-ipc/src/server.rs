@@ -528,6 +528,18 @@ mod tests {
                     done_video: false,
                 },
             },
+            Request::ReanalyzeObject { root_id, object_id } => Response::ReanalyzeStatus {
+                status: crate::messages::ReanalyzeJobStatus {
+                    root_id,
+                    object_id,
+                    queued: true,
+                    state: crate::messages::ReanalyzeJobState::Pending,
+                    error_code: 0,
+                    root_pending: 1,
+                    root_done: 0,
+                    root_failed: 0,
+                },
+            },
             Request::Duplicates { .. } => Response::DuplicateList {
                 generation: 0,
                 hits: vec![],

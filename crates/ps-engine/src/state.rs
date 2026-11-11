@@ -769,6 +769,704 @@ pub fn heavy_done_parse_key(key: &[u8]) -> Option<(u64, u64, u8)> {
     Some((root_id, object_id, key[17]))
 }
 
+// ---------------------------------------------------------------------------
+// KI-CAP-1 targeted re-analysis queue (PR-5.0)
+// ---------------------------------------------------------------------------
+// `b'R' + be(root) + be(obj) -> [state, error_code]`.
+//
+// Why durable: a targeted re-analysis is user-visible work, so a crash after
+// the request was accepted must not silently drop it. Why keyed by
+// (root, object): re-requesting the same object must not create a second job.
+// `b'R'` (0x52) sorts between the `b'D'` completion markers (0x44) and the
+// `b'h'` heavy-pending range (0x68), so no existing scan range observes these
+// rows and no existing reader changes meaning.
+pub const REANALYZE_PREFIX: u8 = b'R';
+pub const REANALYZE_KEY_LEN: usize = 17;
+pub const REANALYZE_VALUE_LEN: usize = 2;
+
+/// Hard per-root cap on queue rows (pending + terminal markers). Enqueueing
+/// past the cap prunes terminal markers first and then fails with
+/// `ResourceLimit`; the queue therefore never grows without bound.
+pub const REANALYZE_ROWS_PER_ROOT: usize = 4096;
+/// Terminal markers retained per root for status lookups and de-duplication.
+/// Retention is by object-id order, not wall clock: exact recency is not
+/// promised because the row cannot carry a timestamp without widening the
+/// fixed 2-byte value. Status is advisory, so a coarse window is sufficient.
+pub const REANALYZE_COMPLETED_KEEP: usize = 512;
+/// Maximum objects drained per root per maintenance pass. A single large
+/// backlog must not monopolise the root worker.
+pub const REANALYZE_DRAIN_PER_PASS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ReanalyzeState {
+    Pending = 0,
+    Done = 1,
+    Failed = 2,
+}
+
+impl ReanalyzeState {
+    #[must_use]
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Pending),
+            1 => Some(Self::Done),
+            2 => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Persisted error codes for a failed row; `NONE` is the only code a
+/// non-failed row may carry.
+pub const REANALYZE_ERR_NONE: u8 = 0;
+pub const REANALYZE_ERR_PATH_UNAVAILABLE: u8 = 1;
+pub const REANALYZE_ERR_PATH_MISMATCH: u8 = 2;
+pub const REANALYZE_ERR_OUTSIDE_ROOT: u8 = 3;
+pub const REANALYZE_ERR_RESCAN_FAILED: u8 = 4;
+pub const REANALYZE_ERR_PATH_VANISHED: u8 = 5;
+pub const REANALYZE_ERR_MAX: u8 = REANALYZE_ERR_PATH_VANISHED;
+
+/// Stable, non-localised label for a persisted error code. Unknown bytes are
+/// reported as `unknown` rather than silently mapped onto a real cause.
+#[must_use]
+pub fn reanalyze_error_label(code: u8) -> &'static str {
+    match code {
+        REANALYZE_ERR_NONE => "none",
+        REANALYZE_ERR_PATH_UNAVAILABLE => "path_unavailable",
+        REANALYZE_ERR_PATH_MISMATCH => "path_mismatch",
+        REANALYZE_ERR_OUTSIDE_ROOT => "outside_root",
+        REANALYZE_ERR_RESCAN_FAILED => "rescan_failed",
+        REANALYZE_ERR_PATH_VANISHED => "path_vanished",
+        _ => "unknown",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReanalyzeRow {
+    pub state: ReanalyzeState,
+    pub error_code: u8,
+}
+
+impl ReanalyzeRow {
+    pub const PENDING: Self = Self {
+        state: ReanalyzeState::Pending,
+        error_code: REANALYZE_ERR_NONE,
+    };
+
+    #[must_use]
+    pub fn done() -> Self {
+        Self {
+            state: ReanalyzeState::Done,
+            error_code: REANALYZE_ERR_NONE,
+        }
+    }
+
+    #[must_use]
+    pub fn failed(code: u8) -> Self {
+        Self {
+            state: ReanalyzeState::Failed,
+            error_code: code,
+        }
+    }
+
+    #[must_use]
+    pub fn encode(self) -> [u8; REANALYZE_VALUE_LEN] {
+        [self.state as u8, self.error_code]
+    }
+
+    /// Returns `None` for any wrong-length or undecodable value so a damaged
+    /// row can neither be executed nor be counted as a real state.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != REANALYZE_VALUE_LEN {
+            return None;
+        }
+        Some(Self {
+            state: ReanalyzeState::from_byte(bytes[0])?,
+            error_code: bytes[1],
+        })
+    }
+}
+
+#[must_use]
+pub fn reanalyze_key(root_id: u64, object_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(REANALYZE_KEY_LEN);
+    key.push(REANALYZE_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key.extend_from_slice(&object_id.to_be_bytes());
+    key
+}
+
+/// Inclusive lower bound of a root's queue range: the 9-byte root prefix.
+#[must_use]
+pub fn reanalyze_root_scan_start(root_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(REANALYZE_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key
+}
+
+/// Exclusive upper bound of a root's queue range: the root prefix followed by
+/// nine `0xFF` bytes. That is strictly greater than every 17-byte key of this
+/// root and still below any key of a larger root, so it works for
+/// `root_id == u64::MAX` without the `saturating_add(1)` degenerate range that
+/// a 9-byte `root+1` bound would produce.
+#[must_use]
+pub fn reanalyze_root_scan_end(root_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(18);
+    key.push(REANALYZE_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key.extend_from_slice(&[0xFF; 9]);
+    key
+}
+
+/// Parses `b'R' + be(root) + be(obj)`. Only well-formed keys are returned;
+/// damaged rows cannot identify an object and must not stall pagination.
+#[must_use]
+pub fn reanalyze_parse_key(key: &[u8]) -> Option<(u64, u64)> {
+    if key.len() != REANALYZE_KEY_LEN || key.first() != Some(&REANALYZE_PREFIX) {
+        return None;
+    }
+    let root_id = u64::from_be_bytes(key[1..9].try_into().ok()?);
+    let object_id = u64::from_be_bytes(key[9..17].try_into().ok()?);
+    Some((root_id, object_id))
+}
+
+pub fn reanalyze_put(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+    row: ReanalyzeRow,
+) -> StateResult<()> {
+    store.put_batch(&[(reanalyze_key(root_id, object_id), row.encode().to_vec())])
+}
+
+pub fn reanalyze_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+) -> StateResult<Option<ReanalyzeRow>> {
+    Ok(store
+        .get(&reanalyze_key(root_id, object_id))?
+        .as_deref()
+        .and_then(ReanalyzeRow::decode))
+}
+
+pub fn reanalyze_remove(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+) -> StateResult<()> {
+    store.remove_batch(&[reanalyze_key(root_id, object_id)])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReanalyzeCounts {
+    pub pending: u32,
+    pub done: u32,
+    pub failed: u32,
+}
+
+impl ReanalyzeCounts {
+    #[must_use]
+    pub fn total(self) -> u32 {
+        self.pending
+            .saturating_add(self.done)
+            .saturating_add(self.failed)
+    }
+}
+
+/// Counts rows for one root. Caps at `REANALYZE_ROWS_PER_ROOT`, which is the
+/// queue's own hard limit, so a corrupted store cannot force an unbounded scan.
+pub fn reanalyze_counts(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+) -> StateResult<ReanalyzeCounts> {
+    let start = reanalyze_root_scan_start(root_id);
+    let end = reanalyze_root_scan_end(root_id);
+    let rows = store.scan_range(&start, &end, REANALYZE_ROWS_PER_ROOT)?;
+    let mut counts = ReanalyzeCounts::default();
+    for (key, value) in &rows {
+        if reanalyze_parse_key(key).is_none() {
+            continue;
+        }
+        match ReanalyzeRow::decode(value) {
+            Some(ReanalyzeRow {
+                state: ReanalyzeState::Pending,
+                ..
+            }) => counts.pending = counts.pending.saturating_add(1),
+            Some(ReanalyzeRow {
+                state: ReanalyzeState::Done,
+                ..
+            }) => counts.done = counts.done.saturating_add(1),
+            Some(ReanalyzeRow {
+                state: ReanalyzeState::Failed,
+                ..
+            }) => counts.failed = counts.failed.saturating_add(1),
+            None => {}
+        }
+    }
+    Ok(counts)
+}
+
+/// Pending object ids for `root_id`, in ascending object-id order, strictly
+/// after `after` (exclusive). `limit` is clamped to `REANALYZE_ROWS_PER_ROOT`.
+///
+/// The scan start is advanced past each returned page, so draining a backlog
+/// is linear in the number of rows visited rather than quadratic.
+pub fn reanalyze_pending_ids(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    after: Option<u64>,
+    limit: usize,
+) -> StateResult<Vec<u64>> {
+    let limit = limit.min(REANALYZE_ROWS_PER_ROOT);
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let end = reanalyze_root_scan_end(root_id);
+    let mut out: Vec<u64> = Vec::with_capacity(limit.min(REANALYZE_DRAIN_PER_PASS));
+    let mut cursor = after;
+    loop {
+        if out.len() >= limit {
+            break;
+        }
+        let start = match cursor {
+            Some(object_id) if object_id == u64::MAX => break,
+            Some(object_id) => reanalyze_key(root_id, object_id.saturating_add(1)),
+            None => reanalyze_root_scan_start(root_id),
+        };
+        let rows = store.scan_range(&start, &end, REANALYZE_ROWS_PER_ROOT)?;
+        if rows.is_empty() {
+            break;
+        }
+        let mut last_seen: Option<u64> = None;
+        for (key, value) in &rows {
+            let Some((row_root, object_id)) = reanalyze_parse_key(key) else {
+                continue;
+            };
+            if row_root != root_id {
+                continue;
+            }
+            last_seen = Some(object_id);
+            if let Some(row) = ReanalyzeRow::decode(value)
+                && row.state == ReanalyzeState::Pending
+            {
+                out.push(object_id);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        match last_seen {
+            Some(object_id) => cursor = Some(object_id),
+            None => break,
+        }
+    }
+    Ok(out)
+}
+
+/// Deletes terminal rows beyond `keep`, oldest object ids first. Pending rows
+/// are never pruned. Returns the number of removed rows.
+pub fn reanalyze_prune_completed(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    keep: usize,
+) -> StateResult<usize> {
+    let keep = keep.min(REANALYZE_ROWS_PER_ROOT);
+    let start = reanalyze_root_scan_start(root_id);
+    let end = reanalyze_root_scan_end(root_id);
+    let rows = store.scan_range(&start, &end, REANALYZE_ROWS_PER_ROOT)?;
+    let terminal: Vec<Vec<u8>> = rows
+        .iter()
+        .filter(|(key, value)| {
+            reanalyze_parse_key(key).is_some()
+                && ReanalyzeRow::decode(value).is_some_and(|row| row.state.is_terminal())
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if terminal.len() <= keep {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for chunk in terminal[..terminal.len() - keep].chunks(256) {
+        store.remove_batch(chunk)?;
+        removed = removed.saturating_add(chunk.len());
+    }
+    Ok(removed)
+}
+
+/// Enqueues (or re-arms) one re-analysis job. Returns `Ok(false)` when the
+/// per-root capacity stays exhausted after pruning terminal markers; the
+/// caller must map that onto a `ResourceLimit` error instead of growing the
+/// queue.
+pub fn reanalyze_enqueue(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+    object_id: u64,
+) -> StateResult<bool> {
+    if let Some(row) = reanalyze_get(store, root_id, object_id)? {
+        if row.state == ReanalyzeState::Pending {
+            return Ok(true);
+        }
+        reanalyze_put(store, root_id, object_id, ReanalyzeRow::PENDING)?;
+        return Ok(true);
+    }
+    if reanalyze_counts(store, root_id)?.total() >= REANALYZE_ROWS_PER_ROOT as u32 {
+        reanalyze_prune_completed(store, root_id, REANALYZE_COMPLETED_KEEP)?;
+        if reanalyze_counts(store, root_id)?.total() >= REANALYZE_ROWS_PER_ROOT as u32 {
+            return Ok(false);
+        }
+    }
+    reanalyze_put(store, root_id, object_id, ReanalyzeRow::PENDING)?;
+    Ok(true)
+}
+
+/// Removes every queue row of a root (root deregistration / root deletion).
+/// Returns the number of removed rows.
+pub fn reanalyze_clear_root(store: &dyn EngineStateStore, root_id: u64) -> StateResult<usize> {
+    let start = reanalyze_root_scan_start(root_id);
+    let end = reanalyze_root_scan_end(root_id);
+    let rows = store.scan_range(&start, &end, REANALYZE_ROWS_PER_ROOT)?;
+    let keys: Vec<Vec<u8>> = rows
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| reanalyze_parse_key(key).is_some_and(|(row_root, _)| row_root == root_id))
+        .collect();
+    let mut removed = 0usize;
+    for chunk in keys.chunks(256) {
+        store.remove_batch(chunk)?;
+        removed = removed.saturating_add(chunk.len());
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod reanalyze_tests {
+    use super::*;
+    use crate::timed_test;
+    use ps_engine_state::StateBackend;
+    use ps_engine_state::open_state_store;
+
+    fn store(name: &str) -> Box<dyn EngineStateStore> {
+        let dir = crate::test_support::tmp_dir("ps-engine-state", name);
+        open_state_store(StateBackend::Redb, &dir).expect("open state store")
+    }
+
+    timed_test!(reanalyze_key_layout_and_value_codec, 30, {
+        let key = reanalyze_key(7, 99);
+        assert_eq!(key.len(), REANALYZE_KEY_LEN);
+        assert_eq!(key[0], REANALYZE_PREFIX);
+        assert_eq!(reanalyze_parse_key(&key), Some((7, 99)));
+        assert_eq!(
+            reanalyze_parse_key(&reanalyze_key(u64::MAX, u64::MAX)),
+            Some((u64::MAX, u64::MAX))
+        );
+
+        assert_eq!(reanalyze_parse_key(b""), None);
+        assert_eq!(reanalyze_parse_key(b"R"), None);
+        assert_eq!(reanalyze_parse_key(&[b'R'; 16]), None);
+        assert_eq!(reanalyze_parse_key(&[b'R'; 18]), None);
+        assert_eq!(reanalyze_parse_key(&[b'Q'; 17]), None);
+
+        assert_eq!(ReanalyzeRow::PENDING.encode(), [0, REANALYZE_ERR_NONE]);
+        assert_eq!(ReanalyzeRow::done().encode(), [1, REANALYZE_ERR_NONE]);
+        assert_eq!(
+            ReanalyzeRow::failed(REANALYZE_ERR_PATH_VANISHED).encode(),
+            [2, 5]
+        );
+        assert_eq!(
+            ReanalyzeRow::decode(&ReanalyzeRow::PENDING.encode()),
+            Some(ReanalyzeRow::PENDING)
+        );
+        assert_eq!(
+            ReanalyzeRow::decode(&ReanalyzeRow::failed(7).encode()),
+            Some(ReanalyzeRow::failed(7))
+        );
+        assert_eq!(ReanalyzeRow::decode(&[]), None);
+        assert_eq!(ReanalyzeRow::decode(&[0]), None);
+        assert_eq!(ReanalyzeRow::decode(&[0, 0, 0]), None);
+        assert_eq!(ReanalyzeRow::decode(&[3, 0]), None);
+
+        assert!(!ReanalyzeState::Pending.is_terminal());
+        assert!(ReanalyzeState::Done.is_terminal());
+        assert!(ReanalyzeState::Failed.is_terminal());
+        assert_eq!(ReanalyzeState::Pending.label(), "pending");
+        assert_eq!(ReanalyzeState::Done.label(), "done");
+        assert_eq!(ReanalyzeState::Failed.label(), "failed");
+        assert_eq!(reanalyze_error_label(REANALYZE_ERR_NONE), "none");
+        assert_eq!(
+            reanalyze_error_label(REANALYZE_ERR_PATH_UNAVAILABLE),
+            "path_unavailable"
+        );
+        assert_eq!(
+            reanalyze_error_label(REANALYZE_ERR_PATH_MISMATCH),
+            "path_mismatch"
+        );
+        assert_eq!(
+            reanalyze_error_label(REANALYZE_ERR_OUTSIDE_ROOT),
+            "outside_root"
+        );
+        assert_eq!(
+            reanalyze_error_label(REANALYZE_ERR_RESCAN_FAILED),
+            "rescan_failed"
+        );
+        assert_eq!(
+            reanalyze_error_label(REANALYZE_ERR_PATH_VANISHED),
+            "path_vanished"
+        );
+        assert_eq!(reanalyze_error_label(REANALYZE_ERR_MAX + 1), "unknown");
+    });
+
+    timed_test!(reanalyze_range_is_disjoint_from_existing_scans, 30, {
+        let max_key = reanalyze_key(u64::MAX, u64::MAX);
+        assert!(
+            max_key.as_slice() > heavy_done_scan_end(),
+            "R rows must sort above the D range"
+        );
+        assert!(
+            max_key.as_slice() < heavy_pending_scan_start(),
+            "R rows must sort below the h range"
+        );
+        assert!(reanalyze_key(0, 0).as_slice() > heavy_done_scan_end());
+        assert!(reanalyze_key(0, 0).as_slice() < heavy_pending_scan_start());
+
+        for root in [0u64, 1, 7, u64::MAX] {
+            let start = reanalyze_root_scan_start(root);
+            let end = reanalyze_root_scan_end(root);
+            assert!(start < end);
+            assert!(start.as_slice() <= reanalyze_key(root, 0).as_slice());
+            assert!(reanalyze_key(root, u64::MAX).as_slice() < end.as_slice());
+        }
+        assert!(
+            reanalyze_root_scan_end(u64::MAX).as_slice()
+                > reanalyze_key(u64::MAX, u64::MAX).as_slice()
+        );
+    });
+
+    timed_test!(reanalyze_enqueue_is_idempotent_and_durable, 60, {
+        let store = store("reanalyze-enqueue");
+        let value = store.as_ref();
+
+        assert!(reanalyze_get(value, 3, 40).unwrap().is_none());
+        assert!(reanalyze_enqueue(value, 3, 40).unwrap());
+        assert!(reanalyze_enqueue(value, 3, 40).unwrap());
+        assert_eq!(
+            reanalyze_counts(value, 3).unwrap(),
+            ReanalyzeCounts {
+                pending: 1,
+                done: 0,
+                failed: 0
+            }
+        );
+        assert_eq!(reanalyze_pending_ids(value, 3, None, 8).unwrap(), vec![40]);
+
+        reanalyze_put(value, 3, 40, ReanalyzeRow::done()).unwrap();
+        assert_eq!(
+            reanalyze_counts(value, 3).unwrap(),
+            ReanalyzeCounts {
+                pending: 0,
+                done: 1,
+                failed: 0
+            }
+        );
+        assert_eq!(
+            reanalyze_pending_ids(value, 3, None, 8).unwrap(),
+            Vec::<u64>::new()
+        );
+
+        assert!(
+            reanalyze_enqueue(value, 3, 40).unwrap(),
+            "a terminal row is re-armed in place"
+        );
+        assert_eq!(
+            reanalyze_counts(value, 3).unwrap(),
+            ReanalyzeCounts {
+                pending: 1,
+                done: 0,
+                failed: 0
+            }
+        );
+
+        reanalyze_put(
+            value,
+            3,
+            41,
+            ReanalyzeRow::failed(REANALYZE_ERR_RESCAN_FAILED),
+        )
+        .unwrap();
+        assert_eq!(
+            reanalyze_counts(value, 3).unwrap(),
+            ReanalyzeCounts {
+                pending: 1,
+                done: 0,
+                failed: 1
+            }
+        );
+        let failed = reanalyze_get(value, 3, 41).unwrap().expect("failed row");
+        assert_eq!(failed.state, ReanalyzeState::Failed);
+        assert_eq!(reanalyze_error_label(failed.error_code), "rescan_failed");
+
+        assert_eq!(
+            reanalyze_counts(value, 4).unwrap(),
+            ReanalyzeCounts::default(),
+            "roots are isolated"
+        );
+        assert_eq!(
+            reanalyze_pending_ids(value, 4, None, 8).unwrap(),
+            Vec::<u64>::new()
+        );
+
+        reanalyze_remove(value, 3, 40).unwrap();
+        reanalyze_remove(value, 3, 40).unwrap();
+        assert!(reanalyze_get(value, 3, 40).unwrap().is_none());
+    });
+
+    timed_test!(reanalyze_pending_ids_pages_and_skips_damaged_rows, 60, {
+        let store = store("reanalyze-paging");
+        let value = store.as_ref();
+        for object_id in [5u64, 6, 7, 8, 9] {
+            reanalyze_put(value, 2, object_id, ReanalyzeRow::PENDING).unwrap();
+        }
+        reanalyze_put(value, 2, 6, ReanalyzeRow::done()).unwrap();
+
+        assert_eq!(
+            reanalyze_pending_ids(value, 2, None, 0).unwrap(),
+            Vec::<u64>::new()
+        );
+        assert_eq!(reanalyze_pending_ids(value, 2, None, 1).unwrap(), vec![5]);
+        assert_eq!(
+            reanalyze_pending_ids(value, 2, Some(5), 2).unwrap(),
+            vec![7, 8]
+        );
+        assert_eq!(
+            reanalyze_pending_ids(value, 2, Some(8), 8).unwrap(),
+            vec![9]
+        );
+        assert_eq!(
+            reanalyze_pending_ids(value, 2, Some(9), 8).unwrap(),
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            reanalyze_pending_ids(value, 2, Some(u64::MAX), 8).unwrap(),
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            reanalyze_pending_ids(value, 2, None, REANALYZE_ROWS_PER_ROOT).unwrap(),
+            vec![5, 7, 8, 9]
+        );
+
+        store.put_batch(&[(reanalyze_key(2, 10), vec![0])]).unwrap();
+        store
+            .put_batch(&[(reanalyze_key(2, 11), vec![9, 9])])
+            .unwrap();
+        assert_eq!(
+            reanalyze_pending_ids(value, 2, Some(9), 8).unwrap(),
+            Vec::<u64>::new(),
+            "damaged rows are skipped"
+        );
+        assert_eq!(
+            reanalyze_counts(value, 2).unwrap(),
+            ReanalyzeCounts {
+                pending: 4,
+                done: 1,
+                failed: 0
+            }
+        );
+    });
+
+    timed_test!(reanalyze_capacity_prunes_terminal_rows, 120, {
+        let store = store("reanalyze-capacity");
+        let value = store.as_ref();
+        for object_id in 0..REANALYZE_ROWS_PER_ROOT as u64 {
+            reanalyze_put(value, 9, object_id, ReanalyzeRow::done()).unwrap();
+        }
+        assert_eq!(
+            reanalyze_counts(value, 9).unwrap().total(),
+            REANALYZE_ROWS_PER_ROOT as u32
+        );
+
+        assert!(
+            reanalyze_enqueue(value, 9, 10_000).unwrap(),
+            "terminal rows are pruned to make room"
+        );
+        let counts = reanalyze_counts(value, 9).unwrap();
+        assert_eq!(counts.pending, 1);
+        assert_eq!(counts.done, REANALYZE_COMPLETED_KEEP as u32);
+        assert_eq!(counts.total(), REANALYZE_COMPLETED_KEEP as u32 + 1);
+
+        for object_id in 0..(REANALYZE_ROWS_PER_ROOT as u64 - 1) {
+            reanalyze_put(value, 9, 20_000 + object_id, ReanalyzeRow::PENDING).unwrap();
+        }
+        let counts = reanalyze_counts(value, 9).unwrap();
+        assert_eq!(
+            counts.pending,
+            REANALYZE_ROWS_PER_ROOT as u32 - REANALYZE_COMPLETED_KEEP as u32
+        );
+        assert!(
+            !reanalyze_enqueue(value, 9, 99_999).unwrap(),
+            "a pending-full queue rejects instead of growing"
+        );
+        assert_eq!(reanalyze_get(value, 9, 99_999).unwrap(), None);
+    });
+
+    timed_test!(reanalyze_prune_and_clear_are_bounded, 120, {
+        let store = store("reanalyze-prune-clear");
+        let value = store.as_ref();
+        for object_id in 0..600u64 {
+            reanalyze_put(value, 1, object_id, ReanalyzeRow::done()).unwrap();
+        }
+        reanalyze_put(value, 1, 1, ReanalyzeRow::PENDING).unwrap();
+        // 599 rows are terminal: object 1 was re-armed to pending above.
+        assert_eq!(
+            reanalyze_prune_completed(value, 1, REANALYZE_COMPLETED_KEEP).unwrap(),
+            599 - REANALYZE_COMPLETED_KEEP
+        );
+        assert_eq!(
+            reanalyze_counts(value, 1).unwrap(),
+            ReanalyzeCounts {
+                pending: 1,
+                done: REANALYZE_COMPLETED_KEEP as u32,
+                failed: 0
+            }
+        );
+        assert_eq!(
+            reanalyze_prune_completed(value, 1, REANALYZE_ROWS_PER_ROOT).unwrap(),
+            0
+        );
+
+        for object_id in 0..40u64 {
+            reanalyze_put(value, 2, object_id, ReanalyzeRow::PENDING).unwrap();
+        }
+        assert_eq!(reanalyze_clear_root(value, 2).unwrap(), 40);
+        assert_eq!(
+            reanalyze_counts(value, 2).unwrap(),
+            ReanalyzeCounts::default()
+        );
+        assert_eq!(reanalyze_clear_root(value, 2).unwrap(), 0);
+        assert_eq!(
+            reanalyze_counts(value, 1).unwrap().pending,
+            1,
+            "other roots are untouched"
+        );
+    });
+}
+
 pub fn state_get(
     store: &dyn EngineStateStore,
     root_id: u64,

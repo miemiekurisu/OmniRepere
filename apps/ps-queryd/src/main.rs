@@ -349,6 +349,7 @@ fn should_serve_locally(request: &Request) -> bool {
         | Request::RemoveRoot { .. }
         | Request::SetRoot { .. }
         | Request::IndexControl { .. }
+        | Request::ReanalyzeObject { .. }
         | Request::PutSchedule { .. }
         | Request::DeleteSchedule { .. }
         | Request::PutSetting { .. }

@@ -978,6 +978,16 @@ fn fixtures() -> Vec<Fixture> {
             },
         },
         Fixture {
+            name: "reanalyze_object",
+            variant: "ReanalyzeObject",
+            message_type: MSG_REANALYZE_OBJECT,
+            args: arg(&[("root_id", root.as_str()), ("object_id", object.as_str())]),
+            request: Request::ReanalyzeObject {
+                root_id: ROOT_ID,
+                object_id: OBJECT_ID,
+            },
+        },
+        Fixture {
             name: "content_group",
             variant: "ContentGroup",
             message_type: MSG_CONTENT_GROUP,

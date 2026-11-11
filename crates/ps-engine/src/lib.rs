@@ -20,8 +20,8 @@ use ps_ipc::{
     DocumentPreviewContent, DocumentPreviewSegment, HierarchyDir, IndexAction, IndexMode,
     IndexStatus, MAX_PREVIEW_CHARS, MAX_PREVIEW_SEGMENTS, ModelLaneStatus, ModelStatus,
     ObjectHeavyStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, PreviewLocator, PreviewSource,
-    PreviewStatus, Request, Response, RootInfo, RootStatus, SearchFilter, SearchFilterExpr,
-    SearchHit,
+    PreviewStatus, ReanalyzeJobState, ReanalyzeJobStatus, Request, Response, RootInfo, RootStatus,
+    SearchFilter, SearchFilterExpr, SearchHit,
 };
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{
@@ -1638,6 +1638,24 @@ enum PreviewReparse {
     /// The index can prove the request is out of date: the caller's path is
     /// not the indexed object, or the file's size/mtime moved.
     Stale,
+}
+
+/// PR-5.0: one queued re-analysis job's execution verdict.
+enum ReanalyzeOutcome {
+    Done,
+    /// Terminal backend code stored in the durable row.
+    Failed(u8),
+    /// Shutdown or a transient backend failure: the row stays pending.
+    Deferred,
+}
+
+/// PR-5.0: resolution of a queue row against the live projection.
+enum ReanalyzeTarget {
+    Ready(String),
+    /// The row can never succeed; the payload is the persisted error code.
+    Rejected(u8),
+    /// A transient read failure, retried on a later pass.
+    Deferred(String),
 }
 
 pub struct Engine {
@@ -9356,6 +9374,236 @@ impl Engine {
         })
     }
 
+    /// PR-5.0 / KI-CAP-1: durable queue evidence for one targeted
+    /// re-analysis request. Pure read: answering "did my request land?" must
+    /// never cost an extraction.
+    fn reanalyze_status(&self, root_id: u64, object_id: u64) -> Result<ReanalyzeJobStatus, String> {
+        let row = state::reanalyze_get(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| format!("reanalyze state read: {e}"))?;
+        let counts = state::reanalyze_counts(self.state.as_ref(), root_id)
+            .map_err(|e| format!("reanalyze counters: {e}"))?;
+        let (state, error_code) = match row {
+            None => (ReanalyzeJobState::Absent, 0),
+            Some(row) => (
+                match row.state {
+                    state::ReanalyzeState::Pending => ReanalyzeJobState::Pending,
+                    state::ReanalyzeState::Done => ReanalyzeJobState::Done,
+                    state::ReanalyzeState::Failed => ReanalyzeJobState::Failed,
+                },
+                row.error_code,
+            ),
+        };
+        Ok(ReanalyzeJobStatus {
+            root_id,
+            object_id,
+            queued: row.is_some(),
+            state,
+            error_code,
+            root_pending: counts.pending,
+            root_done: counts.done,
+            root_failed: counts.failed,
+        })
+    }
+
+    /// Stored physical path of one object, read from the object projection.
+    ///
+    /// `Ok(None)` means the projection has no usable path (a metadata-only or
+    /// half-written row). A backend read error is surfaced so the executor can
+    /// retry instead of turning a transient fault into a permanent verdict.
+    fn reanalyze_path(&self, object_id: u64) -> Result<Option<String>, String> {
+        let doc = self
+            .object
+            .backend()
+            .get(ObjectId(object_id))
+            .map_err(|e| format!("object index read: {e}"))?;
+        Ok(doc
+            .and_then(|doc| doc.fields.get(&LexicalField::Path).cloned())
+            .filter(|path| !path.is_empty()))
+    }
+
+    /// Re-verify that a stored path still names `object_id` and still lives
+    /// under `root_id`. This is the same identity and separator-boundary rule
+    /// the preview re-parse uses, so a renamed file or a sibling directory
+    /// that only shares a prefix can never be extracted under this row.
+    fn resolve_reanalyze_target(&self, root_id: u64, object_id: u64) -> ReanalyzeTarget {
+        let path = match self.reanalyze_path(object_id) {
+            Ok(Some(path)) => path,
+            Ok(None) => return ReanalyzeTarget::Rejected(state::REANALYZE_ERR_PATH_UNAVAILABLE),
+            Err(e) => return ReanalyzeTarget::Deferred(e),
+        };
+        if path_object_id(Path::new(&path)) != object_id {
+            return ReanalyzeTarget::Rejected(state::REANALYZE_ERR_PATH_MISMATCH);
+        }
+        let Some(root_path) = self.preview_root_path(root_id) else {
+            return ReanalyzeTarget::Rejected(state::REANALYZE_ERR_OUTSIDE_ROOT);
+        };
+        let normalized = normalize_raw_path(&path);
+        let normalized_root = normalize_raw_path(&root_path);
+        if !normalized.starts_with(&normalized_root)
+            || normalized.as_bytes().get(normalized_root.len())
+                != Some(&(std::path::MAIN_SEPARATOR as u8))
+        {
+            return ReanalyzeTarget::Rejected(state::REANALYZE_ERR_OUTSIDE_ROOT);
+        }
+        ReanalyzeTarget::Ready(path)
+    }
+
+    /// PR-5.0 / KI-CAP-1: accept one targeted re-analysis request.
+    ///
+    /// Acceptance writes exactly one durable `R` row and never extracts, so a
+    /// client request burst cannot stall search or ingest; the executor drains
+    /// at most `REANALYZE_DRAIN_PER_PASS` objects per maintenance pass.
+    /// Repeating a pending request is idempotent (one state read); repeating a
+    /// finished request re-arms it.
+    fn reanalyze_object(&self, root_id: u64, object_id: u64) -> Result<ReanalyzeJobStatus, String> {
+        let owner = if root_id == 0 {
+            // `ObjectId` hashes the physical path, so at most one live root
+            // can own the row; the scan is the same bounded, ascending one a
+            // preview uses and never depends on registry order.
+            match self.preview_state_row(0, object_id)? {
+                Some((root, _)) => root,
+                None => return self.reanalyze_status(0, object_id),
+            }
+        } else if state::state_get(self.state.as_ref(), root_id, object_id)
+            .map_err(|e| format!("reanalyze state read: {e}"))?
+            .is_none()
+        {
+            return self.reanalyze_status(root_id, object_id);
+        } else {
+            root_id
+        };
+        let verdict = match self.resolve_reanalyze_target(owner, object_id) {
+            ReanalyzeTarget::Ready(_) => None,
+            ReanalyzeTarget::Rejected(code) => Some(code),
+            ReanalyzeTarget::Deferred(e) => return Err(e),
+        };
+        // Always go through the enqueue path so the per-root row cap is
+        // enforced even for rejected requests, then answer the terminal
+        // verdict. The row itself is what makes `queued` truthful and keeps
+        // the request idempotent.
+        if !state::reanalyze_enqueue(self.state.as_ref(), owner, object_id)
+            .map_err(|e| format!("reanalyze enqueue: {e}"))?
+        {
+            return Err("reanalysis queue is full for this root".to_owned());
+        }
+        if let Some(code) = verdict {
+            state::reanalyze_put(
+                self.state.as_ref(),
+                owner,
+                object_id,
+                state::ReanalyzeRow::failed(code),
+            )
+            .map_err(|e| format!("reanalyze state write: {e}"))?;
+        }
+        self.reanalyze_status(owner, object_id)
+    }
+
+    /// PR-5.0: bounded targeted re-analysis executor.
+    ///
+    /// One pass reads at most `REANALYZE_DRAIN_PER_PASS` pending rows and
+    /// re-validates every one against the live projection, so a stale queue
+    /// row can never extract a different file than the one it names. A
+    /// transient backend read error stops the pass and leaves the rows
+    /// pending for the next tick; everything else reaches a terminal row.
+    /// Failed rows are not retried automatically: the queue carries no retry
+    /// budget, so a client that still wants the work re-requests it, which is
+    /// the same idempotent path a fresh request takes.
+    pub(crate) fn drain_reanalyze_queue(
+        &self,
+        root_id: u64,
+        indexer: &Indexer<TantivyBackend, TantivyBackend>,
+    ) -> Result<usize, String> {
+        let ids = state::reanalyze_pending_ids(
+            self.state.as_ref(),
+            root_id,
+            None,
+            state::REANALYZE_DRAIN_PER_PASS,
+        )
+        .map_err(|e| format!("reanalyze backlog read: {e}"))?;
+        let mut finished = 0usize;
+        for object_id in ids {
+            if indexer.maintenance_cancelled() {
+                break;
+            }
+            // Re-read the row: a concurrent request may have re-armed or
+            // rejected it while this pass was scanning.
+            let row = state::reanalyze_get(self.state.as_ref(), root_id, object_id)
+                .map_err(|e| format!("reanalyze state read: {e}"))?;
+            if row.is_none_or(|row| row.state != state::ReanalyzeState::Pending) {
+                continue;
+            }
+            let outcome = self.execute_reanalyze(root_id, object_id, indexer);
+            match outcome {
+                ReanalyzeOutcome::Done => {
+                    state::reanalyze_put(
+                        self.state.as_ref(),
+                        root_id,
+                        object_id,
+                        state::ReanalyzeRow::done(),
+                    )
+                    .map_err(|e| format!("reanalyze state write: {e}"))?;
+                    finished = finished.saturating_add(1);
+                }
+                ReanalyzeOutcome::Failed(code) => {
+                    state::reanalyze_put(
+                        self.state.as_ref(),
+                        root_id,
+                        object_id,
+                        state::ReanalyzeRow::failed(code),
+                    )
+                    .map_err(|e| format!("reanalyze state write: {e}"))?;
+                    finished = finished.saturating_add(1);
+                }
+                // Transient: stop the pass instead of hammering the same
+                // broken backend for the rest of the batch.
+                ReanalyzeOutcome::Deferred => break,
+            }
+        }
+        Ok(finished)
+    }
+
+    /// Executes one queued job. `Deferred` is reserved for transient
+    /// conditions (backend read failure, shutdown): the row stays pending.
+    fn execute_reanalyze(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        indexer: &Indexer<TantivyBackend, TantivyBackend>,
+    ) -> ReanalyzeOutcome {
+        let path = match self.resolve_reanalyze_target(root_id, object_id) {
+            ReanalyzeTarget::Ready(path) => path,
+            ReanalyzeTarget::Rejected(code) => return ReanalyzeOutcome::Failed(code),
+            ReanalyzeTarget::Deferred(e) => {
+                tracing::warn!(root = root_id, object = object_id, error = %e, "re-analysis precheck deferred");
+                return ReanalyzeOutcome::Deferred;
+            }
+        };
+        let file_path = Path::new(&path);
+        // Presence is checked before the upsert so a vanished file is reported
+        // as such instead of as a successful no-op rescan.
+        if !matches!(std::fs::metadata(file_path), Ok(meta) if meta.is_file()) {
+            return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_PATH_VANISHED);
+        }
+        // A cloud placeholder must not be hydrated by a maintenance job.
+        if self.refuse_cloud_path(file_path, "reanalyzed").is_err() {
+            return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_PATH_UNAVAILABLE);
+        }
+        if let Err(e) = indexer.force_rescan(file_path) {
+            tracing::warn!(root = root_id, object = object_id, error = %e, "re-analysis rescan failed");
+            return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_RESCAN_FAILED);
+        }
+        if indexer.maintenance_cancelled() {
+            return ReanalyzeOutcome::Deferred;
+        }
+        // `force_rescan` answers `Ok` for a file that vanished after the
+        // metadata check (it defers to the reconcile pass), so confirm the
+        // file is still there before claiming success.
+        if !matches!(std::fs::metadata(file_path), Ok(meta) if meta.is_file()) {
+            return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_PATH_VANISHED);
+        }
+        ReanalyzeOutcome::Done
+    }
+
     /// Resolve the `FileRecord` a preview request names.
     ///
     /// `root_id == 0` means "the caller only knows the object". The search
@@ -10494,6 +10742,12 @@ impl Engine {
                 Ok(content) => Response::DocumentPreviewContent { content },
                 Err(e) => Response::Error { message: e },
             },
+            Request::ReanalyzeObject { root_id, object_id } => {
+                match self.reanalyze_object(root_id, object_id) {
+                    Ok(status) => Response::ReanalyzeStatus { status },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
             Request::Duplicates {
                 root_id,
                 object_id,
@@ -11377,6 +11631,20 @@ impl Engine {
         let upsert = runtime.indexer.wait_for_upsert();
         drop(upsert);
         drop(maintenance);
+        // PR-5.0: a deregistered root must not keep a durable queue of
+        // targeted jobs that no worker can drain. Clearing happens after the
+        // maintenance gate is released, so no in-flight drain can write a
+        // fresh row back into the range. The clear is bounded by the per-root
+        // row cap; a store fault is logged rather than failing the removal.
+        match state::reanalyze_clear_root(self.state.as_ref(), root_id) {
+            Ok(0) => {}
+            Ok(removed) => {
+                tracing::info!(root = root_id, removed, "re-analysis queue cleared")
+            }
+            Err(e) => {
+                tracing::warn!(root = root_id, error = %e, "re-analysis queue clear failed")
+            }
+        }
         tracing::info!(root = root_id, "root unregistered");
         Ok(true)
     }
@@ -19588,6 +19856,302 @@ mod tests {
             Response::ObjectStatus { status } => assert!(status.pending_video),
             other => panic!("{other:?}"),
         }
+    });
+
+    // PR-5.0 targeted re-analysis: acceptance is a durable queue write, while
+    // the executor re-validates the live projection on every drain. These
+    // tests pin the request/executor contract independently of the CLI and
+    // the daemon wiring.
+    fn reanalyze_seed(engine: &Engine, root_id: u64, object_id: u64, path: &Path) {
+        engine
+            .state
+            .put_batch(&[(
+                state::file_key(root_id, object_id),
+                state::FileRecord::ZERO.encode().to_vec(),
+            )])
+            .expect("seed file row");
+        let mut fields = HashMap::new();
+        fields.insert(LexicalField::Path, path.to_string_lossy().into_owned());
+        fields.insert(
+            LexicalField::Name,
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
+        apply_chunked(
+            engine.object.backend(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(object_id),
+                parent_object_id: None,
+                fields,
+            })],
+            "reanalyze seed",
+        )
+        .expect("seed object projection");
+    }
+
+    fn reanalyze_reply(engine: &Engine, root_id: u64, object_id: u64) -> ReanalyzeJobStatus {
+        match engine.handle(Request::ReanalyzeObject { root_id, object_id }) {
+            Response::ReanalyzeStatus { status } => status,
+            other => panic!("unexpected reanalyze response: {other:?}"),
+        }
+    }
+
+    fn reanalyze_indexer(
+        engine: &Engine,
+        root_id: u64,
+        root_path: &Path,
+    ) -> Indexer<TantivyBackend, TantivyBackend> {
+        Indexer::new(
+            root_id,
+            root_path.to_path_buf(),
+            engine.object.shared(),
+            engine.content.shared(),
+            Arc::clone(&engine.state),
+            Arc::clone(&engine.textstore),
+            Arc::clone(&engine.timeline),
+            IndexerConfig::default(),
+            engine.models.clone(),
+            engine.speech.as_ref().map(Arc::clone),
+            engine.concepts.as_ref().map(Arc::clone),
+        )
+    }
+
+    timed_test!(
+        reanalyze_request_reports_absent_without_a_durable_row,
+        30,
+        {
+            let engine = make_engine("reanalyze-absent");
+            let corpus = tmp_dir("ps-engine", "reanalyze-absent-corpus");
+            std::fs::create_dir_all(&corpus).expect("corpus dir");
+            let root_id = u64::try_from(
+                engine
+                    .add_root(&corpus.to_string_lossy(), "reanalyze")
+                    .expect("root registers"),
+            )
+            .expect("root id fits u64");
+            let object_id = path_object_id(&corpus.join("never-indexed.txt"));
+
+            let status = reanalyze_reply(&engine, root_id, object_id);
+            assert_eq!(status.root_id, root_id);
+            assert_eq!(status.state, ReanalyzeJobState::Absent);
+            assert!(!status.queued);
+            assert_eq!(status.root_pending, 0);
+            assert_eq!(status.root_done, 0);
+            assert_eq!(status.root_failed, 0);
+
+            let unknown_root = reanalyze_reply(&engine, 0, object_id);
+            assert_eq!(unknown_root.root_id, 0);
+            assert_eq!(unknown_root.state, ReanalyzeJobState::Absent);
+            assert!(!unknown_root.queued);
+        }
+    );
+
+    timed_test!(
+        reanalyze_request_rejects_unusable_targets_without_extracting,
+        60,
+        {
+            let engine = make_engine("reanalyze-reject");
+            let corpus = tmp_dir("ps-engine", "reanalyze-reject-corpus");
+            let outside_dir = tmp_dir("ps-engine", "reanalyze-reject-outside");
+            std::fs::create_dir_all(&corpus).expect("corpus dir");
+            std::fs::create_dir_all(&outside_dir).expect("outside dir");
+            let inside_file = corpus.join("a.txt");
+            let outside_file = outside_dir.join("b.txt");
+            std::fs::write(&inside_file, b"alpha").expect("inside file");
+            std::fs::write(&outside_file, b"beta").expect("outside file");
+            let root_id = u64::try_from(
+                engine
+                    .add_root(&corpus.to_string_lossy(), "reanalyze")
+                    .expect("root registers"),
+            )
+            .expect("root id fits u64");
+
+            // Durable row exists, but the object projection carries no path.
+            let missing_path_id = path_object_id(&inside_file);
+            engine
+                .state
+                .put_batch(&[(
+                    state::file_key(root_id, missing_path_id),
+                    state::FileRecord::ZERO.encode().to_vec(),
+                )])
+                .expect("seed indexed row");
+            let unavailable = reanalyze_reply(&engine, root_id, missing_path_id);
+            assert_eq!(unavailable.state, ReanalyzeJobState::Failed);
+            assert_eq!(
+                unavailable.error_code,
+                state::REANALYZE_ERR_PATH_UNAVAILABLE
+            );
+            assert!(
+                unavailable.queued,
+                "a rejected request still records its verdict"
+            );
+
+            // Projection points at a different physical identity.
+            reanalyze_seed(&engine, root_id, missing_path_id, &outside_file);
+            let mismatch = reanalyze_reply(&engine, root_id, missing_path_id);
+            assert_eq!(mismatch.state, ReanalyzeJobState::Failed);
+            assert_eq!(mismatch.error_code, state::REANALYZE_ERR_PATH_MISMATCH);
+
+            // Identity is valid, but the path is outside the registered root.
+            let outside_id = path_object_id(&outside_file);
+            reanalyze_seed(&engine, root_id, outside_id, &outside_file);
+            let outside = reanalyze_reply(&engine, root_id, outside_id);
+            assert_eq!(outside.state, ReanalyzeJobState::Failed);
+            assert_eq!(outside.error_code, state::REANALYZE_ERR_OUTSIDE_ROOT);
+        }
+    );
+
+    timed_test!(
+        reanalyze_request_root_zero_resolves_and_stays_idempotent,
+        60,
+        {
+            let engine = make_engine("reanalyze-root-zero");
+            let corpus = tmp_dir("ps-engine", "reanalyze-root-zero-corpus");
+            std::fs::create_dir_all(&corpus).expect("corpus dir");
+            let file = corpus.join("photo.txt");
+            std::fs::write(&file, b"probe").expect("probe file");
+            let root_id = u64::try_from(
+                engine
+                    .add_root(&corpus.to_string_lossy(), "reanalyze")
+                    .expect("root registers"),
+            )
+            .expect("root id fits u64");
+            let object_id = path_object_id(&file);
+            reanalyze_seed(&engine, root_id, object_id, &file);
+
+            let first = reanalyze_reply(&engine, 0, object_id);
+            assert_eq!(
+                first.root_id, root_id,
+                "root 0 must resolve to the live owner, not echo 0"
+            );
+            assert_eq!(first.state, ReanalyzeJobState::Pending);
+            assert!(first.queued);
+            assert_eq!(first.root_pending, 1);
+
+            let second = reanalyze_reply(&engine, 0, object_id);
+            assert_eq!(second.state, ReanalyzeJobState::Pending);
+            assert_eq!(
+                second.root_pending, 1,
+                "a repeated request must not fan out"
+            );
+
+            let explicit = reanalyze_reply(&engine, root_id, object_id);
+            assert_eq!(explicit.state, ReanalyzeJobState::Pending);
+            assert_eq!(explicit.root_pending, 1);
+        }
+    );
+
+    timed_test!(reanalyze_drain_commits_done_and_path_vanished_rows, 120, {
+        let engine = make_engine("reanalyze-drain");
+        let corpus = tmp_dir("ps-engine", "reanalyze-drain-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let keep_file = corpus.join("keep.txt");
+        let gone_file = corpus.join("gone.txt");
+        std::fs::write(&keep_file, b"still here").expect("keep file");
+        std::fs::write(&gone_file, b"about to vanish").expect("gone file");
+        let root_id = u64::try_from(
+            engine
+                .add_root(&corpus.to_string_lossy(), "reanalyze")
+                .expect("root registers"),
+        )
+        .expect("root id fits u64");
+        let keep_id = path_object_id(&keep_file);
+        let gone_id = path_object_id(&gone_file);
+        reanalyze_seed(&engine, root_id, keep_id, &keep_file);
+        reanalyze_seed(&engine, root_id, gone_id, &gone_file);
+        assert_eq!(
+            reanalyze_reply(&engine, root_id, keep_id).state,
+            ReanalyzeJobState::Pending
+        );
+        assert_eq!(
+            reanalyze_reply(&engine, root_id, gone_id).state,
+            ReanalyzeJobState::Pending
+        );
+        std::fs::remove_file(&gone_file).expect("remove queued file");
+
+        let indexer = reanalyze_indexer(&engine, root_id, &corpus);
+        assert_eq!(
+            engine
+                .drain_reanalyze_queue(root_id, &indexer)
+                .expect("drain"),
+            2
+        );
+
+        let keep = engine
+            .reanalyze_status(root_id, keep_id)
+            .expect("keep status");
+        assert_eq!(keep.state, ReanalyzeJobState::Done);
+        let gone = engine
+            .reanalyze_status(root_id, gone_id)
+            .expect("gone status");
+        assert_eq!(gone.state, ReanalyzeJobState::Failed);
+        assert_eq!(gone.error_code, state::REANALYZE_ERR_PATH_VANISHED);
+        let counts = state::reanalyze_counts(engine.state.as_ref(), root_id).expect("counts");
+        assert_eq!(counts.pending, 0);
+        assert_eq!(counts.done, 1);
+        assert_eq!(counts.failed, 1);
+    });
+
+    timed_test!(reanalyze_drain_leaves_rows_pending_when_cancelled, 30, {
+        let engine = make_engine("reanalyze-cancel");
+        let corpus = tmp_dir("ps-engine", "reanalyze-cancel-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let file = corpus.join("keep.txt");
+        std::fs::write(&file, b"probe").expect("probe file");
+        let root_id = u64::try_from(
+            engine
+                .add_root(&corpus.to_string_lossy(), "reanalyze")
+                .expect("root registers"),
+        )
+        .expect("root id fits u64");
+        let object_id = path_object_id(&file);
+        reanalyze_seed(&engine, root_id, object_id, &file);
+        assert_eq!(
+            reanalyze_reply(&engine, root_id, object_id).state,
+            ReanalyzeJobState::Pending
+        );
+
+        let indexer = reanalyze_indexer(&engine, root_id, &corpus);
+        indexer.cancel_maintenance();
+        assert_eq!(
+            engine
+                .drain_reanalyze_queue(root_id, &indexer)
+                .expect("cancelled drain"),
+            0
+        );
+        let pending = engine.reanalyze_status(root_id, object_id).expect("status");
+        assert_eq!(pending.state, ReanalyzeJobState::Pending);
+        assert_eq!(pending.root_pending, 1);
+    });
+
+    timed_test!(unregister_root_clears_its_reanalyze_queue, 60, {
+        let engine = make_engine("reanalyze-unregister");
+        let corpus = tmp_dir("ps-engine", "reanalyze-unregister-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let engine = Arc::new(engine);
+        engine
+            .register_root(7, corpus, WatchMode::Native, 8, IndexerConfig::default())
+            .expect("root registers");
+        state::reanalyze_put(engine.state.as_ref(), 7, 11, state::ReanalyzeRow::PENDING)
+            .expect("pending row");
+        state::reanalyze_put(engine.state.as_ref(), 7, 12, state::ReanalyzeRow::done())
+            .expect("done row");
+        assert_eq!(
+            state::reanalyze_counts(engine.state.as_ref(), 7)
+                .expect("counts")
+                .total(),
+            2
+        );
+
+        assert!(engine.unregister_root(7).expect("unregister"));
+        assert_eq!(
+            state::reanalyze_counts(engine.state.as_ref(), 7)
+                .expect("counts")
+                .total(),
+            0,
+            "a deregistered root must not keep rows no worker can drain"
+        );
     });
 
     timed_test!(heavy_backlog_recovery_loads_and_arms_cap_overflow, 60, {

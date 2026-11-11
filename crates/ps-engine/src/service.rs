@@ -511,6 +511,21 @@ fn root_worker_loop(engine: Arc<Engine>, queue: Arc<RootTaskQueue>, stop: Arc<At
             || indexer.maintenance_cancelled(),
             || indexer.backfill_samples(),
         );
+        // PR-5.0: targeted re-analysis is its own bounded lane. One pass
+        // drains at most `REANALYZE_DRAIN_PER_PASS` rows, so a request burst
+        // can never displace ingest or search; a state-store fault is a
+        // warning and the rows stay durable for the next pass.
+        if !stop.load(Ordering::SeqCst) && !indexer.maintenance_cancelled() {
+            match engine.drain_reanalyze_queue(root_id, indexer.as_ref()) {
+                Ok(0) => {}
+                Ok(done) => {
+                    tracing::debug!(root = root_id, done, "re-analysis jobs finished")
+                }
+                Err(e) => {
+                    tracing::warn!(root = root_id, error = %e, "re-analysis lane deferred")
+                }
+            }
+        }
         drop(_gate);
     }
 }

@@ -9644,6 +9644,10 @@ namespace omni::diagnostics
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_OBJECT_STATUS_REPLY", wire::ObjectStatusReplyMessageType,
                 consumed, messageTypes);
+            CheckConstant(c, L"MSG_REANALYZE_OBJECT",
+                wire::ReanalyzeObjectRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_REANALYZE_OBJECT_REPLY",
+                wire::ReanalyzeObjectReplyMessageType, consumed, messageTypes);
             CheckConstant(c, L"MSG_PHOTO_PREVIEW", wire::PhotoPreviewRequestMessageType,
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_PHOTO_PREVIEW_PATH", wire::PreviewPathMessageType, consumed,
@@ -9742,6 +9746,8 @@ namespace omni::diagnostics
                 wire::RequestObjectStatus, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"DocumentPreview",
                 wire::RequestDocumentPreview, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"ReanalyzeObject",
+                wire::RequestReanalyzeObject, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"HierarchyDirs",
                 wire::RequestHierarchyDirs, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"IndexControl",
@@ -9839,6 +9845,8 @@ namespace omni::diagnostics
                 wire::ResponseObjectStatus, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"DocumentPreviewContent",
                 wire::ResponseDocumentPreviewContent, consumed, messageTypes);
+            PairVariant(fixture, L"RESPONSE_VARIANT_", L"ReanalyzeStatus",
+                wire::ResponseReanalyzeStatus, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"SimilarList",
                 wire::ResponseSimilarList, consumed, messageTypes);
             PairVariant(fixture, L"RESPONSE_VARIANT_", L"SmartCollectionList",

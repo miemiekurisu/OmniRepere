@@ -163,6 +163,11 @@ pub const MSG_OBJECT_STATUS_REPLY: u16 = 101;
 // write, and the reply is capped by MAX_PREVIEW_CHARS.
 pub const MSG_DOCUMENT_PREVIEW: u16 = 102;
 pub const MSG_DOCUMENT_PREVIEW_REPLY: u16 = 103;
+// v31 (PR-5.0, KI-CAP-1): re-extract exactly one indexed object in place. The
+// job is durable and idempotent, so re-requesting an object already queued or
+// already done costs one state read instead of another extraction.
+pub const MSG_REANALYZE_OBJECT: u16 = 104;
+pub const MSG_REANALYZE_OBJECT_REPLY: u16 = 105;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -1192,6 +1197,23 @@ pub enum Request {
         /// Requested text budget; `1..=MAX_PREVIEW_CHARS`.
         max_chars: u32,
     },
+    /// PR-5.0 / KI-CAP-1: re-extract one already-indexed object in place.
+    /// Answers [`Response::ReanalyzeStatus`].
+    ///
+    /// `root_id == 0` means "resolve from the object", the same bounded
+    /// live-root scan [`Request::DocumentPreview`] uses: an `ObjectId` names
+    /// exactly one physical path, so the caller never has to guess the root.
+    /// The engine re-verifies that the stored path still hashes to
+    /// `object_id` and still lives under the root; a mismatch becomes a
+    /// failed job rather than a silent extraction of a different file.
+    ///
+    /// Cost note: the executor performs one targeted full upsert (decode plus
+    /// L0/L1/L2 fan-out), not only the L2 caption segment, so requests are
+    /// drained at a bounded rate and can never block search.
+    ReanalyzeObject {
+        root_id: u64,
+        object_id: u64,
+    },
 }
 
 /// Point-in-time heavy-lane evidence for one `(root, object)` pair.
@@ -1219,6 +1241,37 @@ pub struct ObjectHeavyStatus {
     pub in_flight_video: bool,
     pub done_photo: bool,
     pub done_video: bool,
+}
+
+/// Wire state of one targeted re-analysis job (PR-5.0).
+///
+/// `Absent` is deliberately distinct from `Pending`: no accepted request means
+/// the object was never asked for, which must not be rendered as "queued".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReanalyzeJobState {
+    Absent,
+    Pending,
+    Done,
+    Failed,
+}
+
+/// Queue evidence for [`Request::ReanalyzeObject`].
+///
+/// `error_code` is the persisted backend code (`0` when the job is not
+/// failed); it is intentionally not an enum so a newer daemon can report a
+/// cause this client does not know without failing the frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReanalyzeJobStatus {
+    pub root_id: u64,
+    pub object_id: u64,
+    /// A durable queue row exists for `(root_id, object_id)`.
+    pub queued: bool,
+    pub state: ReanalyzeJobState,
+    pub error_code: u8,
+    /// Per-root counters, bounded by the queue's own hard cap.
+    pub root_pending: u32,
+    pub root_done: u32,
+    pub root_failed: u32,
 }
 
 /// Where a document hit verifiably lives inside one file (PR-2, Tier 1).
@@ -1566,6 +1619,10 @@ pub enum Response {
     DocumentPreviewContent {
         content: DocumentPreviewContent,
     },
+    /// Durable queue state for [`Request::ReanalyzeObject`].
+    ReanalyzeStatus {
+        status: ReanalyzeJobStatus,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1717,6 +1774,13 @@ impl Request {
                     }
                     _ => Ok(()),
                 }
+            }
+            // Same identity rule as `ObjectStatus`: object ids start at 1.
+            Request::ReanalyzeObject { object_id, .. } => {
+                if *object_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+                Ok(())
             }
             Request::PutFileNote { path, title, body } => {
                 validate_path(path)?;
@@ -2307,6 +2371,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::ClearBookmarks => MSG_CLEAR_BOOKMARKS,
         Request::ObjectStatus { .. } => MSG_OBJECT_STATUS,
         Request::DocumentPreview { .. } => MSG_DOCUMENT_PREVIEW,
+        Request::ReanalyzeObject { .. } => MSG_REANALYZE_OBJECT,
     }
 }
 
@@ -2347,6 +2412,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::Setting { .. } => MSG_SETTING,
         Response::ObjectStatus { .. } => MSG_OBJECT_STATUS_REPLY,
         Response::DocumentPreviewContent { .. } => MSG_DOCUMENT_PREVIEW_REPLY,
+        Response::ReanalyzeStatus { .. } => MSG_REANALYZE_OBJECT_REPLY,
     }
 }
 
@@ -2410,6 +2476,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::ModelStatus => MSG_MODEL_STATUS_REPLY,
         Request::ObjectStatus { .. } => MSG_OBJECT_STATUS_REPLY,
         Request::DocumentPreview { .. } => MSG_DOCUMENT_PREVIEW_REPLY,
+        Request::ReanalyzeObject { .. } => MSG_REANALYZE_OBJECT_REPLY,
         Request::ListSchedule => MSG_SCHEDULE_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }

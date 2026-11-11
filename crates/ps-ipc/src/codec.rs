@@ -65,7 +65,10 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v30: adds trailing `MatchEvidence.section`, the human-readable chapter
 /// label that lets the GUI ask for an exact-section preview. Additive to the
 /// header layout: only the minor value byte moves.
-pub const PROTOCOL_MINOR: u16 = 30;
+/// v31: adds `Request::ReanalyzeObject` with a durable, idempotent per-object
+/// re-extraction queue (PR-5.0 / KI-CAP-1). Additive: no existing frame shape
+/// changes, and a v30 peer simply lacks the new message type.
+pub const PROTOCOL_MINOR: u16 = 31;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -323,7 +326,8 @@ mod tests {
     // status tail; v26 adds the bounded document preview message family;
     // v27 adds the parse-failure status tail (KI-DOC-OBS-1); v28 adds the
     // `PreviewSource::BodyPrefix` variant; v29 adds trailing
-    // `MatchEvidence.slide_no`; v30 adds trailing `MatchEvidence.section`.
+    // `MatchEvidence.slide_no`; v30 adds trailing `MatchEvidence.section`;
+    // v31 adds the targeted re-analysis request/reply family (PR-5.0).
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -335,7 +339,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x1E, 0x00, // protocol_minor = 30 (v30: MatchEvidence.section), LE
+                0x1F, 0x00, // protocol_minor = 31 (v31: re-analysis family), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE
