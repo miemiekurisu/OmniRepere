@@ -2626,6 +2626,33 @@ fn section_label_for_wire(section: Option<&str>) -> Option<String> {
     }
     Some(label.to_owned())
 }
+/// Pick which of the `matches` segments fill the preview budget.
+///
+/// Page and section chunks arrive in extraction order, and the first runs are
+/// often page numbers, running heads, or footers while the substantive body
+/// sits further down. Ranking by trimmed length spends the small segment budget
+/// on the densest text, then restores reading order so the answer still reads
+/// top-to-bottom. Equal lengths keep the earlier chunk, so the choice is
+/// deterministic and never depends on hash or sort instability.
+fn select_preview_segments(segments: &[String], matches: &[usize], cap: usize) -> Vec<usize> {
+    if cap == 0 || matches.is_empty() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(usize, usize)> = matches
+        .iter()
+        .map(|index| {
+            let length = segments
+                .get(*index)
+                .map_or(0, |text| text.trim().chars().count());
+            (*index, length)
+        })
+        .collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    ranked.truncate(cap.min(matches.len()));
+    let mut selected: Vec<usize> = ranked.into_iter().map(|(index, _)| index).collect();
+    selected.sort_unstable();
+    selected
+}
 
 /// Display priority for evidence kinds: the most explanatory field wins
 /// (doc §32 — a body snippet explains "why" better than the stored path).
@@ -9580,16 +9607,13 @@ impl Engine {
             // existing "no text" answer through the prefix path.
             return Ok(PreviewReparse::Fallback);
         }
+        let selected = select_preview_segments(&extracted.segments, &matches, MAX_PREVIEW_SEGMENTS);
         let mut segments: Vec<DocumentPreviewSegment> = Vec::new();
         let mut used = 0usize;
-        let mut omitted = 0u32;
-        for index in matches {
+        let mut truncated_segments = 0u32;
+        for index in selected {
             let text = extracted.segments[index].trim();
-            if text.is_empty() {
-                continue;
-            }
-            if segments.len() >= MAX_PREVIEW_SEGMENTS || used >= budget {
-                omitted = omitted.saturating_add(1);
+            if text.is_empty() || used >= budget {
                 continue;
             }
             let remaining = budget - used;
@@ -9604,7 +9628,6 @@ impl Engine {
                 truncated = true;
             }
             if piece.is_empty() {
-                omitted = omitted.saturating_add(1);
                 continue;
             }
             used += piece.len();
@@ -9613,12 +9636,15 @@ impl Engine {
                 text: piece,
             });
             if truncated {
-                omitted = omitted.saturating_add(1);
+                truncated_segments = truncated_segments.saturating_add(1);
             }
         }
         if segments.is_empty() {
             return Ok(PreviewReparse::Fallback);
         }
+        let omitted = u32::try_from(matches.len().saturating_sub(segments.len()))
+            .unwrap_or(u32::MAX)
+            .saturating_add(truncated_segments);
         Ok(PreviewReparse::Hit(DocumentPreviewContent {
             object_id,
             path: path.to_owned(),
@@ -21669,6 +21695,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn select_preview_segments_ranks_by_length_then_keeps_reading_order() {
+        let segments = vec![
+            "2".to_owned(),
+            "请仔细阅读在本报告尾部的重要声明".to_owned(),
+            "建投研究院".to_owned(),
+            "正文第一段较长，说明知识图谱在投资领域的落地情况".to_owned(),
+            "正文第二段也较长，说明产业图谱产品的竞争格局".to_owned(),
+        ];
+        let matches = vec![0usize, 1, 2, 3, 4];
+        let selected = select_preview_segments(&segments, &matches, 3);
+        assert_eq!(selected, vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn select_preview_segments_is_bounded_and_deterministic_on_ties() {
+        let segments = vec!["aa".to_owned(), "bb".to_owned(), "c".to_owned()];
+        let matches = vec![0usize, 1, 2];
+        assert_eq!(select_preview_segments(&segments, &matches, 2), vec![0, 1]);
+        assert_eq!(
+            select_preview_segments(&segments, &matches, 9),
+            vec![0, 1, 2]
+        );
+        assert!(select_preview_segments(&segments, &matches, 0).is_empty());
+        assert!(select_preview_segments(&segments, &[], 3).is_empty());
+        assert_eq!(
+            select_preview_segments(&segments, &[2usize], 3),
+            vec![2],
+            "a shorter single match is still the answer"
+        );
+        assert_eq!(
+            select_preview_segments(&segments, &[0usize, 7], 2),
+            vec![0, 7],
+            "an out-of-range index counts as empty text but never panics"
+        );
+    }
     #[test]
     fn document_preview_reports_unsupported_for_render_page() {
         let engine = make_engine("document-preview-render");
