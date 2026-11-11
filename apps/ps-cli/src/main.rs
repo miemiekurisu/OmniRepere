@@ -1227,6 +1227,13 @@ fn format_evidence_line(evidence: Option<ps_ipc::MatchEvidence>) -> String {
     if !evidence.snippet.is_empty() {
         out.push_str(&format!(" \"{}\"", sanitize_cli_text(&evidence.snippet)));
     }
+    // v30: the front-most content hit's section label (EPUB chapter, heading
+    // lane).  Distinct from `kind`: a body hit inside chapter 3 is still a
+    // body hit, and printing the chapter is what lets a CLI caller verify the
+    // same locator the GUI forwards to the preview pane.
+    if let Some(section) = evidence.section.as_deref() {
+        out.push_str(&format!(" 章节 {}", sanitize_cli_text(section)));
+    }
     if evidence.extra_matches > 0 {
         out.push_str(&format!(" 另有 {} 处匹配", evidence.extra_matches));
     }
@@ -2285,5 +2292,30 @@ mod tests {
         assert_eq!(lines[2], "[2]   0.5000 hits=1    .");
         assert_eq!(lines[3], "[3]   0.2500 hits=4294967295 /a b");
         assert_eq!(lines[4], "[4]   0.1250 hits=1    /c d");
+    }
+
+    #[test]
+    fn evidence_line_renders_the_v30_section_label_and_omits_it_when_absent() {
+        let without = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.to_string(),
+            snippet: "第一章".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_evidence_line(Some(without)),
+            "      [正文] \"第一章\"\n"
+        );
+
+        let with = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.to_string(),
+            snippet: "第一章".into(),
+            section: Some("chapter-2:初".into()),
+            extra_matches: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_evidence_line(Some(with)),
+            "      [正文] \"第一章\" 章节 chapter-2:初 另有 3 处匹配\n"
+        );
     }
 }
