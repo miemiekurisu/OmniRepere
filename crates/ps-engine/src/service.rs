@@ -610,6 +610,16 @@ fn parse_fail_gc_step(engine: &Arc<crate::Engine>, clock: &mut Option<std::time:
     if clock.is_some_and(|at| at.elapsed() < PARSE_FAIL_GC_INTERVAL) {
         return;
     }
+    // Roots register one or two ticks after the maintenance loop starts, so a
+    // pass with no root can retire nothing. Arming the hourly clock there hid
+    // orphan rows for a full interval (staging kept 318 rows after restart).
+    if engine
+        .registered_roots()
+        .map(|roots| roots.is_empty())
+        .unwrap_or(false)
+    {
+        return;
+    }
     match engine.gc_orphan_parse_fail_step() {
         Ok(0) => {}
         Ok(removed) => tracing::info!(removed, "retired orphaned parse-failure rows"),
@@ -941,6 +951,54 @@ mod tests {
             clock.is_some_and(|at| at.elapsed() < PARSE_FAIL_GC_INTERVAL),
             "a failed sweep re-arms the clock instead of retrying every tick"
         );
+    }
+
+    // KI-DOC-OBS-3 startup ordering: the maintenance loop's first tick runs
+    // before the registry has attached any root. That pass must not arm the
+    // hourly clock, or orphan rows survive until the next interval.
+    #[test]
+    fn parse_fail_gc_step_waits_for_a_registered_root_before_arming() {
+        let engine = make_engine("service-parse-gc-no-root");
+        let rid = 1u64;
+        crate::state::parse_fail_put(
+            engine.state.as_ref(),
+            rid,
+            4_242,
+            &crate::state::ParseFailRecord::ZERO,
+        )
+        .expect("seed failure row");
+        let mut clock: Option<Instant> = None;
+        parse_fail_gc_step(&engine, &mut clock);
+        assert!(
+            clock.is_none(),
+            "an empty registry must not arm the hourly clock"
+        );
+        assert!(
+            crate::state::parse_fail_get(engine.state.as_ref(), rid, 4_242)
+                .expect("probe")
+                .is_some(),
+            "nothing is retired while no root is registered"
+        );
+
+        let root = tmp_dir("ps-engine", "service-parse-gc-no-root-root");
+        std::fs::create_dir_all(&root).expect("root dir");
+        Arc::clone(&engine)
+            .register_root(
+                rid,
+                root,
+                WatchMode::Native,
+                8,
+                crate::indexer::IndexerConfig::default(),
+            )
+            .expect("register root");
+        parse_fail_gc_step(&engine, &mut clock);
+        assert!(
+            crate::state::parse_fail_get(engine.state.as_ref(), rid, 4_242)
+                .expect("probe")
+                .is_none(),
+            "the next tick retires the orphan once the root exists"
+        );
+        assert!(clock.is_some(), "a completed sweep arms the clock");
     }
 
     #[test]

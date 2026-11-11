@@ -103,8 +103,12 @@ identity / heavy 行，但没有清理 `b'f' + be(root) + be(obj)` 的 parse-fai
   维护节拍门控与故障重臂、scan/get 故障注入），并扩展了 per-root 前缀边界用例。
 - `cargo fmt --all -- --check` 与 `cargo clippy -p ps-engine --all-targets -- -D warnings` 通过。
 
-**部署注意**：staging 二进制构建于 2026-11-11 06:15，早于本修复。在重新构建并重启 `personal-indexd` 之前，
-运行实例里那 318 行仍会保留，sweep 不会执行。首次重启后的第一趟 sweep 会一次性收敛（318 行远小于单趟预算）。
+**部署注意（2026-11-11 17:40 更新）**：staging 的 `personal-indexd.exe` 构建于 17:06、进程启动于 17:08，
+已包含本修复；但 17:29 的 `doctor` 仍报告 `parse_failures=318`。根因是维护循环首趟 sweep 早于 registry
+附加 root（日志：17:08:38.17 首趟 tick，17:08:38.23 起注册 root #10/#6/#9），空 registry 也把 1 小时
+时钟上弦，孤儿行因此要等下一个周期。已在 `fix(engine): defer the parse-fail sweep until a root is registered`
+修复：无注册 root 时直接返回、不上弦，下一 tick 重试。该实例下一次 sweep 预计在 18:08 前后自然触发；
+不重启 indexd，观察该次采样即可确认 318 → 0（单趟预算 4096 检查，远大于 318）。
 
 ## 5. 临时产物
 
