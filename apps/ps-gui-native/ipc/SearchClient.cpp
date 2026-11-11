@@ -400,7 +400,7 @@ namespace omni::ipc
         // The frame codec below owns the header layout; declared here so the pooled
         // transport can validate the declared length before it allocates.
         void ReadHeader(Pipe& pipe, std::uint16_t& messageType, std::uint64_t& requestId,
-            std::uint32_t& payloadLength, Deadline deadline);
+            std::uint32_t& payloadLength, std::uint16_t& protocolMinor, Deadline deadline);
 
         void Transmit(PooledPipe& pipe, std::vector<std::uint8_t> const& frame, Deadline deadline)
         {
@@ -419,11 +419,12 @@ namespace omni::ipc
         /// the whole frame has been consumed, so refusing a bad reply costs no
         /// reconnect.
         void ReceiveFrame(PooledPipe& pipe, std::uint16_t& messageType,
-            std::uint64_t& requestId, std::vector<std::uint8_t>& payload, Deadline deadline)
+            std::uint64_t& requestId, std::vector<std::uint8_t>& payload,
+            std::uint16_t& protocolMinor, Deadline deadline)
         {
             try {
                 std::uint32_t payloadLength = 0;
-                ReadHeader(*pipe, messageType, requestId, payloadLength, deadline);
+                ReadHeader(*pipe, messageType, requestId, payloadLength, protocolMinor, deadline);
                 payload.resize(payloadLength);
                 pipe->Read(payload.data(), payload.size(), deadline);
             }
@@ -502,7 +503,7 @@ namespace omni::ipc
         }
 
         void ReadHeader(Pipe& pipe, std::uint16_t& messageType, std::uint64_t& requestId,
-            std::uint32_t& payloadLength, Deadline deadline)
+            std::uint32_t& payloadLength, std::uint16_t& protocolMinor, Deadline deadline)
         {
             std::array<std::uint8_t, HeaderLength> header{};
             pipe.Read(header.data(), header.size(), deadline);
@@ -513,6 +514,11 @@ namespace omni::ipc
             if (major != ProtocolMajor) {
                 throw std::runtime_error{ "unsupported IPC protocol" };
             }
+            // The minor is additive-only, so a peer may legitimately be older.
+            // Payload decoders use it to decide whether a trailing field exists
+            // (postcard is not self-describing); it is never used to reject.
+            protocolMinor = static_cast<std::uint16_t>(header[6])
+                | static_cast<std::uint16_t>(header[7]) << 8;
             messageType = static_cast<std::uint16_t>(header[8]) | static_cast<std::uint16_t>(header[9]) << 8;
             requestId = 0;
             for (unsigned index = 0; index < 8; ++index) {
@@ -598,7 +604,8 @@ namespace omni::ipc
             std::uint16_t messageType = 0;
             std::uint64_t replyId = 0;
             std::vector<std::uint8_t> response;
-            ReceiveFrame(pipe, messageType, replyId, response, deadline);
+            std::uint16_t protocolMinor = 0;
+            ReceiveFrame(pipe, messageType, replyId, response, protocolMinor, deadline);
             if (replyId != requestId) {
                 throw std::runtime_error{ "stale IPC response" };
             }
@@ -657,7 +664,12 @@ namespace omni::ipc
         // peer cannot drive per-hit decoding through arbitrary scene counts.
         constexpr std::size_t MaxDecodedScenes = 16;
 
-        void DecodeEvidence(ByteReader& reader, SearchResult& result)
+        // protocolMinor comes from the frame header: postcard is not
+        // self-describing, so only a peer that declared v30 may be asked for
+        // the trailing MatchEvidence.section field. A v29 daemon's evidence
+        // row ends after `slide`, and reading a presence byte past that point
+        // would either throw or consume the next hit's bytes.
+        void DecodeEvidence(ByteReader& reader, SearchResult& result, std::uint16_t protocolMinor)
         {
             if (reader.Byte() == 0) {
                 return;
@@ -691,6 +703,19 @@ namespace omni::ipc
                     throw std::invalid_argument{ "invalid IPC slide number" };
                 }
                 result.slide = static_cast<std::uint32_t>(slide);
+            }
+            if (protocolMinor >= SectionEvidenceMinor) {
+                if (reader.Byte() != 0) {
+                    // The label is forwarded verbatim as a PreviewLocator
+                    // section, so it is held to the same byte bound the daemon
+                    // enforces on the way out. An empty label would produce a
+                    // locator the daemon rejects, so it is refused here.
+                    std::wstring section = reader.String(MaxPreviewSectionLength);
+                    if (section.empty()) {
+                        throw std::invalid_argument{ "invalid IPC evidence section" };
+                    }
+                    result.section = std::move(section);
+                }
             }
             if (kind == L"name") result.evidenceLabel = L"文件名";
             else if (kind == L"path") result.evidenceLabel = L"路径";
@@ -1550,7 +1575,8 @@ namespace omni::ipc
             std::uint16_t messageType = 0;
             std::uint64_t replyId = 0;
             std::vector<std::uint8_t> response;
-            ReceiveFrame(pipe, messageType, replyId, response, deadline);
+            std::uint16_t protocolMinor = 0;
+            ReceiveFrame(pipe, messageType, replyId, response, protocolMinor, deadline);
             if (replyId != requestId) {
                 throw std::runtime_error{ "stale IPC response" };
             }
@@ -1584,10 +1610,10 @@ namespace omni::ipc
             }
             for (std::uint64_t index = 0; index < evidenceCount; ++index) {
                 if (index < reply.hits.size()) {
-                    DecodeEvidence(reader, reply.hits[index]);
+                    DecodeEvidence(reader, reply.hits[index], protocolMinor);
                 } else {
                     SearchResult ignored;
-                    DecodeEvidence(reader, ignored);
+                    DecodeEvidence(reader, ignored, protocolMinor);
                 }
             }
             if (reader.Offset() != response.size()) {
@@ -1621,10 +1647,11 @@ namespace omni::ipc
             // One buffer for the whole burst: every frame is decoded before the next
             // one is read, so the capacity is reused instead of re-allocated.
             std::vector<std::uint8_t> response;
+            std::uint16_t protocolMinor = 0;
             for (std::size_t frameIndex = 0; frameIndex < MaxStreamFrames; ++frameIndex) {
                 std::uint16_t messageType = 0;
                 std::uint64_t replyId = 0;
-                ReceiveFrame(pipe, messageType, replyId, response, deadline);
+                ReceiveFrame(pipe, messageType, replyId, response, protocolMinor, deadline);
                 if (replyId != requestId) {
                     throw std::runtime_error{ "stale IPC response" };
                 }
@@ -1666,10 +1693,10 @@ namespace omni::ipc
                 }
                 for (std::uint64_t index = 0; index < evidenceCount; ++index) {
                     if (index < reply.hits.size()) {
-                        DecodeEvidence(reader, reply.hits[index]);
+                        DecodeEvidence(reader, reply.hits[index], protocolMinor);
                     } else {
                         SearchResult ignored;
-                        DecodeEvidence(reader, ignored);
+                        DecodeEvidence(reader, ignored, protocolMinor);
                     }
                 }
                 if (reader.Offset() != response.size()) {
@@ -1704,7 +1731,8 @@ namespace omni::ipc
             std::uint16_t messageType = 0;
             std::uint64_t replyId = 0;
             std::vector<std::uint8_t> response;
-            ReceiveFrame(pipe, messageType, replyId, response, deadline);
+            std::uint16_t protocolMinor = 0;
+            ReceiveFrame(pipe, messageType, replyId, response, protocolMinor, deadline);
             if (replyId != requestId) {
                 throw std::runtime_error{ "stale IPC response" };
             }
@@ -1742,10 +1770,10 @@ namespace omni::ipc
             }
             for (std::uint64_t index = 0; index < evidenceCount; ++index) {
                 if (index < reply.hits.size()) {
-                    DecodeEvidence(reader, reply.hits[index]);
+                    DecodeEvidence(reader, reply.hits[index], protocolMinor);
                 } else {
                     SearchResult ignored;
-                    DecodeEvidence(reader, ignored);
+                    DecodeEvidence(reader, ignored, protocolMinor);
                 }
             }
             reply.total = reader.Varint();

@@ -503,6 +503,16 @@ pub struct MatchEvidence {
     /// honestly omits the "第 N 张幻灯片" line.
     #[serde(default)]
     pub slide_no: Option<u32>,
+    /// v30: the front-most content hit's human-readable section label
+    /// (`chapter-2:初雪` from the Batch 4C heading lane, EPUB chapters, and
+    /// any other labeled lane). `None` when the label is a machine anchor
+    /// that already has a typed field (`page-N` / `slide-N`), when the hit
+    /// came from the object plane only, or when the label exceeds
+    /// [`MAX_EVIDENCE_SECTION_LEN`]. The GUI forwards it verbatim as
+    /// `PreviewLocator::Section`, so the Tier-1 re-parse can open the exact
+    /// chapter instead of a whole-body prefix.
+    #[serde(default)]
+    pub section: Option<String>,
 }
 
 /// One matched video scene over the wire (doc §40.2): the start second
@@ -522,6 +532,13 @@ pub struct SceneView {
 /// Hard cap on matched scenes shipped inside one [`MatchEvidence`]; keeps
 /// the aligned evidence vec bounded for a many-scene video (doc §40.2).
 pub const SCENES_PER_EVIDENCE_MAX: usize = 16;
+
+/// Hard cap on the section label carried by one [`MatchEvidence`]. It is the
+/// same byte bound the preview request enforces (`MAX_PREVIEW_SECTION_LEN`),
+/// so any label a hit hands the GUI can always be sent back as a
+/// `PreviewLocator::Section`; longer labels degrade to `None` rather than
+/// producing a locator the daemon would reject.
+pub const MAX_EVIDENCE_SECTION_LEN: usize = MAX_PREVIEW_SECTION_LEN;
 
 /// Explicit behavior controls for a stream search. Defaults preserve the
 /// historical engine contract: fuzzy is a bounded empty-result fallback and
@@ -5107,6 +5124,7 @@ mod tests {
             best_ts_secs: Some(1_114),
             page_no: None,
             slide_no: None,
+            section: None,
             scenes: vec![
                 SceneView {
                     start_s: 1_114,
@@ -5160,6 +5178,56 @@ mod tests {
         assert_eq!(back, plain);
         assert!(back.best_ts_secs.is_none());
         assert!(back.scenes.is_empty());
+    }
+
+    /// v30: the human-readable section label rides the trailing slot. A v29
+    /// client decodes the identical prefix through `slide_no` and never
+    /// touches the new byte tail (ADR-IPC-WIRE-003 additive rule).
+    #[test]
+    fn match_evidence_section_roundtrip_and_legacy_prefix_compat() {
+        let labeled = MatchEvidence {
+            kind: evidence_kind::SECTION.into(),
+            snippet: "初雪".into(),
+            extra_matches: 1,
+            section: Some("chapter-2:初雪".into()),
+            ..Default::default()
+        };
+        let bytes = postcard::to_allocvec(&labeled).expect("encode section evidence");
+        assert_eq!(
+            postcard::from_bytes::<MatchEvidence>(&bytes).unwrap(),
+            labeled
+        );
+        // `postcard` is not self-describing, so a v29 reader stops after the
+        // `slide_no` slot and never touches the v30 tail.
+        type V29Prefix = (
+            String,
+            String,
+            u16,
+            Option<u32>,
+            Vec<SceneView>,
+            Option<u32>,
+            Option<u32>,
+        );
+        let legacy = postcard::from_bytes::<V29Prefix>(&bytes).expect("v29 prefix decodes");
+        assert_eq!(legacy.0, evidence_kind::SECTION);
+        assert_eq!(legacy.1, "初雪");
+        assert_eq!(legacy.2, 1);
+        assert_eq!(legacy.3, None);
+        assert!(legacy.4.is_empty());
+        assert_eq!(legacy.5, None);
+        assert_eq!(legacy.6, None);
+
+        // `None` keeps the pre-v30 tail shape: the optional slot encodes as
+        // a single zero byte and round-trips unchanged.
+        let plain = MatchEvidence {
+            kind: evidence_kind::BODY.into(),
+            ..Default::default()
+        };
+        let plain_bytes = postcard::to_allocvec(&plain).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<MatchEvidence>(&plain_bytes).unwrap(),
+            plain
+        );
     }
 
     #[test]

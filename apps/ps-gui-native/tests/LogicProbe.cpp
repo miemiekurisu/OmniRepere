@@ -4112,12 +4112,12 @@ namespace
         Check(Throws([sceneProbe, &tooManyScenes]() {
             ByteReader reader{ tooManyScenes };
             SearchResult result;
-            DecodeEvidence(reader, result);
+            DecodeEvidence(reader, result, 29u);
         }), L"wire.scene_count_above_max_is_rejected");
         Check(!Throws([sceneProbe, &maxScenes]() {
             ByteReader reader{ maxScenes };
             SearchResult result;
-            DecodeEvidence(reader, result);
+            DecodeEvidence(reader, result, 29u);
         }), L"wire.scene_count_at_max_is_accepted");
 
         auto const slideProbe = [](std::uint64_t slide)
@@ -4142,7 +4142,7 @@ namespace
         const std::vector<std::uint8_t> slidePayload = slideProbe(7u);
         ByteReader slideReader{ slidePayload };
         SearchResult slideResult;
-        DecodeEvidence(slideReader, slideResult);
+        DecodeEvidence(slideReader, slideResult, 29u);
         Check(slideResult.slide.has_value() && *slideResult.slide == 7u,
             L"wire.slide_number_decodes");
         const std::vector<std::uint8_t> invalidSlidePayload =
@@ -4162,8 +4162,80 @@ namespace
         Check(Throws([&invalidSlidePayload]() {
             ByteReader reader{ invalidSlidePayload };
             SearchResult result;
-            DecodeEvidence(reader, result);
+            DecodeEvidence(reader, result, 29u);
         }), L"wire.zero_slide_number_is_rejected");
+
+        // v30 appends Option<String> section after the slide field.  postcard is
+        // not self-describing, so the decoder may only ask for it when the frame's
+        // own header declared v30; these cases pin both sides of that gate.
+        auto const sectionProbe = [](std::optional<std::wstring> const& section,
+                                     std::uint64_t minor) {
+            ByteWriter writer;
+            writer.Byte(1u);
+            writer.String(L"section");
+            writer.String(L"chapter text");
+            writer.Varint(0u);
+            writer.Byte(0u);
+            writer.Varint(0u);
+            writer.Byte(0u);
+            writer.Byte(0u);
+            if (minor >= 30u) {
+                if (section.has_value()) {
+                    writer.Byte(1u);
+                    writer.String(*section);
+                } else {
+                    writer.Byte(0u);
+                }
+            }
+            return writer.Bytes();
+        };
+        // Built from a universal character name so the label survives any
+        // compiler/source-code-page combination and still exercises the
+        // multi-byte UTF-8 length path.
+        const std::wstring chineseLabel =
+            std::wstring{ L"chapter-2:" } + std::wstring(2u, L'\u521D');
+        const std::vector<std::uint8_t> sectionPayload = sectionProbe(chineseLabel, 30u);
+        ByteReader sectionReader{ sectionPayload };
+        SearchResult sectionResult;
+        DecodeEvidence(sectionReader, sectionResult, 30u);
+        Check(sectionResult.section.has_value() && *sectionResult.section == chineseLabel,
+            L"wire.section_label_decodes");
+        Check(sectionReader.AtEnd(), L"wire.section_label_consumes_whole_row");
+        // The same v30 row read as v29 must not consume the trailing bytes: the
+        // payload is complete on its own and the decoder stops after `slide`.
+        const std::vector<std::uint8_t> legacyRow = sectionProbe(std::nullopt, 29u);
+        ByteReader legacyReader{ legacyRow };
+        SearchResult legacyResult;
+        DecodeEvidence(legacyReader, legacyResult, 29u);
+        Check(!legacyResult.section.has_value() && legacyReader.AtEnd(),
+            L"wire.v29_row_has_no_section");
+        // A v29 payload handed to a v30 decoder is truncated, not silently
+        // accepted: that is exactly why the gate exists.
+        Check(Throws([&legacyRow]() {
+            ByteReader reader{ legacyRow };
+            SearchResult result;
+            DecodeEvidence(reader, result, 30u);
+        }), L"wire.v30_requires_section_tail");
+        const std::vector<std::uint8_t> emptySection = sectionProbe(std::wstring{}, 30u);
+        Check(Throws([&emptySection]() {
+            ByteReader reader{ emptySection };
+            SearchResult result;
+            DecodeEvidence(reader, result, 30u);
+        }), L"wire.empty_section_label_is_rejected");
+        const std::vector<std::uint8_t> oversizedSection =
+            sectionProbe(std::wstring(257u, L'a'), 30u);
+        Check(Throws([&oversizedSection]() {
+            ByteReader reader{ oversizedSection };
+            SearchResult result;
+            DecodeEvidence(reader, result, 30u);
+        }), L"wire.oversized_section_label_is_rejected");
+        const std::vector<std::uint8_t> maxSection =
+            sectionProbe(std::wstring(256u, L'a'), 30u);
+        ByteReader maxSectionReader{ maxSection };
+        SearchResult maxSectionResult;
+        DecodeEvidence(maxSectionReader, maxSectionResult, 30u);
+        Check(maxSectionResult.section.has_value() && maxSectionResult.section->size() == 256u,
+            L"wire.section_label_at_max_is_accepted");
 
         ByteWriter grouped;
         grouped.Varint(29u);

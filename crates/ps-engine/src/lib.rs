@@ -2476,6 +2476,12 @@ struct HitEvidence {
     /// when the content plane carried a verified playback-order section.
     /// `None` for non-PPTX lanes, flat fallbacks and old indexes.
     slide_no: Option<u32>,
+    /// v30: the front-most content hit's human-readable chapter label
+    /// (`chapter-2:初雪`). Machine anchors (`page-N` / `slide-N` /
+    /// `scene-N`) are excluded: they already have a typed wire field or a
+    /// timed lane, and the preview re-parse matches section labels
+    /// verbatim, so only a real label is worth forwarding.
+    section_label: Option<String>,
     /// Other content segments of the same object that also matched.
     extra_matches: u32,
     /// Content-segment ids that matched indexed TEXT on this object
@@ -2517,6 +2523,9 @@ impl HitEvidence {
         }
         if self.slide_no.is_none() {
             self.slide_no = slide_no;
+        }
+        if self.section_label.is_none() {
+            self.section_label = section_label_for_wire(section.as_deref());
         }
         for field in matched {
             self.push_field(*field);
@@ -2598,6 +2607,24 @@ fn slide_no_from_section(section: &str) -> Option<u32> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Returns the label worth forwarding to the GUI as a
+/// `PreviewLocator::Section`, or `None`. Machine anchors are skipped (their
+/// position is already typed), and an over-long label degrades to `None`
+/// rather than being truncated: the daemon matches section labels verbatim,
+/// so a truncated label would silently point at nothing.
+fn section_label_for_wire(section: Option<&str>) -> Option<String> {
+    let label = section?;
+    if label.is_empty()
+        || label.len() > ps_ipc::MAX_EVIDENCE_SECTION_LEN
+        || label.starts_with("page-")
+        || label.starts_with("slide-")
+        || label.starts_with("scene-")
+    {
+        return None;
+    }
+    Some(label.to_owned())
 }
 
 /// Display priority for evidence kinds: the most explanatory field wins
@@ -5933,6 +5960,7 @@ impl Engine {
             scenes,
             page_no: evidence.page_no,
             slide_no: evidence.slide_no,
+            section: evidence.section_label.clone(),
         })
     }
 
@@ -15551,6 +15579,7 @@ mod tests {
             timeline_seg_ids: Vec::new(),
             page_no: None,
             slide_no: None,
+            section_label: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15580,6 +15609,7 @@ mod tests {
             timeline_seg_ids: Vec::new(),
             page_no: None,
             slide_no: None,
+            section_label: None,
         };
         // Budget already spent: kind stays honest, snippet degrades to empty,
         // and the budget is never decremented below zero.
@@ -15776,6 +15806,7 @@ mod tests {
             timeline_seg_ids: Vec::new(),
             page_no: None,
             slide_no: None,
+            section_label: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15791,6 +15822,7 @@ mod tests {
             timeline_seg_ids: Vec::new(),
             page_no: None,
             slide_no: None,
+            section_label: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15811,6 +15843,7 @@ mod tests {
             timeline_seg_ids: Vec::new(),
             page_no: None,
             slide_no: None,
+            section_label: None,
         };
         let wire = engine
             .evidence_for(&saturated, false, "x", &mut budget)
@@ -15897,6 +15930,7 @@ mod tests {
             timeline_seg_ids: vec![5_002, 5_001, 5_003],
             page_no: None,
             slide_no: None,
+            section_label: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15921,6 +15955,7 @@ mod tests {
             timeline_seg_ids: Vec::new(),
             page_no: None,
             slide_no: None,
+            section_label: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15945,6 +15980,7 @@ mod tests {
             timeline_seg_ids: vec![1],
             page_no: None,
             slide_no: None,
+            section_label: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -15973,6 +16009,60 @@ mod tests {
         // A needle that only appears across a char boundary must not match
         // (e.g. a CJK char whose trailing byte equals an ASCII letter).
         assert_eq!(find_token_ci("é", "c3"), None);
+    }
+
+    /// v30: only a real human-readable label is worth forwarding; machine
+    /// anchors already have a typed wire field and the preview re-parse
+    /// matches labels verbatim, so a truncated label would point nowhere.
+    #[test]
+    fn section_label_for_wire_forwards_real_labels_and_skips_anchors() {
+        assert_eq!(
+            section_label_for_wire(Some("chapter-2:初雪")),
+            Some("chapter-2:初雪".to_owned())
+        );
+        assert_eq!(section_label_for_wire(None), None);
+        assert_eq!(section_label_for_wire(Some("")), None);
+        assert_eq!(section_label_for_wire(Some("page-17")), None);
+        assert_eq!(section_label_for_wire(Some("slide-3")), None);
+        assert_eq!(section_label_for_wire(Some("scene-2")), None);
+        // Boundary: exactly the wire cap passes, one byte over degrades.
+        let at_cap = "x".repeat(ps_ipc::MAX_EVIDENCE_SECTION_LEN);
+        assert_eq!(section_label_for_wire(Some(&at_cap)), Some(at_cap.clone()));
+        let over_cap = "x".repeat(ps_ipc::MAX_EVIDENCE_SECTION_LEN + 1);
+        assert_eq!(section_label_for_wire(Some(&over_cap)), None);
+    }
+
+    /// The front-most content segment owns the label; later siblings do not
+    /// overwrite it, and a page anchor never doubles as a section label.
+    #[test]
+    fn hit_evidence_merge_keeps_front_most_label() {
+        let mut ev = HitEvidence::default();
+        ev.merge_content(
+            1,
+            &[LexicalField::Body],
+            1,
+            Vec::new(),
+            Some("chapter-2:初雪".to_owned()),
+        );
+        ev.merge_content(
+            2,
+            &[LexicalField::Body],
+            1,
+            Vec::new(),
+            Some("chapter-3:春".to_owned()),
+        );
+        assert_eq!(ev.section_label.as_deref(), Some("chapter-2:初雪"));
+
+        let mut paged = HitEvidence::default();
+        paged.merge_content(
+            1,
+            &[LexicalField::Body],
+            1,
+            Vec::new(),
+            Some("page-17".to_owned()),
+        );
+        assert_eq!(paged.page_no, Some(17));
+        assert!(paged.section_label.is_none());
     }
 
     #[test]

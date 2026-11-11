@@ -212,8 +212,9 @@ namespace omni::ipc::wire
     SearchResult DecodeHit(ByteReader& reader);
 
     // One messages.rs MatchEvidence after a hit.  Pipe-free so the probe can drive
-    // the hard caps without a daemon.
-    void DecodeEvidence(ByteReader& reader, SearchResult& result);
+    // the hard caps without a daemon.  `protocolMinor` is the frame header value
+    // that decides whether the v30 trailing section field exists.
+    void DecodeEvidence(ByteReader& reader, SearchResult& result, std::uint16_t protocolMinor);
 
     // Bounded Vec<SearchHit>: the declared count is rejected before the first hit is
     // decoded, so the vector can never grow past maxHits.

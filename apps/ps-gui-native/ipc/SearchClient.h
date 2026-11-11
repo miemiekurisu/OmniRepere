@@ -81,6 +81,11 @@ namespace omni::ipc
         // 1-based PPTX slide in verified playback order (PR-4).  Independent
         // of `page`: only PDFs carry a page anchor.
         std::optional<std::uint32_t> slide;
+        // v30: the front-most content hit's human-readable section label
+        // (EPUB chapter, Batch 4C heading lane).  Absent for machine anchors
+        // (page-N / slide-N / scene-N) and for a v29 daemon.  Forwarded
+        // verbatim as the preview locator so a re-parse opens the chapter.
+        std::optional<std::wstring> section;
         // Bounded matched-scene list; a wire peer that declares more than the
         // engine's hard cap is rejected by the decoder.
         std::vector<SceneHit> scenes;

@@ -457,9 +457,16 @@ namespace omni::ipc::wire
     // the trailing census_settled byte, which says whether every enabled root
     // has published a complete census denominator. v26 adds DocumentPreview
     // (MSG_DOCUMENT_PREVIEW / MSG_DOCUMENT_PREVIEW_REPLY). v27 adds the
-    // trailing parse-failure tail (KI-DOC-OBS-1); a v26 daemon ends the frame
-    // before it and the decoder leaves the fields at their defaults.
-    inline constexpr std::uint16_t ProtocolMinor = 29;
+    // trailing parse-failure tail (KI-DOC-OBS-1). v30 adds the trailing
+    // MatchEvidence.section label; the decoder gates it on the frame's own
+    // protocol_minor, so a v29 daemon still decodes (and its evidence rows
+    // simply carry no section).
+    inline constexpr std::uint16_t ProtocolMinor = 30;
+
+    // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
+    // on this floor rather than on ProtocolMinor so a later bump does not
+    // retroactively demand the tail from a v29 daemon or start ignoring it.
+    inline constexpr std::uint16_t SectionEvidenceMinor = 30;
 
     inline constexpr std::size_t MaxStreamFrames = 16;
 }

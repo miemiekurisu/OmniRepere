@@ -189,6 +189,11 @@ namespace winrt::OmniRepere::implementation
         constexpr std::size_t MaxPendingControls = 4;
         constexpr std::size_t MaxOfflineRoots = 32;
         constexpr std::size_t MaxLocationChars = 96;
+        // v30 evidence rows may name the chapter/heading a body hit came from.
+        // The daemon already bounds the label to 256 bytes; this is the tighter
+        // presentation budget so a long heading cannot stretch the evidence line
+        // past the row height the list reserved for it.
+        constexpr std::size_t MaxEvidenceSectionChars = 48;
         // 修改时间/大小 are presentation columns.  When the query plane cannot answer them the
         // launcher stats the file it is about to draw (doc §7 allows disk access in a bounded
         // worker), so the queue handed to that worker needs a hard bound.  32 is two screens of
@@ -5203,6 +5208,14 @@ namespace winrt::OmniRepere::implementation
             }
             evidence += L"另有 " + std::to_wstring(hit.extraMatches) + L" 处匹配";
         }
+        // v30: the label is carried verbatim so the preview request can reuse it
+        // as a locator; the row only names it, and clamps it for display.
+        if (hit.section && !hit.section->empty()) {
+            if (!evidence.empty()) {
+                evidence += L" · ";
+            }
+            evidence += L"章节 " + omni::insights::Clamp(*hit.section, MaxEvidenceSectionChars);
+        }
         const winrt::hstring value{ evidence };
         if (item.Evidence() != value) {
             item.Evidence(value);
@@ -5807,6 +5820,13 @@ namespace winrt::OmniRepere::implementation
         else if (hit->slide) {
             mediaLabel = L"匹配幻灯片";
             mediaText = std::wstring{ L"第 " } + std::to_wstring(*hit->slide) + L" 张幻灯片";
+        }
+        else if (hit->section && !hit->section->empty()) {
+            // v30: a human-readable heading lane label (EPUB chapter, Batch 4C
+            // heading).  Same display budget as the result row so the two
+            // surfaces cannot disagree about the same hit.
+            mediaLabel = L"匹配章节";
+            mediaText = omni::insights::Clamp(*hit->section, MaxEvidenceSectionChars);
         }
         else if (hit->bestTimestampSeconds) {
             mediaLabel = L"匹配时间点";
@@ -7523,6 +7543,14 @@ namespace winrt::OmniRepere::implementation
             else if (request.hit.slide && *request.hit.slide > 0) {
                 wire.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Slide;
                 wire.locator.slide = *request.hit.slide;
+            }
+            else if (request.hit.section && !request.hit.section->empty()) {
+                // v30: the label is exactly what the engine stored for the
+                // matched heading, so the re-parse can open that chapter
+                // instead of the whole-body prefix.  The decoder only accepts
+                // a non-empty label within the daemon's own byte bound.
+                wire.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Section;
+                wire.locator.section = *request.hit.section;
             }
             wire.mode = omni::ipc::DocumentPreviewMode::TextContext;
             wire.maxChars = omni::ipc::MaxDocumentPreviewChars;
