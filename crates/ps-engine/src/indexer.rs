@@ -4347,10 +4347,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let prompt = self.caption_prompt();
         match describer.describe(&jpeg, prompt.as_str()) {
             Ok(caption) => {
-                let trimmed = caption.trim();
+                // KI-CAP-1: strip prompt echoes and reject greedy decode
+                // loops before anything reaches the content index.
+                let cleaned = ps_model::vlm::sanitize_caption(&caption, prompt.as_str());
+                let trimmed = cleaned.trim();
                 if trimmed.is_empty() {
                     // A model that answers nothing yields no segment (not
                     // an error — greedy(header-only) engines may stall).
+                    if !caption.trim().is_empty() {
+                        tracing::debug!("l2 caption discarded as prompt echo or degenerate loop");
+                    }
                     Vec::new()
                 } else {
                     vec![crate::truncate_utf8(trimmed, L2_CAPTION_MAX_BYTES).to_owned()]
@@ -8496,6 +8502,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         calls: std::sync::atomic::AtomicU64,
         fail: bool,
         prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        answer: String,
     }
 
     impl FakeVlm {
@@ -8508,10 +8515,19 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             fail: bool,
             prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         ) -> Self {
+            Self::with_answer(fail, prompts, "三只斑马在草地上奔跑")
+        }
+
+        fn with_answer(
+            fail: bool,
+            prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+            answer: &str,
+        ) -> Self {
             Self {
                 calls: std::sync::atomic::AtomicU64::new(0),
                 fail,
                 prompts,
+                answer: answer.to_owned(),
             }
         }
     }
@@ -8533,7 +8549,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     "fake vlm harness failure".into(),
                 ))
             } else {
-                Ok("三只斑马在草地上奔跑".to_owned())
+                Ok(self.answer.clone())
             }
         }
         fn engine_name(&self) -> &'static str {
@@ -8666,6 +8682,63 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     .last()
                     .map(String::as_str),
                 Some(custom)
+            );
+        }
+
+        // Phase 2c — KI-CAP-1: a prompt echo is stripped, not indexed.
+        assert!(
+            crate::set_vlm_override(Box::new(FakeVlm::with_answer(
+                false,
+                std::sync::Arc::clone(&seen_prompts),
+                "为搜索索引客观描述画面：一张桌子，桌上有两只杯子。",
+            ))),
+            "slot free after phase 2b"
+        );
+        {
+            let Some((indexer, _plane)) = make_ocr_indexer(
+                "l2-echo",
+                &root,
+                false,
+                true,
+                Some(Arc::new(crate::VlmPlane::new())),
+                None,
+                None,
+            ) else {
+                return; // artifact-gated: machines without the model cache skip;
+            };
+            let (_, _, caption) = indexer.photo_segments("jpg", &frame);
+            assert_eq!(
+                caption,
+                vec!["一张桌子，桌上有两只杯子。".to_owned()],
+                "only the description survives the echo strip"
+            );
+        }
+
+        // Phase 2d — a degenerate decode loop yields no caption at all.
+        assert!(
+            crate::set_vlm_override(Box::new(FakeVlm::with_answer(
+                false,
+                std::sync::Arc::clone(&seen_prompts),
+                &"搜索索引的".repeat(20),
+            ))),
+            "slot free after phase 2c"
+        );
+        {
+            let Some((indexer, _plane)) = make_ocr_indexer(
+                "l2-loop",
+                &root,
+                false,
+                true,
+                Some(Arc::new(crate::VlmPlane::new())),
+                None,
+                None,
+            ) else {
+                return; // artifact-gated: machines without the model cache skip;
+            };
+            let (_, _, caption) = indexer.photo_segments("jpg", &frame);
+            assert!(
+                caption.is_empty(),
+                "degenerate loop must never reach the content index"
             );
         }
 

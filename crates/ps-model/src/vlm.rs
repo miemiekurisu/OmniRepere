@@ -652,6 +652,152 @@ fn extract_caption(resp: &[u8]) -> ModelResult<String> {
     Ok(content)
 }
 
+/// Operator-visible caption floor: after the prompt echo is stripped, a
+/// shorter answer is template noise (greedy engines stall on the header),
+/// not a description worth indexing.
+pub const MIN_CAPTION_CHARS: usize = 4;
+
+/// Degenerate-loop detector bounds (character units, not bytes).
+const REPEAT_UNIT_MIN_CHARS: usize = 2;
+const REPEAT_UNIT_MAX_CHARS: usize = 24;
+const REPEAT_MIN_COUNT: usize = 6;
+const REPEAT_MIN_TOTAL_CHARS: usize = 64;
+/// Only the head of a (bounded) answer is scanned. A decode loop that has
+/// not fired after this many characters is not the pathology this guards,
+/// and the cap keeps the scan linear in practice.
+const REPEAT_SCAN_CHARS: usize = 8192;
+/// More prompt echoes than this is a runaway template, not a preamble.
+const MAX_ECHO_STRIPS: usize = 8;
+
+/// Cleans one raw VLM answer into indexable caption text (KI-CAP-1).
+///
+/// Observed pathology (2026-11-11): the elected Qwen3.5 build sometimes
+/// (a) echoes the operator prompt — once or repeatedly — before the real
+/// description, and (b) falls into a greedy decode loop that emits the
+/// same n-gram dozens of times. Either shape would otherwise be stored as
+/// content-index body text and pollute lexical/vector recall.
+///
+/// Returns the trimmed caption, or an empty string when nothing indexable
+/// remains (echo-only, runaway echo, degenerate loop, header-only noise).
+/// Never panics; `raw` is already bounded by [`MAX_RESPONSE_BYTES`].
+pub fn sanitize_caption(raw: &str, prompt: &str) -> String {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return String::new();
+    }
+    let prompt = prompt.trim();
+    // The instruction label is everything before the first colon; models
+    // echo either the whole prompt or just the label plus a separator.
+    let label = prompt
+        .split([':', '\u{FF1A}'])
+        .next()
+        .unwrap_or(prompt)
+        .trim();
+    let full_echo = if prompt.chars().count() >= MIN_CAPTION_CHARS {
+        prompt
+    } else {
+        ""
+    };
+    let label_echo = if label.chars().count() >= MIN_CAPTION_CHARS {
+        label
+    } else {
+        ""
+    };
+
+    let mut stripped = 0usize;
+    loop {
+        let next = if !full_echo.is_empty() && rest.starts_with(full_echo) {
+            &rest[full_echo.len()..]
+        } else if !label_echo.is_empty() && rest.starts_with(label_echo) {
+            &rest[label_echo.len()..]
+        } else {
+            break;
+        };
+        rest = strip_leading_caption_separators(next);
+        stripped += 1;
+        if stripped > MAX_ECHO_STRIPS {
+            return String::new();
+        }
+    }
+
+    // An echo that survives after the preamble (or that alternates with
+    // fragments) means the template looped; the text is not a caption.
+    if !full_echo.is_empty() && rest.contains(full_echo) {
+        return String::new();
+    }
+    if !label_echo.is_empty() {
+        let mut colonized = String::with_capacity(label_echo.len() + 3);
+        for colon in ['\u{FF1A}', ':'] {
+            colonized.clear();
+            colonized.push_str(label_echo);
+            colonized.push(colon);
+            if rest.contains(colonized.as_str()) {
+                return String::new();
+            }
+        }
+    }
+
+    let rest = rest.trim();
+    if rest.chars().count() < MIN_CAPTION_CHARS {
+        return String::new();
+    }
+    if is_degenerate_repetition(rest) {
+        return String::new();
+    }
+    rest.to_owned()
+}
+
+/// Strips the punctuation a model puts between a prompt echo and its
+/// answer. Only the leading edge is touched, so a caption's own trailing
+/// punctuation survives.
+fn strip_leading_caption_separators(text: &str) -> &str {
+    text.trim_start_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ':' | '\u{FF1A}'
+                    | ','
+                    | '\u{FF0C}'
+                    | '.'
+                    | '\u{3002}'
+                    | '\u{3001}'
+                    | ';'
+                    | '\u{FF1B}'
+                    | '-'
+                    | '\u{2014}'
+            )
+    })
+}
+
+/// True when one short unit repeats consecutively at least
+/// [`REPEAT_MIN_COUNT`] times and covers at least
+/// [`REPEAT_MIN_TOTAL_CHARS`] characters. That shape is a greedy decode
+/// loop; ordinary prose (even a deliberately repeated phrase) does not
+/// reach both thresholds.
+fn is_degenerate_repetition(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().take(REPEAT_SCAN_CHARS).collect();
+    let n = chars.len();
+    for start in 0..n {
+        let max_unit = REPEAT_UNIT_MAX_CHARS.min((n - start) / 2);
+        for unit in REPEAT_UNIT_MIN_CHARS..=max_unit {
+            let head = &chars[start..start + unit];
+            if head != &chars[start + unit..start + 2 * unit] {
+                continue;
+            }
+            let mut count = 2usize;
+            let mut pos = start + 2 * unit;
+            while pos + unit <= n && head == &chars[pos..pos + unit] {
+                count += 1;
+                pos += unit;
+            }
+            if count >= REPEAT_MIN_COUNT && count.saturating_mul(unit) >= REPEAT_MIN_TOTAL_CHARS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +990,93 @@ mod tests {
             extract_caption(br#"{"choices":[]}"#),
             Err(ModelError::Corrupt(_))
         ));
+    }
+
+    // --- caption sanitization (KI-CAP-1) ---
+
+    const CAPTION_TEXT: &str = "一只橘猫趴在窗台上，窗外正在下雨。";
+
+    #[test]
+    fn caption_sanitize_strips_full_prompt_echo() {
+        let raw = format!("{DEFAULT_CAPTION_PROMPT}{CAPTION_TEXT}");
+        assert_eq!(sanitize_caption(&raw, DEFAULT_CAPTION_PROMPT), CAPTION_TEXT);
+    }
+
+    #[test]
+    fn caption_sanitize_strips_label_only_echo() {
+        let raw = format!("为搜索索引客观描述画面：{CAPTION_TEXT}");
+        assert_eq!(sanitize_caption(&raw, DEFAULT_CAPTION_PROMPT), CAPTION_TEXT);
+    }
+
+    #[test]
+    fn caption_sanitize_strips_repeated_echo() {
+        let raw = format!(
+            "为搜索索引客观描述画面：为搜索索引客观描述画面：为搜索索引客观描述画面：{CAPTION_TEXT}"
+        );
+        assert_eq!(sanitize_caption(&raw, DEFAULT_CAPTION_PROMPT), CAPTION_TEXT);
+    }
+
+    #[test]
+    fn caption_sanitize_echo_only_is_empty() {
+        let raw = format!("{DEFAULT_CAPTION_PROMPT}\u{FF1A}");
+        assert_eq!(sanitize_caption(&raw, DEFAULT_CAPTION_PROMPT), "");
+    }
+
+    #[test]
+    fn caption_sanitize_rejects_degenerate_ngram_loop() {
+        let looped = "搜索索引的".repeat(20);
+        assert_eq!(sanitize_caption(&looped, DEFAULT_CAPTION_PROMPT), "");
+        let with_tail = format!("{CAPTION_TEXT}{}", "一只橘猫".repeat(20));
+        assert_eq!(sanitize_caption(&with_tail, DEFAULT_CAPTION_PROMPT), "");
+    }
+
+    #[test]
+    fn caption_sanitize_keeps_ordinary_prose_with_repeated_phrases() {
+        let text = "桌上有两杯水，一杯水是热的，另一杯水是冷的，杯子旁边放着一把钥匙。";
+        assert_eq!(sanitize_caption(text, DEFAULT_CAPTION_PROMPT), text);
+    }
+
+    #[test]
+    fn caption_sanitize_repeat_needs_both_count_and_total() {
+        // 11 chars x 5 = 55 chars: below the 64-char floor, kept.
+        let unit = "一只橘猫趴在窗台上看雨";
+        let five = unit.repeat(5);
+        assert_eq!(sanitize_caption(&five, DEFAULT_CAPTION_PROMPT), five);
+        // 11 x 6 = 66 and six consecutive units: degenerate.
+        let six = unit.repeat(6);
+        assert_eq!(sanitize_caption(&six, DEFAULT_CAPTION_PROMPT), "");
+    }
+
+    #[test]
+    fn caption_sanitize_rejects_echo_in_the_middle() {
+        let raw = format!("一张桌子。{DEFAULT_CAPTION_PROMPT}一只狗。");
+        assert_eq!(sanitize_caption(&raw, DEFAULT_CAPTION_PROMPT), "");
+    }
+
+    #[test]
+    fn caption_sanitize_handles_custom_prompt_without_colon() {
+        let prompt = "描述这张图片的主体和动作";
+        let raw = format!("{prompt}{CAPTION_TEXT}");
+        assert_eq!(sanitize_caption(&raw, prompt), CAPTION_TEXT);
+    }
+
+    #[test]
+    fn caption_sanitize_short_and_empty_inputs() {
+        assert_eq!(sanitize_caption("", DEFAULT_CAPTION_PROMPT), "");
+        assert_eq!(sanitize_caption("   \n\t ", DEFAULT_CAPTION_PROMPT), "");
+        assert_eq!(
+            sanitize_caption("\u{FF1A}\u{3002}", DEFAULT_CAPTION_PROMPT),
+            ""
+        );
+        assert_eq!(sanitize_caption("多", DEFAULT_CAPTION_PROMPT), "");
+    }
+
+    #[test]
+    fn caption_sanitize_preserves_unicode_and_never_grows() {
+        let text = "👩‍👩‍👧 一家人在草地上合影，背景是蓝色天空。";
+        let out = sanitize_caption(text, DEFAULT_CAPTION_PROMPT);
+        assert_eq!(out, text);
+        assert!(out.len() <= text.len());
     }
 
     // --- request body shape (§6c hard constraint) ---

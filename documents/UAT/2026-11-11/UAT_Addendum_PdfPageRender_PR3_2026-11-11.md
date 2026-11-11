@@ -109,6 +109,6 @@ models ready 6/6   (bge 已装载 / ocr 按需 / picodet 已装载 / clip 按需
 |---|---|
 | GUI 内实际肉眼确认 PDF 页图像出现在预览栏 | 需人工确认；渲染路径已由夹具验证 |
 | `parse_failures=318` 旧残留 | 等新一轮 sweep 清理，不阻塞 |
-| KI-CAP-1（47 个 caption 提示词污染） | 已知，未修 |
+| KI-CAP-1（47 个 caption 提示词污染） | 已修，见 `UAT_Addendum_KICAP1_2026-11-11.md`；存量 47 对象待定点重算 |
 | PR-5 vNext（DOCX 页级 / XLSX sheet-cell / PDF bbox） | 未做，属后续增量 |
 | `ps-engine` 单元测试行覆盖 | 约 90%，未达 100% |
