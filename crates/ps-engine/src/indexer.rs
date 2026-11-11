@@ -498,10 +498,7 @@ impl Default for IndexerConfig {
             scan: ps_fs::ScanLimits::default(),
             exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::default()))),
             include_hidden: false,
-            content: ContentLimits {
-                max_file_bytes: 25 * 1024 * 1024,
-                chunk_chars: 1_200,
-            },
+            content: ContentLimits::default(),
             max_pending: 50_000,
             ingest_chunk_ops: DEFAULT_INGEST_CHUNK_OPS,
             object_chunk_ops: DEFAULT_OBJECT_CHUNK_OPS,
@@ -5337,7 +5334,7 @@ fn stat_file(path: &Path) -> Option<FileStat> {
     })
 }
 
-fn mtime_ms(modified: Option<SystemTime>) -> u64 {
+pub(crate) fn mtime_ms(modified: Option<SystemTime>) -> u64 {
     modified
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| u64::try_from(d.as_millis()).ok())

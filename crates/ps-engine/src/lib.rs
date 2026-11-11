@@ -18,9 +18,10 @@ use ps_fs::{
 
 use ps_ipc::{
     DocumentPreviewContent, DocumentPreviewSegment, HierarchyDir, IndexAction, IndexMode,
-    IndexStatus, MAX_PREVIEW_CHARS, ModelLaneStatus, ModelStatus, ObjectHeavyStatus,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, PreviewLocator, PreviewSource, PreviewStatus, Request,
-    Response, RootInfo, RootStatus, SearchFilter, SearchFilterExpr, SearchHit,
+    IndexStatus, MAX_PREVIEW_CHARS, MAX_PREVIEW_SEGMENTS, ModelLaneStatus, ModelStatus,
+    ObjectHeavyStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, PreviewLocator, PreviewSource,
+    PreviewStatus, Request, Response, RootInfo, RootStatus, SearchFilter, SearchFilterExpr,
+    SearchHit,
 };
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{
@@ -1627,6 +1628,18 @@ fn cloud_policy(rules: &[String], cloud: &CloudGuard) -> Arc<Exclusions> {
         cfg!(windows),
     ))
 }
+/// Outcome of the bounded Tier-1 re-parse inside `document_preview`.
+enum PreviewReparse {
+    /// Verified text for the requested position.
+    Hit(DocumentPreviewContent),
+    /// The TextStore prefix answer stands: unsupported format, no matching
+    /// passage, or an unreadable file. Honest, never an IPC failure.
+    Fallback,
+    /// The index can prove the request is out of date: the caller's path is
+    /// not the indexed object, or the file's size/mtime moved.
+    Stale,
+}
+
 pub struct Engine {
     started: Instant,
     data_dir: PathBuf,
@@ -9214,14 +9227,15 @@ impl Engine {
         &self,
         root_id: u64,
         object_id: u64,
-    ) -> Result<Option<crate::state::FileRecord>, String> {
+    ) -> Result<Option<(u64, crate::state::FileRecord)>, String> {
         if root_id != 0 {
             return state::state_get(self.state.as_ref(), root_id, object_id)
+                .map(|row| row.map(|record| (root_id, record)))
                 .map_err(|e| format!("document state read: {e}"));
         }
         for root in self.preview_root_ids() {
             match state::state_get(self.state.as_ref(), root, object_id) {
-                Ok(Some(record)) => return Ok(Some(record)),
+                Ok(Some(record)) => return Ok(Some((root, record))),
                 Ok(None) => {}
                 Err(e) => return Err(format!("document state read: {e}")),
             }
@@ -9245,6 +9259,20 @@ impl Engine {
         ids
     }
 
+    /// Physical path of one registered root, or `None` when the registry no
+    /// longer knows it. Only the bounded re-parse lane needs it: an unknown
+    /// root degrades to the TextStore prefix instead of opening a path the
+    /// index can no longer place.
+    fn preview_root_path(&self, root_id: u64) -> Option<String> {
+        let store = ps_business::BusinessStore::open(&self.business_path).ok()?;
+        store
+            .list_source_roots()
+            .ok()?
+            .into_iter()
+            .find(|root| u64::try_from(root.id) == Ok(root_id))
+            .map(|root| root.path)
+    }
+
     /// PR-2: bounded document body text for one selected row.
     ///
     /// Authority order is fixed (doc §8): the index generation must still
@@ -9254,11 +9282,14 @@ impl Engine {
     /// `Stale`, never the text of the renamed/replaced file on disk.
     ///
     /// The RC TextStore keeps ONE joined body per object (`indexer.rs`), so
-    /// there is no segment->byte-range map yet. The reply therefore reads the
-    /// bounded body prefix, labels it `PreviewSource::BodyPrefix`, marks the
-    /// passage `PreviewLocator::None` ("body related") and reports zero
-    /// `more_segments` (unknown), never echoing a page/slide or match count it
-    /// cannot verify; PR-5 adds that mapping.
+    /// there is no segment->byte-range map yet. When the hit names a verified
+    /// position (a PDF page), one bounded re-parse of that single file returns
+    /// the text that actually lives there (`PreviewSource::Reparse`).
+    /// Otherwise the reply reads the bounded body prefix, labels it
+    /// `PreviewSource::BodyPrefix`, marks the passage `PreviewLocator::None`
+    /// ("body related") and reports zero `more_segments` (unknown), never
+    /// echoing a page/slide or match count it cannot verify; PR-5 adds the
+    /// persistent segment map.
     #[allow(clippy::too_many_arguments)]
     fn document_preview(
         &self,
@@ -9268,7 +9299,7 @@ impl Engine {
         expected_size: Option<u64>,
         expected_mtime_ms: Option<i64>,
         _segment_id: Option<u64>,
-        _requested_locator: PreviewLocator,
+        requested_locator: PreviewLocator,
         // `ps_ipc::PreviewMode` shadows the ingest `crate::preview::PreviewMode`.
         mode: ps_ipc::PreviewMode,
         max_chars: u32,
@@ -9286,7 +9317,7 @@ impl Engine {
             // failing the frame, so the client degrades to text context.
             return Ok(terminal(PreviewStatus::Unsupported));
         }
-        let Some(record) = self.preview_state_row(root_id, object_id)? else {
+        let Some((owner_root, record)) = self.preview_state_row(root_id, object_id)? else {
             return Ok(terminal(PreviewStatus::NotIndexed));
         };
         let size_mismatch = expected_size.is_some_and(|size| size != record.size);
@@ -9301,6 +9332,20 @@ impl Engine {
         if record.seg_count == 0 {
             // Metadata-only doc: the format carried no extractable text.
             return Ok(terminal(PreviewStatus::NoText));
+        }
+        // Tier 1: a verified position turns the preview into one bounded
+        // re-parse of this single file. Everything else stays on the prefix.
+        match self.preview_reparse(
+            owner_root,
+            object_id,
+            path,
+            &record,
+            &requested_locator,
+            max_chars,
+        )? {
+            PreviewReparse::Hit(content) => return Ok(content),
+            PreviewReparse::Stale => return Ok(terminal(PreviewStatus::Stale)),
+            PreviewReparse::Fallback => {}
         }
         let budget = (max_chars as usize).min(MAX_PREVIEW_CHARS);
         let body = match self
@@ -9347,6 +9392,176 @@ impl Engine {
             // number of further matches is unknown rather than seg_count - 1.
             more_segments: 0,
         })
+    }
+
+    /// Tier 1 for PR-2: re-open ONE selected file to answer an exact
+    /// page/section locator.
+    ///
+    /// The RC TextStore keeps one joined body per object, so the index cannot
+    /// say which bytes of the blob belong to page 17. Re-parsing the file the
+    /// index still describes is the only way to return verified page text
+    /// without a persistent segment map (PR-5).
+    ///
+    /// The lane is bounded and fail-closed:
+    /// - only `Page(n)` on a PDF and an exact `Section(label)` are attempted;
+    /// - the caller's path must hash to the requested object and still live
+    ///   under the owning root;
+    /// - size and mtime must still equal the indexed generation, so a replaced
+    ///   file is `Stale`, never previewed;
+    /// - cloud-sync placeholders are refused before any open;
+    /// - the read is capped by [`content::ContentLimits::default`], at most
+    ///   [`MAX_PREVIEW_SEGMENTS`] passages and `max_chars` bytes leave the reply.
+    ///
+    /// Any failure degrades to `Fallback` (the bounded TextStore prefix), so a
+    /// corrupt or unreadable file never turns a preview into an IPC error.
+    fn preview_reparse(
+        &self,
+        owner_root: u64,
+        object_id: u64,
+        path: &str,
+        record: &crate::state::FileRecord,
+        requested_locator: &PreviewLocator,
+        max_chars: u32,
+    ) -> Result<PreviewReparse, String> {
+        let (locator, page, section_label) = match requested_locator {
+            PreviewLocator::Page(page) => (PreviewLocator::Page(*page), Some(*page), None),
+            PreviewLocator::Section(label) => (
+                PreviewLocator::Section(label.clone()),
+                None,
+                Some(label.as_str()),
+            ),
+            // Slide order needs the PPTX fix (PR-4) plus a parser version
+            // bump; a plain body request already has its TextStore answer.
+            PreviewLocator::Slide(_) | PreviewLocator::None => return Ok(PreviewReparse::Fallback),
+        };
+        // Page numbers are 1-based: zero can never name a page.
+        if page == Some(0) {
+            return Ok(PreviewReparse::Fallback);
+        }
+        let file_path = Path::new(path);
+        // Object identity is derived from the physical path, so a caller that
+        // names a different path than the row is asking about another file.
+        if path_object_id(file_path) != object_id {
+            return Ok(PreviewReparse::Stale);
+        }
+        let Some(ext) = file_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+        else {
+            return Ok(PreviewReparse::Fallback);
+        };
+        // Only PDF extraction emits `page-N`, so a Page request on any other
+        // format would pay a full parse just to prove it has no pages.
+        if page.is_some() && ext != "pdf" {
+            return Ok(PreviewReparse::Fallback);
+        }
+        if !content::ext_supported(&ext) {
+            return Ok(PreviewReparse::Fallback);
+        }
+        let Some(root_path) = self.preview_root_path(owner_root) else {
+            return Ok(PreviewReparse::Fallback);
+        };
+        // Windows paths are case-insensitive and the registry may carry either
+        // separator form, so compare the same normalized projection the query
+        // backend uses, at a path-separator boundary.
+        let normalized = normalize_raw_path(path);
+        let normalized_root = normalize_raw_path(&root_path);
+        if !normalized.starts_with(&normalized_root)
+            || normalized.as_bytes().get(normalized_root.len())
+                != Some(&(std::path::MAIN_SEPARATOR as u8))
+        {
+            return Ok(PreviewReparse::Stale);
+        }
+        let Ok(meta) = std::fs::metadata(file_path) else {
+            // Gone or unreadable: the indexed prefix is still the honest
+            // answer, and opening nothing keeps the I/O bound trivial.
+            return Ok(PreviewReparse::Fallback);
+        };
+        if !meta.is_file()
+            || meta.len() != record.size
+            || crate::indexer::mtime_ms(meta.modified().ok()) != record.mtime_ms
+        {
+            return Ok(PreviewReparse::Stale);
+        }
+        // Cloud placeholders must not be hydrated by a preview. The guard logs
+        // the refusal; the client still receives the indexed prefix.
+        if self.refuse_cloud_path(file_path, "previewed").is_err() {
+            return Ok(PreviewReparse::Fallback);
+        }
+        let Ok(extracted) = content::extract(file_path, &ext, &content::ContentLimits::default())
+        else {
+            return Ok(PreviewReparse::Fallback);
+        };
+        let page_label = page.map(|page| format!("page-{page}"));
+        let matches: Vec<usize> = extracted
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, section)| match (&page_label, section_label) {
+                (Some(label), _) => section.as_str() == label,
+                (None, Some(label)) => section.as_str() == label,
+                (None, None) => false,
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if matches.is_empty() {
+            // An empty page or an unknown section: the prefix stands.
+            return Ok(PreviewReparse::Fallback);
+        }
+        let budget = (max_chars as usize).min(MAX_PREVIEW_CHARS);
+        if budget == 0 {
+            // The frame validator rejects zero; an engine-level zero keeps its
+            // existing "no text" answer through the prefix path.
+            return Ok(PreviewReparse::Fallback);
+        }
+        let mut segments: Vec<DocumentPreviewSegment> = Vec::new();
+        let mut used = 0usize;
+        let mut omitted = 0u32;
+        for index in matches {
+            let text = extracted.segments[index].trim();
+            if text.is_empty() {
+                continue;
+            }
+            if segments.len() >= MAX_PREVIEW_SEGMENTS || used >= budget {
+                omitted = omitted.saturating_add(1);
+                continue;
+            }
+            let remaining = budget - used;
+            let mut piece = text.to_owned();
+            let mut truncated = false;
+            if piece.len() > remaining {
+                let mut cut = remaining;
+                while cut > 0 && !piece.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                piece.truncate(cut);
+                truncated = true;
+            }
+            if piece.is_empty() {
+                omitted = omitted.saturating_add(1);
+                continue;
+            }
+            used += piece.len();
+            segments.push(DocumentPreviewSegment {
+                locator: locator.clone(),
+                text: piece,
+            });
+            if truncated {
+                omitted = omitted.saturating_add(1);
+            }
+        }
+        if segments.is_empty() {
+            return Ok(PreviewReparse::Fallback);
+        }
+        Ok(PreviewReparse::Hit(DocumentPreviewContent {
+            object_id,
+            path: path.to_owned(),
+            status: PreviewStatus::Ok,
+            source: Some(PreviewSource::Reparse),
+            segments,
+            more_segments: omitted,
+        }))
     }
 
     /// Streaming gateway (§7A.3/§38D.1): StreamSearch becomes the bounded
@@ -21332,6 +21547,329 @@ mod tests {
     // The search wire carries no root id, so a document preview request may
     // name only the object. Resolution must be bounded by the registered
     // roots and deterministic (ascending id), never SQLite iteration order.
+
+    // ---- Tier 1: bounded re-parse for an exact locator ------------------
+    //
+    // The index stores one joined body per object, so a page locator can only
+    // be answered by re-opening the one file the index still describes. These
+    // tests use real fixtures under `_tmp`, never a mocked parser.
+
+    fn write_pdf_fixture(dir: &Path, name: &str, pages: &[&str]) -> PathBuf {
+        let file = dir.join(name);
+        std::fs::write(&file, crate::pdf::test_pdf_pages(pages)).expect("pdf fixture writes");
+        file
+    }
+
+    fn forge_real_row(engine: &Engine, root_id: u64, file: &Path, seg_count: u32) -> (String, u64) {
+        let text = file.to_string_lossy().into_owned();
+        let meta = std::fs::metadata(file).expect("fixture metadata");
+        forge_doc_row(
+            engine,
+            root_id,
+            Path::new(&text),
+            meta.len(),
+            crate::indexer::mtime_ms(meta.modified().ok()),
+            seg_count,
+        );
+        let object_id = path_object_id(Path::new(&text));
+        (text, object_id)
+    }
+
+    fn preview_expectations(file: &Path) -> (Option<u64>, Option<i64>) {
+        let meta = std::fs::metadata(file).expect("fixture metadata");
+        let mtime = crate::indexer::mtime_ms(meta.modified().ok());
+        (
+            Some(meta.len()),
+            Some(i64::try_from(mtime).expect("fixture mtime fits i64")),
+        )
+    }
+
+    fn preview_locator(
+        engine: &Engine,
+        root: u64,
+        object_id: u64,
+        path: &str,
+        file: &Path,
+        locator: PreviewLocator,
+        max_chars: u32,
+    ) -> DocumentPreviewContent {
+        let (size, mtime) = preview_expectations(file);
+        engine
+            .document_preview(
+                root,
+                object_id,
+                path,
+                size,
+                mtime,
+                None,
+                locator,
+                ps_ipc::PreviewMode::TextContext,
+                max_chars,
+            )
+            .expect("preview answers")
+    }
+
+    #[test]
+    fn document_preview_reparses_the_requested_pdf_page() {
+        let engine = make_engine("document-preview-reparse-page");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-page-fixture");
+        let file = write_pdf_fixture(&dir, "two-pages.pdf", &["alpha page", "beta page"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 2);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "alpha page beta page".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Page(2),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::Reparse));
+        assert_eq!(content.segments.len(), 1);
+        assert_eq!(content.segments[0].locator, PreviewLocator::Page(2));
+        assert!(
+            content.segments[0].text.contains("beta page"),
+            "page 2 text: {:?}",
+            content.segments[0].text
+        );
+        assert!(
+            !content.segments[0].text.contains("alpha page"),
+            "page 1 text must not leak into page 2"
+        );
+    }
+
+    #[test]
+    fn document_preview_reparse_falls_back_when_the_page_does_not_exist() {
+        let engine = make_engine("document-preview-reparse-missing-page");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-missing-page-fixture");
+        let file = write_pdf_fixture(&dir, "one-page.pdf", &["only page"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "only page".as_bytes())
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Page(9),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+        assert_eq!(content.segments[0].locator, PreviewLocator::None);
+        assert_eq!(content.segments[0].text, "only page");
+    }
+
+    #[test]
+    fn document_preview_reparse_falls_back_for_a_non_pdf_page_request() {
+        let engine = make_engine("document-preview-reparse-non-pdf");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-non-pdf-fixture");
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "plain text body").expect("text fixture writes");
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "plain text body".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Page(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(
+            content.source,
+            Some(PreviewSource::BodyPrefix),
+            "only PDF extraction can prove a page"
+        );
+        assert_eq!(content.segments[0].text, "plain text body");
+    }
+
+    #[test]
+    fn document_preview_reparse_reports_stale_when_the_file_moved_on_disk() {
+        let engine = make_engine("document-preview-reparse-stale-size");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-stale-size-fixture");
+        let file = write_pdf_fixture(&dir, "drift.pdf", &["page one"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let text = file.to_string_lossy().into_owned();
+        let meta = std::fs::metadata(&file).expect("fixture metadata");
+        let mtime = crate::indexer::mtime_ms(meta.modified().ok());
+        // The index believes a different size than the file on disk now
+        // carries; the caller echoes that indexed generation faithfully.
+        let indexed_size = meta.len().saturating_add(1);
+        forge_doc_row(&engine, root, &file, indexed_size, mtime, 1);
+        let object_id = path_object_id(Path::new(&text));
+        std::fs::write(
+            &file,
+            b"x".repeat(usize::try_from(indexed_size).expect("size fits")),
+        )
+        .expect("fixture rewrite");
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "page one".as_bytes())
+            .expect("textstore put");
+
+        let content = engine
+            .document_preview(
+                root,
+                object_id,
+                &text,
+                Some(indexed_size),
+                Some(i64::try_from(mtime).expect("mtime fits")),
+                None,
+                PreviewLocator::Page(1),
+                ps_ipc::PreviewMode::TextContext,
+                MAX_PREVIEW_CHARS as u32,
+            )
+            .expect("preview answers");
+
+        assert_eq!(content.status, PreviewStatus::Stale);
+        assert!(content.segments.is_empty());
+    }
+
+    #[test]
+    fn document_preview_reparse_reports_stale_when_the_path_is_not_the_object() {
+        let engine = make_engine("document-preview-reparse-path-mismatch");
+        let dir = tmp_dir(
+            "ps-engine",
+            "document-preview-reparse-path-mismatch-fixture",
+        );
+        let file = write_pdf_fixture(&dir, "indexed.pdf", &["indexed page"]);
+        let other = write_pdf_fixture(&dir, "other.pdf", &["other page"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (_, object_id) = forge_real_row(&engine, root, &file, 1);
+        let other_text = other.to_string_lossy().into_owned();
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &other_text,
+            &other,
+            PreviewLocator::Page(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(
+            content.status,
+            PreviewStatus::Stale,
+            "a path that hashes to another object must not be opened"
+        );
+    }
+
+    #[test]
+    fn document_preview_reparse_reports_stale_outside_the_owning_root() {
+        let engine = make_engine("document-preview-reparse-outside-root");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-outside-root-fixture");
+        let outside = tmp_dir("ps-engine", "document-preview-reparse-outside-root-other");
+        let file = write_pdf_fixture(&outside, "outside.pdf", &["outside page"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Page(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Stale);
+    }
+
+    #[test]
+    fn document_preview_reparse_clamps_to_the_byte_budget() {
+        let engine = make_engine("document-preview-reparse-budget");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-budget-fixture");
+        let long = "alpha ".repeat(200);
+        let file = write_pdf_fixture(&dir, "long.pdf", &[long.as_str()]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Page(1),
+            10,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::Reparse));
+        assert_eq!(content.segments.len(), 1);
+        assert!(content.segments[0].text.len() <= 10);
+        assert!(
+            content.more_segments >= 1,
+            "a truncated passage must be reported as not fully shown"
+        );
+    }
+
+    #[test]
+    fn document_preview_reparse_answers_an_exact_section_label() {
+        let engine = make_engine("document-preview-reparse-section");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-section-fixture");
+        let file = dir.join("book.md");
+        std::fs::write(&file, "# First\nalpha body\n# Second\nbeta body\n")
+            .expect("markdown fixture writes");
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 2);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "alpha body beta body".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Section("chapter-2:Second".to_owned()),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::Reparse));
+        assert_eq!(
+            content.segments[0].locator,
+            PreviewLocator::Section("chapter-2:Second".to_owned())
+        );
+        assert!(content.segments[0].text.contains("beta body"));
+    }
 
     fn register_source_root(engine: &Engine, path: &str, label: &str) -> u64 {
         let store =

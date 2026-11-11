@@ -37,11 +37,26 @@ pub fn supported_extensions() -> Vec<&'static str> {
     all.push("epub");
     all
 }
+/// Default per-file read cap shared by indexing and the on-demand preview
+/// re-parse lane; one constant keeps the two paths from drifting apart.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Default segment size in chars for extraction.
+pub const DEFAULT_CHUNK_CHARS: usize = 1_200;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ContentLimits {
     pub max_file_bytes: u64,
     pub chunk_chars: usize,
+}
+
+impl Default for ContentLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            chunk_chars: DEFAULT_CHUNK_CHARS,
+        }
+    }
 }
 
 impl ContentLimits {
