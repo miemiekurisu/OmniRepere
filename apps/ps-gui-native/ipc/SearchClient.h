@@ -410,6 +410,30 @@ namespace omni::ipc
         std::uint32_t maxChars{ MaxDocumentPreviewChars };
     };
 
+    // messages.rs ReanalyzeJobState / ReanalyzeJobStatus (PR-5.0).  Absent is
+    // deliberately distinct from Pending: no accepted request means the object
+    // was never asked for and must not be rendered as queued.
+    enum class ReanalyzeJobState : std::uint8_t
+    {
+        Absent,
+        Pending,
+        Done,
+        Failed,
+    };
+
+    struct ReanalyzeJobStatus
+    {
+        std::uint64_t rootId{};
+        std::uint64_t objectId{};
+        // A durable queue row exists for (root_id, object_id).
+        bool queued{};
+        ReanalyzeJobState state{ ReanalyzeJobState::Absent };
+        std::uint8_t errorCode{};
+        std::uint32_t rootPending{};
+        std::uint32_t rootDone{};
+        std::uint32_t rootFailed{};
+    };
+
     class SearchClient
     {
     public:
@@ -546,6 +570,13 @@ namespace omni::ipc
         // status says why no text came back.
         bool RequestDocumentPreview(DocumentPreviewRequest const& request,
             DocumentPreviewContent& content, std::wstring& error);
+        // PR-5.0: queue one targeted re-extraction of an already-indexed
+        // object.  ootId may be zero, which asks the daemon to resolve the
+        // root from the object id.  Never throws: transport and decode
+        // failures fill rror, while a daemon-side rejection is a successful
+        // call whose status has state Failed and a persisted error code.
+        bool ReanalyzeObject(std::uint64_t rootId, std::uint64_t objectId,
+            ReanalyzeJobStatus& status, std::wstring& error);
         std::vector<ModelLane> QueryModelStatus(std::wstring& error);
 
     };

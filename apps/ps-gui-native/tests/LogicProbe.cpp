@@ -9389,6 +9389,12 @@ namespace omni::diagnostics
                 SearchClient client; client.ExpandContentGroup(ContentToken(args),
                     ArgSize(args, L"top_k"), reported);
             } },
+            { L"reanalyze_object", [](std::vector<Arg> const& args, std::wstring& reported) {
+                omni::ipc::ReanalyzeJobStatus status;
+                SearchClient client;
+                client.ReanalyzeObject(ArgNumber(args, L"root_id"),
+                    ArgNumber(args, L"object_id"), status, reported);
+            } },
             { L"hierarchy_dirs", [](std::vector<Arg> const& args, std::wstring& reported) {
                 SearchClient client; client.HierarchyDirs(ArgValue(args, L"query"),
                     ArgSize(args, L"top_k"), reported);

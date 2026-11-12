@@ -31,7 +31,7 @@
 | KI-2026-11-01-13 | 大体积媒体去重修复方案（a 层三要素筛查 + b 层头/尾 64 KiB XXH3-128 判定） | P1 | 已实施并验证（2026-11-09：a/b 双层精确去重落地、新增 production 行覆盖 100%；视频近似折叠按用户指示延后） |
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05） |
-| KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已记录（未修改） |
+| KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
 
 ---
 
@@ -2556,7 +2556,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P2（不是运行时缺陷，但全量探针永久红，CI 门禁失去信号价值）
 - 发现时间：2026-11-13 05:26 CST（`_tmp/build/gui/current` 构建产物，`--logic-probe --case all`）
-- 状态：**已定位，未修改**。与结果行高亮改动无关：`git show HEAD:apps/ps-gui-native/tests/LogicProbe.cpp`
+- 状态：**已修复（2026-11-13 06:50 CST）**。与结果行高亮改动无关：`git show HEAD:apps/ps-gui-native/tests/LogicProbe.cpp`
   同样没有该驱动，失败项在 HEAD 上即可复现。
 - 现象：
 
@@ -2583,3 +2583,23 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
      在 `protocol.every_row_has_a_driver` 中排除并注明理由。
 - 验收要点：`--logic-probe --case all` 返回 0；新增/排除理由写进本条目。
 - 代码参考：`apps/ps-gui-native/tests/LogicProbe.cpp:9200`、`:10027`；`apps/ps-gui-native/ipc/SearchClient.h`。
+
+### 实施记录（2026-11-13 06:50 CST）
+
+- 采用方案 1：GUI 增加真实解码路径，让该请求参与 golden 帧对比，而不是把行标成 fixture-only。
+- `ipc/SearchClient.h`：新增 `ReanalyzeJobState`、`ReanalyzeJobStatus` 与
+  `bool ReanalyzeObject(root_id, object_id, status, error)`；字段顺序、枚举序号与
+  `messages.rs` 的 `ReanalyzeJobStatus` / `Response::ReanalyzeStatus` 一一对应。
+- `ipc/SearchClient.cpp`：新增 `EncodeReanalyzeObject`，把
+  `ReanalyzeObjectReplyMessageType` 加入 `IsAllowedControlReply`，并按 postcard 布局解码
+  `variant, root_id, object_id, queued, state, error_code, root_pending, root_done, root_failed`。
+- 解码边界：`object_id == 0` 在发请求前拒绝（与 `messages.rs` 的 `InvalidId` 一致）；
+  `root_id == 0` 合法（表示由对象解析 root），非零 root 要求回显一致；未知 `state` 拒绝；
+  三个计数器按 `u32` 上界校验，避免静默截断；尾随字节拒绝；任何失败都清零 `status` 并把
+  真实原因写入 `error`，不把半填状态交给 UI。
+- `tests/LogicProbe.cpp`：`RowHandlers()` 增加 `reanalyze_object`，使用 fixture 的
+  `root_id=7,object_id=1234` 走真实编码路径；mock 返回 daemon error，验证错误上报。
+- 复跑证据：`_tmp/probe/all-reanalyze.txt` → `LOGICPROBE_RESULT case=all passed=6002 failed=0`
+  （此前 `passed=5994 failed=2`）。
+- 说明：本次只补齐客户端协议能力与契约驱动；GUI 上“重新分析该文件”的具体入口仍属于
+  PR-5 的后续接线，未在本条目中新增用户可见动作。

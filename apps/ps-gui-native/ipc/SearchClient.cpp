@@ -562,6 +562,7 @@ namespace omni::ipc
                 CapabilitiesListMessageType, DuplicateListMessageType, SimilarListMessageType,
                 PhotoSimilarListMessageType, VideoSimilarListMessageType, PreviewPathMessageType,
                 DocumentPreviewReplyMessageType,
+                ReanalyzeObjectReplyMessageType,
                 ContentGroupListMessageType, HierarchyDirListMessageType,
                 NoteReplyMessageType, FileNoteReplyMessageType, ModelStatusReplyMessageType,
                 FileFavoriteReplyMessageType, FileTagsReplyMessageType,
@@ -1305,6 +1306,19 @@ namespace omni::ipc
             WritePreviewLocator(writer, request.locator);
             writer.Varint(request.mode == DocumentPreviewMode::RenderPage ? 1 : 0);
             writer.Varint(request.maxChars);
+            return writer.Bytes();
+        }
+
+        // Request::ReanalyzeObject: variant, root_id, object_id.  Both ids are
+        // unsigned on the wire; root_id 0 is the documented resolve-from-object
+        // form, so only object_id is validated here.
+        std::vector<std::uint8_t> EncodeReanalyzeObject(std::uint64_t rootId,
+            std::uint64_t objectId)
+        {
+            ByteWriter writer;
+            writer.Varint(RequestReanalyzeObject);
+            writer.Varint(rootId);
+            writer.Varint(objectId);
             return writer.Bytes();
         }
 
@@ -2555,6 +2569,73 @@ namespace omni::ipc
         }
         catch (std::exception const& failure) {
             content = DocumentPreviewContent{};
+            error = FailureMessage(failure);
+            return false;
+        }
+    }
+
+    bool SearchClient::ReanalyzeObject(std::uint64_t rootId, std::uint64_t objectId,
+        ReanalyzeJobStatus& status, std::wstring& error)
+    {
+        error.clear();
+        status = ReanalyzeJobStatus{};
+        try {
+            // messages.rs rejects object_id 0; root_id 0 is legal because the
+            // daemon resolves the root from the object itself.
+            if (objectId == 0) {
+                throw std::invalid_argument{ "reanalyze object id is invalid" };
+            }
+            ControlReply reply = RequestControl(ReanalyzeObjectRequestMessageType,
+                EncodeReanalyzeObject(rootId, objectId));
+            if (reply.messageType != ReanalyzeObjectReplyMessageType) {
+                throw std::runtime_error{ "unexpected IPC reanalyze response" };
+            }
+            ByteReader reader{ reply.payload };
+            if (reader.Varint() != ResponseReanalyzeStatus) {
+                throw std::runtime_error{ "unexpected IPC reanalyze payload" };
+            }
+            status.rootId = reader.Varint();
+            status.objectId = reader.Varint();
+            status.queued = reader.Byte() != 0;
+            const std::uint64_t state = reader.Varint();
+            // The daemon enumerates exactly Absent/Pending/Done/Failed.  Any
+            // other value is a shape this client does not know, so the status
+            // is refused rather than rendered as Absent.
+            if (state > static_cast<std::uint64_t>(ReanalyzeJobState::Failed)) {
+                throw std::runtime_error{ "unexpected IPC reanalyze state" };
+            }
+            status.state = static_cast<ReanalyzeJobState>(state);
+            status.errorCode = reader.Byte();
+            // The queue caps every per-root counter at u32, so a wider varint
+            // is a frame this client cannot represent; refusing it keeps the
+            // GUI from drawing a silently truncated "0 pending".
+            const auto counter = [&reader]() {
+                const std::uint64_t value = reader.Varint();
+                if (value > std::numeric_limits<std::uint32_t>::max()) {
+                    throw std::runtime_error{ "IPC reanalyze counter is out of range" };
+                }
+                return static_cast<std::uint32_t>(value);
+            };
+            status.rootPending = counter();
+            status.rootDone = counter();
+            status.rootFailed = counter();
+            if (reader.Offset() != reply.payload.size()) {
+                throw std::runtime_error{ "trailing IPC reanalyze data" };
+            }
+            // The reply echoes the pair the queue acted on; a different object
+            // would mean the GUI reports a job for a file the user did not pick.
+            // root_id 0 asks the daemon to resolve the owner from the object,
+            // so only a caller-chosen root is echoed back and checked.
+            if (rootId != 0 && status.rootId != rootId) {
+                throw std::runtime_error{ "IPC reanalyze answered a different root" };
+            }
+            if (status.objectId != objectId) {
+                throw std::runtime_error{ "IPC reanalyze answered a different object" };
+            }
+            return true;
+        }
+        catch (std::exception const& failure) {
+            status = ReanalyzeJobStatus{};
             error = FailureMessage(failure);
             return false;
         }
