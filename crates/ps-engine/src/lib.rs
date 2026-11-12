@@ -42,6 +42,7 @@ mod embed_cache;
 mod folder_fold;
 pub mod heavy;
 pub mod hierarchy;
+mod segmentmap;
 mod timeline;
 
 /// ADR-HEAVY-001 heavy-lane constants (§9.1 bounded queue + §49 worker).
@@ -158,6 +159,9 @@ const TEXTSTORE_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// multi-thousand-video library on disk; at the cap the indexer degrades
 /// new timeline writes honestly (block skipped, row still searchable).
 const TIMELINE_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+/// PR-4 segment-map sidecar budget: one small block per text-bearing
+/// object (entry table only, no text), bounded like the timeline band.
+const SEGMENT_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 /// Per-root pump batch ceiling (events moved per wakeup).
 const PUMP_BATCH: usize = 256;
 /// Pump flush cadence when the queue is quiet: bounded idle wakeups keep
@@ -1670,6 +1674,9 @@ pub struct Engine {
     /// doc §40.2: per-media-object timeline sidecar, shared with indexers
     /// so query-time evidence can read what ingest wrote.
     timeline: Arc<dyn TextStore>,
+    /// PR-4: per-object segment offset map, shared with indexers so preview
+    /// can read one segment's byte window out of the committed body.
+    segments: Arc<dyn TextStore>,
     /// Per-root runtime registry; mutated by register/unregister, read by
     /// status handlers and the index-service tick.
     indexers: Mutex<HashMap<u64, RootRuntime>>,
@@ -2614,7 +2621,8 @@ fn page_no_from_section(section: &str) -> Option<u32> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok()
+    // Page numbers are 1-based: `page-0` is not a position we may echo.
+    digits.parse().ok().filter(|page| *page > 0)
 }
 
 /// Parses a `slide-<N>` section label into its 1-based slide number. Any
@@ -2624,7 +2632,23 @@ fn slide_no_from_section(section: &str) -> Option<u32> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok()
+    digits.parse().ok().filter(|slide| *slide > 0)
+}
+
+/// Rebuilds the wire locator a stored segment label stands for. Machine
+/// anchors become typed locators; a human section label is forwarded verbatim
+/// when it fits the wire bound; anything else is honestly [`PreviewLocator::None`].
+fn preview_locator_for_label(label: &str) -> PreviewLocator {
+    if let Some(page) = page_no_from_section(label) {
+        return PreviewLocator::Page(page);
+    }
+    if let Some(slide) = slide_no_from_section(label) {
+        return PreviewLocator::Slide(slide);
+    }
+    match section_label_for_wire(Some(label)) {
+        Some(section) => PreviewLocator::Section(section),
+        None => PreviewLocator::None,
+    }
 }
 
 /// Returns the label worth forwarding to the GUI as a
@@ -3098,6 +3122,10 @@ impl Engine {
             FileTextStore::open(data_dir.join("timeline"), TIMELINE_BUDGET_BYTES)
                 .map_err(|e| e.to_string())?,
         );
+        let segments: Arc<dyn TextStore> = Arc::new(
+            FileTextStore::open(data_dir.join("segments"), SEGMENT_BUDGET_BYTES)
+                .map_err(|e| e.to_string())?,
+        );
         // Vector plane: model artifacts under $PS_MODEL_DIR or data_dir/model.
         // Any failure here is warn-and-continue (lexical-only semantics).
         let embedder =
@@ -3240,6 +3268,7 @@ impl Engine {
             state,
             textstore,
             timeline,
+            segments,
             indexers: Mutex::new(HashMap::new()),
             root_maintenance: Mutex::new(()),
             paused: AtomicBool::new(false),
@@ -3592,6 +3621,13 @@ impl Engine {
                     eprintln!(
                         "warn: timeline open failed: {e}; video scene timestamps unavailable"
                     );
+                    Arc::new(ps_search::InMemoryTextStore::new(1))
+                }
+            },
+            segments: match ps_search::FileTextStore::open_read_only(data_dir.join("segments")) {
+                Ok(store) => Arc::new(store),
+                Err(e) => {
+                    eprintln!("warn: segment map open failed: {e}; segment previews unavailable");
                     Arc::new(ps_search::InMemoryTextStore::new(1))
                 }
             },
@@ -9670,15 +9706,17 @@ impl Engine {
     /// size/mtime must equal the indexed ones; otherwise the reply is
     /// `Stale`, never the text of the renamed/replaced file on disk.
     ///
-    /// The RC TextStore keeps ONE joined body per object (`indexer.rs`), so
-    /// there is no segment->byte-range map yet. When the hit names a verified
-    /// position (a PDF page), one bounded re-parse of that single file returns
-    /// the text that actually lives there (`PreviewSource::Reparse`).
-    /// Otherwise the reply reads the bounded body prefix, labels it
-    /// `PreviewSource::BodyPrefix`, marks the passage `PreviewLocator::None`
-    /// ("body related") and reports zero `more_segments` (unknown), never
-    /// echoing a page/slide or match count it cannot verify; PR-5 adds the
-    /// persistent segment map.
+    /// Three lanes, cheapest first and each one authoritative for the
+    /// generation it describes:
+    /// 1. `PreviewSource::Segment` — read the requested byte window straight
+    ///    out of the committed body through the per-object segment map
+    ///    (PR-4, [`Self::preview_from_segments`]).
+    /// 2. `PreviewSource::Reparse` — one bounded re-parse of the single file
+    ///    when a verified position is requested (PR-2).
+    /// 3. `PreviewSource::BodyPrefix` — the bounded body prefix, marked
+    ///    `PreviewLocator::None` ("body related") with `more_segments == 0`
+    ///    (unknown); it never echoes a page/slide or match count it cannot
+    ///    verify.
     #[allow(clippy::too_many_arguments)]
     fn document_preview(
         &self,
@@ -9687,7 +9725,7 @@ impl Engine {
         path: &str,
         expected_size: Option<u64>,
         expected_mtime_ms: Option<i64>,
-        _segment_id: Option<u64>,
+        segment_id: Option<u64>,
         requested_locator: PreviewLocator,
         // `ps_ipc::PreviewMode` shadows the ingest `crate::preview::PreviewMode`.
         mode: ps_ipc::PreviewMode,
@@ -9721,6 +9759,14 @@ impl Engine {
         if record.seg_count == 0 {
             // Metadata-only doc: the format carried no extractable text.
             return Ok(terminal(PreviewStatus::NoText));
+        }
+        // Tier 0: the segment sidecar answers an exact segment/page/slide/
+        // section request without opening the file. Any mismatch (no map,
+        // corrupt map, body rewritten under an older map) falls through.
+        if let Some(content) =
+            self.preview_from_segments(object_id, path, segment_id, &requested_locator, max_chars)
+        {
+            return Ok(content);
         }
         // Tier 1: a verified position turns the preview into one bounded
         // re-parse of this single file. Everything else stays on the prefix.
@@ -9780,6 +9826,130 @@ impl Engine {
             // The prefix is not proven to contain any matched passage, so the
             // number of further matches is unknown rather than seg_count - 1.
             more_segments: 0,
+        })
+    }
+
+    /// Tier 0: answer an exact segment / page / slide / section request from
+    /// the committed body through the per-object segment byte-range sidecar.
+    ///
+    /// The map is only trusted while it describes the body that is still
+    /// stored: `body_len` must equal the TextStore blob length. A missing
+    /// sidecar, a corrupt block, or a length mismatch (the text was rewritten
+    /// under an older map) is not an error -- it is "no map", so the caller
+    /// falls through to the re-parse / prefix lanes and never returns bytes
+    /// from a range that may have moved.
+    ///
+    /// Bounds mirror the IPC contract: at most [`MAX_PREVIEW_SEGMENTS`]
+    /// passages, at most `max_chars` bytes in total, and any text cut by the
+    /// budget is reported through `more_segments` instead of being dropped
+    /// silently.
+    fn preview_from_segments(
+        &self,
+        object_id: u64,
+        path: &str,
+        segment_id: Option<u64>,
+        requested_locator: &PreviewLocator,
+        max_chars: u32,
+    ) -> Option<DocumentPreviewContent> {
+        let budget = (max_chars as usize).min(MAX_PREVIEW_CHARS);
+        if budget == 0 {
+            return None;
+        }
+        // An explicit segment id is authoritative; otherwise the locator names
+        // the label the index minted for that position. Resolve it before any
+        // sidecar I/O: a preview with neither selector has no Tier-0 answer.
+        let wanted_label = match (segment_id, requested_locator) {
+            (Some(_), _) => None,
+            (None, PreviewLocator::Page(page)) if *page > 0 => Some(format!("page-{page}")),
+            (None, PreviewLocator::Slide(slide)) if *slide > 0 => Some(format!("slide-{slide}")),
+            (None, PreviewLocator::Section(label)) if !label.is_empty() => Some(label.clone()),
+            (None, _) => return None,
+        };
+        let id = ps_search::ContentId(object_id);
+        let block = self.segments.get(id).ok()?;
+        let map = crate::segmentmap::decode(&block).ok()?;
+        if self.textstore.len(id).ok()? != map.body_len {
+            return None;
+        }
+        if let Some(seg_id) = segment_id {
+            return self.segment_preview_content(object_id, path, &[map.find(seg_id)?], 1, budget);
+        }
+        let label = wanted_label?;
+        let selected: Vec<&crate::segmentmap::SegmentEntry> = map
+            .entries
+            .iter()
+            .filter(|entry| entry.label == label)
+            .collect();
+        if selected.is_empty() {
+            return None;
+        }
+        let matches = selected.len();
+        self.segment_preview_content(object_id, path, &selected, matches, budget)
+    }
+
+    /// Renders at most [`MAX_PREVIEW_SEGMENTS`] of the `selected` entries from
+    /// the joined body. `matches` is the full match count so `more_segments`
+    /// reports what did not fit, including truncated passages.
+    fn segment_preview_content(
+        &self,
+        object_id: u64,
+        path: &str,
+        selected: &[&crate::segmentmap::SegmentEntry],
+        matches: usize,
+        budget: usize,
+    ) -> Option<DocumentPreviewContent> {
+        let id = ps_search::ContentId(object_id);
+        let mut segments: Vec<DocumentPreviewSegment> = Vec::new();
+        let mut used = 0usize;
+        let mut truncated_segments = 0u32;
+        for entry in selected {
+            if segments.len() >= MAX_PREVIEW_SEGMENTS || used >= budget {
+                break;
+            }
+            let remaining = budget - used;
+            let entry_len = usize::try_from(entry.len).unwrap_or(usize::MAX);
+            let want = entry_len.min(remaining);
+            let bytes = self.textstore.get_range(id, entry.offset, want).ok()?;
+            // Lossy UTF-8 can expand (U+FFFD is three bytes), so the trimmed
+            // piece is clamped to the remaining budget on a char boundary.
+            let mut piece = String::from_utf8_lossy(&bytes).trim().to_owned();
+            if piece.is_empty() {
+                continue;
+            }
+            let mut truncated = entry_len > want;
+            if piece.len() > remaining {
+                let mut cut = remaining;
+                while cut > 0 && !piece.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                piece.truncate(cut);
+                truncated = true;
+            }
+            if piece.is_empty() {
+                continue;
+            }
+            used += piece.len();
+            segments.push(DocumentPreviewSegment {
+                locator: preview_locator_for_label(&entry.label),
+                text: piece,
+            });
+            if truncated {
+                truncated_segments = truncated_segments.saturating_add(1);
+            }
+        }
+        if segments.is_empty() {
+            return None;
+        }
+        let omitted = u32::try_from(matches.saturating_sub(segments.len()))
+            .unwrap_or(u32::MAX)
+            .saturating_add(truncated_segments);
+        Some(DocumentPreviewContent {
+            object_id,
+            path: path.to_owned(),
+            status: PreviewStatus::Ok,
+            source: Some(PreviewSource::Segment),
+            segments,
+            more_segments: omitted,
         })
     }
 
@@ -11364,7 +11534,7 @@ impl Engine {
                 }
                 (Arc::clone(&existing.indexer), !claim)
             } else {
-                let indexer = Arc::new(Indexer::new(
+                let indexer = Arc::new(Indexer::with_segments(
                     root_id,
                     root_path.clone(),
                     self.object.shared(),
@@ -11372,6 +11542,7 @@ impl Engine {
                     Arc::clone(&self.state),
                     Arc::clone(&self.textstore),
                     Arc::clone(&self.timeline),
+                    Arc::clone(&self.segments),
                     root_config,
                     self.models.clone(),
                     self.speech.as_ref().map(std::sync::Arc::clone),
@@ -12018,7 +12189,7 @@ impl Engine {
 
     /// Drops every indexed artifact of a root: docs, bodies, state rows.
     pub(crate) fn purge_root_docs(&self, root_id: u64) -> Result<u64, String> {
-        let purger = Indexer::new(
+        let purger = Indexer::with_segments(
             root_id,
             self.data_dir.clone(),
             self.object.shared(),
@@ -12026,6 +12197,7 @@ impl Engine {
             Arc::clone(&self.state),
             Arc::clone(&self.textstore),
             Arc::clone(&self.timeline),
+            Arc::clone(&self.segments),
             IndexerConfig {
                 content_groups: Some(Arc::clone(&self.content_groups)),
                 ..IndexerConfig::default()
@@ -15997,6 +16169,7 @@ mod tests {
         assert_eq!(page_no_from_section("page-"), None);
         assert_eq!(page_no_from_section("page-abc"), None);
         assert_eq!(page_no_from_section("page-12x"), None);
+        assert_eq!(page_no_from_section("page-0"), None, "pages are 1-based");
         assert_eq!(page_no_from_section(""), None);
         assert_eq!(page_no_from_section("page-99999999999999999999"), None);
         assert_eq!(page_no_from_section("  page-7"), None, "no leading spaces");
@@ -16011,6 +16184,7 @@ mod tests {
         assert_eq!(slide_no_from_section("slide-"), None);
         assert_eq!(slide_no_from_section("slide-abc"), None);
         assert_eq!(slide_no_from_section("slide-12x"), None);
+        assert_eq!(slide_no_from_section("slide-0"), None, "slides are 1-based");
         assert_eq!(slide_no_from_section(""), None);
         assert_eq!(slide_no_from_section("slide-99999999999999999999"), None);
         assert_eq!(
@@ -16018,6 +16192,27 @@ mod tests {
             None,
             "no leading spaces"
         );
+    }
+
+    #[test]
+    fn preview_locator_for_label_rebuilds_typed_anchors() {
+        assert_eq!(preview_locator_for_label("page-7"), PreviewLocator::Page(7));
+        assert_eq!(
+            preview_locator_for_label("slide-2"),
+            PreviewLocator::Slide(2)
+        );
+        assert_eq!(
+            preview_locator_for_label("chapter-2:初雪"),
+            PreviewLocator::Section("chapter-2:初雪".to_owned())
+        );
+        // Machine anchors with an invalid ordinal stay positional-free instead
+        // of leaking `page-0` / `slide-0` to the GUI.
+        assert_eq!(preview_locator_for_label("page-0"), PreviewLocator::None);
+        assert_eq!(preview_locator_for_label("slide-0"), PreviewLocator::None);
+        assert_eq!(preview_locator_for_label("scene-3"), PreviewLocator::None);
+        assert_eq!(preview_locator_for_label(""), PreviewLocator::None);
+        let over_cap = "x".repeat(ps_ipc::MAX_EVIDENCE_SECTION_LEN + 1);
+        assert_eq!(preview_locator_for_label(&over_cap), PreviewLocator::None);
     }
 
     #[test]
@@ -16924,6 +17119,10 @@ mod tests {
         let _service = service::IndexService::start(Arc::clone(&engine));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
+            // Publish explicitly instead of waiting for the 10s maintenance
+            // cadence: a fully parallel runner can starve that tick for the
+            // whole deadline even though the group plane has already moved.
+            engine.publish_dup_plane().expect("publish duplicate plane");
             let probe = expect_hits(engine.handle(Request::Search {
                 query: "手册".into(),
                 top_k: 20,
@@ -23295,5 +23494,349 @@ mod tests {
         )
         .expect_err("an explicit corrupt root also surfaces");
         assert!(err.contains("document state read"), "{err}");
+    }
+
+    // ---- PR-4: the segment byte-range sidecar answers an exact passage
+    // without re-opening the file, and every stale shape falls back. ----
+
+    fn forge_segment_sidecar(
+        engine: &Engine,
+        object_id: u64,
+        body: &str,
+        entries: &[(u64, u32, usize, usize, &str)],
+    ) {
+        let map = crate::segmentmap::SegmentMap {
+            body_len: u64::try_from(body.len()).expect("body len"),
+            entries: entries
+                .iter()
+                .map(
+                    |(seg_id, ordinal, offset, len, label)| crate::segmentmap::SegmentEntry {
+                        seg_id: *seg_id,
+                        ordinal: *ordinal,
+                        offset: u64::try_from(*offset).expect("offset"),
+                        len: u32::try_from(*len).expect("len"),
+                        label: (*label).to_owned(),
+                    },
+                )
+                .collect(),
+        };
+        engine
+            .segments
+            .put(
+                ps_search::ContentId(object_id),
+                &crate::segmentmap::encode(&map),
+            )
+            .expect("segment map put");
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), body.as_bytes())
+            .expect("body put");
+    }
+
+    fn doc_preview_at(
+        engine: &Engine,
+        path: &Path,
+        root_id: u64,
+        object_id: u64,
+        segment_id: Option<u64>,
+        locator: PreviewLocator,
+        max_chars: u32,
+    ) -> DocumentPreviewContent {
+        engine
+            .document_preview(
+                root_id,
+                object_id,
+                path.to_str().expect("test path is UTF-8"),
+                None,
+                None,
+                segment_id,
+                locator,
+                ps_ipc::PreviewMode::TextContext,
+                max_chars,
+            )
+            .expect("preview answers")
+    }
+
+    #[test]
+    fn document_preview_segment_sidecar_answers_an_explicit_segment_id() {
+        let engine = make_engine("preview-sidecar-explicit");
+        let path = Path::new("D:\\docs\\报表.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 21, path, 100, 100, 3);
+        let body = "第一段\n第二段\n第三段";
+        forge_segment_sidecar(
+            &engine,
+            object_id,
+            body,
+            &[
+                (100, 0, 0, 9, "page-1"),
+                (101, 1, 10, 9, "page-2"),
+                (102, 2, 20, 9, "page-3"),
+            ],
+        );
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            21,
+            object_id,
+            Some(101),
+            PreviewLocator::None,
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments.len(), 1);
+        assert_eq!(content.segments[0].text, "第二段");
+        assert_eq!(content.segments[0].locator, PreviewLocator::Page(2));
+        assert_eq!(content.more_segments, 0);
+
+        // The explicit id is authoritative even when a different locator is
+        // also present on the request.
+        let content = doc_preview_at(
+            &engine,
+            path,
+            21,
+            object_id,
+            Some(102),
+            PreviewLocator::Page(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.segments[0].text, "第三段");
+    }
+
+    #[test]
+    fn document_preview_segment_sidecar_maps_slide_and_section_locators() {
+        let engine = make_engine("preview-sidecar-slide-section");
+        let path = Path::new("D:\\docs\\演示.pptx");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 22, path, 100, 100, 2);
+        let body = "封面内容\n第一章正文";
+        forge_segment_sidecar(
+            &engine,
+            object_id,
+            body,
+            &[
+                (200, 0, 0, 12, "slide-1"),
+                (201, 1, 13, 15, "chapter-1:初雪"),
+            ],
+        );
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            22,
+            object_id,
+            None,
+            PreviewLocator::Slide(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments[0].text, "封面内容");
+        assert_eq!(content.segments[0].locator, PreviewLocator::Slide(1));
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            22,
+            object_id,
+            None,
+            PreviewLocator::Section("chapter-1:初雪".to_owned()),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments[0].text, "第一章正文");
+        assert_eq!(
+            content.segments[0].locator,
+            PreviewLocator::Section("chapter-1:初雪".to_owned())
+        );
+    }
+
+    #[test]
+    fn document_preview_segment_sidecar_reports_capped_matches() {
+        let engine = make_engine("preview-sidecar-cap");
+        let path = Path::new("D:\\docs\\多段.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 23, path, 100, 100, 5);
+        let body = "a\nb\nc\nd\ne";
+        forge_segment_sidecar(
+            &engine,
+            object_id,
+            body,
+            &[
+                (300, 0, 0, 1, "page-1"),
+                (301, 1, 2, 1, "page-1"),
+                (302, 2, 4, 1, "page-1"),
+                (303, 3, 6, 1, "page-1"),
+                (304, 4, 8, 1, "page-1"),
+            ],
+        );
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            23,
+            object_id,
+            None,
+            PreviewLocator::Page(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments.len(), MAX_PREVIEW_SEGMENTS);
+        assert_eq!(
+            content
+                .segments
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(content.more_segments, 2);
+    }
+
+    #[test]
+    fn document_preview_segment_sidecar_truncates_to_the_byte_budget() {
+        let engine = make_engine("preview-sidecar-budget");
+        let path = Path::new("D:\\docs\\预算段.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 24, path, 100, 100, 1);
+        forge_segment_sidecar(&engine, object_id, "中文正文", &[(400, 0, 0, 12, "page-1")]);
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            24,
+            object_id,
+            None,
+            PreviewLocator::Page(1),
+            6,
+        );
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments[0].text, "中文");
+        assert_eq!(content.more_segments, 1, "a cut passage is still a tail");
+    }
+
+    #[test]
+    fn document_preview_segment_sidecar_skips_blank_passages() {
+        let engine = make_engine("preview-sidecar-blank");
+        let path = Path::new("D:\\docs\\空白段.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 25, path, 100, 100, 2);
+        forge_segment_sidecar(
+            &engine,
+            object_id,
+            "   \n正文",
+            &[(500, 0, 0, 3, "page-1"), (501, 1, 4, 6, "page-1")],
+        );
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            25,
+            object_id,
+            None,
+            PreviewLocator::Page(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments.len(), 1);
+        assert_eq!(content.segments[0].text, "正文");
+        assert_eq!(content.more_segments, 1);
+    }
+
+    #[test]
+    fn document_preview_segment_sidecar_falls_back_on_a_stale_body_length() {
+        let engine = make_engine("preview-sidecar-stale-len");
+        let path = Path::new("D:\\docs\\旧映射.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 26, path, 100, 100, 1);
+        forge_segment_sidecar(&engine, object_id, "正文", &[(600, 0, 0, 6, "page-1")]);
+        // The body was rewritten under an older map: offsets no longer apply.
+        let stale = crate::segmentmap::SegmentMap {
+            body_len: 7,
+            entries: vec![crate::segmentmap::SegmentEntry {
+                seg_id: 600,
+                ordinal: 0,
+                offset: 0,
+                len: 6,
+                label: "page-1".to_owned(),
+            }],
+        };
+        engine
+            .segments
+            .put(
+                ps_search::ContentId(object_id),
+                &crate::segmentmap::encode(&stale),
+            )
+            .expect("stale map put");
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            26,
+            object_id,
+            None,
+            PreviewLocator::Page(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+        assert_eq!(content.segments[0].text, "正文");
+    }
+
+    #[test]
+    fn document_preview_segment_sidecar_falls_back_on_a_corrupt_block() {
+        let engine = make_engine("preview-sidecar-corrupt");
+        let path = Path::new("D:\\docs\\坏映射.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 27, path, 100, 100, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "正文".as_bytes())
+            .expect("body put");
+        engine
+            .segments
+            .put(ps_search::ContentId(object_id), b"PSGM")
+            .expect("corrupt map put");
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            27,
+            object_id,
+            Some(1),
+            PreviewLocator::None,
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+    }
+
+    #[test]
+    fn document_preview_segment_sidecar_falls_back_for_unknown_selectors() {
+        let engine = make_engine("preview-sidecar-unknown");
+        let path = Path::new("D:\\docs\\未命中.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 28, path, 100, 100, 1);
+        forge_segment_sidecar(&engine, object_id, "正文", &[(700, 0, 0, 6, "page-9")]);
+
+        for (seg_id, locator) in [
+            (Some(999), PreviewLocator::None),
+            (None, PreviewLocator::Page(2)),
+            (None, PreviewLocator::None),
+        ] {
+            let content = doc_preview_at(
+                &engine,
+                path,
+                28,
+                object_id,
+                seg_id,
+                locator.clone(),
+                MAX_PREVIEW_CHARS as u32,
+            );
+            assert_eq!(
+                content.source,
+                Some(PreviewSource::BodyPrefix),
+                "seg_id={seg_id:?} locator={locator:?}"
+            );
+        }
     }
 }

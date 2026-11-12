@@ -31,6 +31,7 @@ use ps_search::{ContentId, ObjectId, TextStore};
 use crate::content::PARSER_VERSION;
 use crate::content::{ContentLimits, ext_supported, extract};
 use crate::path_object_id;
+use crate::segmentmap::{SegmentEntry, SegmentMap};
 use crate::state::{
     FileRecord, RootState, STATE_VERSION, file_key, file_prefix_end, state_get, state_get_root,
     state_set_root,
@@ -158,16 +159,17 @@ enum SegmentOrigin {
 
 /// One media object's segment-tail update batch (doc §40.2): the object
 /// doc, the content ops, the body `TextOutcome`, the state record, the
-/// body bytes and the timeline block (`Some` when timed lanes minted
-/// rows). A named type keeps the 6-tuple readable at every call site.
-type SegmentTailOutcome = (
-    SearchDoc,
-    Vec<IndexOp>,
-    TextOutcome,
-    FileRecord,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-);
+/// body bytes, the timeline block (`Some` when timed lanes minted rows)
+/// and the PR-4 segment byte-range map (`Some` when a non-empty body was
+/// written). A named type keeps the roster readable at every call site.
+struct SegmentTailOutcome {
+    object_doc: SearchDoc,
+    content_ops: Vec<IndexOp>,
+    text: TextOutcome,
+    record: FileRecord,
+    body: Option<Vec<u8>>,
+    timeline: Option<Vec<u8>>,
+}
 
 /// Orders a photo's three lanes into one segment vec: OCR text first
 /// (indexed under the dedicated `ocr` field so evidence labels it "OCR",
@@ -562,6 +564,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// doc §40.2: per-media-object timeline sidecar (segment id → scene
     /// start/label/text), written with the TextStore bodies.
     timeline: Arc<dyn TextStore>,
+    /// PR-4: per-object segment byte-range sidecar (segment id → byte
+    /// window inside the joined TextStore body). Written with the bodies so
+    /// query-time preview can read exactly one segment.
+    segments: Arc<dyn TextStore>,
     /// Crate-visible for the engine's registry diagnostics and wiring tests
     /// (the daemon reads lane knobs back through the registered runtime).
     pub(crate) config: IndexerConfig,
@@ -724,6 +730,40 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         speech: Option<Arc<crate::SpeechPlane>>,
         concepts: Option<Arc<ps_concepts::ConceptStore>>,
     ) -> Self {
+        Self::with_segments(
+            root_id,
+            root_path,
+            object_backend,
+            content_backend,
+            state,
+            textstore,
+            timeline,
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024)),
+            config,
+            models,
+            speech,
+            concepts,
+        )
+    }
+
+    /// Full wiring: every side plane injected, including the PR-4 segment
+    /// offset map. Production callers use this so previews can read byte
+    /// windows out of the committed body store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_segments(
+        root_id: u64,
+        root_path: PathBuf,
+        object_backend: Arc<OB>,
+        content_backend: Arc<CB>,
+        state: Arc<dyn EngineStateStore>,
+        textstore: Arc<dyn TextStore>,
+        timeline: Arc<dyn TextStore>,
+        segments: Arc<dyn TextStore>,
+        config: IndexerConfig,
+        models: Option<Arc<crate::ModelPlane>>,
+        speech: Option<Arc<crate::SpeechPlane>>,
+        concepts: Option<Arc<ps_concepts::ConceptStore>>,
+    ) -> Self {
         let debounce_quiet = config
             .debounce_quiet
             .clamp(MIN_DEBOUNCE_QUIET, MAX_DEBOUNCE_QUIET);
@@ -735,6 +775,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             state,
             textstore,
             timeline,
+            segments,
             config: IndexerConfig {
                 scan: config.scan,
                 exclusions: config.exclusions.clone(),
@@ -3093,6 +3134,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut state_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut text_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
         let mut timeline_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        // PR-4: segment-map sidecar outcomes; same Put/Remove/Nothing
+        // semantics as the timeline lane, written in `flush`.
+        let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
         // 70A §5.1: rows drain to the ledger inside `flush`, after the
         // backends and state committed — an index crash leaves at worst a
         // stale ledger row that the next rescan overwrite fixes.
@@ -3135,6 +3179,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 &mut heavy_state_removes,
                 &mut heavy_enqueues,
                 &mut timeline_ops,
+                &mut segment_ops,
             );
             applied += 1;
             progress_batch = progress_batch.saturating_add(1);
@@ -3215,6 +3260,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &mut heavy_enqueues,
                     &mut text_ops,
                     &mut timeline_ops,
+                    &mut segment_ops,
                     &mut concept_rows,
                     &mut group_deltas,
                 )?;
@@ -3248,6 +3294,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut heavy_enqueues,
             &mut text_ops,
             &mut timeline_ops,
+            &mut segment_ops,
             &mut concept_rows,
             &mut group_deltas,
         )?;
@@ -3281,6 +3328,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         heavy_state_removes: &mut Vec<Vec<u8>>,
         heavy_enqueues: &mut Vec<PlannedHeavyEnqueue>,
         timeline_ops: &mut Vec<(ContentId, TextOutcome)>,
+        segment_ops: &mut Vec<(ContentId, TextOutcome)>,
     ) -> (
         SearchDoc,
         Vec<IndexOp>,
@@ -3454,13 +3502,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             old_seg_count,
                             &segments,
                             Some(&vector_segs),
+                            segment_ops,
                         );
                         return (
-                            out.0,
-                            out.1,
-                            out.2,
-                            out.3,
-                            out.4,
+                            out.object_doc,
+                            out.content_ops,
+                            out.text,
+                            out.record,
+                            out.body,
                             rgb_frame,
                             None,
                             concept_rows,
@@ -3525,12 +3574,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         old_seg_count,
                         &lane,
                         None,
+                        segment_ops,
                     );
                     timeline_ops.push((
                         ContentId(plan.object_id),
-                        Self::timeline_outcome_for(&out.5, old_seg_count),
+                        Self::timeline_outcome_for(&out.timeline, old_seg_count),
                     ));
-                    return (out.0, out.1, out.2, out.3, out.4, None, None, Vec::new());
+                    return (
+                        out.object_doc,
+                        out.content_ops,
+                        out.text,
+                        out.record,
+                        out.body,
+                        None,
+                        None,
+                        Vec::new(),
+                    );
                 }
                 // Speech lane disengaged: audio degrades metadata-only
                 // (same rules the binary arm applies below).
@@ -3728,17 +3787,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         old_seg_count,
                         &segments,
                         visual_captions.as_deref(),
+                        segment_ops,
                     );
                     timeline_ops.push((
                         ContentId(plan.object_id),
-                        Self::timeline_outcome_for(&out.5, old_seg_count),
+                        Self::timeline_outcome_for(&out.timeline, old_seg_count),
                     ));
                     return (
-                        out.0,
-                        out.1,
-                        out.2,
-                        out.3,
-                        out.4,
+                        out.object_doc,
+                        out.content_ops,
+                        out.text,
+                        out.record,
+                        out.body,
                         None,
                         video_phashes,
                         Vec::new(),
@@ -3921,8 +3981,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             old_seg_count,
             &segments,
             None,
+            segment_ops,
         );
-        (out.0, out.1, out.2, out.3, out.4, None, None, Vec::new())
+        (
+            out.object_doc,
+            out.content_ops,
+            out.text,
+            out.record,
+            out.body,
+            None,
+            None,
+            Vec::new(),
+        )
     }
 
     /// Shared tail for both extraction lanes: caps segments, writes seg
@@ -3944,9 +4014,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         old_seg_count: u64,
         segments: &[LaneSeg],
         vector_text: Option<&[String]>,
+        segment_ops: &mut Vec<(ContentId, TextOutcome)>,
     ) -> SegmentTailOutcome {
         let capped = segments.len().min(MAX_SEGMENTS_PER_FILE);
         let mut body: Option<Vec<u8>> = None;
+        let mut body_bytes: Vec<u8> = Vec::new();
+        // PR-4: byte window of every emitted segment inside the joined body.
+        // `\n` separators are excluded from `len` so a preview never starts
+        // or ends on a separator; entries stay ordered and non-overlapping,
+        // which the decoder re-validates on read.
+        let mut map_entries: Vec<SegmentEntry> = Vec::with_capacity(capped);
         let mut timeline_rows: Vec<crate::timeline::TimelineRow> = Vec::new();
         if capped > 0 {
             for (seg_no, segment) in segments.iter().take(capped).enumerate() {
@@ -3998,6 +4075,25 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     parent_object_id: Some(ObjectId(plan.object_id)),
                     fields: seg_fields,
                 }));
+                if seg_no > 0 {
+                    body_bytes.push(b'\n');
+                }
+                let offset = u64::try_from(body_bytes.len()).unwrap_or(u64::MAX);
+                body_bytes.extend_from_slice(segment.text.as_bytes());
+                // A segment text beyond 4 GiB is impossible under the
+                // extract budget; skip the entry rather than truncate a
+                // range that would then read the wrong bytes.
+                if let (Ok(ordinal), Ok(len)) =
+                    (u32::try_from(seg_no), u32::try_from(segment.text.len()))
+                {
+                    map_entries.push(SegmentEntry {
+                        seg_id: seg_doc_id(plan.object_id, seg_no),
+                        ordinal,
+                        offset,
+                        len,
+                        label: segment.section.clone(),
+                    });
+                }
             }
             for source in [
                 LexicalField::SourceOcr,
@@ -4022,14 +4118,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     object_doc.fields.insert(source, "1".to_owned());
                 }
             }
-            body = Some(
-                segments[..capped]
-                    .iter()
-                    .map(|segment| segment.text.clone())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .into_bytes(),
-            );
+            body = Some(body_bytes);
         }
         let text = match &body {
             Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes.clone()),
@@ -4060,14 +4149,27 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // None = non-visual lane → no vector row (extract/speech
         // economics decision unchanged).
         let timeline = (!timeline_rows.is_empty()).then(|| crate::timeline::encode(&timeline_rows));
-        (
-            object_doc.clone(),
-            std::mem::take(content_ops),
+        // PR-4: only a committed non-empty body gets a map — a map whose
+        // body was dropped could never serve a preview and would only leak.
+        let segment_map = match (&body, &text) {
+            (Some(bytes), TextOutcome::Put(_)) => Some(crate::segmentmap::encode(&SegmentMap {
+                body_len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                entries: map_entries,
+            })),
+            _ => None,
+        };
+        segment_ops.push((
+            ContentId(plan.object_id),
+            Self::segment_outcome_for(&segment_map, old_seg_count),
+        ));
+        SegmentTailOutcome {
+            object_doc: object_doc.clone(),
+            content_ops: std::mem::take(content_ops),
             text,
-            metadata_record(u32::try_from(capped).unwrap_or(u32::MAX)),
+            record: metadata_record(u32::try_from(capped).unwrap_or(u32::MAX)),
             body,
             timeline,
-        )
+        }
     }
 
     /// doc §40.2: maps a freshly built timeline block to the sidecar
@@ -4076,6 +4178,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// `Nothing` for a file that never had one.
     fn timeline_outcome_for(timeline: &Option<Vec<u8>>, old_seg_count: u64) -> TextOutcome {
         match timeline {
+            Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes.clone()),
+            _ if old_seg_count > 0 => TextOutcome::Remove,
+            _ => TextOutcome::Nothing,
+        }
+    }
+
+    /// PR-4: mirrors [`Self::timeline_outcome_for`] for the segment
+    /// byte-range map — `Put` when a non-empty body was indexed (the map
+    /// always covers it), `Remove` when a file that previously had segments
+    /// now has none, `Nothing` for a file that never had one.
+    fn segment_outcome_for(map: &Option<Vec<u8>>, old_seg_count: u64) -> TextOutcome {
+        match map {
             Some(bytes) if !bytes.is_empty() => TextOutcome::Put(bytes.clone()),
             _ if old_seg_count > 0 => TextOutcome::Remove,
             _ => TextOutcome::Nothing,
@@ -4844,6 +4958,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         heavy_enqueues: &mut Vec<PlannedHeavyEnqueue>,
         text_ops: &mut Vec<(ContentId, TextOutcome)>,
         timeline_ops: &mut Vec<(ContentId, TextOutcome)>,
+        segment_ops: &mut Vec<(ContentId, TextOutcome)>,
         concept_rows: &mut Vec<(u64, Vec<ps_concepts::ConceptHit>)>,
         group_deltas: &mut Vec<crate::content_group::GroupDelta>,
     ) -> Result<(), String> {
@@ -4879,6 +4994,24 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 TextOutcome::Remove => {
                     if let Err(e) = self.timeline.delete(id) {
                         tracing::debug!(content = %id.0, error = %e, "timeline delete skipped");
+                    }
+                }
+                TextOutcome::Nothing => {}
+            }
+        }
+        // PR-4 segment-map sidecar: bounded and degrade-only like the
+        // timeline lane. `Nothing` (no body change and no prior segments)
+        // costs no write.
+        for (id, outcome) in segment_ops.drain(..) {
+            match outcome {
+                TextOutcome::Put(bytes) => {
+                    if let Err(e) = self.segments.put(id, &bytes) {
+                        tracing::debug!(content = %id.0, error = %e, "segment map put skipped");
+                    }
+                }
+                TextOutcome::Remove => {
+                    if let Err(e) = self.segments.delete(id) {
+                        tracing::debug!(content = %id.0, error = %e, "segment map delete skipped");
                     }
                 }
                 TextOutcome::Nothing => {}
@@ -5012,6 +5145,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         content = %plan.object_id,
                         error = %e,
                         "timeline delete skipped"
+                    );
+                }
+                // PR-4: the segment map describes bytes of a body this
+                // object no longer has; leaving it behind would let a
+                // reused object id serve another file's windows.
+                if let Err(e) = self.segments.delete(ContentId(plan.object_id)) {
+                    tracing::debug!(
+                        content = %plan.object_id,
+                        error = %e,
+                        "segment map delete skipped"
                     );
                 }
                 // Vector rows share the object lifecycle (BGE text rows
@@ -5531,7 +5674,8 @@ mod tests {
                 origin: SegmentOrigin::Text,
             },
         ];
-        let (_, ops, _, _, _, _) = indexer.segment_docs_tail(
+        let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        let out = indexer.segment_docs_tail(
             &plan,
             &mut object_doc,
             &mut content_ops,
@@ -5539,7 +5683,9 @@ mod tests {
             0,
             &segments,
             None,
+            &mut segment_ops,
         );
+        let ops = &out.content_ops;
         assert_eq!(ops.len(), 2, "{ops:?}");
         let IndexOp::Upsert(seg0) = &ops[0] else {
             panic!("upsert expected")
@@ -5622,7 +5768,8 @@ mod tests {
                 origin: SegmentOrigin::Text,
             },
         ];
-        let (mut updated, ops, _, _, _, _) = indexer.segment_docs_tail(
+        let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        let out = indexer.segment_docs_tail(
             &plan,
             &mut object_doc,
             &mut Vec::new(),
@@ -5630,7 +5777,10 @@ mod tests {
             0,
             &segments,
             None,
+            &mut segment_ops,
         );
+        let mut updated = out.object_doc;
+        let ops = out.content_ops;
         assert_eq!(
             updated
                 .fields
@@ -5667,7 +5817,8 @@ mod tests {
             assert_eq!(segment.fields.get(&expected).map(String::as_str), Some("1"));
         }
 
-        let (updated, ops, _, _, _, _) = indexer.segment_docs_tail(
+        let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        let out = indexer.segment_docs_tail(
             &plan,
             &mut updated,
             &mut Vec::new(),
@@ -5680,7 +5831,10 @@ mod tests {
                 origin: SegmentOrigin::Text,
             }],
             None,
+            &mut segment_ops,
         );
+        let updated = out.object_doc;
+        let ops = out.content_ops;
         assert_eq!(ops.len(), 1);
         assert!(!updated.fields.contains_key(&LexicalField::SourceOcr));
         assert!(!updated.fields.contains_key(&LexicalField::SourceAsr));
@@ -5739,7 +5893,8 @@ mod tests {
                 origin: SegmentOrigin::Text,
             },
         ];
-        let (_, ops, _, _, _, timeline) = indexer.segment_docs_tail(
+        let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        let out = indexer.segment_docs_tail(
             &plan,
             &mut object_doc,
             &mut Vec::new(),
@@ -5747,7 +5902,10 @@ mod tests {
             0,
             &segments,
             None,
+            &mut segment_ops,
         );
+        let ops = out.content_ops;
+        let timeline = out.timeline;
         assert_eq!(ops.len(), 3, "{ops:?}");
         let block = timeline.expect("timed segments mint a block");
         let rows = crate::timeline::decode(&block).expect("block decodes");
@@ -5765,7 +5923,8 @@ mod tests {
             start_s: None,
             origin: SegmentOrigin::Text,
         }];
-        let (_, _, _, _, _, timeline) = indexer.segment_docs_tail(
+        let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        let out = indexer.segment_docs_tail(
             &plan,
             &mut object_doc,
             &mut Vec::new(),
@@ -5773,7 +5932,9 @@ mod tests {
             0,
             &untimed,
             None,
+            &mut segment_ops,
         );
+        let timeline = out.timeline;
         assert!(timeline.is_none(), "no timed lanes, no block");
     }
 
@@ -14182,6 +14343,202 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(
             !report.offline,
             "a local root is missing, never marked as an offline source"
+        );
+    }
+
+    // ---- PR-4: segment byte-range map (offsets must describe the exact
+    // body that flush commits; stale maps are dropped, never corrected). ----
+
+    #[test]
+    fn segment_docs_tail_emits_windows_matching_the_joined_body() {
+        let root = tmp_dir("ps-engine", "seg-map-windows");
+        let indexer = make_indexer("seg-map-windows", &root);
+        let plan = PlanUpsert {
+            path: root.join("book.pdf"),
+            object_id: 8100,
+            size: 0,
+            mtime_ms: 0,
+            old: None,
+        };
+        let mut object_fields = HashMap::with_capacity(4);
+        object_fields.insert(LexicalField::Name, "book.pdf".to_owned());
+        object_fields.insert(LexicalField::Path, "D:/p/book.pdf".to_owned());
+        object_fields.insert(LexicalField::Extension, "pdf".to_owned());
+        object_fields.insert(LexicalField::Body, String::new());
+        let mut object_doc = SearchDoc {
+            object_id: ObjectId(plan.object_id),
+            parent_object_id: None,
+            fields: object_fields,
+        };
+        let metadata = |seg_count: u32| FileRecord {
+            size: 0,
+            mtime_ms: 0,
+            content_ver: STATE_VERSION,
+            parser_ver: PARSER_VERSION,
+            seg_count,
+        };
+        let segments = vec![
+            LaneSeg {
+                section: "page-1".to_owned(),
+                text: "第一页\n含换行".to_owned(),
+                start_s: None,
+                origin: SegmentOrigin::Text,
+            },
+            LaneSeg {
+                section: "page-2".to_owned(),
+                text: "第二页".to_owned(),
+                start_s: None,
+                origin: SegmentOrigin::Text,
+            },
+            LaneSeg {
+                section: String::new(),
+                text: String::new(),
+                start_s: None,
+                origin: SegmentOrigin::Text,
+            },
+        ];
+        let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
+        let out = indexer.segment_docs_tail(
+            &plan,
+            &mut object_doc,
+            &mut Vec::new(),
+            &metadata,
+            0,
+            &segments,
+            None,
+            &mut segment_ops,
+        );
+        let body = out.body.expect("non-empty body");
+        assert_eq!(segment_ops.len(), 1);
+        let (id, outcome) = &segment_ops[0];
+        assert_eq!(*id, ContentId(plan.object_id));
+        let TextOutcome::Put(map_bytes) = outcome else {
+            panic!("non-empty body must publish a map");
+        };
+        let map = crate::segmentmap::decode(map_bytes).expect("map decodes");
+        assert_eq!(map.body_len, u64::try_from(body.len()).unwrap());
+        assert_eq!(map.entries.len(), 3);
+        for (entry, segment) in map.entries.iter().zip(segments.iter()) {
+            let start = usize::try_from(entry.offset).unwrap();
+            let end = start
+                .checked_add(usize::try_from(entry.len).unwrap())
+                .expect("window end");
+            assert_eq!(&body[start..end], segment.text.as_bytes());
+            assert_eq!(entry.label, segment.section);
+        }
+        // Entries stay ordered and non-overlapping even across the newline
+        // separator, which no window includes.
+        assert_eq!(map.entries[0].offset, 0);
+        assert_eq!(
+            map.entries[1].offset,
+            map.entries[0].offset + u64::from(map.entries[0].len) + 1
+        );
+    }
+
+    #[test]
+    fn segment_outcome_for_maps_put_remove_and_nothing() {
+        assert!(matches!(
+            Indexer::<ObjBackend, ContentBackend>::segment_outcome_for(&Some(vec![1]), 0),
+            TextOutcome::Put(bytes) if bytes == vec![1]
+        ));
+        assert!(matches!(
+            Indexer::<ObjBackend, ContentBackend>::segment_outcome_for(&None, 4),
+            TextOutcome::Remove
+        ));
+        assert!(matches!(
+            Indexer::<ObjBackend, ContentBackend>::segment_outcome_for(&None, 0),
+            TextOutcome::Nothing
+        ));
+    }
+
+    #[test]
+    fn flush_writes_and_removes_the_segment_sidecar() {
+        use ps_search::InMemoryTextStore;
+
+        let root = tmp_dir("ps-engine", "seg-flush-root");
+        let dir = tmp_dir("ps-engine", "seg-flush");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
+        let segments: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("segments"), 1024 * 1024).expect("segments"));
+        let indexer = Indexer::with_segments(
+            1,
+            root.clone(),
+            Arc::new(ObjBackend::open(Path::new(":memory:")).expect("object backend")),
+            Arc::new(ContentBackend::open(Path::new(":memory:")).expect("content backend")),
+            Arc::from(store),
+            Arc::new(InMemoryTextStore::new(64 * 1024)),
+            Arc::new(InMemoryTextStore::new(64 * 1024)),
+            Arc::clone(&segments),
+            IndexerConfig::default(),
+            None,
+            None,
+            None,
+        );
+
+        let mut obj_ops = Vec::new();
+        let mut content_ops = Vec::new();
+        let mut state_rows = Vec::new();
+        let mut state_removes = Vec::new();
+        let mut heavy_enqueues = Vec::new();
+        let mut text_ops = Vec::new();
+        let mut timeline_ops = Vec::new();
+        let mut segment_ops = vec![(ContentId(42), TextOutcome::Put(vec![7, 8, 9]))];
+        let mut concept_rows = Vec::new();
+        let mut group_deltas = Vec::new();
+        indexer
+            .flush(
+                &mut obj_ops,
+                &mut content_ops,
+                &mut state_rows,
+                &mut state_removes,
+                &mut heavy_enqueues,
+                &mut text_ops,
+                &mut timeline_ops,
+                &mut segment_ops,
+                &mut concept_rows,
+                &mut group_deltas,
+            )
+            .expect("flush");
+        assert_eq!(
+            segments.get(ContentId(42)).expect("map written"),
+            vec![7, 8, 9]
+        );
+
+        segment_ops.push((ContentId(42), TextOutcome::Remove));
+        indexer
+            .flush(
+                &mut obj_ops,
+                &mut content_ops,
+                &mut state_rows,
+                &mut state_removes,
+                &mut heavy_enqueues,
+                &mut text_ops,
+                &mut timeline_ops,
+                &mut segment_ops,
+                &mut concept_rows,
+                &mut group_deltas,
+            )
+            .expect("flush remove");
+        assert!(
+            segments.get(ContentId(42)).is_err(),
+            "map removed with body"
+        );
+
+        segments
+            .put(ContentId(43), b"stale")
+            .expect("seed removable map");
+        indexer
+            .apply_removes(
+                &[PlanRemove {
+                    object_id: 43,
+                    seg_count: 1,
+                }],
+                false,
+            )
+            .expect("remove applies");
+        assert!(
+            segments.get(ContentId(43)).is_err(),
+            "object deletion drops the map so a reused id cannot serve old windows"
         );
     }
 }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::ContentId;
-use super::textstore::{TextResult, TextStore, TextStoreError};
+use super::textstore::{MAX_RANGE_BYTES, TextResult, TextStore, TextStoreError};
 
 const SHARD_DIRS: u32 = 256;
 const FILE_SUFFIX: &str = "bin";
@@ -120,6 +120,18 @@ fn dir_entries(dir: &Path) -> TextResult<Vec<fs::DirEntry>> {
     Ok(out)
 }
 
+/// Maps every read-side IO failure to the structured error. A missing body is
+/// `NotFound` so callers can distinguish it from an empty body; every other
+/// failure (permissions, disconnected media, path-shape errors) keeps its
+/// message through `Other`.
+fn read_error(id: ContentId, err: std::io::Error) -> TextStoreError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        TextStoreError::NotFound(id)
+    } else {
+        TextStoreError::from_io(err)
+    }
+}
+
 impl TextStore for FileTextStore {
     fn put(&self, id: ContentId, body: &[u8]) -> TextResult<()> {
         if self.read_only {
@@ -169,28 +181,47 @@ impl TextStore for FileTextStore {
 
     fn get(&self, id: ContentId) -> TextResult<Vec<u8>> {
         let (_, file) = self.path_of(id);
-        match fs::read(&file) {
-            Ok(data) => Ok(data),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(TextStoreError::NotFound(id)),
-            Err(e) => Err(TextStoreError::from_io(e)),
-        }
+        fs::read(&file).map_err(|e| read_error(id, e))
     }
 
     fn get_prefix(&self, id: ContentId, max: usize) -> TextResult<Vec<u8>> {
         use std::io::Read;
         let (_, file) = self.path_of(id);
-        match fs::File::open(&file) {
-            Ok(handle) => {
-                let mut buf = Vec::with_capacity(max.min(64 * 1024));
-                handle
-                    .take(u64::try_from(max).unwrap_or(u64::MAX))
-                    .read_to_end(&mut buf)
-                    .map_err(TextStoreError::from_io)?;
-                Ok(buf)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(TextStoreError::NotFound(id)),
-            Err(e) => Err(TextStoreError::from_io(e)),
+        let handle = fs::File::open(&file).map_err(|e| read_error(id, e))?;
+        let mut buf = Vec::with_capacity(max.min(64 * 1024));
+        handle
+            .take(u64::try_from(max).unwrap_or(u64::MAX))
+            .read_to_end(&mut buf)
+            .map_err(TextStoreError::from_io)?;
+        Ok(buf)
+    }
+
+    fn get_range(&self, id: ContentId, offset: u64, len: usize) -> TextResult<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (_, file) = self.path_of(id);
+        let mut handle = fs::File::open(&file).map_err(|e| read_error(id, e))?;
+        let body_len = handle.metadata().map_err(TextStoreError::from_io)?.len();
+        if offset > body_len {
+            return Err(TextStoreError::Other(format!(
+                "range offset {offset} past body length {body_len}"
+            )));
         }
+        let take = len.min(MAX_RANGE_BYTES);
+        handle
+            .seek(SeekFrom::Start(offset))
+            .map_err(TextStoreError::from_io)?;
+        let mut buf = Vec::with_capacity(take.min(8 * 1024));
+        handle
+            .take(u64::try_from(take).unwrap_or(u64::MAX))
+            .read_to_end(&mut buf)
+            .map_err(TextStoreError::from_io)?;
+        Ok(buf)
+    }
+
+    fn len(&self, id: ContentId) -> TextResult<u64> {
+        let (_, file) = self.path_of(id);
+        let meta = fs::metadata(&file).map_err(|e| read_error(id, e))?;
+        Ok(meta.len())
     }
 
     fn delete(&self, id: ContentId) -> TextResult<()> {
@@ -260,6 +291,7 @@ mod tests {
         let dir = tmp_dir("roundtrip");
         let store = FileTextStore::open(&dir, 1024).unwrap();
         let id = ContentId(7);
+        assert_eq!(store.max_bytes(), 1024);
         assert!(!store.exists(id).unwrap());
         store.put(id, b"hello body").unwrap();
         assert!(store.exists(id).unwrap());
@@ -415,9 +447,44 @@ mod tests {
 
         let actual = used_of_file(&store.path_of(id).1);
         assert_eq!(store.used_bytes(), actual);
-        if store.exists(id).unwrap() {
-            assert_eq!(store.get(id).unwrap(), payload);
-        }
+        store.put(id, &payload).unwrap();
+        assert_eq!(store.get(id).unwrap(), payload);
+    }
+
+    #[test]
+    fn get_range_seeks_without_reading_the_whole_body() {
+        let dir = tmp_dir("range");
+        let store = FileTextStore::open(&dir, 4096).unwrap();
+        let id = ContentId(21);
+        let body = "0123456789abcdef".as_bytes();
+        store.put(id, body).unwrap();
+        assert_eq!(store.get_range(id, 0, 4).unwrap(), b"0123");
+        assert_eq!(store.get_range(id, 4, 4).unwrap(), b"4567");
+        assert_eq!(store.get_range(id, 15, 1).unwrap(), b"f");
+        assert_eq!(store.get_range(id, 16, 1).unwrap(), b"");
+        assert_eq!(store.get_range(id, 12, 99).unwrap(), b"cdef");
+        assert_eq!(store.get_range(id, 16, 0).unwrap(), b"");
+        assert!(store.get_range(id, 17, 1).is_err());
+        // Read-only mirror behaves identically.
+        let reader = FileTextStore::open_read_only(&dir).unwrap();
+        assert_eq!(reader.get_range(id, 8, 4).unwrap(), b"89ab");
+        assert_eq!(reader.len(id).unwrap(), 16);
+        assert!(matches!(
+            reader.len(ContentId(22)),
+            Err(TextStoreError::NotFound(_))
+        ));
+        assert_eq!(store.len(id).unwrap(), 16);
+    }
+
+    #[test]
+    fn get_range_is_capped_by_the_store_ceiling() {
+        let dir = tmp_dir("range-cap");
+        let store = FileTextStore::open(&dir, 256 * 1024).unwrap();
+        let id = ContentId(23);
+        let body = vec![b'x'; MAX_RANGE_BYTES + 1024];
+        store.put(id, &body).unwrap();
+        let got = store.get_range(id, 0, usize::MAX).unwrap();
+        assert_eq!(got.len(), MAX_RANGE_BYTES);
     }
 
     #[test]
@@ -456,6 +523,22 @@ mod tests {
     }
 
     #[test]
+    fn read_error_maps_notfound_and_other_failures() {
+        let id = ContentId(9);
+        assert!(matches!(
+            read_error(id, std::io::Error::from(std::io::ErrorKind::NotFound)),
+            TextStoreError::NotFound(found) if found == id
+        ));
+        assert!(matches!(
+            read_error(
+                id,
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+            ),
+            TextStoreError::Other(_)
+        ));
+    }
+
+    #[test]
     fn delete_directory_source_surfaces_error_and_preserves_usage() {
         let dir = tmp_dir("delete-dir");
         let store = FileTextStore::open(&dir, 16).unwrap();
@@ -475,10 +558,64 @@ mod tests {
         let dir = tmp_dir("open-file");
         let file = dir.join("not-a-store");
         fs::write(&file, b"body").unwrap();
-        let Err(err) = FileTextStore::open(&file, 16) else {
-            panic!("opening a regular file as a text-store directory must fail");
-        };
+        assert!(matches!(
+            FileTextStore::open(&file, 16),
+            Err(TextStoreError::Other(_))
+        ));
+    }
+
+    #[test]
+    fn read_only_open_ignores_foreign_files_in_shards() {
+        let dir = tmp_dir("read-only-foreign");
+        let writer = FileTextStore::open(&dir, 1024).unwrap();
+        let id = ContentId(3);
+        writer.put(id, b"body").unwrap();
+        fs::create_dir_all(dir.join("64")).unwrap();
+        fs::write(dir.join("64").join("notes.txt"), b"ignored").unwrap();
+
+        let reader = FileTextStore::open_read_only(&dir).unwrap();
+        assert_eq!(reader.used_bytes(), 4);
+        // Missing ids hit the NotFound arm of both prefix and range reads.
+        assert!(matches!(
+            reader.get_prefix(ContentId(404), 8),
+            Err(TextStoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            reader.get_range(ContentId(404), 0, 8),
+            Err(TextStoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn usage_accounting_overflow_is_rejected() {
+        let dir = tmp_dir("usage-overflow");
+        let store = FileTextStore::open(&dir, 1024).unwrap();
+        store.inner.lock().unwrap().used = u64::MAX;
+        let err = store.put(ContentId(1), b"x").unwrap_err();
+        assert!(
+            matches!(err, TextStoreError::Other(ref message) if message.contains("overflow")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn rename_failure_removes_the_temporary_file() {
+        let dir = tmp_dir("rename-fail");
+        let store = FileTextStore::open(&dir, 1024).unwrap();
+        let id = ContentId(5);
+        store.put(id, b"first").unwrap();
+        let (_, file) = store.path_of(id);
+        fs::remove_file(&file).unwrap();
+        // A directory at the destination makes rename fail on every platform.
+        fs::create_dir_all(&file).unwrap();
+        let tmp = file
+            .parent()
+            .unwrap()
+            .join(format!("{:016x}.{FILE_SUFFIX}.tmp", id.0));
+
+        let err = store.put(id, b"second").unwrap_err();
         assert!(matches!(err, TextStoreError::Other(_)));
+        assert!(!tmp.exists(), "failed rename must remove its temp file");
     }
 
     #[test]
