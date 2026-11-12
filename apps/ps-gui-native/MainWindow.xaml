@@ -840,12 +840,14 @@
                                 x:Name="PreviewBox"
                                 AutomationProperties.AutomationId="PreviewBox"
                                 Grid.Row="1"
-                                CornerRadius="8"
-                                Padding="12"
+                                CornerRadius="10"
+                                Padding="14"
+                                BorderBrush="{ThemeResource LauncherHairlineBrush}"
+                                BorderThickness="1"
                                 HorizontalAlignment="Stretch"
                                 VerticalAlignment="Stretch"
                                 Background="{ThemeResource LauncherPreviewFillBrush}">
-                                <Grid>
+                                <Grid ColumnSpacing="10">
                                     <!-- Two columns for a PDF page hit: the evidence text keeps the
                                          left band and the rendered page takes the right one.  A hit
                                          without a page leaves both controls spanning the full width,
@@ -863,9 +865,10 @@
                                         <TextBlock
                                             x:Name="DetailsPreview"
                                             AutomationProperties.AutomationId="EvidenceText"
-                                            FontSize="12"
-                                            LineHeight="18"
+                                            FontSize="13"
+                                            LineHeight="20"
                                             TextWrapping="Wrap"
+                                            IsTextSelectionEnabled="True"
                                             Foreground="{ThemeResource LauncherMetaValueBrush}" />
                                     </ScrollViewer>
                                     <Image
