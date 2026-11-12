@@ -183,6 +183,7 @@
 
     <ClInclude Include="BackgroundService.h" />
     <ClInclude Include="StagingEnvironment.h" />
+    <ClInclude Include="insights\SearchMatchHighlight.h" />
     <Midl Include="MainWindow.idl" />
 
     <Midl Include="ResultItem.idl" />

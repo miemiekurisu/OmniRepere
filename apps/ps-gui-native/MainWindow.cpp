@@ -22,6 +22,7 @@
 #include "insights/PreviewCache.h"
 #include "insights/PdfPageRender.h"
 #include "insights/ResultDedupe.h"
+#include "insights/SearchMatchHighlight.h"
 #include "insights/ResultRowNavigation.h"
 #include "insights/RenderPacing.h"
 #include "insights/RowReconcile.h"
@@ -883,6 +884,73 @@ namespace winrt::OmniRepere::implementation
             return nullptr;
         }
 
+        // Finds one of a realized row's two text bands by its XAML automation id.  The template
+        // owns those ids, so this is the same template walk FindRowMarquee does; it returns the
+        // TextBlock the highlighters are written on rather than the viewer that scrolls it.
+        TextBlock FindRowTextBlock(DependencyObject const& root, wchar_t const* automationId,
+            std::uint32_t depth)
+        {
+            constexpr std::uint32_t MaxTextWalkDepth = 24;
+            if (root == nullptr || automationId == nullptr || depth > MaxTextWalkDepth) {
+                return nullptr;
+            }
+            if (auto const block = root.try_as<TextBlock>()) {
+                if (Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(root)
+                    == winrt::hstring{ automationId }) {
+                    return block;
+                }
+            }
+            const std::int32_t count = Media::VisualTreeHelper::GetChildrenCount(root);
+            for (std::int32_t index = 0; index < count; ++index) {
+                if (auto const found = FindRowTextBlock(
+                        Media::VisualTreeHelper::GetChild(root, index), automationId, depth + 1)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        }
+
+        // Rebuilds the row's highlighters from the text it is actually showing.  LocationText holds
+        // the middle-elided path rather than the raw one, so reading the TextBlock is the only way
+        // the ranges line up with what a reader sees.  Clear first: the block is recycled, and the
+        // previous row's ranges would otherwise stay attached to this one's string.
+        void ApplyTextHighlight(TextBlock const& block, winrt::hstring const& text,
+            std::wstring_view query, Media::SolidColorBrush const& exactBrush,
+            Media::SolidColorBrush const& similarBrush)
+        {
+            if (!block) {
+                return;
+            }
+            block.TextHighlighters().Clear();
+            if (query.empty() || text.empty()) {
+                return;
+            }
+            const auto spans = omni::insights::FindMatchHighlights(
+                std::wstring_view{ text.c_str(), text.size() }, query);
+            if (spans.empty()) {
+                return;
+            }
+            Microsoft::UI::Xaml::Documents::TextHighlighter exact{};
+            exact.Foreground(exactBrush);
+            Microsoft::UI::Xaml::Documents::TextHighlighter similar{};
+            similar.Foreground(similarBrush);
+            for (auto const& span : spans) {
+                const Microsoft::UI::Xaml::Documents::TextRange range{ span.start, span.length };
+                if (span.kind == omni::insights::MatchHighlightKind::Exact) {
+                    exact.Ranges().Append(range);
+                }
+                else {
+                    similar.Ranges().Append(range);
+                }
+            }
+            if (exact.Ranges().Size() > 0) {
+                block.TextHighlighters().Append(exact);
+            }
+            if (similar.Ranges().Size() > 0) {
+                block.TextHighlighters().Append(similar);
+            }
+        }
+
         // Whether the row at `index` is already inside the list viewport.  `ScrollIntoView` costs
         // about 19 ms here whatever it is asked to do -- it is a realization-and-scroll request, not
         // a no-op when the row happens to be on screen already -- and every arrow key plus every
@@ -1390,6 +1458,14 @@ namespace winrt::OmniRepere::implementation
         bool rowNamesDirty = false;
         bool rowNamesAttached = false;
         winrt::event_token rowNamesToken{};
+        // The query the realized rows are painted against, plus the two brushes the highlighters
+        // hand to TextRange.  UI-thread-only: RenderResults stamps the query, WireItemContainer
+        // reads it, and no brush crosses a worker boundary.
+        std::wstring highlightQuery;
+        Media::SolidColorBrush exactHighlightBrush{ nullptr };
+        Media::SolidColorBrush similarHighlightBrush{ nullptr };
+        bool highlightBrushesDark = false;
+        bool highlightBrushesValid = false;
         // The render coalescer: one slot for the newest frame that has not been painted, whether its
         // trip to the UI thread is still queued, and when the last pass actually ran.  Under `mutex`
         // because the search worker fills the slot and the UI thread drains it.
@@ -2253,6 +2329,10 @@ namespace winrt::OmniRepere::implementation
                 : implementation->theme == insights::GuiTheme::Dark ? ElementTheme::Dark
                 : ElementTheme::Default);
         }
+        // The highlight brushes are literal colors, so a theme switch invalidates them; the first
+        // row pass after this rebuilds the pair against ActualTheme.
+        implementation->highlightBrushesValid = false;
+        implementation->rowNamesDirty = true;
         ApplyDensity();
         implementation->hoverTimer.Interval(std::chrono::milliseconds{ implementation->hoverDelayMs == 0
             ? 1 : static_cast<int>(implementation->hoverDelayMs) });
@@ -2603,6 +2683,10 @@ namespace winrt::OmniRepere::implementation
                 : theme == insights::GuiTheme::Dark ? ElementTheme::Dark
                 : ElementTheme::Default);
         }
+        // Same invalidation as the reload path: the pair is built from ActualTheme, which the
+        // RequestedTheme write above has just changed.
+        implementation->highlightBrushesValid = false;
+        implementation->rowNamesDirty = true;
         ApplyDensity();
         if (implementation->hoverTimer) {
             implementation->hoverTimer.Interval(std::chrono::milliseconds{
@@ -4690,6 +4774,15 @@ namespace winrt::OmniRepere::implementation
                 }
             }
         }
+        // Rows are painted against the question they answer.  A streamed frame can arrive while
+        // the person is already typing the next word, so the query is stamped from the generation
+        // under the lock above rather than read from the input box down here.  A change owes a
+        // naming pass even when the row objects themselves did not move, because the highlighters
+        // live on the containers and not on the bound items.
+        if (implementation->highlightQuery != batchQuery) {
+            implementation->highlightQuery = batchQuery;
+            implementation->rowNamesDirty = true;
+        }
         // A page window belongs to an answer, not to a render pass.  A new generation is a new
         // question and a different type tab is a different narrowing of it, so either one starts
         // again at the top of its own answer; a later frame for the same question -- the streamed
@@ -5902,6 +5995,56 @@ namespace winrt::OmniRepere::implementation
         if (container.IsHitTestVisible() == blank) {
             container.IsHitTestVisible(!blank);
         }
+        // The row is painted from the query of the answer it belongs to, not from whatever the
+        // input box holds by the time layout runs: a recycled container can outlive a keystroke,
+        // and reading the live text there would paint the next question onto the previous answer.
+        const std::wstring_view query = implementation->highlightQuery;
+        if (blank || query.empty()) {
+            if (auto block = FindRowTextBlock(container, L"TitleText", 0)) {
+                if (block.TextHighlighters().Size() > 0) {
+                    block.TextHighlighters().Clear();
+                }
+            }
+            if (auto block = FindRowTextBlock(container, L"LocationText", 0)) {
+                if (block.TextHighlighters().Size() > 0) {
+                    block.TextHighlighters().Clear();
+                }
+            }
+            return;
+        }
+        EnsureHighlightBrushes();
+        if (auto block = FindRowTextBlock(container, L"TitleText", 0)) {
+            ApplyTextHighlight(block, block.Text(), query,
+                implementation->exactHighlightBrush, implementation->similarHighlightBrush);
+        }
+        if (auto block = FindRowTextBlock(container, L"LocationText", 0)) {
+            ApplyTextHighlight(block, block.Text(), query,
+                implementation->exactHighlightBrush, implementation->similarHighlightBrush);
+        }
+    }
+
+    void MainWindow::EnsureHighlightBrushes()
+    {
+        if (!implementation) {
+            return;
+        }
+        // The two colors are theme pairs rather than one pair with opacity: red and blue both have
+        // to keep their contrast on a light card and on the dark surface, and a single hue that
+        // happened to read on both would be too pale on one of them.  Reading ActualTheme resolves
+        // ElementTheme::Default, which is what the window runs with when the person follows the
+        // system theme.
+        const bool dark = RootGrid().ActualTheme() == ElementTheme::Dark;
+        if (implementation->highlightBrushesValid && implementation->highlightBrushesDark == dark) {
+            return;
+        }
+        implementation->highlightBrushesDark = dark;
+        implementation->highlightBrushesValid = true;
+        implementation->exactHighlightBrush = Media::SolidColorBrush{
+            dark ? Windows::UI::Color{ 0xFF, 0xFF, 0x6B, 0x6B }
+                 : Windows::UI::Color{ 0xFF, 0xC4, 0x2B, 0x1C } };
+        implementation->similarHighlightBrush = Media::SolidColorBrush{
+            dark ? Windows::UI::Color{ 0xFF, 0x4C, 0xC2, 0xFF }
+                 : Windows::UI::Color{ 0xFF, 0x00, 0x78, 0xD4 } };
     }
 
     // Give every realized row the name of the row it is showing.
@@ -8495,6 +8638,9 @@ namespace winrt::OmniRepere::implementation
             implementation->rowCollection.Clear();
             ResultList().SelectedIndex(-1);
         }
+        // The rows that carried these ranges are gone; the query goes with them so a container
+        // released into the pool cannot be handed a stale plan when it is placed again.
+        implementation->highlightQuery.clear();
     }
 
     // The tallest card the surface may commit to right now.  Guide 2.6 makes the ceiling a property

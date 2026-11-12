@@ -22,6 +22,7 @@
 #include "insights/PreviewDecode.h"
 #include "insights/PdfPageRender.h"
 #include "insights/ResultDedupe.h"
+#include "insights/SearchMatchHighlight.h"
 #include "insights/ResultRowNavigation.h"
 #include "insights/RenderPacing.h"
 #include "insights/TypeFilter.h"
@@ -11462,6 +11463,274 @@ namespace omni::diagnostics
         }
     }
 
+    // Result-row match highlighting.  Red is a term the row spells out; blue is an ASCII near-miss
+    // of a plain query.  The interesting edges are the n-gram window, whole-word needles, the
+    // explicit syntax that turns fuzzy off, and the surrogate boundary the spans must not cut.
+    void RunSearchMatchHighlight()
+    {
+        auto const spans = [](std::wstring_view text, std::wstring_view query)
+        {
+            return FindMatchHighlights(text, query);
+        };
+
+        Check(spans(L"", L"report").empty(), L"hl.empty_text_is_empty");
+        Check(spans(L"report.txt", L"").empty(), L"hl.empty_query_is_empty");
+        Check(FindMatchHighlights(L"report.txt", MatchHighlightPlan{}).empty(),
+            L"hl.empty_plan_is_empty");
+        Check(BuildMatchHighlightPlan(L"").Empty(), L"hl.empty_plan_builds_nothing");
+
+        {
+            const auto out = spans(L"\u5e74\u5ea6\u62a5\u544a2024.pdf", L"\u62a5\u544a");
+            CheckCount(out.size(), 1u, L"hl.cjk_exact_is_one_span");
+            Check(out.size() == 1u && out[0].start == 2 && out[0].length == 2,
+                L"hl.cjk_exact_range");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.cjk_exact_is_red");
+        }
+        {
+            const auto out = spans(L"AnnualReport.PDF", L"report");
+            CheckCount(out.size(), 1u, L"hl.ascii_case_fold_is_one_span");
+            Check(out.size() == 1u && out[0].start == 6 && out[0].length == 6,
+                L"hl.ascii_case_fold_range");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.ascii_case_fold_is_red");
+        }
+        {
+            const auto out = spans(L"reprot.txt", L"report");
+            CheckCount(out.size(), 1u, L"hl.fuzzy_is_one_span");
+            Check(out.size() == 1u && out[0].start == 0 && out[0].length == 6,
+                L"hl.fuzzy_range");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Similar,
+                L"hl.fuzzy_is_blue");
+        }
+        {
+            const auto out = spans(L"tst.txt", L"test");
+            CheckCount(out.size(), 1u, L"hl.short_token_allows_one_edit");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Similar,
+                L"hl.short_token_is_blue");
+        }
+        {
+            const auto out = spans(L"tssst.txt", L"test");
+            Check(out.empty(), L"hl.short_token_rejects_two_edits");
+        }
+        {
+            const auto out = spans(L"abxdef.txt", L"abcdef");
+            CheckCount(out.size(), 1u, L"hl.long_token_allows_two_edits");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Similar,
+                L"hl.long_token_is_blue");
+        }
+        {
+            const auto out = spans(L"\u62a5\u544a", L"\u62a5\u9ad8");
+            Check(out.empty(), L"hl.cjk_is_never_fuzzy");
+        }
+        {
+            const auto out = spans(L"report.txt", L"report");
+            CheckCount(out.size(), 1u, L"hl.exact_preempts_blue");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.exact_preempts_blue_kind");
+        }
+        {
+            const auto out = spans(L"foo bar.txt", L"foo -bar");
+            CheckCount(out.size(), 1u, L"hl.negated_term_is_not_painted");
+            Check(out.size() == 1u && out[0].start == 0 && out[0].kind
+                == MatchHighlightKind::Exact, L"hl.negated_term_keeps_positive_one");
+        }
+        {
+            const auto out = spans(L"foo bar.txt", L"foo | bar");
+            CheckCount(out.size(), 2u, L"hl.or_paints_both_terms");
+            Check(out.size() == 2u && out[0].start == 0 && out[1].start == 4,
+                L"hl.or_ranges");
+            Check(BuildMatchHighlightPlan(L"foo | bar").explicitSyntax,
+                L"hl.or_sets_explicit_syntax");
+        }
+        {
+            const auto out = spans(L"reprot foo.txt", L"foo -report");
+            CheckCount(out.size(), 1u, L"hl.explicit_syntax_disables_blue");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.explicit_syntax_keeps_red");
+        }
+        {
+            const auto out = spans(L"annual report 2024.txt", L"\"annual report\"");
+            CheckCount(out.size(), 1u, L"hl.quoted_phrase_is_one_span");
+            Check(out.size() == 1u && out[0].start == 0 && out[0].length == 13,
+                L"hl.quoted_phrase_range");
+        }
+        {
+            const auto out = spans(L"foo.txt", L"!!foo");
+            CheckCount(out.size(), 1u, L"hl.double_negation_cancels");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.double_negation_is_red");
+        }
+        {
+            const auto out = spans(L"\u62a5.txt", L"\u62a5");
+            Check(out.empty(), L"hl.single_cjk_is_below_ngram_floor");
+        }
+        {
+            const std::wstring nine =
+                L"\u8fd9\u662f\u4e5d\u4e2a\u6c49\u5b57\u6d4b\u8bd5\u7528\u7684";
+            Check(spans(nine, nine).empty(), L"hl.long_cjk_term_has_no_ngram");
+        }
+        {
+            const auto out = spans(L"IMG-2024.jpg", L"IMG-2024");
+            CheckCount(out.size(), 2u, L"hl.ascii_runs_split_into_two_terms");
+            Check(out.size() == 2u && out[0].start == 0 && out[0].length == 3
+                && out[1].start == 4 && out[1].length == 4, L"hl.ascii_run_ranges");
+        }
+        {
+            const auto plan = BuildMatchHighlightPlan(L"verylongword");
+            CheckCount(plan.exact.size(), 1u, L"hl.long_ascii_is_one_needle");
+            Check(plan.exact.size() == 1u && plan.exact[0].wholeWord,
+                L"hl.long_ascii_is_whole_word");
+            // Isolate the red pass: a substring must not be red.  The blue pass is a separate
+            // question (the engine's fuzzy fallback is ASCII-wide) and is checked below.
+            MatchHighlightPlan redOnly = plan;
+            redOnly.similar.clear();
+            const auto inside = FindMatchHighlights(L"averylongwordb.txt", redOnly);
+            Check(inside.empty(), L"hl.whole_word_rejects_substring");
+            const auto exact = FindMatchHighlights(L"verylongword.txt", plan);
+            CheckCount(exact.size(), 1u, L"hl.whole_word_accepts_the_word");
+        }
+        {
+            // The quoted phrase pre-add must not undo the whole-word demand of a single token
+            // past the n-gram ceiling: the engine cannot reach "averylongwordb" from this query.
+            const auto plan = BuildMatchHighlightPlan(L"\"verylongword\"");
+            Check(plan.exact.size() == 1u && plan.exact[0].wholeWord,
+                L"hl.quoted_long_token_is_whole_word");
+            Check(spans(L"averylongwordb.txt", L"\"verylongword\"").empty(),
+                L"hl.quoted_whole_word_rejects_substring");
+            const auto out = spans(L"verylongword.txt", L"\"verylongword\"");
+            CheckCount(out.size(), 1u, L"hl.quoted_whole_word_accepts_token");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.quoted_whole_word_is_red");
+        }
+        {
+            MatchHighlightPlan plan;
+            AddExactNeedle(plan, L"abcdefghij", false);
+            AddExactNeedle(plan, L"ABCDEFGHIJ", true);
+            Check(plan.exact.size() == 1u, L"hl.needle_merge_dedups_folded_spelling");
+            Check(plan.exact.size() == 1u && plan.exact[0].wholeWord,
+                L"hl.needle_merge_keeps_stricter_reading");
+        }
+        {
+            // A term past the ngram ceiling has no exact substring arm, so the engine can only
+            // reach this row through the ASCII fuzzy fallback: blue, never red.
+            const auto out = spans(L"verylongword.txt", L"verylongwordx");
+            CheckCount(out.size(), 1u, L"hl.long_query_near_miss_is_one_span");
+            Check(out.size() == 1u && out[0].start == 0 && out[0].length == 12
+                && out[0].kind == MatchHighlightKind::Similar,
+                L"hl.long_query_near_miss_is_blue");
+        }
+        {
+            const auto out = spans(L"report-report.txt", L"report");
+            CheckCount(out.size(), 2u, L"hl.repeated_term_is_two_spans");
+            Check(out.size() == 2u && out[0].start == 0 && out[1].start == 7,
+                L"hl.repeated_term_ranges");
+        }
+        {
+            std::wstring text;
+            for (int index = 0; index < 100; ++index) {
+                text += L"ab ";
+            }
+            const auto out = spans(text, L"ab");
+            CheckCount(out.size(), MaxHighlightOccurrencesPerNeedle,
+                L"hl.occurrence_cap_is_enforced");
+        }
+        {
+            std::wstring query;
+            for (int index = 0; index < 40; ++index) {
+                query += L"q" + std::to_wstring(index) + L" ";
+            }
+            const auto plan = BuildMatchHighlightPlan(query);
+            Check(plan.exact.size() <= MaxHighlightTerms, L"hl.term_cap_is_enforced");
+        }
+        {
+            const std::wstring huge(9000, L'a');
+            const auto out = spans(huge, L"aaaa");
+            Check(out.size() <= MaxHighlightSpans, L"hl.text_cap_bounds_spans");
+            bool inside = true;
+            for (auto const& span : out) {
+                inside = inside && span.start >= 0
+                    && static_cast<std::size_t>(span.start)
+                        + static_cast<std::size_t>(span.length) <= MaxHighlightTextUnits;
+            }
+            Check(inside, L"hl.text_cap_bounds_ranges");
+        }
+        {
+            const std::wstring huge(5000, L'a');
+            Check(BuildMatchHighlightPlan(huge).Empty(), L"hl.query_cap_builds_nothing");
+        }
+        {
+            const std::wstring text = L"a\U0001F600b";
+            std::vector<MatchHighlightSpan> out;
+            AppendSpan(out, text, 1, 2, MatchHighlightKind::Exact);
+            CheckCount(out.size(), 1u, L"hl.surrogate_pair_is_kept_whole");
+            Check(out.size() == 1u && out[0].length == 2,
+                L"hl.surrogate_pair_length");
+            std::vector<MatchHighlightSpan> half;
+            AppendSpan(half, text, 1, 1, MatchHighlightKind::Exact);
+            Check(half.empty(), L"hl.surrogate_half_is_dropped");
+            AppendSpan(out, text, text.size(), 3, MatchHighlightKind::Exact);
+            CheckCount(out.size(), 1u, L"hl.out_of_range_span_is_ignored");
+            AppendSpan(out, text, 0, 0, MatchHighlightKind::Exact);
+            CheckCount(out.size(), 1u, L"hl.zero_length_span_is_ignored");
+        }
+        {
+            const auto plan = BuildMatchHighlightPlan(L"report 2024");
+            CheckCount(FindMatchHighlights(L"2024 report.txt", plan).size(),
+                FindMatchHighlights(L"2024 report.txt", L"report 2024").size(),
+                L"hl.plan_and_query_overloads_agree");
+        }
+        {
+            // Deterministic property sweep: whatever the units, every span stays inside the text
+            // and no range starts or ends between the two halves of a surrogate pair.
+            // BMP only: MSVC's wchar_t is 16 bits, so an emoji cannot be a character literal.
+            // The astral boundary is covered by the explicit surrogate-pair case above.
+            constexpr wchar_t alphabet[] = { L'a', L'b', L'C', L'1', L'-', L' ',
+                L'\u62a5', L'\u544a', L'.', L'\u4e2d' };
+            std::uint32_t state = 0x5EED1234u;
+            for (int iteration = 0; iteration < 400; ++iteration) {
+                std::wstring text;
+                std::wstring query;
+                state = state * 1664525u + 1013904223u;
+                const std::size_t textLength = state % 48u;
+                for (std::size_t index = 0; index < textLength; ++index) {
+                    state = state * 1664525u + 1013904223u;
+                    text += alphabet[state % (sizeof(alphabet) / sizeof(alphabet[0]))];
+                }
+                const std::size_t queryLength = 1u + (state % 12u);
+                for (std::size_t index = 0; index < queryLength; ++index) {
+                    state = state * 1664525u + 1013904223u;
+                    query += alphabet[state % (sizeof(alphabet) / sizeof(alphabet[0]))];
+                }
+                const auto out = FindMatchHighlights(text, query);
+                bool valid = out.size() <= MaxHighlightSpans;
+                for (auto const& span : out) {
+                    if (span.start < 0 || span.length <= 0) {
+                        valid = false;
+                        continue;
+                    }
+                    const std::size_t start = static_cast<std::size_t>(span.start);
+                    const std::size_t end = start + static_cast<std::size_t>(span.length);
+                    if (end > text.size()) {
+                        valid = false;
+                        continue;
+                    }
+                    if (start > 0 && text[start] >= 0xDC00 && text[start] <= 0xDFFF
+                        && text[start - 1] >= 0xD800 && text[start - 1] <= 0xDBFF) {
+                        valid = false;
+                    }
+                    if (end > 0 && end < text.size() && text[end - 1] >= 0xD800
+                        && text[end - 1] <= 0xDBFF && text[end] >= 0xDC00
+                        && text[end] <= 0xDFFF) {
+                        valid = false;
+                    }
+                }
+                Check(valid, L"hl.property_spans_stay_inside_text",
+                    L"iteration=" + std::to_wstring(iteration));
+            }
+        }
+    }
+
     int RunLogicProbe()
     {
         const ProbeArguments arguments = ParseArguments();
@@ -11522,6 +11791,7 @@ namespace omni::diagnostics
         matched = run(L"previewcache", RunPreviewCache) || matched;
         matched = run(L"pdfpage", RunPdfPageRender) || matched;
         matched = run(L"resultdedupe", RunResultDedupe) || matched;
+        matched = run(L"searchhighlight", RunSearchMatchHighlight) || matched;
         matched = run(L"marquee", RunMarquee) || matched;
         matched = run(L"prompt", RunAnalysisPrompt) || matched;
         matched = run(L"rownavigation", RunResultRowNavigation) || matched;
@@ -11570,6 +11840,7 @@ namespace omni::diagnostics
             RunPreviewCache();
             RunPdfPageRender();
             RunResultDedupe();
+            RunSearchMatchHighlight();
             RunMarquee();
             RunAnalysisPrompt();
             RunResultRowNavigation();

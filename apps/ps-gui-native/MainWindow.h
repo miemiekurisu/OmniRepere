@@ -388,6 +388,10 @@ namespace winrt::OmniRepere::implementation
         void ApplyShellIcons();
         void WireItemContainer(Microsoft::UI::Xaml::Controls::ListViewItem const& container,
             winrt::OmniRepere::ResultItem const& item);
+        // Result-row match highlighting: one red brush for a term the row spells out and one blue
+        // brush for an ASCII near-miss, rebuilt lazily when the effective theme changes.  UI thread
+        // only, like every other brush this window owns.
+        void EnsureHighlightBrushes();
         // Name the realized rows from the containers that show them, once the list has been laid
         // out.  Owed by SyncRowSlots and by the container-changing event.
         void SyncRowNames();
