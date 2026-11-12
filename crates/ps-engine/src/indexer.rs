@@ -142,6 +142,38 @@ struct LaneSeg {
     /// index under the dedicated `ocr` field so evidence labels them "OCR"
     /// (doc §11.2/§32); all other lanes use the generic `body` field.
     origin: SegmentOrigin,
+    /// PR-5.2: source-pixel geometry of the OCR lines that produced this
+    /// segment, when the lane had one. Persisted in the PR-4 segment map
+    /// (format v2) so a hit preview can highlight the matched lines
+    /// without re-running OCR. `None` keeps every non-OCR lane unchanged.
+    geometry: Option<OcrSegGeometry>,
+}
+
+/// One OCR line rectangle in source pixels (PR-5.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OcrLineBox {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+/// Geometry of one admitted OCR segment: the decoded image size the boxes
+/// were measured in plus the rectangles of the segment's lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OcrSegGeometry {
+    image_w: u32,
+    image_h: u32,
+    lines: Vec<OcrLineBox>,
+}
+
+/// One admitted OCR line: searchable text plus the geometry of the source
+/// line it was read from. Geometry is `None` when the image size or the
+/// rectangle is degenerate, and the preview then shows text only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OcrSegText {
+    text: String,
+    geometry: Option<OcrSegGeometry>,
 }
 
 /// Which lexical field a segment's text is indexed under.
@@ -176,19 +208,21 @@ struct SegmentTailOutcome {
 /// doc §11.2/§32), then L1 concept aliases and L2 captions (generic body).
 /// Kept pure so the lane ordering + origin tagging is unit-testable
 /// without a model plane.
-fn photo_lane_segments(ocr: &[String], concept: &[String], caption: &[String]) -> Vec<LaneSeg> {
+fn photo_lane_segments(ocr: &[OcrSegText], concept: &[String], caption: &[String]) -> Vec<LaneSeg> {
     let mut segments = Vec::with_capacity(ocr.len() + concept.len() + caption.len());
-    segments.extend(ocr.iter().map(|text| LaneSeg {
+    segments.extend(ocr.iter().map(|seg| LaneSeg {
         section: String::new(),
-        text: text.clone(),
+        text: seg.text.clone(),
         start_s: None,
         origin: SegmentOrigin::Ocr,
+        geometry: seg.geometry.clone(),
     }));
     segments.extend(concept.iter().chain(caption.iter()).map(|text| LaneSeg {
         section: String::new(),
         text: text.clone(),
         start_s: None,
         origin: SegmentOrigin::Semantic,
+        geometry: None,
     }));
     segments
 }
@@ -199,9 +233,9 @@ fn photo_lane_segments(ocr: &[String], concept: &[String], caption: &[String]) -
 /// The VLM caption lane post-dates the vector feed, so captions must be
 /// added here explicitly or the strongest visual text never becomes
 /// semantically searchable.
-fn photo_vector_slice(ocr: &[String], caption: &[String]) -> Vec<String> {
+fn photo_vector_slice(ocr: &[OcrSegText], caption: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(ocr.len() + caption.len());
-    out.extend_from_slice(ocr);
+    out.extend(ocr.iter().map(|seg| seg.text.clone()));
     out.extend_from_slice(caption);
     out
 }
@@ -1903,6 +1937,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             && self.analysis_plane_snapshot().is_none()
     }
 
+    /// PR-5.2 scanned-PDF counterpart of `photo_light_defers_heavy`: the light
+    /// plane carries no OCR session (`Engine::open` builds it with `ocr: None`),
+    /// so an async heavy pass must hand the page scans to the worker instead of
+    /// paying a guaranteed-empty OCR attempt. `ocr == false` is a deliberate
+    /// metadata-only configuration and stays synchronous.
+    fn scanned_pdf_defers_heavy(&self) -> bool {
+        self.config.ocr && self.photo_light_defers_heavy()
+    }
+
     /// Read the injected plane ONLY from the thread that armed it. Thread
     /// identity is the cheapest scope that holds: every lane downstream
     /// (`photo_frame_pipeline`, `l2_caption`, `embed_photo_clip`,
@@ -3564,6 +3607,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             text: text.clone(),
                             start_s: *start_s,
                             origin: SegmentOrigin::Asr,
+                            geometry: None,
                         })
                         .collect();
                     let out = self.segment_docs_tail(
@@ -3723,6 +3767,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             text: scene.text.clone(),
                             start_s: Some(scene.start_s),
                             origin: SegmentOrigin::Text,
+                            geometry: None,
                         }));
                     }
                 }
@@ -3756,6 +3801,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         text: text.clone(),
                         start_s: None,
                         origin: SegmentOrigin::Semantic,
+                        geometry: None,
                     }));
                     visual_captions = Some(frame_segs);
                 }
@@ -3776,6 +3822,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         text: text.clone(),
                         start_s: *start_s,
                         origin: SegmentOrigin::Asr,
+                        geometry: None,
                     }));
                 }
                 if engaged {
@@ -3965,13 +4012,43 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 text: text.clone(),
                 start_s: None,
                 origin: SegmentOrigin::Text,
+                geometry: None,
             })
             .collect();
         // Scanned PDF (doc §28 Tier 0): when the born-digital text lane came up
         // EMPTY, OCR the page scans through the SAME photo OCR pipeline. A
         // text-layer-present PDF short-circuits right here (no OCR paid).
+        //
+        // ADR-HEAVY-001: the light ingest plane has no OCR session by design
+        // (`Engine::open` builds it with `ocr: None`), so on an async heavy
+        // configuration the light pass can never OCR a scanned page itself.
+        // Route the file through the SAME durable-heavy handshake photos use:
+        // the pending row lands with this batch, and the worker re-runs the
+        // full upsert with its injected plane, where `scanned_pdf_segments`
+        // sees the live OCR session. The shared `PhotoAnalyze` kind is reused
+        // because the job body is identical (arm plane -> `force_rescan`);
+        // the pending key carries no kind, and a path is either a photo or a
+        // PDF, so the two can never collide on one object.
         if segments.is_empty() && ext == "pdf" {
-            segments = self.scanned_pdf_segments(plan);
+            if self.scanned_pdf_defers_heavy() {
+                heavy_state_rows.push((
+                    crate::state::heavy_pending_key(self.root_id, plan.object_id),
+                    crate::state::heavy_pending_encode_path(&plan.path),
+                ));
+                heavy_state_removes.push(crate::state::heavy_done_key(
+                    self.root_id,
+                    plan.object_id,
+                    crate::state::HEAVY_DONE_KIND_PHOTO,
+                ));
+                heavy_enqueues.push(PlannedHeavyEnqueue {
+                    root_id: self.root_id,
+                    object_id: plan.object_id,
+                    kind: crate::heavy::HeavyKind::PhotoAnalyze,
+                    path: plan.path.clone(),
+                });
+            } else {
+                segments = self.scanned_pdf_segments(plan);
+            }
         }
         let out = self.segment_docs_tail(
             plan,
@@ -4024,6 +4101,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // or ends on a separator; entries stay ordered and non-overlapping,
         // which the decoder re-validates on read.
         let mut map_entries: Vec<SegmentEntry> = Vec::with_capacity(capped);
+        // PR-5.2: parallel overlay vector, `None` for every lane that did
+        // not measure geometry (all text/document/speech lanes).
+        let mut map_geometry: Vec<Option<crate::segmentmap::SegmentGeometry>> =
+            Vec::with_capacity(capped);
         let mut timeline_rows: Vec<crate::timeline::TimelineRow> = Vec::new();
         if capped > 0 {
             for (seg_no, segment) in segments.iter().take(capped).enumerate() {
@@ -4093,6 +4174,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         len,
                         label: segment.section.clone(),
                     });
+                    map_geometry.push(segment.geometry.as_ref().map(|geometry| {
+                        crate::segmentmap::SegmentGeometry {
+                            image_w: geometry.image_w,
+                            image_h: geometry.image_h,
+                            lines: geometry
+                                .lines
+                                .iter()
+                                .map(|line| crate::segmentmap::SegmentLineBox {
+                                    x0: line.x0,
+                                    y0: line.y0,
+                                    x1: line.x1,
+                                    y1: line.y1,
+                                })
+                                .collect(),
+                        }
+                    }));
                 }
             }
             for source in [
@@ -4152,10 +4249,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // PR-4: only a committed non-empty body gets a map — a map whose
         // body was dropped could never serve a preview and would only leak.
         let segment_map = match (&body, &text) {
-            (Some(bytes), TextOutcome::Put(_)) => Some(crate::segmentmap::encode(&SegmentMap {
+            (Some(bytes), TextOutcome::Put(_)) => crate::segmentmap::encode(&SegmentMap {
                 body_len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                 entries: map_entries,
-            })),
+                geometry: map_geometry,
+            }),
             _ => None,
         };
         segment_ops.push((
@@ -4208,7 +4306,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         &self,
         ext: &str,
         frame: &ps_media::photo::PhotoFrame,
-    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+    ) -> (Vec<OcrSegText>, Vec<String>, Vec<String>) {
         if !ps_media::photo::is_photo_ext(ext) {
             return (Vec::new(), Vec::new(), Vec::new());
         }
@@ -4229,7 +4327,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         plane_arg: Option<&Arc<crate::ModelPlane>>,
         object_id: u64,
     ) -> (
-        Vec<String>,
+        Vec<OcrSegText>,
         Vec<String>,
         Vec<String>,
         Vec<ps_concepts::ConceptHit>,
@@ -4261,7 +4359,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         plane_arg: Option<&Arc<crate::ModelPlane>>,
         object_id: u64,
     ) -> (
-        Vec<String>,
+        Vec<OcrSegText>,
         Vec<String>,
         Vec<String>,
         Vec<ps_concepts::ConceptHit>,
@@ -4303,10 +4401,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     None
                 }
             };
-            Self::ocr_body_admitted(
+            Self::ocr_admitted_with_boxes(
                 lines.as_deref().unwrap_or(&[]),
                 self.config.ocr_min_line_conf,
                 self.config.ocr_min_body_chars,
+                w,
+                h,
             )
         } else {
             Vec::new()
@@ -4401,16 +4501,19 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     continue;
                 }
             };
-            let admitted = Self::ocr_body_admitted(
+            let admitted = Self::ocr_admitted_with_boxes(
                 &lines,
                 self.config.ocr_min_line_conf,
                 self.config.ocr_min_body_chars,
+                w,
+                h,
             );
-            segments.extend(admitted.into_iter().map(|text| LaneSeg {
+            segments.extend(admitted.into_iter().map(|seg| LaneSeg {
                 section: format!("page-{page_no}"),
-                text,
+                text: seg.text,
                 start_s: None,
                 origin: SegmentOrigin::Ocr,
+                geometry: seg.geometry,
             }));
         }
         segments
@@ -4555,23 +4658,78 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// lost them from the index entirely; the lock-screen noise ruling is
     /// unaffected because pure digits, pure letters and punctuation-split
     /// date/clock fragments never qualify.
+    #[cfg(test)]
     pub(crate) fn ocr_body_admitted(
         lines: &[(ps_model::ocr::TextBox, ps_model::ocr::OcrLine)],
         floor: f32,
         min_chars: usize,
     ) -> Vec<String> {
-        let text_lines: Vec<String> = lines
+        // `image_w == 0` marks "geometry not requested": the wrapper keeps
+        // the historical text-only contract, and the pipe that does want
+        // overlay geometry calls `ocr_admitted_with_boxes` with the frame
+        // size it decoded.
+        Self::ocr_admitted_with_boxes(lines, floor, min_chars, 0, 0)
+            .into_iter()
+            .map(|seg| seg.text)
+            .collect()
+    }
+
+    /// Admission gate plus per-line source geometry (PR-5.2). Same filter
+    /// order and same whole-image `min_chars` / identifier exception as
+    /// [`Self::ocr_body_admitted`]; each admitted line additionally carries
+    /// the pixel rectangle it was recognized in, quantized against the
+    /// decoded `image_w` x `image_h`. A degenerate frame or rectangle
+    /// yields `geometry: None` for that line, so the preview degrades to
+    /// text-only instead of painting a bogus box.
+    pub(crate) fn ocr_admitted_with_boxes(
+        lines: &[(ps_model::ocr::TextBox, ps_model::ocr::OcrLine)],
+        floor: f32,
+        min_chars: usize,
+        image_w: u32,
+        image_h: u32,
+    ) -> Vec<OcrSegText> {
+        let kept: Vec<(&ps_model::ocr::TextBox, String)> = lines
             .iter()
             .filter(|(_, line)| line.conf >= floor)
-            .map(|(_, line)| line.text.trim().to_owned())
-            .filter(|text| !text.is_empty())
+            .map(|(box_, line)| (box_, line.text.trim().to_owned()))
+            .filter(|(_, text)| !text.is_empty())
             .collect();
-        let total: usize = text_lines.iter().map(|t| t.chars().count()).sum();
-        if total < min_chars && !Self::has_high_value_ascii_id(&text_lines) {
+        let total: usize = kept.iter().map(|(_, text)| text.chars().count()).sum();
+        let texts: Vec<&str> = kept.iter().map(|(_, text)| text.as_str()).collect();
+        if total < min_chars && !Self::has_high_value_ascii_id_strs(texts.iter().copied()) {
             Vec::new()
         } else {
-            text_lines
+            kept.into_iter()
+                .map(|(box_, text)| OcrSegText {
+                    text,
+                    geometry: Self::ocr_line_geometry(box_, image_w, image_h),
+                })
+                .collect()
         }
+    }
+
+    /// One-line overlay geometry, quantized to source pixels. `None` when
+    /// the frame size is unknown or the clamped rectangle has no area.
+    fn ocr_line_geometry(
+        rect: &ps_model::ocr::TextBox,
+        image_w: u32,
+        image_h: u32,
+    ) -> Option<OcrSegGeometry> {
+        if image_w == 0 || image_h == 0 {
+            return None;
+        }
+        let x0 = crate::ocrbbox::quantize(rect.x0, image_w);
+        let y0 = crate::ocrbbox::quantize(rect.y0, image_h);
+        let x1 = crate::ocrbbox::quantize(rect.x1, image_w);
+        let y1 = crate::ocrbbox::quantize(rect.y1, image_h);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(OcrSegGeometry {
+            image_w,
+            image_h,
+            lines: vec![OcrLineBox { x0, y0, x1, y1 }],
+        })
     }
 
     /// True when a conf-floored line contains a contiguous ASCII run of at
@@ -4581,7 +4739,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// below the bar, so timestamp/UI-trace photos keep the 2026-09-10
     /// metadata-only ruling. Full-width glyphs are not normalized and do not
     /// qualify: the gate reads the OCR bytes as they are.
+    #[cfg(test)]
     pub(crate) fn has_high_value_ascii_id(lines: &[String]) -> bool {
+        Self::has_high_value_ascii_id_strs(lines.iter().map(String::as_str))
+    }
+
+    /// Borrowed-string core of [`Self::has_high_value_ascii_id`], shared
+    /// with the geometry-carrying admission path so it does not clone the
+    /// admitted lines just to run the identifier gate.
+    fn has_high_value_ascii_id_strs<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
         const MIN_ID_RUN: usize = 4;
         for text in lines {
             let mut run_len = 0usize;
@@ -5574,10 +5740,17 @@ mod tests {
     type ContentBackend = MemoryBackend;
     // ---- OCR lane origin routing (doc §11.2/§32, ADR-MODEL-002) ----
 
+    fn ocr_seg(text: &str) -> OcrSegText {
+        OcrSegText {
+            text: text.to_owned(),
+            geometry: None,
+        }
+    }
+
     #[test]
     fn photo_lane_segments_orders_ocr_first_and_tags_origins() {
         let segs = photo_lane_segments(
-            &["月亮很圆".to_owned(), "夜晚安静".to_owned()],
+            &[ocr_seg("月亮很圆"), ocr_seg("夜晚安静")],
             &["person 人 0.87".to_owned()],
             &["一张夜晚的照片".to_owned()],
         );
@@ -5597,7 +5770,7 @@ mod tests {
     #[test]
     fn photo_vector_slice_omits_concepts_and_orders_ocr_before_caption() {
         let s = photo_vector_slice(
-            &["招牌：面馆".to_owned()],
+            &[ocr_seg("招牌：面馆")],
             &["一家街边小面馆".to_owned(), "夜晚的店面".to_owned()],
         );
         assert_eq!(
@@ -5626,7 +5799,7 @@ mod tests {
 
     #[test]
     fn photo_vector_slice_single_ocr_segment_is_the_whole_slice() {
-        let s = photo_vector_slice(&["MENU".to_owned()], &[]);
+        let s = photo_vector_slice(&[ocr_seg("MENU")], &[]);
         assert_eq!(s.len(), 1, "{s:?}");
         assert_eq!(s[0], "MENU");
     }
@@ -5666,12 +5839,14 @@ mod tests {
                 text: "月亮很圆".to_owned(),
                 start_s: None,
                 origin: SegmentOrigin::Ocr,
+                geometry: None,
             },
             LaneSeg {
                 section: String::new(),
                 text: "person 人 0.87".to_owned(),
                 start_s: None,
                 origin: SegmentOrigin::Text,
+                geometry: None,
             },
         ];
         let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
@@ -5748,24 +5923,28 @@ mod tests {
                 text: "ocr".to_owned(),
                 start_s: None,
                 origin: SegmentOrigin::Ocr,
+                geometry: None,
             },
             LaneSeg {
                 section: String::new(),
                 text: "asr".to_owned(),
                 start_s: Some(1),
                 origin: SegmentOrigin::Asr,
+                geometry: None,
             },
             LaneSeg {
                 section: String::new(),
                 text: "semantic".to_owned(),
                 start_s: None,
                 origin: SegmentOrigin::Semantic,
+                geometry: None,
             },
             LaneSeg {
                 section: String::new(),
                 text: "text".to_owned(),
                 start_s: None,
                 origin: SegmentOrigin::Text,
+                geometry: None,
             },
         ];
         let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
@@ -5829,6 +6008,7 @@ mod tests {
                 text: "plain".to_owned(),
                 start_s: None,
                 origin: SegmentOrigin::Text,
+                geometry: None,
             }],
             None,
             &mut segment_ops,
@@ -5879,18 +6059,21 @@ mod tests {
                 text: "act one dialogue".into(),
                 start_s: Some(42),
                 origin: SegmentOrigin::Text,
+                geometry: None,
             },
             LaneSeg {
                 section: String::new(),
                 text: "untimed ocr crop".into(),
                 start_s: None,
                 origin: SegmentOrigin::Ocr,
+                geometry: None,
             },
             LaneSeg {
                 section: "scene-2".into(),
                 text: "act two dialogue".into(),
                 start_s: Some(1_337),
                 origin: SegmentOrigin::Text,
+                geometry: None,
             },
         ];
         let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
@@ -5922,6 +6105,7 @@ mod tests {
             text: "plain text".into(),
             start_s: None,
             origin: SegmentOrigin::Text,
+            geometry: None,
         }];
         let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();
         let out = indexer.segment_docs_tail(
@@ -9212,6 +9396,107 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(!I::has_high_value_ascii_id(&[String::new()]));
     });
 
+    fn ocrl_box(
+        text: &str,
+        conf: f32,
+        (x0, y0, x1, y1): (f32, f32, f32, f32),
+    ) -> (ps_model::ocr::TextBox, ps_model::ocr::OcrLine) {
+        (
+            ps_model::ocr::TextBox {
+                x0,
+                y0,
+                x1,
+                y1,
+                corners: [(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+            },
+            ps_model::ocr::OcrLine {
+                text: text.to_owned(),
+                conf,
+            },
+        )
+    }
+
+    // ---- PR-5.2: OCR geometry rides the admission gate unchanged ----
+
+    timed_test!(ocr_admitted_with_boxes_quantizes_source_rectangles, 5, {
+        type I = Indexer<ObjBackend, ContentBackend>;
+        let lines = [
+            ocrl_box("招牌：面馆", 0.9, (10.2, 20.6, 99.7, 40.4)),
+            // Overshoot by one pixel past the frame is clamped, not dropped.
+            ocrl_box("MENU", 0.9, (0.4, 0.4, 100.4, 50.4)),
+        ];
+        let got = I::ocr_admitted_with_boxes(&lines, 0.5, 0, 100, 50);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].text, "招牌：面馆");
+        assert_eq!(
+            got[0].geometry,
+            Some(OcrSegGeometry {
+                image_w: 100,
+                image_h: 50,
+                lines: vec![OcrLineBox {
+                    x0: 10,
+                    y0: 21,
+                    x1: 100,
+                    y1: 40,
+                }],
+            })
+        );
+        assert_eq!(
+            got[1].geometry,
+            Some(OcrSegGeometry {
+                image_w: 100,
+                image_h: 50,
+                lines: vec![OcrLineBox {
+                    x0: 0,
+                    y0: 0,
+                    x1: 100,
+                    y1: 50,
+                }],
+            })
+        );
+    });
+
+    timed_test!(
+        ocr_admitted_with_boxes_degenerate_geometry_degrades_to_text,
+        5,
+        {
+            type I = Indexer<ObjBackend, ContentBackend>;
+            // No pixel area (model can emit a collapsed crop): text stays, box does not.
+            let flat = [ocrl_box("窄条", 0.9, (50.0, 50.0, 50.0, 80.0))];
+            let got = I::ocr_admitted_with_boxes(&flat, 0.5, 0, 100, 100);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].text, "窄条");
+            assert_eq!(got[0].geometry, None);
+            // Non-finite corners quantize to 0 and collapse: still text-only.
+            let nan = [ocrl_box("坏框", 0.9, (f32::NAN, 0.0, f32::NAN, 10.0))];
+            assert_eq!(
+                I::ocr_admitted_with_boxes(&nan, 0.5, 0, 100, 100)[0].geometry,
+                None
+            );
+            // Unknown frame size (geometry not requested) never fabricates a box.
+            let ok = [ocrl_box("正常", 0.9, (1.0, 2.0, 9.0, 8.0))];
+            let zero_frame = I::ocr_admitted_with_boxes(&ok, 0.5, 0, 0, 0);
+            assert_eq!(zero_frame.len(), 1);
+            assert_eq!(zero_frame[0].geometry, None);
+        }
+    );
+
+    timed_test!(ocr_admitted_with_boxes_keeps_the_admission_gate, 5, {
+        type I = Indexer<ObjBackend, ContentBackend>;
+        // Whole-image char floor still drops UI-trace noise whole.
+        let noise = [ocrl_box("8", 0.98, (1.0, 1.0, 5.0, 5.0))];
+        assert!(I::ocr_admitted_with_boxes(&noise, 0.5, 15, 100, 100).is_empty());
+        // Conf floor is applied before counting and before geometry.
+        let low = [ocrl_box("QZP8842", 0.4, (1.0, 1.0, 5.0, 5.0))];
+        assert!(I::ocr_admitted_with_boxes(&low, 0.5, 15, 100, 100).is_empty());
+        // NaN floor reads nothing.
+        let card = [ocrl_box("QZP8842", 0.95, (1.0, 1.0, 5.0, 5.0))];
+        assert!(I::ocr_admitted_with_boxes(&card, f32::NAN, 15, 100, 100).is_empty());
+        // Boundary: min_chars - 1 still admits a mixed letter+digit run.
+        let id = [ocrl_box("A1B2", 0.9, (1.0, 1.0, 5.0, 5.0))];
+        assert_eq!(I::ocr_admitted_with_boxes(&id, 0.5, 15, 100, 100).len(), 1);
+    });
+
     proptest! {
         #[test]
         fn high_value_ascii_id_accepts_any_mixed_alnum_run(
@@ -9406,6 +9691,154 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let record = indexer.state_record(obj_id).expect("state read").unwrap();
         assert_eq!(record.seg_count, 0, "ocr-off must keep metadata-only");
     });
+
+    // PR-5.2 scanned-PDF async route: the light plane carries no OCR session,
+    // so an async heavy configuration must enqueue the page scans instead of
+    // paying a guaranteed-empty OCR attempt, and the durable pending row must
+    // land with the same batch that indexes the file.
+    timed_test!(scanned_pdf_heavy_async_enqueues_job_without_ocr, 120, {
+        let root = tmp_dir("pdf-heavy-async", "root");
+        let Some(sample) = ppocr_sample_path() else {
+            eprintln!("skip: ppocr sample missing");
+            return;
+        };
+        let jpeg = std::fs::read(&sample).expect("sample read");
+        let pdf = crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(&jpeg)]);
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "pdf-heavy-async",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let scanned = root.join("scan.pdf");
+        std::fs::write(&scanned, &pdf).expect("pdf write");
+        indexer.reconcile().expect("light reconcile");
+        let object_id = path_object_id(&scanned);
+
+        assert_eq!(queue.len(), 1, "scanned pdf must enqueue exactly one job");
+        let jobs = queue.pop_batch(8);
+        assert_eq!(jobs[0].object_id, object_id);
+        assert_eq!(
+            jobs[0].kind,
+            crate::heavy::HeavyKind::PhotoAnalyze,
+            "PDF page scans reuse the photo analyze job body"
+        );
+        assert!(
+            heavy_pending_exists(&indexer, object_id),
+            "queued PDF work must be durable in EngineState"
+        );
+        assert_eq!(
+            indexer
+                .state_record(object_id)
+                .expect("state read")
+                .unwrap()
+                .seg_count,
+            0,
+            "async light pass must not attempt OCR without a section"
+        );
+    });
+
+    // A born-digital PDF short-circuits upstream: its text layer lands
+    // synchronously and no heavy job is ever minted.
+    timed_test!(text_layer_pdf_never_enqueues_heavy, 60, {
+        let root = tmp_dir("pdf-text-async", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "pdf-text-async",
+            &root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                photo_heavy_async: true,
+                heavy: Some(queue.clone()),
+                ..IndexerConfig::default()
+            },
+        );
+        let book = root.join("book.pdf");
+        std::fs::write(&book, crate::pdf::test_minimal_pdf("born digital text"))
+            .expect("pdf write");
+        indexer.reconcile().expect("reconcile");
+        let object_id = path_object_id(&book);
+        assert!(
+            queue.is_empty(),
+            "a text-layer PDF never needs the OCR heavy lane"
+        );
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "no durable heavy row for a born-digital PDF"
+        );
+        assert!(
+            indexer
+                .state_record(object_id)
+                .expect("state read")
+                .unwrap()
+                .seg_count
+                >= 1,
+            "born-digital segments land on the light pass"
+        );
+    });
+
+    // The gate itself: OCR intent must not disable the sync lane, and a
+    // missing queue must never divert work nobody can pick up.
+    #[test]
+    fn scanned_pdf_defers_heavy_requires_ocr_and_a_queue() {
+        let root = tmp_dir("pdf-heavy-gate", "root");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let base = IndexerConfig {
+            debounce_quiet: std::time::Duration::from_millis(50),
+            debounce_max: std::time::Duration::from_millis(200),
+            photo_heavy_async: true,
+            heavy: Some(queue),
+            ..IndexerConfig::default()
+        };
+        let indexer = make_indexer_with("pdf-heavy-gate", &root, base.clone());
+        assert!(indexer.scanned_pdf_defers_heavy());
+
+        let indexer = make_indexer_with(
+            "pdf-heavy-gate-ocr-off",
+            &root,
+            IndexerConfig {
+                ocr: false,
+                ..base.clone()
+            },
+        );
+        assert!(
+            !indexer.scanned_pdf_defers_heavy(),
+            "ocr-off is metadata-only and must stay synchronous"
+        );
+
+        let indexer = make_indexer_with(
+            "pdf-heavy-gate-no-queue",
+            &root,
+            IndexerConfig {
+                heavy: None,
+                ..base.clone()
+            },
+        );
+        assert!(
+            !indexer.scanned_pdf_defers_heavy(),
+            "without a queue nobody would ever pick the job up"
+        );
+
+        let indexer = make_indexer_with(
+            "pdf-heavy-gate-sync",
+            &root,
+            IndexerConfig {
+                photo_heavy_async: false,
+                ..base
+            },
+        );
+        assert!(
+            !indexer.scanned_pdf_defers_heavy(),
+            "synchronous configurations run OCR inline"
+        );
+    }
 
     // §28 Tier 0 degradation paths, driven directly against the lane so the
     // defensive branches are pinned without filesystem fault injection:
@@ -13171,6 +13604,94 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
+    // PR-5.2: the worker rescan must be the pass that actually OCRs the page
+    // scans, and it must persist the v2 geometry overlay so a hit preview can
+    // highlight lines without re-running OCR.
+    timed_test!(real_scanned_pdf_heavy_router_lands_ocr_geometry, 300, {
+        let root = tmp_dir("real-heavy-pdf-router", "root");
+        let Some((mut indexer, plane)) = make_ocr_indexer(
+            "real-heavy-pdf-router",
+            &root,
+            true,
+            false,
+            None,
+            None,
+            None,
+        ) else {
+            eprintln!("skip: ppocr/bge artifacts missing");
+            return;
+        };
+        let Some(sample) = ppocr_sample_path() else {
+            eprintln!("skip: ppocr sample missing");
+            return;
+        };
+        let jpeg = std::fs::read(&sample).expect("sample read");
+        let pdf = crate::pdf::test_scanned_pdf(&[
+            crate::pdf::ScanPageSpec::Jpeg(&jpeg),
+            crate::pdf::ScanPageSpec::Jpeg(&jpeg),
+        ]);
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        indexer.config.photo_heavy_async = true;
+        indexer.config.heavy = Some(queue.clone());
+        let indexer = Arc::new(indexer);
+        let router = crate::HeavyRouter::new();
+        router.register(indexer.root_id, &indexer);
+
+        let scanned = root.join("scan-heavy.pdf");
+        std::fs::write(&scanned, &pdf).expect("pdf write");
+        indexer.reconcile().expect("light reconcile");
+        let object_id = path_object_id(&scanned);
+        assert_eq!(queue.len(), 1, "scanned pdf must enqueue one heavy job");
+        assert!(heavy_pending_exists(&indexer, object_id));
+        assert_eq!(
+            indexer
+                .state_record(object_id)
+                .expect("state read")
+                .unwrap()
+                .seg_count,
+            0,
+            "async light pass must not run OCR"
+        );
+
+        let mut jobs = queue.pop_batch(8);
+        let job = jobs.pop().expect("routed job");
+        crate::heavy::HeavySink::apply(&router, &job, Some(&plane));
+
+        let record = indexer
+            .state_record(object_id)
+            .expect("state read")
+            .expect("heavy rescan state");
+        assert!(
+            record.seg_count >= 1,
+            "heavy OCR lane must produce searchable page segments, got {}",
+            record.seg_count
+        );
+        let body = indexer
+            .textstore
+            .get(ContentId(object_id))
+            .expect("heavy body read");
+        assert!(
+            std::str::from_utf8(&body).expect("utf8 body").len() > 4,
+            "scanned PDF heavy pass wrote no OCR text"
+        );
+        let map_bytes = indexer
+            .segments
+            .get(ContentId(object_id))
+            .expect("segment map written by the heavy rescan");
+        assert_eq!(&map_bytes[..4], b"PSGM", "segment map magic");
+        assert_eq!(map_bytes[4], 2, "geometry-bearing maps are version 2");
+        let map = crate::segmentmap::decode(&map_bytes).expect("v2 map decodes");
+        assert!(!map.entries.is_empty(), "map must carry the page segments");
+        assert!(
+            map.geometry.iter().any(Option::is_some),
+            "scanned PDF OCR must persist source-pixel geometry"
+        );
+        assert!(
+            !heavy_pending_exists(&indexer, object_id),
+            "router completion must clear the durable PDF backlog"
+        );
+    });
+
     timed_test!(
         parse_failure_row_gates_unchanged_file_and_clears_on_fix,
         60,
@@ -14383,18 +14904,21 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 text: "第一页\n含换行".to_owned(),
                 start_s: None,
                 origin: SegmentOrigin::Text,
+                geometry: None,
             },
             LaneSeg {
                 section: "page-2".to_owned(),
                 text: "第二页".to_owned(),
                 start_s: None,
                 origin: SegmentOrigin::Text,
+                geometry: None,
             },
             LaneSeg {
                 section: String::new(),
                 text: String::new(),
                 start_s: None,
                 origin: SegmentOrigin::Text,
+                geometry: None,
             },
         ];
         let mut segment_ops: Vec<(ContentId, TextOutcome)> = Vec::new();

@@ -18,8 +18,9 @@ use ps_fs::{
 
 use ps_ipc::{
     DocumentPreviewContent, DocumentPreviewSegment, HierarchyDir, IndexAction, IndexMode,
-    IndexStatus, MAX_PREVIEW_CHARS, MAX_PREVIEW_SEGMENTS, ModelLaneStatus, ModelStatus,
-    ObjectHeavyStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR, PreviewLocator, PreviewSource,
+    IndexStatus, MAX_PREVIEW_CHARS, MAX_PREVIEW_IMAGE_SIDE, MAX_PREVIEW_SEGMENT_BOXES,
+    MAX_PREVIEW_SEGMENTS, ModelLaneStatus, ModelStatus, ObjectHeavyStatus, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, PreviewLocator, PreviewSegmentBox, PreviewSegmentGeometry, PreviewSource,
     PreviewStatus, ReanalyzeJobState, ReanalyzeJobStatus, Request, Response, RootInfo, RootStatus,
     SearchFilter, SearchFilterExpr, SearchHit,
 };
@@ -2652,6 +2653,51 @@ fn preview_locator_for_label(label: &str) -> PreviewLocator {
         Some(section) => PreviewLocator::Section(section),
         None => PreviewLocator::None,
     }
+}
+
+/// Maps persisted segment geometry onto the bounded IPC overlay (PR-5.2).
+///
+/// The codec already caps and validates boxes on write; this second guard
+/// exists because the wire contract is the client's only protection: a
+/// corrupt map that slipped past an older build must not hand the GUI an
+/// unbounded rectangle list or a coordinate space it cannot rasterise.
+fn preview_segment_geometry(
+    geometry: &crate::segmentmap::SegmentGeometry,
+) -> Option<PreviewSegmentGeometry> {
+    if geometry.image_w == 0
+        || geometry.image_h == 0
+        || geometry.image_w > MAX_PREVIEW_IMAGE_SIDE
+        || geometry.image_h > MAX_PREVIEW_IMAGE_SIDE
+    {
+        return None;
+    }
+    let boxes: Vec<PreviewSegmentBox> = geometry
+        .lines
+        .iter()
+        .filter(|line| {
+            line.x0 >= 0
+                && line.y0 >= 0
+                && line.x1 >= line.x0
+                && line.y1 >= line.y0
+                && i64::from(line.x1) <= i64::from(geometry.image_w)
+                && i64::from(line.y1) <= i64::from(geometry.image_h)
+        })
+        .take(MAX_PREVIEW_SEGMENT_BOXES)
+        .map(|line| PreviewSegmentBox {
+            x0: line.x0,
+            y0: line.y0,
+            x1: line.x1,
+            y1: line.y1,
+        })
+        .collect();
+    if boxes.is_empty() {
+        return None;
+    }
+    Some(PreviewSegmentGeometry {
+        image_width: geometry.image_w,
+        image_height: geometry.image_h,
+        boxes,
+    })
 }
 
 /// Returns the label worth forwarding to the GUI as a
@@ -9819,6 +9865,7 @@ impl Engine {
         let segments = vec![DocumentPreviewSegment {
             locator: PreviewLocator::None,
             text,
+            geometry: None,
         }];
         Ok(DocumentPreviewContent {
             object_id,
@@ -9875,13 +9922,20 @@ impl Engine {
             return None;
         }
         if let Some(seg_id) = segment_id {
-            return self.segment_preview_content(object_id, path, &[map.find(seg_id)?], 1, budget);
+            let entry = map.find(seg_id)?;
+            let selected = [(entry, map.find_geometry(seg_id))];
+            return self.segment_preview_content(object_id, path, &selected, 1, budget);
         }
         let label = wanted_label?;
-        let selected: Vec<&crate::segmentmap::SegmentEntry> = map
+        let selected: Vec<(
+            &crate::segmentmap::SegmentEntry,
+            Option<&crate::segmentmap::SegmentGeometry>,
+        )> = map
             .entries
             .iter()
-            .filter(|entry| entry.label == label)
+            .enumerate()
+            .filter(|(_, entry)| entry.label == label)
+            .map(|(index, entry)| (entry, map.geometry.get(index).and_then(Option::as_ref)))
             .collect();
         if selected.is_empty() {
             return None;
@@ -9897,7 +9951,10 @@ impl Engine {
         &self,
         object_id: u64,
         path: &str,
-        selected: &[&crate::segmentmap::SegmentEntry],
+        selected: &[(
+            &crate::segmentmap::SegmentEntry,
+            Option<&crate::segmentmap::SegmentGeometry>,
+        )],
         matches: usize,
         budget: usize,
     ) -> Option<DocumentPreviewContent> {
@@ -9905,7 +9962,7 @@ impl Engine {
         let mut segments: Vec<DocumentPreviewSegment> = Vec::new();
         let mut used = 0usize;
         let mut truncated_segments = 0u32;
-        for entry in selected {
+        for (entry, geometry) in selected {
             if segments.len() >= MAX_PREVIEW_SEGMENTS || used >= budget {
                 break;
             }
@@ -9932,9 +9989,17 @@ impl Engine {
                 continue;
             }
             used += piece.len();
+            // A truncated passage shows only its head, so its full line set
+            // would frame text the user cannot see; drop the overlay instead.
+            let overlay = if truncated {
+                None
+            } else {
+                geometry.and_then(preview_segment_geometry)
+            };
             segments.push(DocumentPreviewSegment {
                 locator: preview_locator_for_label(&entry.label),
                 text: piece,
+                geometry: overlay,
             });
             if truncated {
                 truncated_segments = truncated_segments.saturating_add(1);
@@ -10136,6 +10201,7 @@ impl Engine {
             segments.push(DocumentPreviewSegment {
                 locator: locator.clone(),
                 text: piece,
+                geometry: None,
             });
             if truncated {
                 truncated_segments = truncated_segments.saturating_add(1);
@@ -23679,6 +23745,22 @@ mod tests {
         body: &str,
         entries: &[(u64, u32, usize, usize, &str)],
     ) {
+        forge_segment_sidecar_with_geometry(
+            engine,
+            object_id,
+            body,
+            entries,
+            entries.iter().map(|_| None).collect(),
+        );
+    }
+
+    fn forge_segment_sidecar_with_geometry(
+        engine: &Engine,
+        object_id: u64,
+        body: &str,
+        entries: &[(u64, u32, usize, usize, &str)],
+        geometry: Vec<Option<crate::segmentmap::SegmentGeometry>>,
+    ) {
         let map = crate::segmentmap::SegmentMap {
             body_len: u64::try_from(body.len()).expect("body len"),
             entries: entries
@@ -23693,12 +23775,13 @@ mod tests {
                     },
                 )
                 .collect(),
+            geometry,
         };
         engine
             .segments
             .put(
                 ps_search::ContentId(object_id),
-                &crate::segmentmap::encode(&map),
+                &crate::segmentmap::encode(&map).expect("parallel geometry"),
             )
             .expect("segment map put");
         engine
@@ -23729,6 +23812,182 @@ mod tests {
                 max_chars,
             )
             .expect("preview answers")
+    }
+
+    fn geometry_lines(
+        image_w: u32,
+        image_h: u32,
+        lines: &[(i32, i32, i32, i32)],
+    ) -> crate::segmentmap::SegmentGeometry {
+        crate::segmentmap::SegmentGeometry {
+            image_w,
+            image_h,
+            lines: lines
+                .iter()
+                .map(|(x0, y0, x1, y1)| crate::segmentmap::SegmentLineBox {
+                    x0: *x0,
+                    y0: *y0,
+                    x1: *x1,
+                    y1: *y1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn document_preview_segment_carries_ocr_geometry() {
+        let engine = make_engine("preview-sidecar-geometry");
+        let path = Path::new("D:\\docs\\扫描件.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 31, path, 100, 100, 3);
+        let body = "第一段\n第二段\n第三段";
+        let overlay = geometry_lines(400, 300, &[(10, 20, 100, 40), (50, 60, 200, 90)]);
+        forge_segment_sidecar_with_geometry(
+            &engine,
+            object_id,
+            body,
+            &[
+                (200, 0, 0, 9, "page-1"),
+                (201, 1, 10, 9, "page-2"),
+                (202, 2, 20, 9, "page-3"),
+            ],
+            vec![None, Some(overlay), None],
+        );
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            31,
+            object_id,
+            Some(201),
+            PreviewLocator::None,
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.segments.len(), 1);
+        assert_eq!(content.segments[0].text, "第二段");
+        let geometry = content.segments[0].geometry.as_ref().expect("overlay");
+        assert_eq!(geometry.image_width, 400);
+        assert_eq!(geometry.image_height, 300);
+        assert_eq!(
+            geometry.boxes,
+            vec![
+                PreviewSegmentBox {
+                    x0: 10,
+                    y0: 20,
+                    x1: 100,
+                    y1: 40
+                },
+                PreviewSegmentBox {
+                    x0: 50,
+                    y0: 60,
+                    x1: 200,
+                    y1: 90
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn document_preview_label_resolves_the_geometry_of_that_page() {
+        let engine = make_engine("preview-sidecar-label-geometry");
+        let path = Path::new("D:\\docs\\章节.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 32, path, 100, 100, 2);
+        let body = "第一段\n第二段";
+        forge_segment_sidecar_with_geometry(
+            &engine,
+            object_id,
+            body,
+            &[(300, 0, 0, 9, "page-1"), (301, 1, 10, 9, "page-2")],
+            vec![None, Some(geometry_lines(320, 240, &[(1, 2, 30, 40)]))],
+        );
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            32,
+            object_id,
+            None,
+            PreviewLocator::Page(2),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(content.segments.len(), 1);
+        assert_eq!(content.segments[0].locator, PreviewLocator::Page(2));
+        assert!(content.segments[0].geometry.is_some());
+    }
+
+    #[test]
+    fn document_preview_truncated_passage_drops_its_overlay() {
+        let engine = make_engine("preview-sidecar-truncated-geometry");
+        let path = Path::new("D:\\docs\\长页.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 33, path, 100, 100, 1);
+        let body = "第一段正文很长";
+        forge_segment_sidecar_with_geometry(
+            &engine,
+            object_id,
+            body,
+            &[(400, 0, 0, 18, "page-1")],
+            vec![Some(geometry_lines(400, 300, &[(0, 0, 50, 50)]))],
+        );
+
+        let content = doc_preview_at(
+            &engine,
+            path,
+            33,
+            object_id,
+            Some(400),
+            PreviewLocator::None,
+            6,
+        );
+        assert_eq!(content.segments.len(), 1);
+        assert!(content.segments[0].text.len() <= 6);
+        assert!(
+            content.segments[0].geometry.is_none(),
+            "cut text gets no frame"
+        );
+        assert_eq!(content.more_segments, 1);
+    }
+
+    #[test]
+    fn preview_segment_geometry_rejects_and_filters_corrupt_boxes() {
+        assert!(preview_segment_geometry(&geometry_lines(0, 300, &[(0, 0, 1, 1)])).is_none());
+        assert!(preview_segment_geometry(&geometry_lines(300, 0, &[(0, 0, 1, 1)])).is_none());
+        assert!(preview_segment_geometry(&geometry_lines(300, 300, &[])).is_none());
+        assert!(
+            preview_segment_geometry(&geometry_lines(
+                300,
+                300,
+                &[
+                    (-1, 0, 10, 10),
+                    (0, -1, 10, 10),
+                    (10, 0, 9, 10),
+                    (10, 10, 10, 9)
+                ]
+            ))
+            .is_none()
+        );
+        let kept = preview_segment_geometry(&geometry_lines(
+            300,
+            300,
+            &[(-1, 0, 10, 10), (0, 0, 0, 0), (0, 0, 300, 300)],
+        ))
+        .expect("the valid box survives");
+        assert_eq!(kept.boxes.len(), 2);
+        assert_eq!(
+            kept.boxes[1],
+            PreviewSegmentBox {
+                x0: 0,
+                y0: 0,
+                x1: 300,
+                y1: 300
+            }
+        );
+        let many: Vec<(i32, i32, i32, i32)> = (0..=MAX_PREVIEW_SEGMENT_BOXES as i32)
+            .map(|i| (i, i, i + 1, i + 1))
+            .collect();
+        let capped = preview_segment_geometry(&geometry_lines(300, 300, &many)).expect("capped");
+        assert_eq!(capped.boxes.len(), MAX_PREVIEW_SEGMENT_BOXES);
     }
 
     #[test]
@@ -23935,12 +24194,13 @@ mod tests {
                 len: 6,
                 label: "page-1".to_owned(),
             }],
+            geometry: vec![None],
         };
         engine
             .segments
             .put(
                 ps_search::ContentId(object_id),
-                &crate::segmentmap::encode(&stale),
+                &crate::segmentmap::encode(&stale).expect("parallel geometry"),
             )
             .expect("stale map put");
 
