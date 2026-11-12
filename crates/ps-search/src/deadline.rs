@@ -209,14 +209,25 @@ mod tests {
 
     #[test]
     fn deadline_timeout_task_still_completes_in_background() {
+        // Private one-thread pool: this assertion is about the *task* outliving
+        // the caller's budget, so it must not depend on the process-wide query
+        // pool having a free worker at that instant (which flaked on loaded or
+        // coverage-instrumented hosts).
+        let pool: &'static ps_exec::BoundedPool = Box::leak(Box::new(
+            ps_exec::BoundedPool::new("test-bg", 1, 4).expect("pool"),
+        ));
         let counter = Arc::new(AtomicUsize::new(0));
         let mark = Arc::clone(&counter);
-        let _ = run_with_deadline(30, move || {
-            std::thread::sleep(Duration::from_millis(200));
+        let outcome = run_with_deadline_on(pool, 200, move || {
+            std::thread::sleep(Duration::from_millis(400));
             mark.store(1, Ordering::SeqCst);
         });
+        assert!(matches!(
+            outcome,
+            Err(DeadlineError::Timeout { deadline_ms: 200 })
+        ));
         // bounded background finish: the pool thread still runs the task
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while counter.load(Ordering::SeqCst) == 0 {
             assert!(std::time::Instant::now() < deadline, "task vanished");
             std::thread::sleep(Duration::from_millis(10));
