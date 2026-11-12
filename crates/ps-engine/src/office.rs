@@ -150,9 +150,9 @@ pub fn extract_office(
 }
 
 /// One ordered text unit of an OOXML container. `section` is the verified
-/// locator (`slide-N`, 1-based presentation order) or empty for flat kinds
-/// (docx/xlsx, and a pptx whose presentation order cannot be proven);
-/// `text` is its body.
+/// locator (`slide-N` in presentation order, `sheet-N` in workbook order,
+/// both 1-based) or empty for flat kinds (docx, and a pptx/xlsx whose order
+/// cannot be proven); `text` is its body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OfficeSection {
     pub section: String,
@@ -160,9 +160,10 @@ pub struct OfficeSection {
 }
 
 /// Extracts ordered text sections from an OOXML container. PPTX follows the
-/// presentation part's playback order; every other kind — and a PPTX whose
-/// order cannot be verified — returns one flat, label-less section, so a
-/// corrupt manifest degrades to text recall instead of a fabricated `slide-N`.
+/// presentation part's playback order, XLSX the workbook manifest order;
+/// every other kind — and a PPTX/XLSX whose order cannot be verified —
+/// returns one flat, label-less section, so a corrupt manifest degrades to
+/// text recall instead of a fabricated `slide-N` / `sheet-N`.
 pub fn extract_office_sections(
     bytes: &[u8],
     ext: &str,
@@ -173,6 +174,11 @@ pub fn extract_office_sections(
     })?;
     if format.ext == "pptx"
         && let Some(ordered) = extract_pptx_sections(bytes, format, max_text_chars)?
+    {
+        return Ok(ordered);
+    }
+    if format.ext == "xlsx"
+        && let Some(ordered) = extract_xlsx_sections(bytes, max_text_chars)?
     {
         return Ok(ordered);
     }
@@ -192,10 +198,15 @@ fn extract_office_flat(
     max_text_chars: usize,
 ) -> Result<(String, bool), OfficeError> {
     let entries = target_entries(bytes, format)?;
-    // Exact-member kinds REQUIRE their part: a docx/xlsx without it is a
-    // corrupt container, not empty text. Slide kinds may legibly have
-    // zero slides.
-    if matches!(format.text_members, TextMemberQuery::Exact(_)) && entries.is_empty() {
+    // Exact-member kinds REQUIRE their part: a docx without `word/document.xml`
+    // is a corrupt container, not empty text. XLSX is the exception: its
+    // `xl/sharedStrings.xml` part is optional (a workbook of inline strings
+    // has none), so a missing member is empty text, not corruption. Slide
+    // kinds may legibly have zero slides.
+    if matches!(format.text_members, TextMemberQuery::Exact(_))
+        && entries.is_empty()
+        && format.ext != "xlsx"
+    {
         return Err(OfficeError::Corrupt(
             "required text member missing from container".into(),
         ));
@@ -430,12 +441,690 @@ fn resolve_slide_target(target: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
+// -- XLSX sheet order and cells (PR-5.1) --------------------------------
+//
+// `xl/worksheets/sheetN.xml` numbering is NOT workbook order: Excel may
+// reorder, insert or delete sheets without renumbering parts. Order lives in
+// `xl/workbook.xml` (`sheets/sheet`) as relationship ids that
+// `xl/_rels/workbook.xml.rels` maps to worksheet parts. Only that mapping
+// mints `sheet-N`; when it cannot be proven the file falls back to the flat
+// shared-string lane, never to a guessed position.
+
+/// Workbook manifest cap: the part holds names and relationship ids only.
+const WORKBOOK_PART_CAP: u64 = 4 * 1024 * 1024;
+/// Workbook relationship-part cap (one record per package part).
+const WORKBOOK_RELS_CAP: u64 = 4 * 1024 * 1024;
+/// Shared-string table cap. A table cut by this cap cannot be trusted for
+/// index lookups (a short read silently shifts every later string), so the
+/// caller falls back to the flat lane instead.
+const SHARED_STRINGS_CAP: u64 = 32 * 1024 * 1024;
+/// Hard cap on order-preserving worksheet slots carried out of one
+/// manifest. Chartsheets occupy a slot without contributing text.
+const MAX_SHEETS: usize = 256;
+/// Hard cap on relationships retained from `workbook.xml.rels`.
+const MAX_RELATIONSHIPS: usize = 4_096;
+/// Hard cap on cells visited in one worksheet.
+const MAX_SHEET_CELLS: usize = 200_000;
+/// Hard cap on characters of one cell's text (also the per-entry cap of a
+/// shared string, matching the cell it can feed).
+const MAX_CELL_CHARS: usize = 4_096;
+/// Hard cap on shared-string entries materialized for index lookups.
+const MAX_SHARED_STRINGS: usize = 1_000_000;
+/// Hard cap on total shared-string characters materialized for lookups.
+const MAX_SHARED_CHARS: usize = 8 * 1024 * 1024;
+/// Total inflated worksheet bytes read for one workbook. Deflate allows a
+/// tiny part to inflate enormously; this bounds the whole-file work.
+const WORKSHEET_BYTES_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// Reads the workbook manifest and returns ordered `sheet-N` sections, or
+/// `None` when the order cannot be verified (missing/oversized manifest or
+/// relationship part, unmapped id, unsafe target, missing sheet member).
+fn extract_xlsx_sections(
+    bytes: &[u8],
+    max_text_chars: usize,
+) -> Result<Option<(Vec<OfficeSection>, bool)>, OfficeError> {
+    let entries = all_zip_entries_allow_rels(bytes)?;
+    let (Some(workbook), Some(rels)) = (
+        find_zip_entry_ci(&entries, "xl/workbook.xml"),
+        find_zip_entry_ci(&entries, "xl/_rels/workbook.xml.rels"),
+    ) else {
+        return Ok(None);
+    };
+    let (workbook_body, workbook_cut) = entry_bytes(bytes, workbook, WORKBOOK_PART_CAP)?;
+    let (rels_body, rels_cut) = entry_bytes(bytes, rels, WORKBOOK_RELS_CAP)?;
+    if workbook_cut || rels_cut {
+        return Ok(None);
+    }
+    let workbook_xml = String::from_utf8_lossy(&workbook_body);
+    let rels_xml = String::from_utf8_lossy(&rels_body);
+    let Some((sheet_ids, over_cap)) = workbook_sheet_ids(&workbook_xml) else {
+        return Ok(None);
+    };
+    if sheet_ids.is_empty() {
+        // A workbook with no sheets is legible: zero sections, no text.
+        return Ok(Some((Vec::new(), false)));
+    }
+    let targets = worksheet_relationship_targets(&rels_xml);
+    let mut ordered: Vec<Option<&ZipEntry<'_>>> = Vec::with_capacity(sheet_ids.len());
+    for id in &sheet_ids {
+        match targets.get(id.as_str()) {
+            // A chartsheet slot carries no cell text but still occupies a
+            // position: dropping it would renumber every later `sheet-N`.
+            Some(None) => ordered.push(None),
+            Some(Some(target)) => {
+                let Some(path) = resolve_worksheet_target(target) else {
+                    return Ok(None);
+                };
+                let Some(entry) = find_zip_entry_ci(&entries, &path) else {
+                    return Ok(None);
+                };
+                ordered.push(Some(entry));
+            }
+            None => return Ok(None),
+        }
+    }
+    // The shared table is optional: a workbook of inline strings has none.
+    let (shared, shared_capped) = match find_zip_entry_ci(&entries, "xl/sharedStrings.xml") {
+        Some(entry) => {
+            let (body, cut) = entry_bytes(bytes, entry, SHARED_STRINGS_CAP)?;
+            if cut {
+                return Ok(None);
+            }
+            match shared_strings(&String::from_utf8_lossy(&body)) {
+                Some(table) => table,
+                None => return Ok(None),
+            }
+        }
+        None => (Vec::new(), false),
+    };
+    let mut out: Vec<OfficeSection> = Vec::with_capacity(ordered.len());
+    let mut truncated = over_cap || shared_capped;
+    let mut used = 0usize;
+    let mut part_budget = WORKSHEET_BYTES_BUDGET;
+    for (index, slot) in ordered.iter().enumerate() {
+        let remaining = max_text_chars.saturating_sub(used);
+        let mut text = String::new();
+        let mut sheet_cut = false;
+        if let Some(entry) = slot {
+            if part_budget == 0 {
+                truncated = true;
+                break;
+            }
+            let cap = entry.uncompressed.min(part_budget);
+            let (body, cut) = entry_bytes(bytes, entry, cap)?;
+
+            part_budget = part_budget.saturating_sub(u64::try_from(body.len()).unwrap_or(u64::MAX));
+            let sheet_xml = String::from_utf8_lossy(&body);
+            // A workbook part cut by the shared budget still yields a usable
+            // prefix: scan it and mark the sheet truncated, exactly like an
+            // oversized plaintext file. Short-circuiting on `cut` would drop
+            // every cell of a large first sheet.
+            let scan_cut = scan_sheet_cells(&sheet_xml, &shared, remaining, &mut text);
+            sheet_cut = cut || scan_cut;
+        }
+        used = used.saturating_add(text.chars().count());
+        out.push(OfficeSection {
+            section: format!("sheet-{}", index.saturating_add(1)),
+            text,
+        });
+        if sheet_cut {
+            truncated = true;
+            break;
+        }
+        if used >= max_text_chars && index.saturating_add(1) < ordered.len() {
+            // Budget spent with sheets left: later sheets keep no slot, so
+            // report truncation rather than pretending the workbook ended.
+            truncated = true;
+            break;
+        }
+    }
+    Ok(Some((out, truncated)))
+}
+
+/// `sheets/sheet` relationship ids in manifest order. Duplicate ids are
+/// collapsed (a duplicated playlist entry would mint the same sheet twice);
+/// ids past [`MAX_SHEETS`] set `over_cap` instead of being guessed away.
+fn workbook_sheet_ids(xml: &str) -> Option<(Vec<String>, bool)> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut over_cap = false;
+    let mut sheets_seen = false;
+    let mut sheets_closed = false;
+    let mut in_sheets = false;
+    let mut pos = 0usize;
+    while let Some(tag) = next_tag(xml, &mut pos) {
+        let local = local_name(tag.name);
+        if local == "sheets" {
+            if !tag.closing {
+                sheets_seen = true;
+            }
+            if tag.closing || tag.self_closing {
+                sheets_closed = true;
+            }
+            in_sheets = !tag.closing && !tag.self_closing;
+            continue;
+        }
+        if !in_sheets || tag.closing || local != "sheet" {
+            continue;
+        }
+        let mut attr_pos = 0usize;
+        let mut id: Option<&str> = None;
+        while let Some((name, value)) = next_attribute(tag.attrs, &mut attr_pos) {
+            if relationship_attr(name) {
+                id = Some(value);
+                break;
+            }
+        }
+        // A `sheet` without a relationship reference names no part: the
+        // manifest does not describe this position, so the caller must fall
+        // back instead of emitting a slot with missing text.
+        let id = id?;
+        if id.is_empty() {
+            return None;
+        }
+        if ids.iter().any(|existing| existing == id) {
+            continue;
+        }
+        if ids.len() >= MAX_SHEETS {
+            over_cap = true;
+            continue;
+        }
+        ids.push(id.to_owned());
+    }
+    // No `sheets` element means no proven positions (an empty element is an
+    // explicit zero-sheet workbook). An unclosed element means the manifest
+    // was cut off, so the ids seen so far cannot prove the full order.
+    if !sheets_seen || !sheets_closed {
+        return None;
+    }
+    Some((ids, over_cap))
+}
+
+/// Worksheet relationships from `xl/_rels/workbook.xml.rels`:
+/// `Id` -> resolved target for worksheet parts, `Id` -> `None` for
+/// chartsheets (a slot without cell text). Other relationship kinds
+/// (styles, theme) are ignored.
+fn worksheet_relationship_targets(xml: &str) -> HashMap<String, Option<String>> {
+    let mut out: HashMap<String, Option<String>> = HashMap::new();
+    let mut pos = 0usize;
+    while let Some(tag) = next_tag(xml, &mut pos) {
+        if tag.closing || local_name(tag.name) != "Relationship" {
+            continue;
+        }
+        if out.len() >= MAX_RELATIONSHIPS {
+            break;
+        }
+        let mut id = None;
+        let mut target = None;
+        let mut worksheet = false;
+        let mut chartsheet = false;
+        let mut attr_pos = 0usize;
+        while let Some((name, value)) = next_attribute(tag.attrs, &mut attr_pos) {
+            match name {
+                "Id" => id = Some(value.to_owned()),
+                "Target" => target = Some(value.to_owned()),
+                "Type" => {
+                    worksheet = value.ends_with("/worksheet");
+                    chartsheet = value.ends_with("/chartsheet");
+                }
+                _ => {}
+            }
+        }
+        let (Some(id), Some(target)) = (id, target) else {
+            continue;
+        };
+        if worksheet {
+            out.entry(id).or_insert(Some(target));
+        } else if chartsheet {
+            out.entry(id).or_insert(None);
+        }
+    }
+    out
+}
+
+/// Resolves an OPC relationship target into a plain
+/// `xl/worksheets/<name>.xml` member path. Targets are relative to the
+/// part's directory (`xl/`); absolute package paths resolve from the root.
+/// Anything outside the worksheet shape — `..` traversal, `_rels` parts,
+/// nested directories, other extensions — is unverifiable and yields
+/// `None`.
+fn resolve_worksheet_target(target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty() || target.contains('\\') || target.contains(':') {
+        return None;
+    }
+    let absolute = target.starts_with('/');
+    let mut segments: Vec<&str> = if absolute { Vec::new() } else { vec!["xl"] };
+    for segment in target.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => return None,
+            part if part.starts_with("_rels") => return None,
+            part => segments.push(part),
+        }
+    }
+    if segments.len() != 3 || segments[0] != "xl" || segments[1] != "worksheets" {
+        return None;
+    }
+    let name = segments[2];
+    if name.len() <= 4 || !name.to_ascii_lowercase().ends_with(".xml") {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+/// Parses `xl/sharedStrings.xml` into index-addressable entries. Returns
+/// `None` when the table exceeds the entry or character cap: a partial table
+/// would silently shift every later index, so the caller falls back to the
+/// flat lane instead. The `bool` reports per-entry character truncation.
+fn shared_strings(xml: &str) -> Option<(Vec<String>, bool)> {
+    let mut out: Vec<String> = Vec::new();
+    let mut capped = false;
+    let mut total_chars = 0usize;
+    let mut pos = 0usize;
+    while let Some(tag) = next_tag(xml, &mut pos) {
+        if tag.closing || local_name(tag.name) != "si" {
+            continue;
+        }
+        let close_start = if tag.self_closing {
+            tag.end
+        } else {
+            let mut scan_pos = tag.end;
+            let mut depth = 1u32;
+            let mut found = None;
+            while let Some(inner) = next_tag(xml, &mut scan_pos) {
+                if local_name(inner.name) != "si" {
+                    continue;
+                }
+                if inner.closing {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        found = Some(inner.start);
+                        break;
+                    }
+                } else if !inner.self_closing {
+                    depth = depth.saturating_add(1);
+                }
+            }
+            let start = found?;
+            pos = scan_pos;
+            start
+        };
+        let body_start = tag.end;
+        if out.len() >= MAX_SHARED_STRINGS {
+            return None;
+        }
+        let (text, entry_capped) = shared_string_text(&xml[body_start..close_start]);
+        capped = capped || entry_capped;
+        total_chars = total_chars.saturating_add(text.chars().count());
+        if total_chars > MAX_SHARED_CHARS {
+            return None;
+        }
+        out.push(text.trim().to_owned());
+    }
+    Some((out, capped))
+}
+
+/// Collects one shared-string entry's visible text: every `<t>` run outside a
+/// `<rPh>` phonetic block. Excel stores furigana/pinyin in `rPh`; indexing it
+/// would pollute the cell text with readings the user never sees. Bounded by
+/// [`MAX_CELL_CHARS`], the same cap the cell consuming this string applies.
+fn shared_string_text(body: &str) -> (String, bool) {
+    let bytes = body.as_bytes();
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut capped = false;
+    let mut rph_depth = 0u32;
+    let mut in_text = false;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'<' {
+                pos += 1;
+            }
+            if in_text && rph_depth == 0 {
+                push_xml_run(&body[start..pos], &mut out, &mut used, &mut capped);
+            }
+            continue;
+        }
+        if bytes[pos..].starts_with(b"<!--") {
+            // A comment is not a tag: the first `>` in `-->` would otherwise be
+            // read as the tag end, and a comment with no inner `>` would look
+            // like an unfinished tag and truncate the rest of the part.
+            if let Some(offset) = body[pos + 4..].find("-->") {
+                pos += 4 + offset + 3;
+            } else {
+                capped = true;
+                break;
+            }
+            continue;
+        }
+        let Some(tag_end) = find_tag_end(bytes, pos + 1) else {
+            capped = true;
+            break;
+        };
+        let raw = &body[pos + 1..tag_end];
+        pos = tag_end + 1;
+        if raw.starts_with('!') || raw.starts_with('?') {
+            continue;
+        }
+        let closing = raw.starts_with('/');
+        let tag = if closing { &raw[1..] } else { raw };
+        let self_closing = tag.ends_with('/');
+        let name_end = tag
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(tag.len());
+        let name = &tag[..name_end];
+        if name.is_empty() {
+            continue;
+        }
+        match local_name(name) {
+            "t" => in_text = !closing && !self_closing,
+            "rPh" => {
+                if closing {
+                    rph_depth = rph_depth.saturating_sub(1);
+                } else if !self_closing {
+                    rph_depth = rph_depth.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    (out, capped)
+}
+
+/// Which element of the current cell supplies text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellCapture {
+    None,
+    Value,
+    Text,
+}
+
+/// How a cell's captured text becomes index text: a shared-string index or
+/// the literal cell body (inline string, number, boolean, string formula
+/// result).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellValue {
+    Shared,
+    Literal,
+    /// Numeric / boolean / error cells carry a machine value, not text:
+    /// indexing raw numbers would flood the text lane with noise.
+    Skip,
+}
+
+/// Scans one worksheet part and appends its cell text to `out`. Returns
+/// whether a hard cap (cells, characters, malformed XML) cut the sheet.
+/// Bounded: at most [`MAX_SHEET_CELLS`] cells, [`MAX_CELL_CHARS`] per cell
+/// and `budget` characters of output.
+fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut String) -> bool {
+    let bytes = xml.as_bytes();
+    let mut pos = 0usize;
+    let mut remaining = budget;
+    let mut capped = false;
+    let mut cells = 0usize;
+    let mut in_cell = false;
+    let mut cell = String::new();
+    let mut cell_chars = 0usize;
+    let mut cell_capped = false;
+    let mut kind = CellValue::Literal;
+    let mut capture = CellCapture::None;
+    let mut rph_depth = 0u32;
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'<' {
+                pos += 1;
+            }
+            if in_cell && rph_depth == 0 && capture != CellCapture::None {
+                push_xml_run(
+                    &xml[start..pos],
+                    &mut cell,
+                    &mut cell_chars,
+                    &mut cell_capped,
+                );
+            }
+            continue;
+        }
+        if bytes[pos..].starts_with(b"<!--") {
+            // Same as the shared-string scanner: skip the whole comment run
+            // instead of letting `-->` look like a tag terminator.
+            if let Some(offset) = xml[pos + 4..].find("-->") {
+                pos += 4 + offset + 3;
+            } else {
+                capped = true;
+                break;
+            }
+            continue;
+        }
+        let Some(tag_end) = find_tag_end(bytes, pos + 1) else {
+            // Unterminated tag: the rest of the part is unreadable.
+            capped = true;
+            break;
+        };
+        let body = &xml[pos + 1..tag_end];
+        pos = tag_end + 1;
+        if body.starts_with('!') || body.starts_with('?') {
+            continue;
+        }
+        let closing = body.starts_with('/');
+        let tag = if closing { &body[1..] } else { body };
+        let self_closing = tag.ends_with('/');
+        let name_end = tag
+            .find(|c: char| c.is_ascii_whitespace() || c == '/')
+            .unwrap_or(tag.len());
+        let name = &tag[..name_end];
+        if name.is_empty() {
+            continue;
+        }
+        let attrs_raw = &tag[name_end..];
+        let attrs = if self_closing {
+            attrs_raw.strip_suffix('/').unwrap_or(attrs_raw)
+        } else {
+            attrs_raw
+        };
+        match local_name(name) {
+            "c" => {
+                if closing {
+                    if in_cell {
+                        emit_cell(
+                            out,
+                            &mut remaining,
+                            &mut capped,
+                            kind,
+                            &cell,
+                            cell_capped,
+                            shared,
+                        );
+                        in_cell = false;
+                    }
+                    capture = CellCapture::None;
+                } else {
+                    cells = cells.saturating_add(1);
+                    if cells > MAX_SHEET_CELLS {
+                        capped = true;
+                        break;
+                    }
+                    if in_cell {
+                        // Malformed nesting: keep the previous cell's text
+                        // rather than discarding it, then start over.
+                        emit_cell(
+                            out,
+                            &mut remaining,
+                            &mut capped,
+                            kind,
+                            &cell,
+                            cell_capped,
+                            shared,
+                        );
+                    }
+                    in_cell = !self_closing;
+                    cell.clear();
+                    cell_chars = 0;
+                    cell_capped = false;
+                    // Only text-bearing cells feed the lane: shared strings,
+                    // inline strings, string formula results and ISO dates.
+                    // Plain numbers, booleans and errors stay out.
+                    kind = match attribute_value(attrs, "t") {
+                        Some("s") => CellValue::Shared,
+                        Some("inlineStr") | Some("str") | Some("d") => CellValue::Literal,
+                        _ => CellValue::Skip,
+                    };
+                    capture = CellCapture::None;
+                    rph_depth = 0;
+                }
+            }
+            "v" => {
+                if in_cell {
+                    capture = if closing || self_closing {
+                        CellCapture::None
+                    } else {
+                        CellCapture::Value
+                    };
+                }
+            }
+            "t" => {
+                if in_cell && rph_depth == 0 {
+                    capture = if closing || self_closing {
+                        CellCapture::None
+                    } else {
+                        CellCapture::Text
+                    };
+                }
+            }
+            "rPh" => {
+                if closing {
+                    rph_depth = rph_depth.saturating_sub(1);
+                } else if !self_closing {
+                    rph_depth = rph_depth.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_cell {
+        // A part that ends inside a cell is truncated, never complete.
+        capped = true;
+    }
+    capped
+}
+
+fn emit_cell(
+    out: &mut String,
+    remaining: &mut usize,
+    capped: &mut bool,
+    kind: CellValue,
+    cell: &str,
+    cell_capped: bool,
+    shared: &[String],
+) {
+    if cell_capped {
+        *capped = true;
+    }
+    match kind {
+        CellValue::Shared => {
+            // A truncated index cannot be trusted to name a string.
+            if cell_capped {
+                return;
+            }
+            let Some(index) = cell.trim().parse::<usize>().ok() else {
+                return;
+            };
+            let Some(text) = shared.get(index) else {
+                return;
+            };
+            append_normalized(out, remaining, capped, text);
+        }
+        CellValue::Literal => append_normalized(out, remaining, capped, cell),
+        CellValue::Skip => {}
+    }
+}
+
+/// Appends `text` with runs of whitespace collapsed to one space and a
+/// single separator between cells. Stops at `remaining` and reports it.
+fn append_normalized(out: &mut String, remaining: &mut usize, capped: &mut bool, text: &str) {
+    // Cells are separate fields: without a separator two neighbouring cells
+    // would fuse into a token neither of them contains.
+    if text.chars().any(|c| !matches!(c, '\t' | '\n' | '\r' | ' '))
+        && !out.is_empty()
+        && !out.ends_with(' ')
+    {
+        if *remaining == 0 {
+            *capped = true;
+            return;
+        }
+        *remaining -= 1;
+        out.push(' ');
+    }
+    for c in text.chars() {
+        let c = if matches!(c, '\t' | '\n' | '\r' | ' ') {
+            ' '
+        } else {
+            c
+        };
+        if c == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        if *remaining == 0 {
+            *capped = true;
+            return;
+        }
+        *remaining -= 1;
+        out.push(c);
+    }
+}
+
+/// Appends one raw XML text run (entities decoded), capped per cell.
+fn push_xml_run(run: &str, cell: &mut String, used: &mut usize, capped: &mut bool) {
+    if !run.contains('&') {
+        for c in run.chars() {
+            push_cell_char(cell, used, capped, c);
+        }
+        return;
+    }
+    let mut chars = run.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            let decoded = crate::content::read_entity(&mut chars);
+            for dc in decoded.chars() {
+                push_cell_char(cell, used, capped, dc);
+            }
+        } else {
+            push_cell_char(cell, used, capped, c);
+        }
+    }
+}
+
+fn push_cell_char(cell: &mut String, used: &mut usize, capped: &mut bool, c: char) {
+    if *used >= MAX_CELL_CHARS {
+        *capped = true;
+        return;
+    }
+    *used += 1;
+    cell.push(c);
+}
+
+/// Reads one bare attribute value from a raw tag-attribute slice.
+fn attribute_value<'a>(attrs: &'a str, wanted: &str) -> Option<&'a str> {
+    let mut pos = 0usize;
+    while let Some((name, value)) = next_attribute(attrs, &mut pos) {
+        if name == wanted {
+            return Some(value);
+        }
+    }
+    None
+}
+
 /// One XML element tag without its text nodes.
 struct RawTag<'a> {
     name: &'a str,
     closing: bool,
     self_closing: bool,
     attrs: &'a str,
+    /// Byte offset of the opening `<` in the scanned source.
+    start: usize,
+    /// Byte offset one past the closing `>` in the scanned source.
+    end: usize,
 }
 
 /// Quote-aware search for the `>` that closes a tag.
@@ -467,6 +1156,7 @@ fn next_tag<'a>(src: &'a str, pos: &mut usize) -> Option<RawTag<'a>> {
             *pos += 1;
             continue;
         }
+        let tag_start = *pos;
         let mut i = *pos + 1;
         if i >= bytes.len() {
             *pos = bytes.len();
@@ -511,6 +1201,8 @@ fn next_tag<'a>(src: &'a str, pos: &mut usize) -> Option<RawTag<'a>> {
             closing,
             self_closing,
             attrs: &src[name_end..attrs_end],
+            start: tag_start,
+            end: end + 1,
         });
     }
     None
@@ -732,6 +1424,15 @@ pub(crate) fn find_zip_entry<'a>(
     path: &str,
 ) -> Option<&'a ZipEntry<'a>> {
     entries.iter().find(|entry| entry.name == path.as_bytes())
+}
+
+/// Like [`find_zip_entry`] but compares ASCII case-insensitively. OPC part
+/// names are compared case-insensitively by consumers, so a package that
+/// spells `XL/Workbook.XML` still resolves instead of silently degrading.
+fn find_zip_entry_ci<'a>(entries: &'a [ZipEntry<'a>], path: &str) -> Option<&'a ZipEntry<'a>> {
+    entries
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(path.as_bytes()))
 }
 
 /// Reads and inflates one archive entry, verifying CRC when fully read.
@@ -1026,6 +1727,11 @@ mod tests {
     use super::*;
     use crate::test_support::TestZipBuilder as ZipWriter;
 
+    const XLSX_WORKSHEET_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+    const XLSX_CHARTSHEET_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet";
+
     const DOCX_XML: &str = concat!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#,
         r#"<w:document xmlns:w="ns"><w:body>"#,
@@ -1156,6 +1862,179 @@ mod tests {
         assert_eq!(text, "slide-two slide-ten ");
     }
 
+    /// Builds a minimal XLSX container. `sheets` is manifest order; each row
+    /// carries `(relationship id, member path, is-chartsheet, xml)`. A sheet
+    /// with empty `xml` is a chartsheet slot (no part is added).
+    fn xlsx_container(sheets: &[(&str, &str, bool, &str)], shared: Option<&str>) -> Vec<u8> {
+        let mut workbook = String::from("<workbook xmlns:r=\"ns\"><sheets>");
+        let mut rels = String::from("<Relationships xmlns=\"ns\">");
+        let mut members: Vec<(String, String)> = Vec::new();
+        for (slot, (rid, member, chart, xml)) in sheets.iter().enumerate() {
+            workbook.push_str(&format!(
+                "<sheet name=\"name{slot}\" sheetId=\"{}\" r:id=\"{rid}\"/>",
+                slot + 1
+            ));
+            let kind = if *chart {
+                XLSX_CHARTSHEET_REL
+            } else {
+                XLSX_WORKSHEET_REL
+            };
+            let target = member.strip_prefix("xl/").unwrap_or(member);
+            rels.push_str(&format!(
+                "<Relationship Id=\"{rid}\" Type=\"{kind}\" Target=\"{target}\"/>"
+            ));
+            if !xml.is_empty() {
+                members.push(((*member).to_owned(), (*xml).to_owned()));
+            }
+        }
+        workbook.push_str("</sheets></workbook>");
+        rels.push_str("</Relationships>");
+        let mut builder = ZipWriter::new()
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes());
+        for (name, xml) in members {
+            builder = builder.add_deflated(&name, xml.as_bytes());
+        }
+        if let Some(shared) = shared {
+            builder = builder.add_deflated("xl/sharedStrings.xml", shared.as_bytes());
+        }
+        builder.finish()
+    }
+
+    /// The sheet lane indexes visible cell text in manifest order and drops
+    /// machine values (numbers, booleans) plus unreferenced shared strings.
+    #[test]
+    fn xlsx_sheet_cells_follow_manifest_order_and_skip_machine_values() {
+        let first = concat!(
+            "<worksheet><sheetData><row r=\"1\">",
+            "<c r=\"A1\" t=\"s\"><v>0</v></c>",
+            "<c r=\"B1\" t=\"inlineStr\"><is><t>inline-cell</t></is></c>",
+            "<c r=\"C1\"><v>12345</v></c>",
+            "<c r=\"D1\" t=\"b\"><v>1</v></c>",
+            "<c r=\"E1\" t=\"e\"><v>#N/A</v></c>",
+            "<c r=\"F1\" t=\"str\"><v>formula-text</v></c>",
+            "<c r=\"G1\" t=\"d\"><v>2026-11-12</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let second = concat!(
+            "<worksheet><sheetData><row r=\"1\">",
+            "<c r=\"A1\" t=\"s\"><v>1</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let shared = concat!(
+            "<sst><si><t>alpha</t></si><si><t>beta</t></si>",
+            "<si><t>unused</t></si></sst>"
+        );
+        let container = xlsx_container(
+            &[
+                ("rId1", "xl/worksheets/first.xml", false, first),
+                ("rId2", "xl/worksheets/second.xml", false, second),
+            ],
+            Some(shared),
+        );
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].section, "sheet-1");
+        assert_eq!(
+            sections[0].text,
+            "alpha inline-cell formula-text 2026-11-12"
+        );
+        assert_eq!(sections[1].section, "sheet-2");
+        assert_eq!(sections[1].text, "beta");
+        for section in &sections {
+            assert!(!section.text.contains("12345"));
+            assert!(!section.text.contains("#N/A"));
+            assert!(!section.text.contains("unused"));
+            assert!(!section.text.contains("name0"));
+        }
+    }
+
+    /// `sheet-N` follows the workbook manifest (playback order), not the
+    /// `sheetN.xml` member number.
+    #[test]
+    fn xlsx_sheet_numbering_follows_manifest_not_member_names() {
+        let played_first = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>played-first</t></is></c></row></sheetData></worksheet>"
+        );
+        let played_second = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>played-second</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[
+                ("rId1", "xl/worksheets/sheet9.xml", false, played_first),
+                ("rId2", "xl/worksheets/sheet1.xml", false, played_second),
+            ],
+            None,
+        );
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert_eq!(sections[0].section, "sheet-1");
+        assert!(sections[0].text.contains("played-first"));
+        assert_eq!(sections[1].section, "sheet-2");
+        assert!(sections[1].text.contains("played-second"));
+    }
+
+    /// A chartsheet occupies a manifest position but carries no cells; the
+    /// following worksheet must keep number 2.
+    #[test]
+    fn xlsx_chartsheet_keeps_its_slot_without_text() {
+        let real = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>real-sheet</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[
+                ("rId1", "xl/chartsheets/chart1.xml", true, ""),
+                ("rId2", "xl/worksheets/sheet1.xml", false, real),
+            ],
+            None,
+        );
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].section, "sheet-1");
+        assert!(sections[0].text.is_empty());
+        assert_eq!(sections[1].section, "sheet-2");
+        assert_eq!(sections[1].text, "real-sheet");
+    }
+
+    /// Inline strings need no shared table; a missing `sharedStrings.xml`
+    /// must be empty text, never `Corrupt`.
+    #[test]
+    fn xlsx_inline_only_workbook_without_shared_table_is_text_not_corrupt() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>inline-only</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, sheet)], None);
+        let (text, truncated) = extract_office(&container, "xlsx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(text, "inline-only");
+    }
+
+    /// Excel's furigana/pinyin live in `<rPh>`; indexing the reading would
+    /// pollute the visible cell text.
+    #[test]
+    fn xlsx_shared_string_phonetic_runs_are_skipped() {
+        let shared = concat!(
+            "<sst><si><r><t>東京</t></r>",
+            "<rPh sb=\"0\" eb=\"2\"><t>とうきょう</t></rPh></si></sst>"
+        );
+        let sheet = concat!(
+            "<worksheet><sheetData><row>",
+            "<c t=\"s\"><v>0</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[("rId1", "xl/worksheets/sheet1.xml", false, sheet)],
+            Some(shared),
+        );
+        let (text, _) = extract_office(&container, "xlsx", 65536).unwrap();
+        assert_eq!(text, "東京");
+        assert!(!text.contains("とうきょう"));
+    }
+
     #[test]
     fn xlsx_shared_strings_break_on_si() {
         let xml = concat!(
@@ -1169,6 +2048,24 @@ mod tests {
         assert_eq!(text, "信贷 合同编号 ");
     }
 
+    /// `<si/>` is a legal empty shared string. Skipping it would shift every
+    /// later shared-string index, so a cell pointing at "second" would read
+    /// the wrong text — silent mis-indexing rather than a parse failure.
+    #[test]
+    fn shared_string_self_closing_entries_keep_later_indices() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row>",
+            "<c t=\"s\"><v>1</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[("rId1", "xl/worksheets/sheet1.xml", false, sheet)],
+            Some("<sst><si/><si><t>second</t></si></sst>"),
+        );
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert_eq!(sections[0].text, "second");
+    }
+
     /// PR-5 baseline. The xlsx lane reads exactly one member
     /// (`xl/sharedStrings.xml`), so a workbook's sheet names, cell
     /// references, inline strings and numeric cell values never reach the
@@ -1176,7 +2073,7 @@ mod tests {
     /// measurable before-picture and turns an accidental behaviour change
     /// into a failing test.
     #[test]
-    fn xlsx_sheet_cells_are_invisible_to_the_shared_string_lane() {
+    fn xlsx_sheet_cells_use_shared_and_inline_text_and_skip_numbers() {
         let shared = "<sst><si><t>shared-only</t></si></sst>";
         let sheet = concat!(
             "<worksheet><sheetData><row r=\"1\">",
@@ -1191,14 +2088,304 @@ mod tests {
             .add_deflated("xl/sharedStrings.xml", shared.as_bytes())
             .add_deflated("xl/worksheets/sheet1.xml", sheet.as_bytes())
             .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated(
+                "xl/_rels/workbook.xml.rels",
+                format!(
+                    "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+                     Target=\"worksheets/sheet1.xml\"/></Relationships>"
+                )
+                .as_bytes(),
+            )
             .finish();
         let (text, truncated) = extract_office(&container, "xlsx", 65536).unwrap();
         assert!(!truncated);
-        // Only the shared-string table survives.
-        assert_eq!(text, "shared-only ");
-        assert!(!text.contains("inline-cell"));
+        assert_eq!(text, "shared-only inline-cell");
         assert!(!text.contains("sheet-name"));
         assert!(!text.contains("12345"));
+    }
+
+    /// Without a verifiable manifest the flat lane (shared table) is still
+    /// honest text recall.
+    #[test]
+    fn xlsx_missing_manifest_falls_back_to_the_flat_lane() {
+        let container = ZipWriter::new()
+            .add_deflated(
+                "xl/sharedStrings.xml",
+                b"<sst><si><t>flat-fallback</t></si></sst>",
+            )
+            .finish();
+        let (text, truncated) = extract_office(&container, "xlsx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(text, "flat-fallback ");
+    }
+
+    /// Unsafe or unverifiable relationship targets degrade to the flat lane
+    /// instead of fabricating a sheet position.
+    #[test]
+    fn xlsx_unsafe_relationship_target_falls_back() {
+        let workbook =
+            "<workbook><sheets><sheet name=\"s\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+        let rels = format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+             Target=\"../outside/sheet.xml\"/></Relationships>"
+        );
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>unsafe</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .add_deflated(
+                "xl/sharedStrings.xml",
+                b"<sst><si><t>safe-text</t></si></sst>",
+            )
+            .add_deflated("xl/worksheets/sheet1.xml", sheet.as_bytes())
+            .finish();
+        let (text, _) = extract_office(&container, "xlsx", 65536).unwrap();
+        assert_eq!(text, "safe-text ");
+        assert!(!text.contains("unsafe"));
+    }
+
+    /// A relationship that names a worksheet part absent from the archive is
+    /// unverifiable: fall back rather than emit an empty sheet.
+    #[test]
+    fn xlsx_missing_worksheet_member_falls_back() {
+        let workbook =
+            "<workbook><sheets><sheet name=\"s\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+        let rels = format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+             Target=\"worksheets/missing.xml\"/></Relationships>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .add_deflated(
+                "xl/sharedStrings.xml",
+                b"<sst><si><t>fallback</t></si></sst>",
+            )
+            .finish();
+        let (text, _) = extract_office(&container, "xlsx", 65536).unwrap();
+        assert_eq!(text, "fallback ");
+    }
+
+    /// A duplicated relationship id names one position, not two.
+    #[test]
+    fn xlsx_duplicate_relationship_ids_collapse() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>once</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[
+                ("rId1", "xl/worksheets/sheet1.xml", false, sheet),
+                ("rId1", "xl/worksheets/sheet1.xml", false, sheet),
+            ],
+            None,
+        );
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].text, "once");
+    }
+
+    /// Part paths are matched case-insensitively on ASCII, like the OPC
+    /// parts real producers emit with mixed case.
+    #[test]
+    fn xlsx_part_names_match_case_insensitively() {
+        let workbook =
+            "<workbook><sheets><sheet name=\"s\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
+        let rels = format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+             Target=\"worksheets/SHEET1.XML\"/></Relationships>"
+        );
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>mixed-case</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated("XL/Workbook.xml", workbook.as_bytes())
+            .add_deflated("XL/_rels/workbook.xml.rels", rels.as_bytes())
+            .add_deflated("XL/Worksheets/Sheet1.xml", sheet.as_bytes())
+            .finish();
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].text, "mixed-case");
+    }
+
+    #[test]
+    fn resolve_worksheet_target_accepts_only_plain_worksheet_parts() {
+        assert_eq!(
+            resolve_worksheet_target("worksheets/sheet1.xml").as_deref(),
+            Some("xl/worksheets/sheet1.xml")
+        );
+        assert_eq!(
+            resolve_worksheet_target("/xl/worksheets/ab.xml").as_deref(),
+            Some("xl/worksheets/ab.xml")
+        );
+        assert_eq!(
+            resolve_worksheet_target("./worksheets/sheet1.xml").as_deref(),
+            Some("xl/worksheets/sheet1.xml")
+        );
+        for bad in [
+            "",
+            "..",
+            "../evil.xml",
+            "worksheets/../sheet.xml",
+            "worksheets/_rels/x.xml",
+            "worksheets\\sheet1.xml",
+            "C:/xl/worksheets/sheet1.xml",
+            "worksheets/sub/sheet1.xml",
+            "xl/worksheets/sheet1.xml",
+            "worksheets/sheet1.txt",
+            "worksheets/.xml",
+            "chartsheets/chart1.xml",
+        ] {
+            assert_eq!(resolve_worksheet_target(bad), None, "target {bad:?}");
+        }
+    }
+
+    #[test]
+    fn workbook_sheet_ids_require_references_and_collapse_duplicates() {
+        assert_eq!(
+            workbook_sheet_ids("<workbook><sheets/></workbook>"),
+            Some((Vec::new(), false))
+        );
+        assert_eq!(workbook_sheet_ids("<workbook/>"), None);
+        // A manifest cut off inside `<sheets>` cannot prove the full order.
+        assert_eq!(
+            workbook_sheet_ids("<workbook><sheets><sheet r:id=\"rId1\"/>"),
+            None
+        );
+        assert_eq!(
+            workbook_sheet_ids("<workbook><sheets><sheet name=\"s\"/></sheets></workbook>"),
+            None
+        );
+        assert_eq!(
+            workbook_sheet_ids(
+                "<workbook><sheets><sheet r:id=\"rId1\"/><sheet r:id=\"rId1\"/>\
+                 <sheet r:id=\"rId2\"/></sheets></workbook>"
+            ),
+            Some((vec!["rId1".to_owned(), "rId2".to_owned()], false))
+        );
+        assert_eq!(
+            workbook_sheet_ids(
+                "<workbook><sheet r:id=\"rId9\"/><sheets><sheet r:id=\"rId1\"/></sheets></workbook>"
+            ),
+            Some((vec!["rId1".to_owned()], false))
+        );
+    }
+
+    #[test]
+    fn worksheet_relationship_targets_keep_first_mapping_per_id() {
+        let xml = format!(
+            "<Relationships>\
+             <Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" Target=\"worksheets/a.xml\"/>\
+             <Relationship Id=\"rId2\" Type=\"{XLSX_CHARTSHEET_REL}\" Target=\"chartsheets/c.xml\"/>\
+             <Relationship Id=\"rId1\" Type=\"{XLSX_CHARTSHEET_REL}\" Target=\"chartsheets/d.xml\"/>\
+             <Relationship Id=\"rId3\" Type=\".../styles\" Target=\"styles.xml\"/>\
+             </Relationships>"
+        );
+        let targets = worksheet_relationship_targets(&xml);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets.get("rId1").and_then(|target| target.clone()),
+            Some("worksheets/a.xml".to_owned())
+        );
+        assert!(matches!(targets.get("rId2"), Some(None)));
+        assert!(!targets.contains_key("rId3"));
+    }
+
+    #[test]
+    fn xlsx_character_budget_truncates_and_reports() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>abcdef</t></is></c></row></sheetData></worksheet>"
+        );
+        let second = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>later</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[
+                ("rId1", "xl/worksheets/sheet1.xml", false, sheet),
+                ("rId2", "xl/worksheets/sheet2.xml", false, second),
+            ],
+            None,
+        );
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 4).unwrap();
+        assert!(truncated);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].text, "abcd");
+    }
+
+    #[test]
+    fn sheet_cells_cap_text_per_cell_and_report_truncation() {
+        let long = "x".repeat(MAX_CELL_CHARS + 10);
+        let sheet = format!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\"><is><t>{long}</t></is></c></row></sheetData></worksheet>"
+        );
+        let container =
+            xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, &sheet)], None);
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert!(truncated);
+        assert_eq!(sections[0].text.chars().count(), MAX_CELL_CHARS);
+    }
+
+    #[test]
+    fn shared_string_char_cap_marks_the_entry_truncated() {
+        let long = "y".repeat(MAX_CELL_CHARS + 1);
+        let xml = format!("<sst><si><t>{long}</t></si></sst>");
+        let (table, capped) = shared_strings(&xml).expect("table parses");
+        assert!(capped);
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].chars().count(), MAX_CELL_CHARS);
+    }
+
+    #[test]
+    fn shared_strings_entry_cap_returns_none() {
+        let mut xml = String::with_capacity((MAX_SHARED_STRINGS + 1) * 5 + 11);
+        xml.push_str("<sst>");
+        for _ in 0..=MAX_SHARED_STRINGS {
+            xml.push_str("<si/>");
+        }
+        xml.push_str("</sst>");
+        assert_eq!(shared_strings(&xml), None);
+    }
+
+    #[test]
+    fn shared_strings_unclosed_entry_returns_none() {
+        assert_eq!(shared_strings("<sst><si><t>x</t></sst>"), None);
+    }
+
+    /// A shared table past the total character budget cannot be trusted (a
+    /// partial table shifts every later index), so the caller must fall back.
+    #[test]
+    fn shared_strings_beyond_the_total_char_budget_returns_none() {
+        let entry = format!("<si><t>{}</t></si>", "z".repeat(MAX_CELL_CHARS));
+        let needed = MAX_SHARED_CHARS / MAX_CELL_CHARS + 1;
+        let mut xml = String::from("<sst>");
+        for _ in 0..needed {
+            xml.push_str(&entry);
+        }
+        xml.push_str("</sst>");
+        assert_eq!(shared_strings(&xml), None);
+    }
+
+    #[test]
+    fn shared_string_lookup_rejects_non_numeric_and_out_of_range_cells() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row>",
+            "<c t=\"s\"><v>not-a-number</v></c>",
+            "<c t=\"s\"><v>7</v></c>",
+            "<c t=\"s\"><v>-1</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[("rId1", "xl/worksheets/sheet1.xml", false, sheet)],
+            Some("<sst><si><t>only</t></si></sst>"),
+        );
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert!(sections[0].text.is_empty());
     }
 
     /// PR-5 baseline. DOCX carries no page layout of its own; only an
@@ -1531,5 +2718,504 @@ mod tests {
         assert_eq!(sections.len(), 1, "{sections:?}");
         assert_eq!(sections[0].section, "slide-1");
         assert_eq!(sections[0].text.trim(), "safe body");
+    }
+
+    /// Inline strings carry XML entities like shared strings; the index must
+    /// see decoded text, never the raw entity spelling.
+    #[test]
+    fn sheet_inline_text_decodes_xml_entities() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\"><is>",
+            "<t>a&amp;b&#x4E2D;</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, sheet)], None);
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 64).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections[0].text, "a&b中");
+    }
+
+    /// Comments, processing instructions and declarations inside a worksheet
+    /// are structural noise. A comment with no inner `>` must not be read as
+    /// an unfinished tag: that would drop every cell after it.
+    #[test]
+    fn sheet_cells_skip_comments_declarations_and_empty_tags() {
+        let sheet = concat!(
+            "<worksheet><!-- plain comment --><?xml-stylesheet href=\"a\"?>",
+            "<!DOCTYPE sheet><sheetData></><row><v>stray</v>",
+            "<c t=\"inlineStr\"><is><t>before</t></is></c><c t=\"inlineStr\"/>",
+            "<c t=\"inlineStr\"><is><t>after</t></is></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, sheet)], None);
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 64).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections[0].text, "before after");
+    }
+
+    /// Malformed nesting keeps the earlier cell's text and starts a new cell
+    /// rather than discarding work already done.
+    #[test]
+    fn sheet_cells_keep_previous_text_on_nested_cell_tag() {
+        let sheet = concat!(
+            "<worksheet><sheetData><c t=\"inlineStr\"><is><t>first</t>",
+            "<c t=\"inlineStr\"><is><t>second</t></is></c>",
+            "</sheetData></worksheet>"
+        );
+        let container = xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, sheet)], None);
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 64).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections[0].text, "first second");
+    }
+
+    /// Phonetic (`rPh`) runs inside a worksheet cell are readings, not visible
+    /// text; self-closing blocks must not leak their depth to later tags.
+    #[test]
+    fn sheet_cells_skip_phonetic_runs_and_empty_phonetic_blocks() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\"><is>",
+            "<rPh><t>reading</t></rPh><rPh/><t>visible</t></is></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, sheet)], None);
+        let (sections, _) = extract_office_sections(&container, "xlsx", 64).unwrap();
+        assert_eq!(sections[0].text, "visible");
+    }
+
+    /// Every truncation entry point reports `truncated`: an unclosed comment,
+    /// a dangling `<`, and a part ending inside a cell.
+    #[test]
+    fn sheet_cells_report_each_truncation_entry_point() {
+        let mut out = String::new();
+        assert!(scan_sheet_cells("<worksheet><!-- open", &[], 16, &mut out));
+        assert!(scan_sheet_cells(
+            "<worksheet><sheetData><c t=\"inlineStr\"><is><t>abc<",
+            &[],
+            16,
+            &mut out
+        ));
+        assert!(scan_sheet_cells(
+            "<worksheet><sheetData><c t=\"inlineStr\"><is><t>abc",
+            &[],
+            16,
+            &mut out
+        ));
+    }
+
+    /// A shared string truncated at the per-cell cap keeps its usable prefix:
+    /// the cell is indexed up to the sheet budget and truncation is reported.
+    #[test]
+    fn shared_cell_referencing_a_capped_string_indexes_its_prefix() {
+        let long = "y".repeat(MAX_CELL_CHARS + 1);
+        let shared = format!("<sst><si><t>{long}</t></si></sst>");
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"s\"><v>0</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[("rId1", "xl/worksheets/sheet1.xml", false, sheet)],
+            Some(&shared),
+        );
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 64).unwrap();
+        assert!(truncated);
+        assert_eq!(sections[0].text, "y".repeat(64));
+    }
+
+    /// A shared-string index whose own `<v>` body is cut at the cell cap is
+    /// not a trustworthy index: the cell contributes no text.
+    #[test]
+    fn shared_cell_with_a_capped_index_body_is_skipped() {
+        let shared = "<sst><si><t>abc</t></si></sst>";
+        let body = "9".repeat(MAX_CELL_CHARS + 1);
+        let sheet = format!(
+            "<worksheet><sheetData><row><c t=\"s\"><v>{body}</v></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[("rId1", "xl/worksheets/sheet1.xml", false, &sheet)],
+            Some(shared),
+        );
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert!(truncated);
+        assert!(sections[0].text.is_empty());
+    }
+
+    #[test]
+    fn append_normalized_bounds_separator_and_collapses_whitespace() {
+        let mut out = String::from("a");
+        let mut remaining = 0usize;
+        let mut capped = false;
+        append_normalized(&mut out, &mut remaining, &mut capped, "b");
+        assert!(capped);
+        assert_eq!(out, "a");
+
+        let mut out = String::new();
+        let mut remaining = 1usize;
+        let mut capped = false;
+        append_normalized(&mut out, &mut remaining, &mut capped, "  ab ");
+        assert!(capped);
+        assert_eq!(out, "a");
+
+        let mut out = String::new();
+        let mut remaining = 8usize;
+        let mut capped = false;
+        append_normalized(&mut out, &mut remaining, &mut capped, "  a  b ");
+        assert!(!capped);
+        assert_eq!(out, "a b ");
+    }
+
+    #[test]
+    fn xlsx_workbook_without_sheets_yields_no_sections() {
+        let container = xlsx_container(&[], None);
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 64).unwrap();
+        assert!(sections.is_empty());
+        assert!(!truncated);
+    }
+
+    /// A sheet naming a relationship the rels part does not define cannot be
+    /// placed: fall back to the flat lane instead of inventing a slot.
+    #[test]
+    fn xlsx_unmapped_relationship_id_falls_back_to_flat_lane() {
+        let workbook = "<workbook><sheets><sheet name=\"s\" sheetId=\"1\" \
+                        r:id=\"rId9\"/></sheets></workbook>";
+        let rels = format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+             Target=\"worksheets/sheet1.xml\"/></Relationships>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .add_deflated("xl/sharedStrings.xml", b"<sst><si><t>flat</t></si></sst>")
+            .finish();
+        let (text, _) = extract_office(&container, "xlsx", 64).unwrap();
+        assert_eq!(text, "flat ");
+    }
+
+    #[test]
+    fn workbook_sheet_ids_reject_empty_ids_and_flag_over_cap() {
+        assert_eq!(
+            workbook_sheet_ids("<workbook><sheets><sheet r:id=\"\"/></sheets></workbook>"),
+            None
+        );
+        let mut xml = String::from("<workbook><sheets>");
+        for id in 0..=MAX_SHEETS {
+            xml.push_str(&format!("<sheet r:id=\"rId{id}\"/>"));
+        }
+        xml.push_str("</sheets></workbook>");
+        let (ids, over_cap) = workbook_sheet_ids(&xml).expect("manifest parses");
+        assert_eq!(ids.len(), MAX_SHEETS);
+        assert!(over_cap);
+    }
+
+    #[test]
+    fn worksheet_relationship_targets_bound_and_skip_incomplete_rows() {
+        let mut xml = String::from("<Relationships>");
+        for id in 0..=MAX_RELATIONSHIPS {
+            xml.push_str(&format!(
+                "<Relationship Id=\"rId{id}\" Type=\"{XLSX_WORKSHEET_REL}\" \
+                 Target=\"worksheets/s{id}.xml\"/>"
+            ));
+        }
+        xml.push_str("</Relationships>");
+        let targets = worksheet_relationship_targets(&xml);
+        assert_eq!(targets.len(), MAX_RELATIONSHIPS);
+        assert!(!targets.contains_key(&format!("rId{MAX_RELATIONSHIPS}")));
+
+        let incomplete = "<Relationships>\
+            <Relationship Type=\".../worksheet\"/>\
+            <Relationship Id=\"rId2\" Target=\"worksheets/a.xml\" Foo=\"bar\"/>\
+            </Relationship>\
+            </Relationships>";
+        assert!(worksheet_relationship_targets(incomplete).is_empty());
+    }
+
+    #[test]
+    fn shared_strings_nested_si_entries_track_depth() {
+        let xml = "<sst><si><t>outer</t><si><t>inner</t></si></si>\
+                   <si><t>next</t></si></sst>";
+        let (table, capped) = shared_strings(xml).expect("table parses");
+        assert!(!capped);
+        assert_eq!(table, vec!["outerinner".to_owned(), "next".to_owned()]);
+    }
+
+    #[test]
+    fn shared_string_text_handles_comments_declarations_and_empty_tags() {
+        let (text, capped) =
+            shared_string_text("<!-- plain --><t>a</t><?pi?><t>b</t><!DOCTYPE x><t>c</t></>");
+        assert_eq!(text, "abc");
+        assert!(!capped);
+
+        let (_, capped) = shared_string_text("<!-- open <t>d</t>");
+        assert!(capped);
+
+        let (_, capped) = shared_string_text("<t>tail</");
+        assert!(capped);
+    }
+
+    /// An unterminated `<si>` cannot be addressed by index: rejecting the
+    /// table makes the lane fall back to the flat pass instead of shifting
+    /// every later shared-string index.
+    #[test]
+    fn shared_strings_unterminated_entry_is_rejected() {
+        assert!(shared_strings("<sst><si><t>abc</sst>").is_none());
+        assert!(shared_strings("<sst><si><t>abc").is_none());
+    }
+
+    /// A self-closing `<rPh/>` phonetic block must not open a depth level,
+    /// otherwise later visible text would be suppressed.
+    #[test]
+    fn shared_string_text_self_closing_phonetic_block_is_ignored() {
+        let (text, capped) = shared_string_text("<rPh/><t>x</t><rPh><t>r</t></rPh>");
+        assert_eq!(text, "x");
+        assert!(!capped);
+    }
+
+    #[test]
+    fn sheet_cells_stop_at_the_cell_cap() {
+        let mut sheet = String::from("<worksheet><sheetData><row>");
+        sheet.push_str(&"<c/>".repeat(MAX_SHEET_CELLS + 1));
+        sheet.push_str("</row></sheetData></worksheet>");
+        let container =
+            xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, &sheet)], None);
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 64).unwrap();
+        assert!(truncated);
+        assert!(sections[0].text.is_empty());
+    }
+
+    /// A stray `</c>` with no open cell is malformed but harmless: it must
+    /// not emit text and must not corrupt the following cell.
+    #[test]
+    fn sheet_cells_ignore_stray_closing_cell_tags() {
+        let mut out = String::new();
+        let capped = scan_sheet_cells(
+            "</c><c t=\"inlineStr\"><is><t>a</t></is></c>",
+            &[],
+            64,
+            &mut out,
+        );
+        assert!(!capped);
+        assert_eq!(out, "a");
+    }
+
+    /// The character budget can be spent exactly by a sheet that is not cut;
+    /// later sheets keep no slot and the workbook reports truncation.
+    #[test]
+    fn xlsx_budget_exhausted_between_sheets_reports_truncation() {
+        let first = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>abcdef</t></is></c></row></sheetData></worksheet>"
+        );
+        let second = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>later</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[
+                ("rId1", "xl/worksheets/sheet1.xml", false, first),
+                ("rId2", "xl/worksheets/sheet2.xml", false, second),
+            ],
+            None,
+        );
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 6).unwrap();
+        assert!(truncated);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].text, "abcdef");
+    }
+
+    /// An oversized manifest part is unverifiable; the flat shared-string lane
+    /// still yields honest text recall.
+    #[test]
+    fn xlsx_oversized_workbook_manifest_falls_back_to_flat_lane() {
+        let mut workbook = String::from("<workbook><sheets>");
+        workbook.push_str(&" ".repeat(WORKBOOK_PART_CAP as usize + 1));
+        workbook.push_str("</sheets></workbook>");
+        let rels = format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+             Target=\"worksheets/sheet1.xml\"/></Relationships>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .add_deflated("xl/sharedStrings.xml", b"<sst><si><t>flat</t></si></sst>")
+            .finish();
+        let (text, _) = extract_office(&container, "xlsx", 64).unwrap();
+        assert_eq!(text, "flat ");
+    }
+
+    #[test]
+    fn xlsx_unclosed_sheet_manifest_falls_back_to_flat_lane() {
+        let workbook = "<workbook><sheets><sheet name=\"s\" sheetId=\"1\" r:id=\"rId1\"/>";
+        let rels = format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+             Target=\"worksheets/sheet1.xml\"/></Relationships>"
+        );
+        let container = ZipWriter::new()
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .add_deflated("xl/sharedStrings.xml", b"<sst><si><t>flat</t></si></sst>")
+            .finish();
+        let (text, _) = extract_office(&container, "xlsx", 64).unwrap();
+        assert_eq!(text, "flat ");
+    }
+
+    #[test]
+    fn xlsx_corrupt_workbook_member_is_corrupt_not_flat_fallback() {
+        let workbook = "<workbook><sheets/></workbook>";
+        let rels = "<Relationships/>";
+        let mut container = ZipWriter::new()
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .finish();
+        corrupt_crc_byte(&mut container);
+        assert!(matches!(
+            extract_office_sections(&container, "xlsx", 64),
+            Err(OfficeError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn xlsx_corrupt_rels_member_is_corrupt_not_flat_fallback() {
+        let workbook = "<workbook><sheets/></workbook>";
+        let rels = "<Relationships/>";
+        let mut container = ZipWriter::new()
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .finish();
+        corrupt_crc_byte(&mut container);
+        assert!(matches!(
+            extract_office_sections(&container, "xlsx", 64),
+            Err(OfficeError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn xlsx_corrupt_shared_strings_member_is_corrupt_not_flat_fallback() {
+        let workbook = "<workbook><sheets><sheet name=\"a\" sheetId=\"1\" r:id=\"rId1\"/>\
+                        </sheets></workbook>";
+        let rels = format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+             Target=\"worksheets/sheet1.xml\"/></Relationships>"
+        );
+        let mut container = ZipWriter::new()
+            .add_deflated("xl/sharedStrings.xml", b"<sst><si><t>x</t></si></sst>")
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .add_deflated("xl/worksheets/sheet1.xml", b"<worksheet/>")
+            .finish();
+        corrupt_crc_byte(&mut container);
+        assert!(matches!(
+            extract_office_sections(&container, "xlsx", 64),
+            Err(OfficeError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn shared_strings_nested_si_tracks_depth() {
+        let xml = "<sst><si><si><t>x</t></si></si></sst>";
+        let (table, capped) = shared_strings(xml).expect("nested si parses");
+        assert!(!capped);
+        assert_eq!(table, vec!["x".to_owned()]);
+    }
+    /// A shared table past the total character budget cannot be trusted: a
+    /// partial table shifts every later index, so the lane falls back.
+    #[test]
+    fn xlsx_shared_table_past_the_char_budget_falls_back_to_flat_lane() {
+        let entry = format!("<si><t>{}</t></si>", "z".repeat(MAX_CELL_CHARS));
+        let needed = MAX_SHARED_CHARS / MAX_CELL_CHARS + 1;
+        let mut shared = String::from("<sst>");
+        for _ in 0..needed {
+            shared.push_str(&entry);
+        }
+        shared.push_str("</sst>");
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"s\"><v>0</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[("rId1", "xl/worksheets/sheet1.xml", false, sheet)],
+            Some(&shared),
+        );
+        let (text, truncated) = extract_office(&container, "xlsx", 32).unwrap();
+        assert!(truncated);
+        assert!(!text.is_empty());
+    }
+
+    #[test]
+    fn xlsx_shared_table_over_the_part_cap_falls_back_to_flat_lane() {
+        let huge = "x".repeat(SHARED_STRINGS_CAP as usize + 1);
+        let shared = format!("<sst><si><t>{huge}</t></si></sst>");
+        let container = xlsx_container(
+            &[(
+                "rId1",
+                "xl/worksheets/sheet1.xml",
+                false,
+                "<worksheet><sheetData/></worksheet>",
+            )],
+            Some(&shared),
+        );
+        let (sections, _) = extract_office_sections(&container, "xlsx", 64).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].section.is_empty());
+        assert!(sections[0].text.starts_with('x'));
+    }
+
+    #[test]
+    fn xlsx_worksheet_part_budget_stops_before_the_next_sheet() {
+        // First sheet uses exactly the whole workbook part budget without
+        // being cut: the next sheet then starts with zero budget left.
+        let head = "<worksheet><sheetData><row><c t=\"inlineStr\"><is><t>a</t></is></c>\
+                    </row></sheetData>";
+        let tail = "</worksheet>";
+        let pad_len = WORKSHEET_BYTES_BUDGET as usize - head.len() - tail.len();
+        let first = format!("{head}{}{tail}", " ".repeat(pad_len));
+        let second = "<worksheet><sheetData><row><c t=\"inlineStr\"><is><t>b</t></is></c>\
+                      </row></sheetData></worksheet>";
+        let container = xlsx_container(
+            &[
+                ("rId1", "xl/worksheets/sheet1.xml", false, &first),
+                ("rId2", "xl/worksheets/sheet2.xml", false, second),
+            ],
+            None,
+        );
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 1 << 20).unwrap();
+        assert!(truncated);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].text, "a");
+    }
+
+    #[test]
+    fn xlsx_truncated_container_is_corrupt() {
+        let container = xlsx_container(
+            &[("rId1", "xl/worksheets/sheet1.xml", false, "<worksheet/>")],
+            None,
+        );
+        let cut = &container[..container.len() - 10];
+        assert!(matches!(
+            extract_office_sections(cut, "xlsx", 64),
+            Err(OfficeError::Corrupt(_))
+        ));
+    }
+
+    /// A corrupt worksheet member is a hard error, never a silent fall back to
+    /// the flat lane (which would hide the damage).
+    #[test]
+    fn xlsx_corrupt_worksheet_member_is_corrupt_not_flat_fallback() {
+        let workbook = "<workbook><sheets><sheet name=\"s\" sheetId=\"1\" \
+                        r:id=\"rId1\"/></sheets></workbook>";
+        let rels = format!(
+            "<Relationships><Relationship Id=\"rId1\" Type=\"{XLSX_WORKSHEET_REL}\" \
+             Target=\"worksheets/sheet1.xml\"/></Relationships>"
+        );
+        let mut container = ZipWriter::new()
+            .add_deflated(
+                "xl/worksheets/sheet1.xml",
+                b"<worksheet><sheetData/></worksheet>",
+            )
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .finish();
+        corrupt_crc_byte(&mut container);
+        assert!(matches!(
+            extract_office_sections(&container, "xlsx", 64),
+            Err(OfficeError::Corrupt(_))
+        ));
     }
 }

@@ -90,3 +90,10 @@ path = "fuzz_targets/epub_parser.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "office-parser"
+path = "fuzz_targets/office_parser.rs"
+test = false
+doc = false
+bench = false

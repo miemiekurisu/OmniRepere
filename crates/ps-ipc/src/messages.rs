@@ -1277,9 +1277,10 @@ pub struct ReanalyzeJobStatus {
 /// Where a document hit verifiably lives inside one file (PR-2, Tier 1).
 ///
 /// `None` is a first-class answer: the RC index can prove a PDF page and, once
-/// PR-4 lands, a PPTX slide, but DOCX has no visual page without layout
-/// reconstruction and XLSX has no cell address yet. A fabricated position is
-/// worse than no position, so callers must render "body related" instead.
+/// PR-4 lands, a PPTX slide and an XLSX sheet, but DOCX has no visual page
+/// without layout reconstruction and XLSX has no cell address yet. A
+/// fabricated position is worse than no position, so callers must render
+/// "body related" instead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreviewLocator {
     /// 1-based PDF page number.

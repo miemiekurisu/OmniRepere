@@ -170,11 +170,13 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
         let (sections, truncated) =
             crate::office::extract_office_sections(&bytes, &lowered, budget)?;
-        if format.ext == "pptx" && sections.iter().any(|section| !section.section.is_empty()) {
-            // Verified playback order: each slide is chunked on its own so
-            // no chunk crosses a slide boundary, and every chunk carries the
-            // exact `slide-N` locator (empty slides mint no chunks but keep
-            // their slot in the numbering).
+        if (format.ext == "pptx" || format.ext == "xlsx")
+            && sections.iter().any(|section| !section.section.is_empty())
+        {
+            // Verified position order: each slide/sheet is chunked on its own
+            // so no chunk crosses a boundary, and every chunk carries the
+            // exact `slide-N` / `sheet-N` locator (empty slides and chartsheet
+            // slots mint no chunks but keep their position in the numbering).
             let mut ordered: Vec<HiChunk> = Vec::new();
             for section in sections {
                 ordered.extend(
@@ -928,6 +930,104 @@ mod tests {
         );
         assert!(got.segments[0].contains("one"), "{:?}", got.segments);
         assert!(got.segments[1].contains("three"), "{:?}", got.segments);
+    });
+
+    // ---- XLSX sheet-order lane (PR-5.1) -------------------------------
+
+    const XLSX_WORKSHEET_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+    const XLSX_CHARTSHEET_REL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet";
+
+    fn xlsx_book(sheets: &[(&str, bool, &str)]) -> Vec<u8> {
+        let mut workbook = String::from("<workbook xmlns:r=\"ns\"><sheets>");
+        let mut rels = String::from("<Relationships xmlns=\"ns\">");
+        let mut builder = crate::test_support::TestZipBuilder::new();
+        for (slot, (xml, chart, member)) in sheets.iter().enumerate() {
+            let rid = format!("rId{}", slot + 1);
+            workbook.push_str(&format!(
+                "<sheet name=\"name{slot}\" sheetId=\"{}\" r:id=\"{rid}\"/>",
+                slot + 1
+            ));
+            let kind = if *chart {
+                XLSX_CHARTSHEET_REL
+            } else {
+                XLSX_WORKSHEET_REL
+            };
+            rels.push_str(&format!(
+                "<Relationship Id=\"{rid}\" Type=\"{kind}\" Target=\"{}\"/>",
+                member.strip_prefix("xl/").unwrap_or(member)
+            ));
+            if !xml.is_empty() {
+                builder = builder.add_deflated(member, xml.as_bytes());
+            }
+        }
+        workbook.push_str("</sheets></workbook>");
+        rels.push_str("</Relationships>");
+        builder
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels.as_bytes())
+            .finish()
+    }
+
+    fn xlsx_sheet(cells: &str) -> String {
+        format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>")
+    }
+
+    timed_test!(xlsx_sheets_get_their_own_locators_in_manifest_order, 30, {
+        let first = xlsx_sheet("<c t=\"inlineStr\"><is><t>first sheet</t></is></c>");
+        let second = xlsx_sheet("<c t=\"inlineStr\"><is><t>second sheet</t></is></c>");
+        let bytes = xlsx_book(&[
+            (&first, false, "xl/worksheets/sheet2.xml"),
+            (&second, false, "xl/worksheets/sheet1.xml"),
+        ]);
+        let file = tmp_file("order.xlsx", &bytes);
+        let got = extract(&file, "xlsx", &limits(4096, 200)).unwrap();
+        assert_eq!(
+            got.sections,
+            vec!["sheet-1".to_string(), "sheet-2".to_string()]
+        );
+        assert!(
+            got.segments[0].contains("first sheet"),
+            "{:?}",
+            got.segments
+        );
+        assert!(
+            got.segments[1].contains("second sheet"),
+            "{:?}",
+            got.segments
+        );
+    });
+
+    timed_test!(xlsx_chunks_never_cross_sheet_boundaries, 30, {
+        let first = xlsx_sheet("<c t=\"inlineStr\"><is><t>alpha alpha alpha alpha</t></is></c>");
+        let second = xlsx_sheet("<c t=\"inlineStr\"><is><t>beta beta beta beta</t></is></c>");
+        let bytes = xlsx_book(&[
+            (&first, false, "xl/worksheets/sheet1.xml"),
+            (&second, false, "xl/worksheets/sheet2.xml"),
+        ]);
+        let file = tmp_file("split.xlsx", &bytes);
+        let got = extract(&file, "xlsx", &limits(4096, 10)).unwrap();
+        assert_eq!(got.segments.len(), got.sections.len());
+        for (segment, section) in got.segments.iter().zip(got.sections.iter()) {
+            match section.as_str() {
+                "sheet-1" => assert!(!segment.contains("beta"), "{segment}"),
+                "sheet-2" => assert!(!segment.contains("alpha"), "{segment}"),
+                other => panic!("unexpected section {other}"),
+            }
+        }
+    });
+
+    timed_test!(xlsx_chartsheet_keeps_later_sheet_numbering, 30, {
+        let real = xlsx_sheet("<c t=\"inlineStr\"><is><t>real</t></is></c>");
+        let bytes = xlsx_book(&[
+            ("", true, "xl/chartsheets/chart1.xml"),
+            (&real, false, "xl/worksheets/sheet1.xml"),
+        ]);
+        let file = tmp_file("chart.xlsx", &bytes);
+        let got = extract(&file, "xlsx", &limits(4096, 200)).unwrap();
+        assert_eq!(got.sections, vec!["sheet-2".to_string()]);
+        assert!(got.segments[0].contains("real"), "{:?}", got.segments);
     });
 
     timed_test!(corrupt_pdf_degrades_without_panicking, 30, {

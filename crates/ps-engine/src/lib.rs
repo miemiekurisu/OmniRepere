@@ -10035,6 +10035,15 @@ impl Engine {
         {
             return Ok(PreviewReparse::Fallback);
         }
+        // Only the XLSX lane emits `sheet-N`; any other format has no
+        // verified sheet order to re-parse.
+        if section_label
+            .as_deref()
+            .is_some_and(|label| label.starts_with("sheet-"))
+            && ext != "xlsx"
+        {
+            return Ok(PreviewReparse::Fallback);
+        }
         if !content::ext_supported(&ext) {
             return Ok(PreviewReparse::Fallback);
         }
@@ -22868,6 +22877,54 @@ mod tests {
         file
     }
 
+    /// Writes a real XLSX container whose manifest order is `order` (indices
+    /// into `members`), so tests can prove `sheet-N` follows the workbook
+    /// manifest rather than the `sheetN.xml` member numbers.
+    fn write_xlsx_fixture(
+        dir: &Path,
+        name: &str,
+        members: &[(&str, &str)],
+        order: &[usize],
+    ) -> PathBuf {
+        const REL_TYPE: &str =
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+        let cell_xml = |text: &str| {
+            format!(
+                "<worksheet><sheetData><row><c t=\"inlineStr\"><is><t>{text}</t></is></c>\
+                 </row></sheetData></worksheet>"
+            )
+        };
+        let mut manifest = String::new();
+        let mut rels = String::new();
+        for (slot, member) in order.iter().enumerate() {
+            let rid = format!("rId{}", slot + 1);
+            manifest.push_str(&format!(
+                "<sheet name=\"sheet{slot}\" sheetId=\"{}\" r:id=\"{rid}\"/>",
+                slot + 1
+            ));
+            rels.push_str(&format!(
+                "<Relationship Id=\"{rid}\" Type=\"{REL_TYPE}\" Target=\"worksheets/{}\"/>",
+                members[*member].0
+            ));
+        }
+        let workbook = format!("<workbook xmlns:r=\"ns\"><sheets>{manifest}</sheets></workbook>");
+        let rels_xml = format!("<Relationships xmlns=\"ns\">{rels}</Relationships>");
+        let mut builder = crate::test_support::TestZipBuilder::new();
+        for (member, text) in members {
+            builder = builder.add_deflated(
+                &format!("xl/worksheets/{member}"),
+                cell_xml(text).as_bytes(),
+            );
+        }
+        let bytes = builder
+            .add_deflated("xl/workbook.xml", workbook.as_bytes())
+            .add_deflated("xl/_rels/workbook.xml.rels", rels_xml.as_bytes())
+            .finish();
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).expect("xlsx fixture writes");
+        file
+    }
+
     fn forge_real_row(engine: &Engine, root_id: u64, file: &Path, seg_count: u32) -> (String, u64) {
         let text = file.to_string_lossy().into_owned();
         let meta = std::fs::metadata(file).expect("fixture metadata");
@@ -23155,6 +23212,120 @@ mod tests {
 
         assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
         assert_eq!(content.segments[0].locator, PreviewLocator::None);
+    }
+
+    #[test]
+    fn document_preview_reparses_the_requested_sheet_in_manifest_order() {
+        let engine = make_engine("document-preview-reparse-sheet-order");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-sheet-order-fixture");
+        // Member sheet1.xml is the second sheet; sheet2.xml is the first.
+        let file = write_xlsx_fixture(
+            &dir,
+            "reordered.xlsx",
+            &[("sheet1.xml", "member one"), ("sheet2.xml", "member two")],
+            &[1, 0],
+        );
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 2);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "member one member two".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Section("sheet-1".to_owned()),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::Reparse));
+        assert_eq!(
+            content.segments[0].locator,
+            PreviewLocator::Section("sheet-1".to_owned())
+        );
+        assert!(
+            content.segments[0].text.contains("member two"),
+            "first sheet: {:?}",
+            content.segments[0].text
+        );
+        assert!(
+            !content.segments[0].text.contains("member one"),
+            "member numbering must not leak into manifest order"
+        );
+    }
+
+    #[test]
+    fn document_preview_reparse_falls_back_when_the_sheet_does_not_exist() {
+        let engine = make_engine("document-preview-reparse-missing-sheet");
+        let dir = tmp_dir(
+            "ps-engine",
+            "document-preview-reparse-missing-sheet-fixture",
+        );
+        let file = write_xlsx_fixture(
+            &dir,
+            "one-sheet.xlsx",
+            &[("sheet1.xml", "only sheet")],
+            &[0],
+        );
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "only sheet".as_bytes())
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Section("sheet-9".to_owned()),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+        assert_eq!(content.segments[0].locator, PreviewLocator::None);
+        assert_eq!(content.segments[0].text, "only sheet");
+    }
+
+    #[test]
+    fn document_preview_reparse_falls_back_for_a_non_xlsx_sheet_request() {
+        let engine = make_engine("document-preview-reparse-non-xlsx");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-non-xlsx-fixture");
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "plain text body").expect("text fixture writes");
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "plain text body".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Section("sheet-1".to_owned()),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+        assert_eq!(content.segments[0].text, "plain text body");
     }
 
     #[test]
