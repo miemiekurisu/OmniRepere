@@ -4,13 +4,25 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use ps_config::Config;
 use ps_log::RollingLogWriter;
 
 const INDEXD_NAME: &str = "personal-indexd";
 const QUERYD_NAME: &str = "personal-queryd";
+// A fresh start can lose the race with the previous supervisor's shutdown: indexd opens the
+// tantivy writer and the EngineState single-writer, and Windows may not have released the dead
+// process's file lock yet.  That is a transient, not a broken install, so the launcher retries a
+// bounded number of times instead of turning one unlucky start into a red light.  Attempts and
+// backoff are compile-time constants: five tries over four seconds, never an unbounded loop.
+const INDEXD_START_ATTEMPTS: u32 = 5;
+const INDEXD_RETRY_BACKOFF: Duration = Duration::from_millis(400);
+// The first open may legitimately walk a large index, so it keeps the full window.  A retry
+// follows a child that already died (lock race), so it only needs enough time to reopen; the
+// pair of constants keeps the worst case bounded well inside the GUI's readiness probe.
+const INDEXD_FIRST_READY_TIMEOUT: Duration = Duration::from_secs(90);
+const INDEXD_RETRY_READY_TIMEOUT: Duration = Duration::from_secs(25);
 
 fn load_config() -> anyhow::Result<Config> {
     load_config_from(std::env::args_os().skip(1))
@@ -68,8 +80,8 @@ fn spawn_sibling(name: &str, config_args: &[std::ffi::OsString]) -> anyhow::Resu
         .with_context(|| format!("spawn {name}"))
 }
 
-fn wait_for_indexd(child: &mut Child, endpoint: &str) -> anyhow::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(90);
+fn wait_for_indexd(child: &mut Child, endpoint: &str, timeout: Duration) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
             anyhow::bail!("personal-indexd exited before becoming ready: {status}");
@@ -84,6 +96,45 @@ fn wait_for_indexd(child: &mut Child, endpoint: &str) -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+// One bounded retry gate for a child that must reach a ready endpoint.  `wait` reports the
+// failure and leaves the token dead or half-started, so `discard` always runs before the next
+// attempt: a retry must never leave a second indexd alive next to the one it is replacing.
+fn start_with_retries<T, S, W, D>(
+    attempts: u32,
+    backoff: Duration,
+    mut spawn: S,
+    mut wait: W,
+    mut discard: D,
+) -> anyhow::Result<T>
+where
+    S: FnMut() -> anyhow::Result<T>,
+    W: FnMut(&mut T, u32) -> anyhow::Result<()>,
+    D: FnMut(T),
+{
+    let attempts = attempts.max(1);
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 1..=attempts {
+        match spawn() {
+            Ok(mut token) => match wait(&mut token, attempt) {
+                Ok(()) => return Ok(token),
+                Err(failure) => {
+                    warn!(attempt, attempts, error = %failure, "child did not become ready");
+                    discard(token);
+                    last_error = Some(failure);
+                }
+            },
+            Err(failure) => {
+                warn!(attempt, attempts, error = %failure, "child did not spawn");
+                last_error = Some(failure);
+            }
+        }
+        if attempt < attempts && !backoff.is_zero() {
+            std::thread::sleep(backoff.saturating_mul(attempt));
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("child start retries exhausted")))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -170,22 +221,38 @@ fn main() -> anyhow::Result<()> {
     }
     let config_args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut children = ChildPair::default();
-    children.children.insert(
-        ProcessKind::Indexd,
-        spawn_sibling(INDEXD_NAME, &config_args)?,
-    );
-    wait_for_indexd(
-        children
-            .children
-            .get_mut(&ProcessKind::Indexd)
-            .expect("indexd child was just inserted"),
-        &ps_engine::indexd_endpoint(),
-    )?;
+    let indexd = match start_with_retries(
+        INDEXD_START_ATTEMPTS,
+        INDEXD_RETRY_BACKOFF,
+        || spawn_sibling(INDEXD_NAME, &config_args),
+        |child, attempt| {
+            let timeout = if attempt == 1 {
+                INDEXD_FIRST_READY_TIMEOUT
+            } else {
+                INDEXD_RETRY_READY_TIMEOUT
+            };
+            wait_for_indexd(child, &ps_engine::indexd_endpoint(), timeout)
+        },
+        |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        },
+    ) {
+        Ok(child) => child,
+        Err(failure) => {
+            // stderr is gone: the GUI starts this process DETACHED so no console owns it.  The
+            // reason a plane never answered has to land in the rolling log or nobody can see it.
+            error!(error = %failure, "indexd did not become ready; launcher exiting");
+            return Err(failure);
+        }
+    };
+    children.children.insert(ProcessKind::Indexd, indexd);
     match spawn_sibling(QUERYD_NAME, &config_args) {
         Ok(child) => {
             children.children.insert(ProcessKind::Queryd, child);
         }
         Err(error) => {
+            error!(error = %error, "queryd did not spawn; launcher stopping indexd");
             stop_child(&mut children, ProcessKind::Indexd);
             return Err(error);
         }
@@ -215,7 +282,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
     match first_error {
-        Some(error) => Err(error),
+        Some(failure) => {
+            error!(error = %failure, "background plane exited; launcher stopping the pair");
+            Err(failure)
+        }
         None => {
             info!("personal-searchd compatibility launcher stopped");
             Ok(())
@@ -285,5 +355,107 @@ mod tests {
         assert_eq!(ProcessKind::Queryd.other(), ProcessKind::Indexd);
         assert_eq!(ProcessKind::Indexd.name(), INDEXD_NAME);
         assert_eq!(ProcessKind::Queryd.name(), QUERYD_NAME);
+    }
+
+    #[test]
+    fn retry_returns_the_first_ready_child() {
+        let mut spawns = 0_u32;
+        let mut discards = 0_u32;
+        let ready = start_with_retries(
+            5,
+            Duration::ZERO,
+            || {
+                spawns += 1;
+                Ok::<u32, anyhow::Error>(spawns)
+            },
+            |_, _| Ok(()),
+            |_| discards += 1,
+        )
+        .unwrap();
+        assert_eq!(ready, 1);
+        assert_eq!(spawns, 1);
+        assert_eq!(discards, 0);
+    }
+
+    #[test]
+    fn retry_discards_every_dead_child_and_is_bounded() {
+        let mut spawns = 0_u32;
+        let mut discards = 0_u32;
+        let failure = start_with_retries(
+            3,
+            Duration::ZERO,
+            || {
+                spawns += 1;
+                Ok::<u32, anyhow::Error>(spawns)
+            },
+            |_, _| Err(anyhow::anyhow!("not ready")),
+            |_| discards += 1,
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("not ready"));
+        assert_eq!(spawns, 3);
+        assert_eq!(discards, 3);
+    }
+
+    #[test]
+    fn retry_succeeds_after_transient_failures() {
+        let mut spawns = 0_u32;
+        let mut discards = 0_u32;
+        let ready = start_with_retries(
+            4,
+            Duration::ZERO,
+            || {
+                spawns += 1;
+                Ok::<u32, anyhow::Error>(spawns)
+            },
+            |token, _| {
+                if *token < 3 {
+                    Err(anyhow::anyhow!("writer lock still held"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| discards += 1,
+        )
+        .unwrap();
+        assert_eq!(ready, 3);
+        assert_eq!(spawns, 3);
+        assert_eq!(discards, 2);
+    }
+
+    #[test]
+    fn retry_counts_spawn_errors_towards_the_bound() {
+        let mut spawns = 0_u32;
+        let failure = start_with_retries(
+            2,
+            Duration::ZERO,
+            || {
+                spawns += 1;
+                Err::<u32, anyhow::Error>(anyhow::anyhow!("missing binary"))
+            },
+            |_, _| Ok(()),
+            |_| panic!("a child that never spawned must not be discarded"),
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("missing binary"));
+        assert_eq!(spawns, 2);
+    }
+
+    #[test]
+    fn retry_clamps_zero_attempts_to_one() {
+        let mut spawns = 0_u32;
+        let failure = start_with_retries(
+            0,
+            Duration::ZERO,
+            || {
+                spawns += 1;
+                Err::<u32, anyhow::Error>(anyhow::anyhow!("refused"))
+            },
+            |_, _| Ok(()),
+            |_| panic!("no child was spawned"),
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("refused"));
+        assert_eq!(spawns, 1);
     }
 }
