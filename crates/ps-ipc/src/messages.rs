@@ -189,6 +189,14 @@ pub const MAX_TIME_NEIGHBOR_WINDOW_MS: i64 = 302_400_000;
 pub const MAX_PREVIEW_CHARS: usize = 8_192;
 /// Hard cap on segments per preview reply (plan: at most 3 relevant passages).
 pub const MAX_PREVIEW_SEGMENTS: usize = 3;
+/// Hard cap on OCR line rectangles per preview passage. A passage usually
+/// spans one page or one text block; 32 lines is enough to frame the
+/// matched region without letting a corrupt map turn one reply into a
+/// bitmap of thousands of rectangles.
+pub const MAX_PREVIEW_SEGMENT_BOXES: usize = 32;
+/// Source images larger than this are not mapped: the GUI raster it draws
+/// is far smaller, and the cap keeps corrupt geometry out of the client.
+pub const MAX_PREVIEW_IMAGE_SIDE: u32 = 65_535;
 /// Section locators are short human labels ("chapter 3"), never paths.
 pub const MAX_PREVIEW_SECTION_LEN: usize = 256;
 
@@ -1344,6 +1352,33 @@ pub enum PreviewStatus {
 pub struct DocumentPreviewSegment {
     pub locator: PreviewLocator,
     pub text: String,
+    /// Source-pixel OCR overlay for this passage (PR-5.2, wire v32).
+    ///
+    /// Only passages read back from a segment that measured its OCR
+    /// geometry (scanned PDF page, photo OCR lane) carry one; every other
+    /// passage leaves it `None`, which the GUI renders as "no highlight"
+    /// rather than an empty frame.
+    #[serde(default)]
+    pub geometry: Option<PreviewSegmentGeometry>,
+}
+
+/// One OCR line rectangle in the source image's pixel space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewSegmentBox {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+/// Bounded overlay of one preview passage: the decoded image size the boxes
+/// were measured in plus at most
+/// [`MAX_PREVIEW_SEGMENT_BOXES`] line rectangles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewSegmentGeometry {
+    pub image_width: u32,
+    pub image_height: u32,
+    pub boxes: Vec<PreviewSegmentBox>,
 }
 
 /// Bounded document text preview for one selected row.
@@ -5625,10 +5660,29 @@ mod tests {
                     DocumentPreviewSegment {
                         locator: PreviewLocator::Section(String::from("第三章")),
                         text: String::from("正文片段"),
+                        geometry: Some(PreviewSegmentGeometry {
+                            image_width: 1600,
+                            image_height: 2200,
+                            boxes: vec![
+                                PreviewSegmentBox {
+                                    x0: 10,
+                                    y0: 20,
+                                    x1: 300,
+                                    y1: 48,
+                                },
+                                PreviewSegmentBox {
+                                    x0: 12,
+                                    y0: 56,
+                                    x1: 420,
+                                    y1: 88,
+                                },
+                            ],
+                        }),
                     },
                     DocumentPreviewSegment {
                         locator: PreviewLocator::None,
                         text: String::from("第二段"),
+                        geometry: None,
                     },
                 ],
                 more_segments: 4,
@@ -5650,6 +5704,7 @@ mod tests {
                 segments: vec![DocumentPreviewSegment {
                     locator: PreviewLocator::None,
                     text: String::from("正文开头"),
+                    geometry: None,
                 }],
                 more_segments: 0,
             },

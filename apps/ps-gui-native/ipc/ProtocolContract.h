@@ -463,6 +463,14 @@ namespace omni::ipc::wire
 
     inline constexpr std::size_t MaxPreviewSectionLength = 256;
 
+    // messages.rs MAX_PREVIEW_SEGMENT_BOXES / MAX_PREVIEW_IMAGE_SIDE.  One
+    // preview passage carries at most this many OCR line rectangles, and the
+    // source image side is bounded so a corrupt frame cannot ask the overlay
+    // to scale against an absurd bitmap.
+    inline constexpr std::size_t MaxPreviewSegmentBoxes = 32;
+
+    inline constexpr std::uint32_t MaxPreviewImageSide = 65535;
+
 
     inline constexpr std::uint16_t ProtocolMajor = 0;
 
@@ -475,13 +483,19 @@ namespace omni::ipc::wire
     // MatchEvidence.section label; the decoder gates it on the frame's own
     // protocol_minor, so a v29 daemon still decodes (and its evidence rows
     // simply carry no section). v31 adds the targeted re-analysis
-    // request/reply family (ReanalyzeObject / ReanalyzeStatus).
-    inline constexpr std::uint16_t ProtocolMinor = 31;
+    // request/reply family (ReanalyzeObject / ReanalyzeStatus). v32 adds the
+    // per-passage OCR geometry inside `DocumentPreviewSegment`; because the
+    // field sits inside the segment record, decoders gate it on this floor.
+    inline constexpr std::uint16_t ProtocolMinor = 32;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not
     // retroactively demand the tail from a v29 daemon or start ignoring it.
     inline constexpr std::uint16_t SectionEvidenceMinor = 30;
+
+    // v32 is the first minor whose DocumentPreviewSegment carries trailing
+    // geometry (tag, image size, bounded box list) after `text`.
+    inline constexpr std::uint16_t PreviewGeometryMinor = 32;
 
     inline constexpr std::size_t MaxStreamFrames = 16;
 }

@@ -2933,10 +2933,12 @@ mod tests {
                 ps_ipc::DocumentPreviewSegment {
                     locator: ps_ipc::PreviewLocator::Page(3),
                     text: long,
+                    geometry: None,
                 },
                 ps_ipc::DocumentPreviewSegment {
                     locator: ps_ipc::PreviewLocator::None,
                     text: "line1\nline2".into(),
+                    geometry: None,
                 },
             ],
             more_segments: 1,

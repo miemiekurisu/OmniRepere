@@ -588,6 +588,10 @@ namespace omni::ipc
         {
             std::uint16_t messageType{};
             std::vector<std::uint8_t> payload;
+            // Minor of the frame the daemon actually sent.  Decoders gate
+            // additive fields on this floor rather than on ProtocolMinor, so
+            // an older plane is decoded with its own contract.
+            std::uint16_t protocolMinor{};
         };
 
         // hangUp drops the thread's pooled connection once the reply is in hand.
@@ -622,7 +626,7 @@ namespace omni::ipc
             if (hangUp) {
                 pipe.Discard();
             }
-            return ControlReply{ messageType, std::move(response) };
+            return ControlReply{ messageType, std::move(response), protocolMinor };
         }
 
         SearchResult DecodeHit(ByteReader& reader)
@@ -1426,7 +1430,8 @@ namespace omni::ipc
         // with the bound the daemon validated on write, and the reply's own invariants
         // are re-checked: at most MaxPreviewSegments passages, at most MaxPreviewChars
         // UTF-8 bytes of text, and a source present exactly when status is Ok.
-        DocumentPreviewContent DecodeDocumentPreview(std::vector<std::uint8_t> const& payload)
+        DocumentPreviewContent DecodeDocumentPreview(std::vector<std::uint8_t> const& payload,
+            std::uint16_t protocolMinor)
         {
             ByteReader reader{ payload };
             if (reader.Varint() != ResponseDocumentPreviewContent) {
@@ -1464,6 +1469,48 @@ namespace omni::ipc
                 DocumentPreviewSegment segment;
                 segment.locator = DecodePreviewLocator(reader);
                 segment.text = reader.String(MaxPreviewChars);
+                // v32 appends the optional OCR geometry *inside* each segment
+                // record.  A v31 frame has no byte here at all, so the floor is
+                // the only safe discriminator -- a trailing-remainder probe
+                // would misread the next segment's locator as a tag.
+                if (protocolMinor >= PreviewGeometryMinor) {
+                    const std::uint8_t geometryTag = reader.Byte();
+                    if (geometryTag == 1) {
+                        PreviewSegmentGeometry geometry;
+                        const std::uint64_t imageWidth = reader.Varint();
+                        const std::uint64_t imageHeight = reader.Varint();
+                        if (imageWidth == 0 || imageWidth > MaxPreviewImageSide
+                            || imageHeight == 0 || imageHeight > MaxPreviewImageSide) {
+                            throw std::invalid_argument{ "invalid IPC preview image size" };
+                        }
+                        geometry.imageWidth = static_cast<std::uint32_t>(imageWidth);
+                        geometry.imageHeight = static_cast<std::uint32_t>(imageHeight);
+                        const std::uint64_t boxCount = reader.Varint();
+                        if (boxCount > MaxPreviewSegmentBoxes) {
+                            throw std::invalid_argument{ "IPC preview geometry has too many boxes" };
+                        }
+                        geometry.boxes.reserve(static_cast<std::size_t>(boxCount));
+                        for (std::uint64_t box = 0; box < boxCount; ++box) {
+                            const std::int64_t x0 = reader.SignedVarint();
+                            const std::int64_t y0 = reader.SignedVarint();
+                            const std::int64_t x1 = reader.SignedVarint();
+                            const std::int64_t y1 = reader.SignedVarint();
+                            if (x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0
+                                || x1 > static_cast<std::int64_t>(geometry.imageWidth)
+                                || y1 > static_cast<std::int64_t>(geometry.imageHeight)) {
+                                throw std::invalid_argument{ "invalid IPC preview box" };
+                            }
+                            geometry.boxes.push_back(PreviewSegmentBox{
+                                static_cast<std::int32_t>(x0),
+                                static_cast<std::int32_t>(y0),
+                                static_cast<std::int32_t>(x1),
+                                static_cast<std::int32_t>(y1) });
+                        }
+                        segment.geometry = std::move(geometry);
+                    } else if (geometryTag != 0) {
+                        throw std::invalid_argument{ "invalid IPC preview geometry tag" };
+                    }
+                }
                 textBudget += Utf8ByteLength(segment.text);
                 if (textBudget > MaxPreviewChars) {
                     throw std::invalid_argument{ "IPC document preview text exceeds its budget" };
@@ -2498,7 +2545,7 @@ namespace omni::ipc
             if (reply.messageType != DocumentPreviewReplyMessageType) {
                 throw std::runtime_error{ "unexpected IPC document preview response" };
             }
-            content = DecodeDocumentPreview(reply.payload);
+            content = DecodeDocumentPreview(reply.payload, reply.protocolMinor);
             // The reply echoes the object it answered for; a different id would mean
             // the preview panel shows text from a file the user did not select.
             if (content.objectId != request.objectId) {

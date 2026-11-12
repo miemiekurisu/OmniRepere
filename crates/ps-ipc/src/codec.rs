@@ -68,7 +68,12 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v31: adds `Request::ReanalyzeObject` with a durable, idempotent per-object
 /// re-extraction queue (PR-5.0 / KI-CAP-1). Additive: no existing frame shape
 /// changes, and a v30 peer simply lacks the new message type.
-pub const PROTOCOL_MINOR: u16 = 31;
+/// v32: adds `DocumentPreviewSegment.geometry`, the source-pixel OCR line
+/// rectangles that let the preview panel overlay the passage it shows
+/// (PR-5.2). The field is `Option`, but it sits *inside* the segment record
+/// after `text`, so a v31 frame has no byte for it: decoders must gate on
+/// `protocol_minor >= 32` instead of probing for a trailing remainder.
+pub const PROTOCOL_MINOR: u16 = 32;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -327,7 +332,8 @@ mod tests {
     // v27 adds the parse-failure status tail (KI-DOC-OBS-1); v28 adds the
     // `PreviewSource::BodyPrefix` variant; v29 adds trailing
     // `MatchEvidence.slide_no`; v30 adds trailing `MatchEvidence.section`;
-    // v31 adds the targeted re-analysis request/reply family (PR-5.0).
+    // v31 adds the targeted re-analysis request/reply family (PR-5.0);
+    // v32 adds `DocumentPreviewSegment.geometry` (PR-5.2).
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -339,7 +345,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x1F, 0x00, // protocol_minor = 31 (v31: re-analysis family), LE
+                0x20, 0x00, // protocol_minor = 32 (v32: preview OCR geometry), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

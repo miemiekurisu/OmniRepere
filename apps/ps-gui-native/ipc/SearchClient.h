@@ -356,10 +356,30 @@ namespace omni::ipc
         BodyPrefix,
     };
 
+    // One OCR line rectangle in the source image's pixel space (wire v32).
+    struct PreviewSegmentBox
+    {
+        std::int32_t x0{};
+        std::int32_t y0{};
+        std::int32_t x1{};
+        std::int32_t y1{};
+    };
+
+    // Source image size the boxes were measured in plus at most
+    // MaxPreviewSegmentBoxes rectangles.  Absent means the passage has no
+    // measured overlay and the GUI must draw plain text.
+    struct PreviewSegmentGeometry
+    {
+        std::uint32_t imageWidth{};
+        std::uint32_t imageHeight{};
+        std::vector<PreviewSegmentBox> boxes;
+    };
+
     struct DocumentPreviewSegment
     {
         DocumentPreviewLocator locator;
         std::wstring text;
+        std::optional<PreviewSegmentGeometry> geometry;
     };
 
     struct DocumentPreviewContent
