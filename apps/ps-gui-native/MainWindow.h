@@ -400,6 +400,11 @@ namespace winrt::OmniRepere::implementation
         // brush for an ASCII near-miss, rebuilt lazily when the effective theme changes.  UI thread
         // only, like every other brush this window owns.
         void EnsureHighlightBrushes();
+        // PR-5.4: the document preview's piece label and its de-emphasised status/footer tone.  Two
+        // literal colours per theme for the same reason the highlight pair is literal: the label has
+        // to read as a heading and the tone has to recede on either surface, and one hue cannot do
+        // both.  Rebuilt lazily when ActualTheme changes, UI thread only.
+        void EnsurePreviewBrushes();
         // Name the realized rows from the containers that show them, once the list has been laid
         // out.  Owed by SyncRowSlots and by the container-changing event.
         void SyncRowNames();

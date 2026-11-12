@@ -117,21 +117,24 @@ namespace winrt::OmniRepere::implementation
         // control stays the TextBlock the XAML declares, so the scroll extent the card measures is
         // the same value it measured before, and every string was already bounded by
         // BuildDocumentPreviewView rather than by this painter.
-        void PaintDocumentPreview(TextBlock const& block, insights::DocumentPreviewView const& view)
+        void PaintDocumentPreview(TextBlock const& block, insights::DocumentPreviewView const& view,
+            Media::SolidColorBrush const& labelBrush, Media::SolidColorBrush const& toneBrush)
         {
             auto inlines = block.Inlines();
             inlines.Clear();
             auto const appendBreak = [&inlines] { inlines.Append(Documents::LineBreak{}); };
-            auto const appendTone = [&inlines](std::wstring const& text) {
+            auto const appendTone = [&inlines, &toneBrush](std::wstring const& text) {
                 Documents::Run run;
                 run.Text(winrt::hstring{ text });
                 run.FontSize(12.0);
                 run.FontStyle(Windows::UI::Text::FontStyle::Italic);
+                run.Foreground(toneBrush);
                 inlines.Append(run);
             };
             if (!view.status.empty()) {
                 Documents::Run run;
                 run.Text(winrt::hstring{ view.status });
+                run.Foreground(toneBrush);
                 inlines.Append(run);
                 return;
             }
@@ -151,6 +154,7 @@ namespace winrt::OmniRepere::implementation
                     label.Text(winrt::hstring{ piece.label });
                     label.FontSize(12.0);
                     label.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                    label.Foreground(labelBrush);
                     inlines.Append(label);
                     appendBreak();
                 }
@@ -1528,6 +1532,13 @@ namespace winrt::OmniRepere::implementation
         Media::SolidColorBrush similarHighlightBackgroundBrush{ nullptr };
         bool highlightBrushesDark = false;
         bool highlightBrushesValid = false;
+        // PR-5.4: the preview's label and tone brushes, same lazy-rebuild rule as the highlight
+        // pair above.  Separate slots because the preview repaints on its own schedule and must not
+        // depend on a result row having been wired first.
+        Media::SolidColorBrush previewLabelBrush{ nullptr };
+        Media::SolidColorBrush previewToneBrush{ nullptr };
+        bool previewBrushesDark = false;
+        bool previewBrushesValid = false;
         // The render coalescer: one slot for the newest frame that has not been painted, whether its
         // trip to the UI thread is still queued, and when the last pass actually ran.  Under `mutex`
         // because the search worker fills the slot and the UI thread drains it.
@@ -2406,6 +2417,7 @@ namespace winrt::OmniRepere::implementation
         // The highlight brushes are literal colors, so a theme switch invalidates them; the first
         // row pass after this rebuilds the pair against ActualTheme.
         implementation->highlightBrushesValid = false;
+        implementation->previewBrushesValid = false;
         implementation->rowNamesDirty = true;
         ApplyDensity();
         implementation->hoverTimer.Interval(std::chrono::milliseconds{ implementation->hoverDelayMs == 0
@@ -2760,6 +2772,7 @@ namespace winrt::OmniRepere::implementation
         // Same invalidation as the reload path: the pair is built from ActualTheme, which the
         // RequestedTheme write above has just changed.
         implementation->highlightBrushesValid = false;
+        implementation->previewBrushesValid = false;
         implementation->rowNamesDirty = true;
         ApplyDensity();
         if (implementation->hoverTimer) {
@@ -5937,7 +5950,9 @@ namespace winrt::OmniRepere::implementation
                 && implementation->documentPreviewObjectId != 0
                 && implementation->documentPreviewObjectId == hit->objectId
                 && implementation->documentPreviewPath == hit->path) {
-                PaintDocumentPreview(preview, implementation->documentPreviewView);
+                EnsurePreviewBrushes();
+                PaintDocumentPreview(preview, implementation->documentPreviewView,
+                    implementation->previewLabelBrush, implementation->previewToneBrush);
             }
             else {
                 preview.Text(item.Evidence());
@@ -6135,6 +6150,30 @@ namespace winrt::OmniRepere::implementation
         implementation->similarHighlightBackgroundBrush = Media::SolidColorBrush{
             dark ? Windows::UI::Color{ 0x30, 0x4C, 0xC2, 0xFF }
                  : Windows::UI::Color{ 0x1C, 0x00, 0x78, 0xD4 } };
+    }
+
+    void MainWindow::EnsurePreviewBrushes()
+    {
+        if (!implementation) {
+            return;
+        }
+        // Same source of truth as the highlight pair: ActualTheme resolves ElementTheme::Default to
+        // the theme the system asked for, so following the system and an explicit choice both land
+        // on the right side.  The values are the LauncherTitleBrush / LauncherMetaLabelBrush tokens;
+        // they are literal here because Run.Foreground takes an IInspectable and this painter owns
+        // no XAML binding to re-evaluate on a theme switch.
+        const bool dark = RootGrid().ActualTheme() == ElementTheme::Dark;
+        if (implementation->previewBrushesValid && implementation->previewBrushesDark == dark) {
+            return;
+        }
+        implementation->previewBrushesDark = dark;
+        implementation->previewBrushesValid = true;
+        implementation->previewLabelBrush = Media::SolidColorBrush{
+            dark ? Windows::UI::Color{ 0xFF, 0xFF, 0xFF, 0xFF }
+                 : Windows::UI::Color{ 0xFF, 0x11, 0x18, 0x27 } };
+        implementation->previewToneBrush = Media::SolidColorBrush{
+            dark ? Windows::UI::Color{ 0xFF, 0x9A, 0x9A, 0x9A }
+                 : Windows::UI::Color{ 0xFF, 0x8A, 0x93, 0xA3 } };
     }
 
     // Give every realized row the name of the row it is showing.
@@ -7858,7 +7897,9 @@ namespace winrt::OmniRepere::implementation
         if (auto preview = DetailsPreview()) {
             // The body goes in through the element the XAML already declares rather than through
             // ApplyPreview, whose contract is a picture; the column measures itself afterwards.
-            PaintDocumentPreview(preview, implementation->documentPreviewView);
+            EnsurePreviewBrushes();
+            PaintDocumentPreview(preview, implementation->documentPreviewView,
+                implementation->previewLabelBrush, implementation->previewToneBrush);
         }
         ApplyPreview(generation);
         if (hit.page && *hit.page > 0) {
