@@ -64,4 +64,22 @@ namespace omni::insights
         }
         return realRows > pageRows ? realRows : pageRows;
     }
+
+    // How many positions the row list holds for an answer of `realRows` rows in a page of
+    // `pageRows`, given whether the window is holding a query at all.  A confirmed zero under a
+    // real question keeps the page: emptying the list is not free, because the panel releases
+    // every realized container on the way down and realizes them one per frame on the way back
+    // up -- the tab walk measured 7 releases at 9.3 ms inside one collection notification and
+    // 43 ms of deferred realisation on the next switch, with a UI callback waiting 42.7 ms behind
+    // it.  The padded positions are blanks that draw nothing, so the answer the person reads is
+    // still the no-match message.  Only the idle shape -- a blank query, where no card exists --
+    // owns no page.  Both arguments are bounded by the caller exactly as in RowListCapacity.
+    inline std::size_t RowListPositionCount(std::size_t realRows, std::size_t pageRows,
+        bool blankQuery)
+    {
+        if (realRows == 0 && blankQuery) {
+            return 0;
+        }
+        return realRows > pageRows ? realRows : pageRows;
+    }
 }

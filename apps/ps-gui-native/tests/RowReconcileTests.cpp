@@ -55,6 +55,17 @@ namespace
     }
 
     std::size_t capacityCases = 0;
+    std::size_t positionCases = 0;
+
+    void ExpectPositions(std::size_t realRows, std::size_t pageRows, bool blankQuery,
+        std::size_t expected)
+    {
+        ++positionCases;
+        if (omni::insights::RowListPositionCount(realRows, pageRows, blankQuery) != expected) {
+            throw std::runtime_error("row list position count mismatch at case "
+                + std::to_string(positionCases));
+        }
+    }
 
     void ExpectCapacity(std::size_t realRows, std::size_t pageRows, std::size_t expected)
     {
@@ -140,6 +151,41 @@ int main()
                 }
                 if (capacity != (realRows == 0 ? 0 : std::max(realRows, pageRows))) {
                     throw std::runtime_error("capacity is neither the answer nor the page");
+                }
+            }
+        }
+        // The empty-answer rule.  A blank query owns no page because there is no card at all; a
+        // confirmed zero under a real question keeps the page it would have occupied, so a tab
+        // that answers nothing does not release every container the panel realized; every non-zero
+        // answer pads and grows exactly as the capacity rule does.
+        ExpectPositions(0, 0, true, 0);
+        ExpectPositions(0, 7, true, 0);
+        ExpectPositions(0, kWindow, true, 0);
+        ExpectPositions(0, 0, false, 0);
+        ExpectPositions(0, 1, false, 1);
+        ExpectPositions(0, 7, false, 7);
+        ExpectPositions(0, kWindow, false, kWindow);
+        ExpectPositions(0, kWindow + 1, false, kWindow + 1);
+        ExpectPositions(1, 7, true, 7);
+        ExpectPositions(7, 7, true, 7);
+        ExpectPositions(8, 7, false, 8);
+        ExpectPositions(std::numeric_limits<std::size_t>::max(), 7, false,
+            std::numeric_limits<std::size_t>::max());
+        for (std::size_t realRows = 0; realRows <= 40; ++realRows) {
+            for (std::size_t pageRows = 0; pageRows <= 40; ++pageRows) {
+                for (const bool blankQuery : { false, true }) {
+                    ++positionCases;
+                    const std::size_t positions =
+                        omni::insights::RowListPositionCount(realRows, pageRows, blankQuery);
+                    if (positions < realRows) {
+                        throw std::runtime_error("position count clipped the answer");
+                    }
+                    const std::size_t wanted = realRows == 0 && blankQuery ? 0
+                        : (realRows > pageRows ? realRows : pageRows);
+                    if (positions != wanted) {
+                        throw std::runtime_error(
+                            "position count is neither the answer nor the page");
+                    }
                 }
             }
         }

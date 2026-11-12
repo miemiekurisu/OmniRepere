@@ -8306,9 +8306,16 @@ namespace winrt::OmniRepere::implementation
         // is only ever a blank or a parent, never both in one pass: the parents own pool indices
         // below rendered.size() and padding starts at the full row count, which is never smaller.
         const std::size_t realRows = nextRows.size();
-        for (std::size_t position = realRows;
-            position < insights::RowListCapacity(realRows, implementation->rowWindow);
-            ++position) {
+        // A confirmed zero under a real question keeps the page as well.  Emptying the list made
+        // the panel release every realized container in one notification (7 releases, 9.3 ms on a
+        // tab walk) and realize them one per frame when the next tab answered again (43 ms, with a
+        // UI callback queued 42.7 ms behind it); a blank position costs nothing to paint and draws
+        // nothing, so the zero the person reads is still the no-match message.  Only a blank query,
+        // which has no card at all, owns no page.
+        const std::size_t rowPositions = insights::RowListPositionCount(realRows,
+            implementation->rowWindow,
+            omni::insights::IsBlankQuery(SearchBox().Text().c_str()));
+        for (std::size_t position = realRows; position < rowPositions; ++position) {
             if (position == implementation->rowPool.size()) {
                 implementation->rowPool.push_back(make<implementation::ResultItem>());
                 implementation->poolBlank.push_back(1);
