@@ -115,3 +115,41 @@ scan expected_total=140569 skipped_total=136
 - 索引已完整收敛，无 ERROR、无 panic；资源占用稳定且有界。
 - 主要运行风险是磁盘空间曾接近耗尽，已恢复。
 - staging 制品落后源码一个提交，需要在受控重启后重新验证 PR-5.1。
+
+## 8. 重建后会话（16:36 起重启，源码 `a62ca6e`）
+
+- staging 制品重建于 16:36–16:40（Rust release 2m17s + WinUI），`3badbaa` 的 XLSX `sheet-N` 定位已进入制品；`data` 目录完整保留。
+- 采样窗口 16:43:47 – 17:08:49 CST，6 个采样点（300 s 间隔）。
+
+| 进程 | PID | 采样数 | CPU 增量(s) | 折合核数 | 末次 Private(MB) | 末次 WS(MB) |
+|---|---|---:|---:|---:|---:|---:|
+| llama-server | 77004 | 6 | 3171.5 | 2.11 | 1295.7 | 1047.0 |
+| personal-indexd | 89300 | 6 | 1107.2 | 0.74 | 1084.6 | 972.0 |
+| personal-queryd | 41668 | 6 | 1.9 | 0.00 | 163.5 | 202.8 |
+| OmniRepere | 52652 | 6 | 0.2 | 0.00 | 79.5 | 78.9 |
+| personal-searchd | 36792 | 6 | 0.0 | 0.00 | 2.1 | 22.8 |
+
+索引状态（17:08:49）：
+
+```text
+object_docs=141155 content_docs=1291630 pending=0 heavy=409 heavy_in_flight=16
+heavy_done=20147 census_settled=true extract_errors_session=0 parse_failures=318
+```
+
+### 8.1 `llama-server` 常驻 2 个核的真实原因（非泄漏）
+
+- `config.toml` 写的是 `l2 = false`、`l2_clip = false`，但 CLI `models` 报告 `READY vlm 工件就绪，按需装载`。
+- 按 `crates/ps-engine/src/lib.rs:3364`，`vlm_ready = l2_enabled && artifacts`；该输出只可能出现在 `l2_enabled = true` 时。
+- 根因：`lib.rs::load_analysis_lanes`（:2958）规定 **engine-state 里持久化的 GUI 分析开关优先于配置文件**。当前持久值 `ANALYSIS_L2_KEY = true`，因此配置文件里的 `l2 = false` 被覆盖。
+- 交叉证据：`/slots` 显示 `max_tokens=48 / n_prompt_tokens=216`（caption 请求形状），20 秒内任务号 14193→14394；`content_docs` 5 分钟增长约 390（caption/concept 段写入），`object_docs` 不变；`heavy_in_flight=16`。
+- 影响：409 个 heavy 任务在跑 VLM caption，常驻约 1.30 GB Private、约 2.1 核，预计约 35–40 分钟排空。
+- 处理：如需关闭，按持久策略关闭 GUI 的"启用 LLM 分析"（或清 `ANALYSIS_L2_KEY`），仅改 `config.toml` 无效。
+
+### 8.2 PR-5.1 实测
+
+- 搜索 `工作簿1`：命中行显示 `[文件名] 章节 sheet-1`，`sheet-N` 定位生效。
+- `doc-preview Z:\OneDrive\工作簿1.xlsx`：`source=BodyPrefix segments=1 p50_ms=3.5`。该对象是 PR-4 之前建立的索引条目，没有段级 offset sidecar，因此仍走正文前缀降级；重抽取后才会带 segment map。
+
+### 8.3 磁盘
+
+- C: 9.20 GB、D: 9.90 GB 可用；`data` 目录约 2.21 GB 未变。
