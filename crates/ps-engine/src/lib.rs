@@ -42,6 +42,9 @@ mod embed_cache;
 mod folder_fold;
 pub mod heavy;
 pub mod hierarchy;
+// PR-5.2 codec: the indexer/IPC wiring lands as a separate milestone change.
+#[allow(dead_code)]
+mod ocrbbox;
 mod segmentmap;
 mod timeline;
 
