@@ -1,0 +1,161 @@
+# Staging 运行监控与 UAT 记录（2026-11-13）
+
+- 制品：`_tmp/staging/OmniRepere/Release`，manifest `commit=2c70e0881c59e7c20b213ceb49908fe457042797`、`configuration=Release`、`built_at=2026-11-12T20:16:27Z`（CST 2026-11-13 04:16:27）
+- manifest `dirty=true`：仅 `apps/ps-gui-native/XamlMetaDataProvider.cpp/.idl` 的换行符噪音，构建后反复出现，未提交
+- 采样器：`_tmp/scripts/Monitor-Staging.ps1`（PID 26980，间隔 30 s）
+- 采样窗口：2026-11-13 03:46:22 — 04:46:39 CST；`samples.csv` 432 行（4 进程/样本），`index-status.csv` 104 行
+- 采样方式：`Get-Process` 读取 WS/Private/CPU、`ps.exe index-status`、按偏移 tail 日志；不做 UI 自动化、不注入键鼠、不激活窗口
+- 采样期间前后端多次重启（约 03:55、04:08、04:16:50）；CPU 累计值会在重启时归零，因此下文按“CPU 回退点”切分实例，不跨实例相减
+
+## 1. 当前实例
+
+04:49:14 快照：
+
+| 进程 | PID | 启动时间 | WS(MB) | Private(MB) |
+|---|---|---:|---:|---:|
+| OmniRepere | 119568 | 04:16:50 | 78.9 | 79.3 |
+| personal-indexd | 110692 | 04:16:52 | 307.7 | 292.2 |
+| personal-queryd | 94708 | 04:16:54 | 197.0 | 164.1 |
+| personal-searchd | 8512 | 04:16:52 | 7.8 | 2.2 |
+
+- 四项 Private 合计约 **537.8 MB**，WS 合计约 **591.4 MB**。
+- 模型状态 `ready 6/6`：`bge` 已装载、`picodet` 已装载、`asr` 已装载；`ocr`、`clip`、`vlm` 工件就绪、按需装载。
+- `queryd` 启动瞬间 WS 曾到 352.9 MB（模型/索引 mmap 预热），随后稳定在约 197 MB；`indexd` 启动峰值约 323 MB，稳定约 308 MB。
+
+## 2. 索引终态
+
+`index-status` 自 03:47:54 起连续 104 个采样点保持一致：
+
+```text
+index paused=false object_docs=141156 content_docs=1293247 pending=0 heavy=0
+heavy_in_flight=0 heavy_saturated=false heavy_done=20557 heavy_done_saturated=false
+heavy_enabled=true census_settled=true parse_failures=318 parse_failures_saturated=false
+extract_errors_session=0
+generations object=45243 content=44762
+scan expected_total=141295 skipped_total=144 (roots may nest)
+```
+
+| Root | files | expected | skipped | denied | offline | path |
+|---|---:|---:|---:|---:|---|---|
+| #6 | 15522 | 15658 | 136 | 0 | no | `Z:\Library\电影\Other\zhcn` |
+| #9 | 124906 | 124906 | 0 | 0 | no | `z:\OneDrive\` |
+| #10 | 6 | 6 | 0 | 0 | no | `_tmp\uat\scanprobe` |
+| #11 | 687 | 695 | 8 | 0 | no | `E:\Pictures` |
+| #12 | 5 | 5 | 0 | 0 | no | `Z:\Library\电影3\Paranormal Activity (2007)` |
+| #13 | 25 | 25 | 0 | 0 | no | `Y:\data1\complete\music` |
+
+- `pending=0`、`heavy=0`、`census_settled=true`：普查与深度队列均已收敛。
+- `parse_failures=318` 为历史累计值；本会话 `extract_errors_session=0`，没有新增解析失败。
+- 索引结构与数据格式未变更，**本轮无需重索引**。
+
+## 3. 资源占用（按实例分段）
+
+`pct` 为单核百分比（CPU 增量 / 段时长）。`ws_avg/ws_max/priv_avg` 单位为 MB。
+
+| 实例段 | 采样数 | 时间段 | 时长(s) | CPU(s) | pct | ws_avg | ws_max | priv_avg |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| OmniRepere #4（当前） | 60 | 04:16:56 — 04:46:39 | 1782 | 0.22 | 0.01% | 78.9 | 79.3 | 79.3 |
+| personal-indexd #1 | 16 | 03:46:22 — 03:54:45 | 504 | 7.20 | 1.43% | 304.3 | 304.4 | 289.4 |
+| personal-indexd #2 | 23 | 03:56:16 — 04:07:21 | 664 | 31.28 | 4.71% | 311.9 | 322.2 | 296.2 |
+| personal-indexd #3 | 15 | 04:08:52 — 04:15:54 | 422 | 27.38 | 6.49% | 319.5 | 323.6 | 303.7 |
+| personal-indexd #4（当前） | 60 | 04:16:56 — 04:46:39 | 1782 | 52.66 | 2.95% | 310.7 | 323.0 | 295.9 |
+| personal-queryd #1 | 16 | 03:46:22 — 03:54:45 | 504 | 0.02 | 0.00% | 88.4 | 88.4 | 74.8 |
+| personal-queryd #2 | 38 | 03:56:16 — 04:15:54 | 1178 | 1.94 | 0.16% | 136.4 | 351.8 | 118.5 |
+| personal-queryd #3（当前） | 60 | 04:16:56 — 04:46:39 | 1782 | 0.80 | 0.04% | 132.1 | 352.9 | 113.1 |
+| personal-searchd #2（当前） | 60 | 04:16:56 — 04:46:39 | 1782 | 0.00 | 0.00% | 7.7 | 7.8 | 2.2 |
+
+解读：
+
+- 索引已收敛时 `indexd` 仍约 **3% 单核**，来源是目录监视、journal 轮询（`poll_interval_secs=300`）与状态维护，不是深度分析。
+- `queryd` 空闲约 **0.04% 单核**；`searchd` 全程接近 0；GUI 约 0.01%。
+- 内存大头是 `indexd`（约 292 MB Private）与 `queryd`（约 164 MB Private），两者均为常驻索引/查询服务；GUI 约 79 MB。
+- 若希望进一步降低空闲占用，候选方向是 `queryd` 模型按需装载与空闲释放（当前 ASR 已常驻）；本轮未改代码。
+
+## 4. 日志
+
+| 文件 | 行数 | 真实 ERROR（级别字段） | 真实 WARN | ReadDirectoryChangesW |
+|---|---:|---:|---:|---:|
+| `indexd.log`（当前） | 11118 | 0 | 1853 | 0 |
+| `indexd.log.1`（已轮转） | 13969 | 4 | 1951 | 4 |
+| `daemon.log` | 207 | 0 | 0 | 0 |
+| `queryd.log` | 422 | 0 | 0 | 0 |
+
+- 4 条真实 ERROR 全部在 `indexd.log.1`，时间 `2026-11-12T19:58:26Z`（CST 2026-11-13 03:58:26）：
+
+```text
+ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory \\?\UNC\192.168.2.100\storage\OneDrive: 64
+ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory \\?\UNC\192.168.2.100\storage\Library\电影3\Paranormal Activity (2007): 64
+ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory \\?\UNC\192.168.2.100\dailyUse\data1\complete\music: 64
+ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory \\?\UNC\192.168.2.100\storage\Library\电影\Other\zhcn: 64
+```
+
+- Windows error 64 = `ERROR_NETNAME_DELETED`，SMB/UNC 通知句柄失效；4 个根均注册为 `journal-fallback-native`，正确性由 reconcile 扫描兜底，未观察到漏文件或重复。
+- 3804 条 WARN 全部为 `lopdf::object` 的 PDF 字体 `/Encoding` 回退，不是解析失败。
+- 注意：直接用 `\bERROR\b` 统计会得到 3706/3686 行，因为 lopdf 的 `Error,` 多行续行被误计；`_tmp/monitor/2026-11-13/errors.csv` 也受此启发式影响，真实 ERROR 以级别字段为准。
+
+## 5. 文档预览实测
+
+命令：`ps.exe <config> doc-preview <绝对路径> --locator <locator> --rounds 5 --warmup 1`
+
+| 样本 | locator | status | source | segments | p50(ms) | p95(ms) | 说明 |
+|---|---|---|---:|---:|---:|---:|---|
+| `Z:\OneDrive\文档\书籍\信息论.pdf` | `page:1` | Ok | Reparse | 1 | 333.656 | 360.515 | 真实文本 PDF；每次页请求有界全文件解析 |
+| `_tmp\uat\scanprobe\probe-a.txt` | `section:probe` | Ok | BodyPrefix | 1 | 6.096 | 6.865 | 13 bytes `root verify a` |
+| `_tmp\uat\scanprobe\playback-order-probe.pptx` | `slide:1` | Ok | Reparse | 1 | 6.216 | 7.723 | 19 bytes `PLAYBACKSLOT1_ALPHA` |
+| `_tmp\uat\scanprobe\ocr-geometry-probe.pdf` | `page:1` | NoText | - | 0 | 2.547 | 12.816 | 纯扫描件无文本层；GUI 走 OCR 帧叠加 |
+
+- 真实 PDF 的 sidecar `segments/70/70c1adb3f2cbb370.bin` 不存在，但 `textstore/70/70c1adb3f2cbb370.bin` 存在（31743 B），因此走 Tier-1 Reparse。
+- `data/segments` 当前仅 0.1 MB、约 700 个文件：segment 字节区间图只在 body 提交时写入，历史行大多没有 map，页请求于是退化为单文件有界解析（上限 25 MiB）。这是已知的 vNext 优化点，不影响正确性。
+
+## 6. 本轮前端改动验证
+
+### 6.1 命中高亮（`3cafd50`）
+
+- 精确命中红色、词相似命中蓝色；同时作用于 `TitleText` 与 `LocationText`。
+- 暗色主题：精确 `#FF6B6B`，相似 `#4CC2FF`；亮色主题：精确 `#C42B1C`，相似 `#0078D4`。
+- 精确优先，重叠区间合并；ASCII 编辑距离 1–2 视为相似；CJK 不参与模糊匹配；含 `| - ! " < >` 的查询不产生蓝色。
+- `LogicProbe case=searchhighlight`：**passed=461 failed=0**，输出 `_tmp/probe/searchhighlight-20261113b.txt`。
+- 颜色映射由源码审计与 LogicProbe 确认；屏幕上的实际观感需人工目视确认（本轮未做像素抓取）。
+
+### 6.2 预览版面润色（`2c70e08`）
+
+- `PreviewBox` 圆角 10、内边距 14、1 px 细边框。
+- `DetailsPreview` 字号 13、行高 20、允许文本选择；内层 Grid 列间距 10。
+- 当前 HEAD 即 `2c70e08`，已推送 `origin/master`。
+
+## 7. 索引体积与磁盘
+
+| 目录 | 大小(MB) |
+|---|---:|
+| `content-index` | 1119.6 |
+| `textstore` | 351.7 |
+| `object-index` | 285.3 |
+| `previews` | 181.0 |
+| `engine-state` | 126.3 |
+| `dup-plane` | 28.5 |
+| `logs` | 1.9 |
+| `timeline` | 1.3 |
+| `business` | 0.2 |
+| `segments` | 0.1 |
+| 合计 | 约 2096 |
+
+磁盘可用空间（04:43）：C 77.2 GB、D 31.7 GB、E 96.1 GB、Y 27.6 GB、Z 1991.7 GB。
+
+## 8. 开放观察项
+
+| 编号 | 现象 | 影响 | 建议 |
+|---|---|---|---|
+| OBS-2026-11-13-01 | `errors.csv` 用 `\bERROR\b` 启发式，lopdf 多行续行被放大为大量 ERROR | 报表噪音 | 采样器改为按日志级别字段匹配 |
+| OBS-2026-11-13-02 | `XamlMetaDataProvider.cpp/.idl` 每次构建后 LF/CRLF 混合变 dirty | 制品 manifest 恒为 dirty=true | 统一换行或构建时规范化，勿提交 EOL 噪音 |
+| OBS-2026-11-13-03 | `parse_failures=318` 历史累计，本会话新增 0 | 不可直接判断当前健康度 | 区分“历史累计/本会话新增”，或提供重置基线 |
+| OBS-2026-11-13-04 | `data/segments` 仅约 700 文件，历史文档页请求走 Reparse，p50 约 334 ms | 大 PDF 页预览延迟 | vNext 回填 segment map，或缓存页解析结果 |
+| OBS-2026-11-13-05 | `queryd` 启动瞬间 WS 352.9 MB，稳定后约 197 MB | 启动时内存尖峰 | 评估模型按需装载/空闲释放，尤其 ASR 常驻 |
+| OBS-2026-11-13-06 | 采样窗口内前后端多次重启（约 03:55、04:08、04:16:50） | 资源曲线分段 | 属构建/测试重启；正式压测应固定单实例窗口 |
+
+## 9. 结论
+
+- 索引已收敛：`pending=0`、`heavy=0`、`census_settled=true`，6 个根均 settled，无新增抽取错误。
+- 常驻资源稳定：四进程 Private 合计约 538 MB，索引收敛后 `indexd` 约 3% 单核、`queryd` 接近 0。
+- 未发生崩溃；真实 ERROR 仅 4 条 SMB 通知失效，且有 reconcile 兜底。
+- 索引结构未变更，不需要重索引；staging 索引继续作为后续压测基线保留。
+- 前端命中高亮与预览版面已提交并进入 staging 制品；高亮逻辑探针 461/461 通过。
