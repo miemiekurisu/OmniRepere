@@ -234,6 +234,14 @@ namespace winrt::OmniRepere::implementation
         // Records a page raster against the same bounded ledger the image previews use.
         void RememberPdfPage(omni::ipc::SearchResult const& hit, std::uint32_t page,
             Microsoft::UI::Xaml::Media::ImageSource const& bitmap, std::size_t bytes);
+        // PR-5.2: draws the OCR line frames of the passages that name `page` onto the canvas the
+        // page raster sits behind.  A page whose passages carry no measured geometry, or a raster
+        // that is not on screen, leaves the canvas empty -- the excerpt alone is the answer then.
+        void PaintOcrOverlay(std::uint32_t page);
+        // Re-derives the frame positions after the layout moved the raster.  Uniform stretch keeps
+        // the picture centred in its cell, so the mapping is only valid for the size it was
+        // painted at and a resize has to repaint rather than rescale.
+        void RepaintOcrOverlay();
         // The rows around the Active Result are the pictures the person reaches for next, so the
         // daemon is asked for them while the current row is still being answered.  The window is a
         // hard bound, and a row the cache already holds is never asked for twice.

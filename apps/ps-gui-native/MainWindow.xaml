@@ -889,6 +889,19 @@
                                         HorizontalAlignment="Stretch"
                                         VerticalAlignment="Stretch"
                                         Visibility="Collapsed" />
+                                    <!-- PR-5.2: the OCR line frames for the page raster.  The
+                                         canvas shares the page's cell and is painted from the
+                                         geometry the daemon returned with the passage; it takes
+                                         no hit testing, so a frame can never swallow a click that
+                                         belongs to the row beneath it. -->
+                                    <Canvas
+                                        x:Name="DetailsOcrOverlay"
+                                        AutomationProperties.AutomationId="DetailsOcrOverlay"
+                                        Grid.Column="1"
+                                        HorizontalAlignment="Stretch"
+                                        VerticalAlignment="Stretch"
+                                        IsHitTestVisible="False"
+                                        Visibility="Collapsed" />
                                 </Grid>
                             </Border>
                             <Grid Grid.Row="2" ColumnSpacing="10">

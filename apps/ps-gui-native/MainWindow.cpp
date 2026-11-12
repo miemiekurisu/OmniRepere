@@ -36,6 +36,7 @@
 #include <shlobj.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Microsoft.UI.Xaml.Shapes.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <robuffer.h>
@@ -1930,6 +1931,15 @@ namespace winrt::OmniRepere::implementation
         std::uint64_t documentPreviewObjectId{};
         std::wstring documentPreviewPath;
         std::wstring documentPreviewBody;
+        // PR-5.2: the reply the body was formatted from, kept because the OCR frames are painted
+        // from the passage geometry and not from the body text.  The page raster and the body race
+        // each other, so whichever lands second needs the other's half to draw the answer.
+        std::optional<omni::ipc::DocumentPreviewContent> documentPreviewContent;
+        // The raster size the frames were last mapped for.  Uniform stretch means a resize
+        // invalidates every coordinate, so the pair is what tells RepaintOcrOverlay that the
+        // canvas has to be rebuilt rather than left alone on each measurement pass.
+        double ocrOverlaySlotWidth{};
+        double ocrOverlaySlotHeight{};
         bool documentPreviewShown{};
         // PR-3: the page raster lane.  A PDF hit names a 1-based page, and the inspector draws that
         // page in the right band while the excerpt keeps the left one.  The hand-off is the same
@@ -6770,6 +6780,7 @@ namespace winrt::OmniRepere::implementation
             implementation->documentPreviewObjectId = 0;
             implementation->documentPreviewPath.clear();
             implementation->documentPreviewBody.clear();
+            implementation->documentPreviewContent.reset();
             implementation->documentPreviewShown = false;
             // PR-3: the page lane is cancelled the same way.  The token of the render in flight and
             // the token of anything still queued are both flipped, so neither survives the column.
@@ -6818,6 +6829,8 @@ namespace winrt::OmniRepere::implementation
             page.Source(nullptr);
             page.Visibility(Visibility::Collapsed);
         }
+        // PR-5.2: the frames belong to the row and the raster, so both halves leave together.
+        PaintOcrOverlay(0);
     }
 
     void MainWindow::PreparePreview(std::uint64_t generation, bool fromHover)
@@ -6836,6 +6849,7 @@ namespace winrt::OmniRepere::implementation
         // read; otherwise the repaint paths could keep describing the previous document.
         implementation->documentPreviewShown = false;
         implementation->documentPreviewBody.clear();
+        implementation->documentPreviewContent.reset();
         implementation->documentPreviewObjectId = 0;
         implementation->documentPreviewPath.clear();
         if (implementation->documentPreviewTimer) {
@@ -6856,6 +6870,7 @@ namespace winrt::OmniRepere::implementation
         if (auto image = DetailsPreviewImage()) {
             Grid::SetColumnSpan(image, 2);
         }
+        PaintOcrOverlay(0);
         bool wantsImage = false;
         bool wantsDocument = false;
         bool wantsPdfPage = false;
@@ -7749,6 +7764,10 @@ namespace winrt::OmniRepere::implementation
                 return;
             }
             implementation->documentPreviewBody = body;
+            // PR-5.2: the geometry rides with the same reply, and keeping it here is what lets the
+            // frames draw whether this answer beat the raster or arrived after it.
+            implementation->documentPreviewContent =
+                ok ? std::optional<omni::ipc::DocumentPreviewContent>{ content } : std::nullopt;
             implementation->documentPreviewObjectId = hit.objectId;
             implementation->documentPreviewPath = hit.path;
             implementation->documentPreviewShown = true;
@@ -7759,6 +7778,9 @@ namespace winrt::OmniRepere::implementation
             preview.Text(winrt::hstring{ body });
         }
         ApplyPreview(generation);
+        if (hit.page && *hit.page > 0) {
+            PaintOcrOverlay(*hit.page);
+        }
         RequestPreviewMeasurement();
     }
 
@@ -7918,6 +7940,7 @@ namespace winrt::OmniRepere::implementation
             }
             RememberPdfPage(hit, page, painted,
                 omni::insights::PreviewDecodedBytes(outcome.surface.width, outcome.surface.height));
+            PaintOcrOverlay(page);
         }
         else {
             // A page the renderer declined leaves the excerpt the whole box instead of squeezing it
@@ -7932,6 +7955,7 @@ namespace winrt::OmniRepere::implementation
             if (auto image = DetailsPreviewImage()) {
                 Grid::SetColumnSpan(image, 2);
             }
+            PaintOcrOverlay(0);
         }
         RequestPreviewMeasurement();
     }
@@ -7993,6 +8017,7 @@ namespace winrt::OmniRepere::implementation
         if (auto image = DetailsPreviewImage()) {
             Grid::SetColumnSpan(image, 1);
         }
+        PaintOcrOverlay(page);
         replay.Detail(1);
         RequestPreviewMeasurement();
         return true;
@@ -8027,6 +8052,154 @@ namespace winrt::OmniRepere::implementation
             std::move(value), evicted)) {
             record.Detail(1);
         }
+    }
+
+    // PR-5.2: the OCR frames on top of a rasterised page.  The geometry the daemon returns is
+    // measured in the decoded source image's pixels, and the raster here is the same page at a
+    // different size, so every box is mapped twice: source pixels -> raster pixels, then raster
+    // pixels -> the slot the Image holds.  Uniform stretch keeps the aspect and centres the
+    // picture, which is where the two offsets come from.  A page whose passages carry no geometry,
+    // or a raster that is not on screen, answers with no frames rather than with invented ones.
+    void MainWindow::PaintOcrOverlay(std::uint32_t page)
+    {
+        if (!implementation) {
+            return;
+        }
+        const auto canvas = DetailsOcrOverlay();
+        if (!canvas) {
+            return;
+        }
+        // Clearing first is what makes this call double as "the answer is gone": every caller that
+        // drops the raster or the row reaches here with page 0 and leaves an empty canvas behind.
+        canvas.Children().Clear();
+        canvas.Visibility(Visibility::Collapsed);
+        implementation->ocrOverlaySlotWidth = 0.0;
+        implementation->ocrOverlaySlotHeight = 0.0;
+        if (page == 0) {
+            return;
+        }
+        std::optional<omni::ipc::DocumentPreviewContent> content;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (!implementation->previewActive) {
+                return;
+            }
+            content = implementation->documentPreviewContent;
+        }
+        if (!content || content->status != omni::ipc::DocumentPreviewStatus::Ok) {
+            return;
+        }
+        const auto image = DetailsPdfPage();
+        if (!image || image.Visibility() != Visibility::Visible) {
+            return;
+        }
+        const auto source = image.Source();
+        if (source == nullptr) {
+            return;
+        }
+        const auto bitmap = source.try_as<Media::Imaging::WriteableBitmap>();
+        if (!bitmap) {
+            return;
+        }
+        const double pixelWidth = static_cast<double>(bitmap.PixelWidth());
+        const double pixelHeight = static_cast<double>(bitmap.PixelHeight());
+        const double slotWidth = image.ActualWidth();
+        const double slotHeight = image.ActualHeight();
+        if (pixelWidth <= 0.0 || pixelHeight <= 0.0 || slotWidth <= 0.0 || slotHeight <= 0.0) {
+            // The element is visible but has not been arranged yet; the next measurement pass sees
+            // a real size and paints.  Recording 0 here is what makes that pass repaint.
+            return;
+        }
+        // The frames are bounded twice over: three passages of at most 32 boxes each is the wire
+        // contract, and the total is capped again so a corrupt reply cannot turn into an unbounded
+        // visual tree.
+        constexpr std::size_t MaxOverlayFrames = 128;
+        const double scale = (slotWidth / pixelWidth < slotHeight / pixelHeight)
+            ? slotWidth / pixelWidth
+            : slotHeight / pixelHeight;
+        const double offsetX = (slotWidth - pixelWidth * scale) * 0.5;
+        const double offsetY = (slotHeight - pixelHeight * scale) * 0.5;
+        const Media::SolidColorBrush stroke{ Windows::UI::Color{ 0xFF, 0x2E, 0x8B, 0x57 } };
+        const Media::SolidColorBrush fill{ Windows::UI::Color{ 0x26, 0x2E, 0x8B, 0x57 } };
+        std::size_t painted = 0;
+        for (auto const& segment : content->segments) {
+            if (painted >= MaxOverlayFrames) {
+                break;
+            }
+            if (segment.locator.kind != omni::ipc::DocumentPreviewLocatorKind::Page
+                || segment.locator.page != page || !segment.geometry.has_value()) {
+                continue;
+            }
+            const auto& geometry = *segment.geometry;
+            if (geometry.imageWidth == 0 || geometry.imageHeight == 0) {
+                continue;
+            }
+            const double sourceScaleX =
+                pixelWidth / static_cast<double>(geometry.imageWidth);
+            const double sourceScaleY =
+                pixelHeight / static_cast<double>(geometry.imageHeight);
+            for (auto const& box : geometry.boxes) {
+                if (painted >= MaxOverlayFrames) {
+                    break;
+                }
+                if (box.x0 < 0 || box.y0 < 0 || box.x1 <= box.x0 || box.y1 <= box.y0) {
+                    continue;
+                }
+                const double left = offsetX + static_cast<double>(box.x0) * sourceScaleX * scale;
+                const double top = offsetY + static_cast<double>(box.y0) * sourceScaleY * scale;
+                const double width = static_cast<double>(box.x1 - box.x0) * sourceScaleX * scale;
+                const double height = static_cast<double>(box.y1 - box.y0) * sourceScaleY * scale;
+                if (!(width > 0.0) || !(height > 0.0)) {
+                    continue;
+                }
+                Shapes::Rectangle frame;
+                frame.Width(width);
+                frame.Height(height);
+                frame.Stroke(stroke);
+                frame.StrokeThickness(1.0);
+                frame.Fill(fill);
+                Canvas::SetLeft(frame, left);
+                Canvas::SetTop(frame, top);
+                canvas.Children().Append(frame);
+                ++painted;
+            }
+        }
+        // The size is recorded whether or not a frame was found: a page with no measured passages
+        // is a settled answer, and leaving 0 there would rebuild an empty canvas on every pass.
+        implementation->ocrOverlaySlotWidth = slotWidth;
+        implementation->ocrOverlaySlotHeight = slotHeight;
+        if (painted != 0) {
+            canvas.Visibility(Visibility::Visible);
+        }
+    }
+
+    void MainWindow::RepaintOcrOverlay()
+    {
+        if (!implementation) {
+            return;
+        }
+        const auto image = DetailsPdfPage();
+        if (!image || image.Visibility() != Visibility::Visible || image.Source() == nullptr) {
+            return;
+        }
+        // A page raster spreads into whatever the column gives it, so an unchanged size means every
+        // frame is still where it was painted and this pass owes nothing.
+        if (image.ActualWidth() == implementation->ocrOverlaySlotWidth
+            && image.ActualHeight() == implementation->ocrOverlaySlotHeight) {
+            return;
+        }
+        std::optional<std::uint32_t> page;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (!implementation->previewActive) {
+                return;
+            }
+            page = implementation->previewHit.page;
+        }
+        if (!page || *page == 0) {
+            return;
+        }
+        PaintOcrOverlay(*page);
     }
 
     // The identity a cached surface is keyed by.  The presentation cache is asked first because it is
@@ -8802,6 +8975,9 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         implementation->measuringPreviewBody = true;
+        // PR-5.2: the frames are mapped in the raster's on-screen coordinates, so the pass that
+        // notices a new column size is the pass that has to move them.
+        RepaintOcrOverlay();
         int demandDp = 0;
         const bool open = implementation->previewEnabled
             && panel.Visibility() == Visibility::Visible;
