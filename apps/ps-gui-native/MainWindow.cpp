@@ -917,7 +917,9 @@ namespace winrt::OmniRepere::implementation
         // previous row's ranges would otherwise stay attached to this one's string.
         void ApplyTextHighlight(TextBlock const& block, winrt::hstring const& text,
             std::wstring_view query, Media::SolidColorBrush const& exactBrush,
-            Media::SolidColorBrush const& similarBrush)
+            Media::SolidColorBrush const& exactBackground,
+            Media::SolidColorBrush const& similarBrush,
+            Media::SolidColorBrush const& similarBackground)
         {
             if (!block) {
                 return;
@@ -933,8 +935,10 @@ namespace winrt::OmniRepere::implementation
             }
             Microsoft::UI::Xaml::Documents::TextHighlighter exact{};
             exact.Foreground(exactBrush);
+            exact.Background(exactBackground);
             Microsoft::UI::Xaml::Documents::TextHighlighter similar{};
             similar.Foreground(similarBrush);
+            similar.Background(similarBackground);
             for (auto const& span : spans) {
                 const Microsoft::UI::Xaml::Documents::TextRange range{ span.start, span.length };
                 if (span.kind == omni::insights::MatchHighlightKind::Exact) {
@@ -1465,6 +1469,8 @@ namespace winrt::OmniRepere::implementation
         std::wstring highlightQuery;
         Media::SolidColorBrush exactHighlightBrush{ nullptr };
         Media::SolidColorBrush similarHighlightBrush{ nullptr };
+        Media::SolidColorBrush exactHighlightBackgroundBrush{ nullptr };
+        Media::SolidColorBrush similarHighlightBackgroundBrush{ nullptr };
         bool highlightBrushesDark = false;
         bool highlightBrushesValid = false;
         // The render coalescer: one slot for the newest frame that has not been painted, whether its
@@ -6025,11 +6031,17 @@ namespace winrt::OmniRepere::implementation
         EnsureHighlightBrushes();
         if (auto block = FindRowTextBlock(container, L"TitleText", 0)) {
             ApplyTextHighlight(block, block.Text(), query,
-                implementation->exactHighlightBrush, implementation->similarHighlightBrush);
+                implementation->exactHighlightBrush,
+                implementation->exactHighlightBackgroundBrush,
+                implementation->similarHighlightBrush,
+                implementation->similarHighlightBackgroundBrush);
         }
         if (auto block = FindRowTextBlock(container, L"LocationText", 0)) {
             ApplyTextHighlight(block, block.Text(), query,
-                implementation->exactHighlightBrush, implementation->similarHighlightBrush);
+                implementation->exactHighlightBrush,
+                implementation->exactHighlightBackgroundBrush,
+                implementation->similarHighlightBrush,
+                implementation->similarHighlightBackgroundBrush);
         }
     }
 
@@ -6055,6 +6067,16 @@ namespace winrt::OmniRepere::implementation
         implementation->similarHighlightBrush = Media::SolidColorBrush{
             dark ? Windows::UI::Color{ 0xFF, 0x4C, 0xC2, 0xFF }
                  : Windows::UI::Color{ 0xFF, 0x00, 0x78, 0xD4 } };
+        // The wash under a match is what makes the colour readable on a 13 dp path whose matched
+        // folder name sits between two ellipses: a foreground tint alone disappears into the grey
+        // of LauncherMetaBrush.  Alpha stays low enough that the row does not turn into a marker
+        // stripe, and the two hues keep the red/blue distinction the reader is meant to see.
+        implementation->exactHighlightBackgroundBrush = Media::SolidColorBrush{
+            dark ? Windows::UI::Color{ 0x33, 0xFF, 0x6B, 0x6B }
+                 : Windows::UI::Color{ 0x22, 0xC4, 0x2B, 0x1C } };
+        implementation->similarHighlightBackgroundBrush = Media::SolidColorBrush{
+            dark ? Windows::UI::Color{ 0x30, 0x4C, 0xC2, 0xFF }
+                 : Windows::UI::Color{ 0x1C, 0x00, 0x78, 0xD4 } };
     }
 
     // Give every realized row the name of the row it is showing.

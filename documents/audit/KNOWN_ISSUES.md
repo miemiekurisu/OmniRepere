@@ -31,6 +31,7 @@
 | KI-2026-11-01-13 | 大体积媒体去重修复方案（a 层三要素筛查 + b 层头/尾 64 KiB XXH3-128 判定） | P1 | 已实施并验证（2026-11-09：a/b 双层精确去重落地、新增 production 行覆盖 100%；视频近似折叠按用户指示延后） |
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05） |
+| KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已记录（未修改） |
 
 ---
 
@@ -2548,3 +2549,37 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   3. 改为相对阈值（top1 - k·σ），但会引入跨查询不可比分数，需重新设计。
 - 残余限制：trace 只在 probe 实例上取得，未在生产 pathway 常驻；若需要长期
   可观测，应把 gate 统计做成 `index-status` 之外的独立诊断命令。
+
+---
+
+## KI-2026-11-13-01 — GUI 协议契约缺少 ReanalyzeObject 驱动，全量探针恒有 2 项失败
+
+- 严重性：P2（不是运行时缺陷，但全量探针永久红，CI 门禁失去信号价值）
+- 发现时间：2026-11-13 05:26 CST（`_tmp/build/gui/current` 构建产物，`--logic-probe --case all`）
+- 状态：**已定位，未修改**。与结果行高亮改动无关：`git show HEAD:apps/ps-gui-native/tests/LogicProbe.cpp`
+  同样没有该驱动，失败项在 HEAD 上即可复现。
+- 现象：
+
+  ```text
+  FAIL row_has_a_driver_reanalyze_object
+  FAIL protocol.every_row_has_a_driver rows=54 drivers=53
+  LOGICPROBE_RESULT case=all passed=5994 failed=2
+  ```
+
+- 证据：
+  - 后端已存在该请求：`crates/ps-ipc/src/messages.rs:169`（`MSG_REANALYZE_OBJECT=104`）、
+    `crates/ps-engine/src/lib.rs:9543`（`reanalyze_object`），fixture 行在
+    `crates/ps-ipc/tests/fixtures/wire/requests.txt:51`。
+  - GUI 侧只固定了常量与变体下标（`ipc/ProtocolContract.h:94`、`:363`；
+    `tests/LogicProbe.cpp:9648`、`:9750`），但 `ipc/SearchClient.h` 没有对应方法，
+    `tests/LogicProbe.cpp` 的 `RowHandlers()`（约 9200 行）也没有 `reanalyze_object` 条目。
+  - 该行的 magic / 协议版本 / message type / golden frame 断言全部通过，只有“驱动”这一项缺失，
+    所以这是覆盖不到，而不是帧编码错误。
+- 影响：`--logic-probe --case all` 永远返回 1；任何把全量探针当门禁的脚本都无法区分新旧回归。
+- 修复方向（二选一，待决策）：
+  1. 若 GUI 计划提供“重新分析该文件”，补 `SearchClient::ReanalyzeObject(root_id, object_id)`
+     与 `RowHandlers()` 条目，让真实编码路径参与 golden 对比；
+  2. 若该请求只由后端内部/CLI 使用，把该行显式列为“fixture-only”，
+     在 `protocol.every_row_has_a_driver` 中排除并注明理由。
+- 验收要点：`--logic-probe --case all` 返回 0；新增/排除理由写进本条目。
+- 代码参考：`apps/ps-gui-native/tests/LogicProbe.cpp:9200`、`:10027`；`apps/ps-gui-native/ipc/SearchClient.h`。

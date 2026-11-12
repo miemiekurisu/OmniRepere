@@ -36,6 +36,11 @@ namespace omni::insights
     inline constexpr std::size_t MaxFuzzyWordUnits = 64;
     inline constexpr std::size_t MinHighlightNgram = 2;
     inline constexpr std::size_t MaxHighlightNgram = 8;
+    // Two-letter ASCII query tokens never paint blue: one edit turns almost any of them into
+    // almost any other ("ok"/"on", "ai"/"an"), so a two-letter query would tint half the path
+    // blue and the reader would still not see why the row surfaced.  Exact spelling is matched
+    // by the needle pass above, which keeps the n-gram floor and still paints red.
+    inline constexpr std::size_t MinSimilarTokenUnits = 3;
 
     enum class MatchHighlightKind : std::uint8_t
     {
@@ -306,7 +311,7 @@ namespace omni::insights
                 ++end;
             }
             const std::size_t length = end - index;
-            if (length >= MinHighlightNgram && length <= MaxFuzzyWordUnits) {
+            if (length >= MinSimilarTokenUnits && length <= MaxFuzzyWordUnits) {
                 const std::wstring_view token = body.substr(index, length);
                 bool duplicate = false;
                 for (auto const& existing : plan.similar) {

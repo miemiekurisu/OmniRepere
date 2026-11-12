@@ -11514,6 +11514,16 @@ namespace omni::diagnostics
             Check(out.empty(), L"hl.short_token_rejects_two_edits");
         }
         {
+            // A two-letter query word never paints blue.  One edit turns most two-letter words of
+            // a path into a near-miss, so blue there would say nothing about why the row surfaced.
+            const auto out = spans(L"on the road.txt", L"ok");
+            Check(out.empty(), L"hl.two_letter_query_is_never_blue");
+            const auto exact = spans(L"ok.txt", L"ok");
+            CheckCount(exact.size(), 1u, L"hl.two_letter_query_still_red");
+            Check(exact.size() == 1u && exact[0].kind == MatchHighlightKind::Exact,
+                L"hl.two_letter_query_exact_kind");
+        }
+        {
             const auto out = spans(L"abxdef.txt", L"abcdef");
             CheckCount(out.size(), 1u, L"hl.long_token_allows_two_edits");
             Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Similar,
