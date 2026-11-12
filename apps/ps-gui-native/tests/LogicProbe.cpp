@@ -2754,6 +2754,88 @@ namespace
         // A body the daemon proved is the last line, so a trailer is never cut from it alone.
         Check(clamped.find(L"另有 999 处相关片段") != std::wstring::npos,
             L"docpreview.clamped_body_keeps_the_trailer");
+
+        // PR-5.4: the same answer split into the pieces the inspector paints.  The view must carry
+        // the same status vocabulary, a label only where the engine proved one, and no more than
+        // the segment cap the wire decoder enforces.
+        auto const statusOnly = BuildDocumentPreviewView(content(DocumentPreviewStatus::NotIndexed));
+        CheckEq(statusOnly.status, L"该文件不在当前索引中。",
+            L"docpreview.view_status_sentence");
+        Check(statusOnly.pieces.empty() && statusOnly.notice.empty()
+            && statusOnly.footer.empty() && !statusOnly.HasContent(),
+            L"docpreview.view_status_carries_no_body");
+        auto const unknownStatus = BuildDocumentPreviewView(
+            content(static_cast<DocumentPreviewStatus>(99)));
+        CheckEq(unknownStatus.status, L"暂不支持该预览模式。",
+            L"docpreview.view_unknown_status_degrades");
+        auto const view = BuildDocumentPreviewView(body);
+        Check(view.status.empty() && view.notice.empty() && view.HasContent(),
+            L"docpreview.view_ok_has_content");
+        Check(view.pieces.size() == MaxPreviewPieces,
+            L"docpreview.view_piece_count_is_capped");
+        CheckEq(view.pieces[0].label, L"第 3 页", L"docpreview.view_page_label");
+        CheckEq(view.pieces[0].text, L"page alpha", L"docpreview.view_page_text");
+        CheckEq(view.pieces[1].label, L"第 2 张幻灯片",
+            L"docpreview.view_slide_label");
+        CheckEq(view.pieces[2].label, L"第 2 章", L"docpreview.view_section_label");
+        CheckEq(view.footer, L"另有 2 处相关片段", L"docpreview.view_footer_reports_more");
+        auto const bareView = BuildDocumentPreviewView(unlabeled);
+        Check(bareView.pieces.size() == 1u && bareView.pieces[0].label.empty(),
+            L"docpreview.view_labeless_section_writes_no_label");
+        CheckEq(bareView.pieces[0].text, L"only text",
+            L"docpreview.view_labeless_section_keeps_text");
+        auto const prefixView = BuildDocumentPreviewView(prefix);
+        CheckEq(prefixView.notice, L"正文开头（未定位命中片段）",
+            L"docpreview.view_body_prefix_is_labelled");
+        Check(prefixView.pieces.size() == 1u && prefixView.footer.empty(),
+            L"docpreview.view_body_prefix_claims_no_extra_matches");
+        auto const emptyView = BuildDocumentPreviewView(content(DocumentPreviewStatus::Ok));
+        CheckEq(emptyView.status, L"该文档没有可显示的正文片段。",
+            L"docpreview.view_ok_without_segments_explains");
+        Check(emptyView.pieces.empty() && emptyView.footer.empty(),
+            L"docpreview.view_ok_without_segments_drops_trailer");
+        auto const floodedView = BuildDocumentPreviewView(flooded);
+        std::size_t painted = floodedView.status.size() + floodedView.notice.size()
+            + floodedView.footer.size();
+        for (DocumentPreviewPiece const& piece : floodedView.pieces) {
+            painted += piece.label.size() + piece.text.size();
+        }
+        Check(painted <= omni::ipc::MaxDocumentPreviewChars + 256u,
+            L"docpreview.view_stays_inside_hard_bound");
+        Check(floodedView.pieces.size() == 1u
+            && floodedView.pieces[0].label == L"第 1 页",
+            L"docpreview.view_clamped_piece_keeps_its_label");
+        CheckEq(floodedView.footer, L"另有 999 处相关片段",
+            L"docpreview.view_clamped_body_keeps_the_trailer");
+
+        // A segment the daemon left empty is skipped whole here too, so the painter never emits an
+        // empty paragraph between two pieces.
+        auto const holedView = BuildDocumentPreviewView(holed);
+        Check(holedView.pieces.size() == 1u && holedView.pieces[0].label == L"第 3 页",
+            L"docpreview.view_empty_segment_is_skipped");
+
+        // Budget boundary: a label that would leave no room for its own excerpt ends the body, so
+        // the column never shows a heading with nothing under it.
+        std::size_t const budget = omni::ipc::MaxDocumentPreviewChars + 256u;
+        std::size_t const labelCost = 128u + 2u;
+        omni::ipc::DocumentPreviewContent starved = content(DocumentPreviewStatus::Ok);
+        starved.source = omni::ipc::DocumentPreviewSource::Segment;
+        omni::ipc::DocumentPreviewSegment longLabel;
+        longLabel.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Section;
+        longLabel.locator.section = std::wstring(200u, L'L');
+        longLabel.text = std::wstring(budget - labelCost - 1u, L'x');
+        omni::ipc::DocumentPreviewSegment following;
+        following.locator.kind = omni::ipc::DocumentPreviewLocatorKind::Page;
+        following.locator.page = 7u;
+        following.text = L"never painted";
+        starved.segments = { longLabel, following };
+        auto const starvedView = BuildDocumentPreviewView(starved);
+        Check(starvedView.pieces.size() == 1u,
+            L"docpreview.view_label_without_room_ends_the_body");
+        Check(starvedView.pieces[0].label.size() == 128u,
+            L"docpreview.view_section_label_is_clamped");
+        Check(starvedView.pieces[0].text.size() == budget - labelCost - 1u,
+            L"docpreview.view_starved_piece_is_not_clamped");
     }
 
     void RunInfo()

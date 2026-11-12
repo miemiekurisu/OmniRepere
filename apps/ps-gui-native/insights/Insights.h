@@ -27,6 +27,10 @@ namespace omni::insights
     inline constexpr std::size_t MaxScenesRendered = 16;
     inline constexpr std::size_t MaxBufferItems = 64;
     inline constexpr std::size_t MaxSnippetChars = 800;
+    // Mirrors omni::ipc::wire::MaxPreviewSegments (ProtocolContract.h), which this header cannot
+    // include.  The decoder already refuses a fourth segment; the renderer caps again so a view
+    // built from a hand-made struct stays bounded too.
+    inline constexpr std::size_t MaxPreviewPieces = 3;
 
     // Shared display budget (doc 31.3, 59.3): clamps a value to `limit` characters without
     // splitting a surrogate pair, and the ellipsis counts towards the budget, so a cap a caller
@@ -218,6 +222,33 @@ namespace omni::insights
     // fixed sentence, each segment carries only a verified locator prefix, and the whole body is
     // clamped to the wire budget, so a daemon answer can never grow the column without bound.
     std::wstring FormatDocumentPreview(omni::ipc::DocumentPreviewContent const& content);
+
+    // PR-5.4: the same answer, split into the pieces the inspector paints with typographic
+    // hierarchy instead of one flat paragraph.  `status` is a lone sentence for every answer that
+    // carries no text; `notice` labels the bounded body-prefix fallback; each piece is one
+    // verified locator label plus its excerpt; `footer` reports the segments the daemon held back.
+    // The piece count is bounded by the IPC segment cap and the excerpt text by the wire budget, so
+    // a reply can never grow the column without bound.
+    struct DocumentPreviewPiece
+    {
+        std::wstring label;
+        std::wstring text;
+    };
+
+    struct DocumentPreviewView
+    {
+        std::wstring status;
+        std::wstring notice;
+        std::vector<DocumentPreviewPiece> pieces;
+        std::wstring footer;
+
+        bool HasContent() const noexcept
+        {
+            return status.empty() && (!notice.empty() || !pieces.empty());
+        }
+    };
+
+    DocumentPreviewView BuildDocumentPreviewView(omni::ipc::DocumentPreviewContent const& content);
 
     // Doc 17.3: the half-window in milliseconds for the three documented time scopes.
     // 0 means "no scope", the other three are the only values the backend may be asked

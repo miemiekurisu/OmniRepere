@@ -37,6 +37,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Xaml.Shapes.h>
+#include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <robuffer.h>
@@ -108,6 +109,60 @@ namespace winrt::OmniRepere::implementation
                 return true;
             }
             return platform::NormalizeShellIconKey(path, key);
+        }
+
+        // PR-5.4: paint one document answer with typographic hierarchy instead of a single flat
+        // paragraph.  Status, notice and footer are smaller and italic; a locator the engine proved
+        // is semibold and sits on its own line, and pieces are separated by one blank line.  The
+        // control stays the TextBlock the XAML declares, so the scroll extent the card measures is
+        // the same value it measured before, and every string was already bounded by
+        // BuildDocumentPreviewView rather than by this painter.
+        void PaintDocumentPreview(TextBlock const& block, insights::DocumentPreviewView const& view)
+        {
+            auto inlines = block.Inlines();
+            inlines.Clear();
+            auto const appendBreak = [&inlines] { inlines.Append(Documents::LineBreak{}); };
+            auto const appendTone = [&inlines](std::wstring const& text) {
+                Documents::Run run;
+                run.Text(winrt::hstring{ text });
+                run.FontSize(12.0);
+                run.FontStyle(Windows::UI::Text::FontStyle::Italic);
+                inlines.Append(run);
+            };
+            if (!view.status.empty()) {
+                Documents::Run run;
+                run.Text(winrt::hstring{ view.status });
+                inlines.Append(run);
+                return;
+            }
+            if (!view.notice.empty()) {
+                appendTone(view.notice);
+                appendBreak();
+            }
+            bool first = true;
+            for (insights::DocumentPreviewPiece const& piece : view.pieces) {
+                if (!first) {
+                    appendBreak();
+                    appendBreak();
+                }
+                first = false;
+                if (!piece.label.empty()) {
+                    Documents::Run label;
+                    label.Text(winrt::hstring{ piece.label });
+                    label.FontSize(12.0);
+                    label.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                    inlines.Append(label);
+                    appendBreak();
+                }
+                Documents::Run text;
+                text.Text(winrt::hstring{ piece.text });
+                inlines.Append(text);
+            }
+            if (!view.footer.empty()) {
+                appendBreak();
+                appendBreak();
+                appendTone(view.footer);
+            }
         }
 
         constexpr int CommandOpen = 1001;
@@ -1936,7 +1991,10 @@ namespace winrt::OmniRepere::implementation
         Microsoft::UI::Dispatching::DispatcherQueueTimer documentPreviewTimer{ nullptr };
         std::uint64_t documentPreviewObjectId{};
         std::wstring documentPreviewPath;
-        std::wstring documentPreviewBody;
+        // PR-5.4: the formatted answer, kept as the pieces the inspector paints.  The plain
+        // formatter is still the source of the status sentences; the view is what the column
+        // renders so a label can stand apart from its excerpt.
+        omni::insights::DocumentPreviewView documentPreviewView;
         // PR-5.2: the reply the body was formatted from, kept because the OCR frames are painted
         // from the passage geometry and not from the body text.  The page raster and the body race
         // each other, so whichever lands second needs the other's half to draw the answer.
@@ -5879,7 +5937,7 @@ namespace winrt::OmniRepere::implementation
                 && implementation->documentPreviewObjectId != 0
                 && implementation->documentPreviewObjectId == hit->objectId
                 && implementation->documentPreviewPath == hit->path) {
-                preview.Text(winrt::hstring{ implementation->documentPreviewBody });
+                PaintDocumentPreview(preview, implementation->documentPreviewView);
             }
             else {
                 preview.Text(item.Evidence());
@@ -6801,7 +6859,7 @@ namespace winrt::OmniRepere::implementation
             implementation->documentPreviewRequests.clear();
             implementation->documentPreviewObjectId = 0;
             implementation->documentPreviewPath.clear();
-            implementation->documentPreviewBody.clear();
+            implementation->documentPreviewView = omni::insights::DocumentPreviewView{};
             implementation->documentPreviewContent.reset();
             implementation->documentPreviewShown = false;
             // PR-3: the page lane is cancelled the same way.  The token of the render in flight and
@@ -6870,7 +6928,7 @@ namespace winrt::OmniRepere::implementation
         // the identity are the projection of exactly one row, so they are reset before that row is
         // read; otherwise the repaint paths could keep describing the previous document.
         implementation->documentPreviewShown = false;
-        implementation->documentPreviewBody.clear();
+        implementation->documentPreviewView = omni::insights::DocumentPreviewView{};
         implementation->documentPreviewContent.reset();
         implementation->documentPreviewObjectId = 0;
         implementation->documentPreviewPath.clear();
@@ -7768,10 +7826,13 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         // A transport failure and a daemon status are both "no body", but they read differently to
-        // a person, and the status vocabulary is fixed by FormatDocumentPreview.
-        std::wstring body = ok
-            ? omni::insights::FormatDocumentPreview(content)
-            : std::wstring{ L"文档预览暂时不可用。" };
+        // a person, and the status vocabulary is fixed by BuildDocumentPreviewView.
+        omni::insights::DocumentPreviewView view = ok
+            ? omni::insights::BuildDocumentPreviewView(content)
+            : omni::insights::DocumentPreviewView{};
+        if (!ok) {
+            view.status = L"文档预览暂时不可用。";
+        }
         {
             std::lock_guard lock{ implementation->mutex };
             if (implementation->exitRequested) {
@@ -7785,7 +7846,7 @@ namespace winrt::OmniRepere::implementation
                 || implementation->previewPath != hit.path) {
                 return;
             }
-            implementation->documentPreviewBody = body;
+            implementation->documentPreviewView = std::move(view);
             // PR-5.2: the geometry rides with the same reply, and keeping it here is what lets the
             // frames draw whether this answer beat the raster or arrived after it.
             implementation->documentPreviewContent =
@@ -7797,7 +7858,7 @@ namespace winrt::OmniRepere::implementation
         if (auto preview = DetailsPreview()) {
             // The body goes in through the element the XAML already declares rather than through
             // ApplyPreview, whose contract is a picture; the column measures itself afterwards.
-            preview.Text(winrt::hstring{ body });
+            PaintDocumentPreview(preview, implementation->documentPreviewView);
         }
         ApplyPreview(generation);
         if (hit.page && *hit.page > 0) {

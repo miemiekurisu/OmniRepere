@@ -862,6 +862,93 @@ namespace omni::insights
         return body + trailer;
     }
 
+    DocumentPreviewView BuildDocumentPreviewView(omni::ipc::DocumentPreviewContent const& content)
+    {
+        using omni::ipc::DocumentPreviewLocatorKind;
+        using omni::ipc::DocumentPreviewStatus;
+        DocumentPreviewView view;
+        // Every status that carries no text is a lone sentence, exactly the wording
+        // FormatDocumentPreview uses, so the two renderings can never disagree about a state.
+        switch (content.status) {
+        case DocumentPreviewStatus::NotIndexed:
+            view.status = L"该文件不在当前索引中。";
+            return view;
+        case DocumentPreviewStatus::Stale:
+            view.status = L"文件已变化，索引内容已过期；请稍后重试或重新索引。";
+            return view;
+        case DocumentPreviewStatus::NoText:
+            view.status = L"该格式没有可提取的正文。";
+            return view;
+        case DocumentPreviewStatus::Unsupported:
+            view.status = L"暂不支持该预览模式。";
+            return view;
+        case DocumentPreviewStatus::Ok:
+            break;
+        default:
+            view.status = L"暂不支持该预览模式。";
+            return view;
+        }
+        bool const bodyPrefix = content.source.has_value()
+            && *content.source == omni::ipc::DocumentPreviewSource::BodyPrefix;
+        if (bodyPrefix) {
+            view.notice = L"正文开头（未定位命中片段）";
+        }
+        if (content.moreSegments > 0u) {
+            view.footer = L"另有 " + std::to_wstring(content.moreSegments) + L" 处相关片段";
+        }
+        // The daemon bounds its text by the wire budget; the labels and the footer are chrome this
+        // side adds, so they are paid for out of the same cap.  The public formatter reserves the
+        // trailer out of the budget; this view does the same before a single excerpt is admitted.
+        const std::size_t budget = omni::ipc::MaxDocumentPreviewChars + 256u;
+        std::size_t remaining = budget > view.footer.size() ? budget - view.footer.size() : 0u;
+        for (omni::ipc::DocumentPreviewSegment const& segment : content.segments) {
+            if (view.pieces.size() >= MaxPreviewPieces || remaining == 0u) {
+                break;
+            }
+            if (segment.text.empty()) {
+                continue;
+            }
+            DocumentPreviewPiece piece;
+            // Only a locator the engine proved is rendered; None stays silent, so a row order can
+            // never manufacture a page number.
+            switch (segment.locator.kind) {
+            case DocumentPreviewLocatorKind::Page:
+                piece.label = L"第 " + std::to_wstring(segment.locator.page) + L" 页";
+                break;
+            case DocumentPreviewLocatorKind::Slide:
+                piece.label = L"第 " + std::to_wstring(segment.locator.slide) + L" 张幻灯片";
+                break;
+            case DocumentPreviewLocatorKind::Section:
+                if (!segment.locator.section.empty()) {
+                    piece.label = Clamp(segment.locator.section, 128u);
+                }
+                break;
+            case DocumentPreviewLocatorKind::None:
+                break;
+            default:
+                break;
+            }
+            const std::size_t labelCost = piece.label.empty() ? 0u : piece.label.size() + 2u;
+            // A label that would leave no room for its excerpt ends the body: a heading with
+            // nothing under it is worse than stopping at the previous piece.
+            if (labelCost >= remaining) {
+                break;
+            }
+            piece.text = Clamp(segment.text, remaining - labelCost);
+            remaining -= labelCost + piece.text.size();
+            view.pieces.push_back(std::move(piece));
+        }
+        if (view.pieces.empty()) {
+            if (view.notice.empty()) {
+                // Ok with nothing to show is a sentence, not an empty column, and the trailer is
+                // dropped with the body it would have annotated.
+                view.footer.clear();
+                view.status = L"该文档没有可显示的正文片段。";
+            }
+        }
+        return view;
+    }
+
     std::int64_t NeighborWindowMs(std::uint32_t scopeIndex)
     {
         switch (scopeIndex) {
