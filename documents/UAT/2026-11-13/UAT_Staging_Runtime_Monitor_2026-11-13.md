@@ -786,3 +786,131 @@ ASCII 词的编辑距离近似命中；两者重叠时红色优先。颜色仅�
   `ADR/ADR-GOV-001-resource-governor-v1.md`）、**右键“多文件操作”及其三项删除动作**、
   **“另有 X 个文件”点击展开全部**。上一版 §23.3 把后两项误标为已实现，本次更正。
 - 本轮所有改动都在呈现层，未改索引结构，因此**不需要重索引**，冻结压测基线继续有效。
+
+## 24. 完整需求验收表（2026-11-14 02:30 CST）
+
+本节回答“此前全部需求以及后追加需求实现了多少”。核对方式是源码检索、运行态读数与历史
+实测三者交叉，不采信“应该已实现”。本轮只写文档，未修改任何生产代码。
+
+结论先行：
+
+- 已完成并验证：34 项。
+- 完全未实现：4 项（KI-2026-11-14-01..04），均为 GUI/配置层。
+- 延后：6 项（用户已同意或按设计不在当前 beta 承诺）。
+- 待裁决：3 项。
+- 索引结构与持久化结构未变，**不需要重索引**。
+
+### 24.1 运行快照（2026-11-14 02:27 CST）
+
+| 项 | 读数 |
+|---|---|
+| 守护进程 | `daemon ok server=0.1.0 protocol=0.32`，`uptime_ms=21690074` |
+| 索引 | `object_docs=141161`，`content_docs=1293363`，`pending=0`，`heavy=0`，`heavy_in_flight=0` |
+| heavy 完成 | `heavy_done=20557`，`parse_failures=319`，`extract_errors_session=0` |
+| 普查 | `census_settled=true`，`paused=false`，`expected_total=141300`，`skipped_total=144`（roots may nest） |
+| 根目录 | 6 个：#6 zhcn、#9 OneDrive、#10 scanprobe、#11 Pictures、#12 Paranormal Activity (2007)、#13 music |
+| 模型 | `models ready 6/6`：bge 已装载、ocr 按需、picodet 已装载、clip 按需、vlm 按需、asr 已装载 |
+| lanes | `l2=on clip=on frames=on asr_seconds=600 concepts=on` |
+
+进程快照（同一时刻）：
+
+| 进程 | PID | Working Set | Private | 累计 CPU |
+|---|---:|---:|---:|---:|
+| OmniRepere | 110248 | 89.8 MB | 149.7 MB | 49.47 s |
+| personal-indexd | 17020 | 78.6 MB | 318.5 MB | 8 min 50 s |
+| personal-queryd | 98856 | 135.0 MB | 191.7 MB | 16.88 s |
+| personal-searchd | 82276 | 6.9 MB | 2.2 MB | 0.02 s |
+
+四进程 Private 合计约 662 MB（十进制），Working Set 合计约 310 MB。`llama-server`
+当前不在进程表中，说明 VLM 按需装载、空闲已卸载，后台常驻不是 10 GB。
+
+观测项（已上报，未擅自修改）：`config.toml` 写 `l2=false`、`l2_clip=false`，但运行态
+`lanes` 显示 `l2=on clip=on`，可能由持久化状态覆盖配置文件；需用户裁决以哪一侧为准。
+
+### 24.2 需求来源清单
+
+- A. GUI/交互：tab 流畅度、预览版面、长文件名滚动、右键菜单与锚点、文件夹图标与排序、
+  红/蓝命中高亮、首屏长度与下滑加载、诊断折叠、提示词配置、状态灯、服务控制按钮、
+  轻重进度分离、空闲索引开关。
+- B. 检索/索引：双词 AND、精确去重、视频索引、ASR、文档类型统计、文件夹匹配、相似度阈值。
+- C. 模型：6 模型就绪、量化、LLM 轻量化、CLIP INT8、Rust 专用推理引擎研究。
+- D. 交付：staging 绿色安装、前后端同启同退、E2E 与压测、磁盘清理、UAT 报告落库。
+
+### 24.3 已完成并验证（34 项）
+
+| # | 需求 | 证据 |
+|---:|---|---|
+| 1 | staging 绿色安装，前后端同一目录 | 当前实例即从 `_tmp/staging/OmniRepere/Release` 启动，四个进程同目录 |
+| 2 | GUI 退出连带后台退出 | KI-2026-11-05-01 已修复，进程随 GUI 生命周期管理 |
+| 3 | 扫描位置显示总文件/已索引/进度 | `SettingsWindow.xaml:760 LightProgressBar`；`SettingsWindow.cpp:671 RefreshServiceSnapshot` |
+| 4 | 轻任务/重任务进度分开 | `SettingsWindow.xaml:760/774/792`；提交 `5bd8444` |
+| 5 | 蓝色 i 改为绿灯/红灯 | `SettingsWindow.xaml:726 ServiceDot`；`SettingsWindow.cpp:2849` |
+| 6 | 后台服务启动/停止/重启按钮 | `SettingsWindow.xaml:817 ServiceRestartButton`、`:823 ServiceControlButton` |
+| 7 | 新增/删除目录后自动刷新状态 | `SettingsWindow.cpp:995/1003/1009`；1 Hz 探测 `:826-841` |
+| 8 | 6 个模型全部就绪 | 实测 6/6（§24.1）；ocr/clip/vlm 按需装载，其余已装载 |
+| 9 | 高级分析总开关与逐通道开关 | `SettingsWindow.xaml:553 AnalysisMasterToggle`；LLM/CLIP/关键帧/概念/ASR 秒数 |
+| 10 | 分析提示词可配置并有保存按钮 | `SettingsWindow.xaml:645 SaveAnalysisPromptButton`；`SettingsWindow.cpp:1935/2440`；默认词在 `AnalysisPrompt.h:30`、`ps-model/src/vlm.rs:53` |
+| 11 | 高级页滚动条与诊断折叠、定宽 | `SettingsWindow.xaml:679 DiagnosticsExpander`；默认折叠，收起不改变宽度 |
+| 12 | 精确命中红色、近似命中蓝色 | 提交 `aeee8f0`、`c397de1`；UAT §22 实机截图验证 |
+| 13 | 正文近似词定位（KI-2026-11-13-05） | 呈现侧 `CropToFirstMatch`；`--logic-probe --case all` 6051/6051 |
+| 14 | 文件夹匹配类型、文件夹图标、文件夹优先排序 | `crates/ps-engine/src/folder_fold.rs:161 fold_path_only_hits`；`lib.rs:1587 folder_first_order` |
+| 15 | 文档统计含 txt/html 等 | `apps/ps-gui-native/insights/TypeFilter.h:65-66`，15 种扩展名 |
+| 16 | 首屏有限长度 + 总数提示 + 下滑延迟加载 | `LauncherLayout.h:148-257`；`MainWindow.cpp:4183/4231/4439`；`ResultTrayLoadMore` |
+| 17 | 预览开启时列表与预览同高、整页计高 | `LauncherLayout.h:226`（page 与 preview box 同高）；`MainWindow.cpp:9089-9097` 取整页与预览需求较大者 |
+| 18 | 长文件名/文件夹名循环滚动 | `insights/Marquee.h:31`（700 ms）、`:33`（2000 ms）；`MainWindow.cpp:6335/6410` |
+| 19 | 中文输入法崩溃 | `App.cpp:229`；`MainWindow.cpp:626-633` |
+| 20 | 右键菜单锚点与动作对象一致 | `MainWindow.cpp:10059 PinCopyRowForMenu`，调用点 `:3581/:10109`；KI-2026-11-01-14 |
+| 21 | 右键重复折叠文件时保持展开 | `PinCopyRowForMenu` pin 组并重选物理行，不合拢 |
+| 22 | 结果行显示灰色第二行路径 | `MainWindow.cpp:5494`；`MainWindow.xaml:648` |
+| 23 | 双词查询 AND 语义与显式 OR/排除/短语 | `crates/ps-search/tests/multiword_query.rs`：空格=AND，`|`=OR，`-`/`!` 排除，`"..."` 短语 |
+| 24 | 精确同一文件去重（含 >64 MiB 媒体） | KI-2026-11-01-05/12/13；真实 215 MiB 副本折叠 n=1 |
+| 25 | 视频索引（关键帧） | `crates/ps-engine/src/indexer.rs:255 VIDEO_VISUAL_SEGS_MAX=64` |
+| 26 | ASR 接入索引 | `crates/ps-config/src/lib.rs:221 video_asr_seconds=600`；`asr READY` |
+| 27 | LLM 量化与轻量化 | 默认 Qwen3.5-0.8B Q4_K_M + mmproj Q8_0、384px/48tok/4 线程；`ADR-MODEL-005`：LFM2.5-VL-450M R@20 77/114 vs Qwen 101/114 |
+| 28 | CLIP 文本塔 INT8 | 515.56 → 131.03 MiB（−74.6%），R@20 −0.88pp，PASS |
+| 29 | 查询延迟实测 | `1080` p50 17.227/p95 23.525 ms；`视频 mp4` 18.616/22.169 ms；CPU 28.309 ms/query |
+| 30 | 索引速率实测 | 41,510 文件 / 111 min ≈ 370 files/min，末段 ≈459 files/min |
+| 31 | 预览延迟实测 | PDF p1 333.656/360.515 ms；txt 6.096 ms；pptx 6.216 ms；PDF p3 608.317/941.097 ms |
+| 32 | 常驻内存可控 | §24.1：Private ≈662 MB，WS ≈310 MB，VLM 空闲已卸载 |
+| 33 | 磁盘清理 | 清理 `_tmp/tests` 5,064 个残留目录，约 10 GB；staging 索引与模型未动 |
+| 34 | UAT 与问题日志落库 | 本报告 §1–§24；`documents/audit/KNOWN_ISSUES.md` 同步登记 |
+
+### 24.4 完全未实现（4 项）
+
+| 编号 | 需求 | 源码证据 |
+|---|---|---|
+| KI-2026-11-14-01 | 高级选项“只在空闲时索引”开关（开启 <30%、关闭 <90%、300 s 探测） | `rg -i "idle_only|只在空闲|空闲时索引" apps crates` 0 命中；仅 `ADR/ADR-GOV-001-resource-governor-v1.md` 有契约 |
+| KI-2026-11-14-02 | 右键“多文件操作”二级菜单（删除其他重复 / 删除全部含当前） | `MainWindow.cpp:10123 ShowSelectedContextMenu` 仅四项；`多文件操作`/`删除其他重复`/`删除全部` 0 命中 |
+| KI-2026-11-14-03 | 重复列表右键“删除当前文件” | `删除当前文件` 0 命中；复制行右键复用通用菜单 |
+| KI-2026-11-14-04 | “另有 X 个文件”点击展开全部重复 | `MainWindow.cpp:6783 PinOverflowGroup` 只 pin 组；`ipc/SearchClient.cpp:24 MaxInsightHits=64` |
+
+四项都在 GUI/配置层；落地后不改变索引结构，不需要重索引。
+
+### 24.5 延后（6 项）
+
+| 项 | 状态 |
+|---|---|
+| 相似视频近似合并 | 精确同一文件已做；近似折叠按用户指示延后（KI-2026-11-01-12/13） |
+| 视频分段抽取 | 延后；当前仅首帧/关键帧路径 |
+| PDF 文本层 bbox | vNext，不承诺当前版本 |
+| PPTX/DOCX 原版面渲染 | Tier 2 不承诺 |
+| 视频关键帧 8 次 photo pipeline | 未优化（KI-2026-11-01-06） |
+| Rust 专用 Qwen 推理引擎 | 仅 Phase3A `ort`/`tract`/OpenVINO 选型记录，无原型与独立 ADR |
+
+### 24.6 待裁决（3 项）
+
+| 项 | 待裁决点 |
+|---|---|
+| 相似度阈值 0.6/0.3（KI-2026-11-09-07） | 是否调整列表收录区间，需用户给定目标 |
+| `search` 尺寸/时间过滤返回空（KI-2026-11-01-11） | 是否纳入当前 beta 修复窗口（需协议字段） |
+| heavy backlog 饱和丢弃不可观测（KI-2026-11-01-10） | 是否本轮修，或先只加可观测计数 |
+
+另：日志 1 MB 轮转（KI-2026-11-01-07）未修，是否改为可配置大小同样待裁决。
+
+### 24.7 索引结构与重索引结论
+
+- 本轮只新增/修改文档：`documents/audit/KNOWN_ISSUES.md` 与本报告，生产代码 0 改动。
+- 24.3 中的已完成项自上次重索引以来未改变索引或持久化结构，**不需要重索引**。
+- 24.4 的四个未实现项均为 GUI/配置层，落地后同样不需要重索引。
+- `_tmp/staging/OmniRepere/Release/data` 作为冻结压测基线继续有效，不应删除。
+- 当前 staging 制品可以继续真实目录压力测试；本轮没有中断或重启现有进程。
