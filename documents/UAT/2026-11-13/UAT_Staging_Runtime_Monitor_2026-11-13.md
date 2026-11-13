@@ -463,3 +463,21 @@ DOCX 没有稳定的页号，不能沿用 PDF 的 `page:N`；改为按标题分�
 ### 18.4 已知限制
 
 扫描件 PDF 的 OCR 文本在索引中按单字加空格存放（预览显示为「采 购 验 收 报 告」），连续中文查询词无法在预览正文中匹配到连续子串，因此不着色（列表行仍按文件名/路径着色）。这是 OCR 文本切分口径问题，不是高亮实现缺陷；已记为 `KI-2026-11-13-04`，本轮不改持久化文本。
+
+## 19. 空闲态采样 18:00-18:31（预览高亮验证期间）
+
+采样来源：`_tmp/monitor/2026-11-13/samples.csv`（监控器 PID 62808 未中断，间隔 30 s）。
+
+| 进程 | 窗口内 CPU | 平均核心占用 | WS 峰值 / 末值 | Private 峰值 / 末值 |
+|---|---:|---:|---:|---:|
+| OmniRepere | 34.70 s | 0.020 核 | 133.4 / 121.9 MB | 134.6 / 108.4 MB |
+| personal-indexd | 25.39 s | 0.015 核 | 173.3 / 169.4 MB | 164.3 / 159.8 MB |
+| personal-queryd | 3.73 s | 0.002 核 | 378.8 / 216.2 MB | 337.2 / 173.7 MB |
+| personal-searchd | 0.00 s | 0.000 核 | 22.8 / 22.8 MB | 2.2 / 2.2 MB |
+
+- 合计 Private 末值 444.1 MB，Working Set 末值 530.3 MB；无后台重索引、无模型加载。
+- GUI 的 34.70 s CPU 主要来自本轮 UIA 截图与颜色切换脚本（窗口未激活、未注入真实输入）；queryd 峰值 378.8 MB WS 来自预览正文检索与 PDF 解析，随后回落。
+- 索引状态窗口内恒为 `object_docs=141157 / content_docs=1293261 / pending=0 / heavy=0 / heavy_done=20557 / parse_failures=318 / census_settled=true / paused=false`，无变化。
+- 模型状态恒为 `5/6 READY`，`asr off - ASR运行时未编译`；无新增 restarts（末条仍为 17:48）。
+- `errors.csv` 无窗口内新增条目；末条仍为 07:40 的 lopdf `InvalidEncodingDifferenceGlyph` WARN（旧数据，非本轮引入）。
+- 制品：`OmniRepere.exe` 2,828,800 B，SHA-256 `4F8EB6354BC4BC0DA5E32BBC9E936629A62E3344F4E00073FE01768EF49CF453`。
