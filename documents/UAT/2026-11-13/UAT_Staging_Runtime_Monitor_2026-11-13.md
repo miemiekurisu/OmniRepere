@@ -420,3 +420,46 @@ DOCX 没有稳定的页号，不能沿用 PDF 的 `page:N`；改为按标题分�
 - 方案文档 §7 把「DOCX 页级排版、XLSX sheet/cell、PDF 文本 bbox 与扫描 OCR bbox 的独立评测」整体列为 PR-5（vNext）。本轮已提前交付 sheet 级定位与扫描件 OCR bbox 叠加层，单元格级定位保持 vNext。
 - 该项不改变持久化结构，不在 RC 门禁内；staging 索引无需重索引。
 - OCR 叠加层为静态接线核对（代码路径与上限），实机渲染需在有 OCR geometry 的扫描件命中时目视复核，列入后续观察项。
+
+## 18. 预览正文红/蓝命中高亮（2026-11-13 18:30 CST）
+
+用户要求：命中高亮应「100% 命中为红，词相似命中为蓝」，否则在结果列表中难以辨认到底命中了什么。结果行此前已按该规则着色，本轮把同一规则扩展到文档预览正文。
+
+### 18.1 实现
+
+| 项 | 内容 |
+|---|---|
+| 文件 | `apps/ps-gui-native/MainWindow.cpp`（+96 / −6，单文件） |
+| 绘制 | `PaintDocumentPreview` 新增 `query`、`exactBrush`、`similarBrush` 参数，正文由整串 `Run` 改为按片段拆分的多个 `Run` |
+| 命中判定 | 复用 `insights::FindMatchHighlights`（`apps/ps-gui-native/insights/SearchMatchHighlight.h`），与结果行同一套 needle/编辑距离规则 |
+| 命中文案样式 | 红色（Exact）或蓝色（Similar）前景 + `SemiBold`；`Run` 无 Background，正文不做底纹 |
+| 上限 | 每段正文最多 24 个命中片段（`MaxPreviewHighlightSpans = 24`），超出部分按普通正文绘制 |
+| 安全裁剪 | span 为 UTF-16 code unit；负值、越界、跨段、与前一片段重叠的 span 一律跳过，重叠时先输出的红色优先 |
+| 重绘 | 查询变化（`highlightQuery != batchQuery`）且预览可见时重绘正文，避免流式返回新答案后正文仍保留上一问的颜色 |
+| 未着色内容 | 状态行、notice（「正文开头（未定位命中片段）」）、footer 保持灰色斜体，不着色 |
+
+### 18.2 构建与部署
+
+| 项 | 值 |
+|---|---|
+| 构建命令 | `powershell -NoProfile -File tools/gui-verify/Build.ps1 -Configuration Release -Tag current` |
+| warnings | 0（`_tmp/build/gui/current/Release/build.log`） |
+| exe | `OmniRepere.exe`，2,828,800 字节 |
+| SHA-256 | `4F8EB6354BC4BC0DA5E32BBC9E936629A62E3344F4E00073FE01768EF49CF453`（构建产物与 staging 部署一致） |
+| staging 索引 | 未改动；四进程沿用 17:48 启动的实例，索引 `object_docs=141157 / content_docs=1293261` 不变 |
+
+### 18.3 实机验证
+
+自动化方式：UIA `ValuePattern` 设置查询、`SelectionItemPattern` 选中行，`PrintWindow` 截图；不激活窗口、不移动真实鼠标键盘。
+
+| 场景 | 查询 | 结果 | 截图 |
+|---|---|---|---|
+| DOCX 精确命中 | `续保` | 预览正文「续保」红色 + SemiBold，列表行同为红 | `_tmp/e2e-run/preview-hl-docx-1113.png` |
+| PDF 近似命中 | `principlse` | 预览正文「Principles」蓝色 + SemiBold；列表 `Principles` 为蓝、精确项为红 | `_tmp/e2e-run/preview-hl-blue-principles-1113.png` |
+| 查询切换 | `续保` → `续保 模型` | 正文颜色随查询更新：前一问只红「续保」，切换后红「续保模型」，无残留旧颜色 | `_tmp/e2e-run/hl-swap-before-1113.png`、`hl-swap-after-1113.png` |
+
+结论：预览正文红/蓝分色生效，且颜色不会跨查询残留。
+
+### 18.4 已知限制
+
+扫描件 PDF 的 OCR 文本在索引中按单字加空格存放（预览显示为「采 购 验 收 报 告」），连续中文查询词无法在预览正文中匹配到连续子串，因此不着色（列表行仍按文件名/路径着色）。这是 OCR 文本切分口径问题，不是高亮实现缺陷；已记为 `KI-2026-11-13-04`，本轮不改持久化文本。

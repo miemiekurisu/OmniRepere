@@ -34,6 +34,7 @@
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
 | KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改） |
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已记录（未修改） |
+| KI-2026-11-13-04 | 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词 | P3 | 已记录（未修改） |
 
 ---
 
@@ -2638,3 +2639,20 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 修复方向：在 `scan_sheet_cells` 保留 `(row, col)` 或原始 `r` 值，再评估证据字段扩展是否改变持久化结构；若改变，须先给出迁移与重索引方案并向用户报告。
 - 验收要点：数字单元格不产出文本但坐标可用于定位；`sharedStrings` 与 inline string 都能定位；截断时坐标与文本保持一致。
 - 代码参考：`crates/ps-engine/src/office.rs:1029`、`:1327`、`:2576`。
+
+---
+
+## KI-2026-11-13-04 — 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词
+
+- 严重性：P3（高亮呈现；不影响检索召回与命中判定）
+- 发现时间：2026-11-13 18:00 CST
+- 状态：**已记录（未修改）**
+- 现象：查询「报告」命中扫描件 `采购验收报告.pdf` 时，结果行的文件名/路径正常显示红色命中，但预览正文显示为「采 购 验 收 报 告」，查询词不是连续子串，正文不着色，读者无法从正文判断命中了哪一处。
+- 证据：`_tmp/e2e-run/preview-hl-red-1113b.png`；该文件 OCR 文本在索引中每个汉字之间带一个半角空格。
+- 根因：OCR 输出按识别 token 逐字拼接并加入分隔空格；正文高亮使用 `insights::FindMatchHighlights` 的字面子串匹配（`apps/ps-gui-native/insights/SearchMatchHighlight.h`），不做空白归一化。
+- 影响：仅影响扫描件/OCR 来源的预览着色；文档类型预览（DOCX/PPTX/XLSX/文本类 PDF）不受影响；列表行高亮不受影响。
+- 修复方向（择一，需先确认不改变持久化结构）：
+  1. 渲染侧归一化：在预览正文匹配时跳过单字之间的空白（保持原始文本展示，仅让匹配指针忽略空白），不触碰索引；
+  2. 索引侧归一化：OCR 文本按 CJK 连续字符合并后再持久化，会改变 content 文本，需要重索引与结构评估，必须先向用户报告。
+- 验收要点：扫描件命中中文词时正文可出现红色命中；不含空格的正常文本行为不变；英文单词之间的空格不得被跨过（避免 `foo bar` 与 `foobar` 混同）；归一化后 span 仍按 UTF-16 code unit 定位且不跨 surrogate pair。
+- 代码参考：`apps/ps-gui-native/insights/SearchMatchHighlight.h:506`（`FindMatchHighlights`）、`apps/ps-gui-native/MainWindow.cpp:130`（`PaintDocumentPreview`）。
