@@ -686,3 +686,17 @@ _tmp/staging/OmniRepere/Release/OmniRepere.exe --logic-probe --case searchhighli
 - 仅改动呈现层（`apps/ps-gui-native/insights/SearchMatchHighlight.h`、`MainWindow.cpp`），
   不改变索引结构、协议与检索排序，**不需要重索引**。
 - 本次复核未修改 production code；staging 二进制与索引保持原状，监控采样未中断。
+
+### 22.6 精确多词终验（2026-11-13 21:47 CST）
+
+用户再次强调「100% 命中红色、词相似命中蓝色」。为排除 §22.2 中 `paranormal activty`
+（第二个词拼写错误）被误读为「精确词也显示蓝色」，本轮用无拼写错误的
+`paranormal activity` 重新实机抓图：
+
+| 场景 | 查询 | 观察 | 截图 |
+|---|---|---|---|
+| 精确多词（标题/路径/文件夹行） | `paranormal activity` | 标题 `Paranormal.Activity...`、路径 `...\Paranormal Activity (2007)`、文件夹行 `Paranormal Activity (2007)` 中两个词**全部红色**；近似查询 `paranormal activty` 时第二个词才是蓝色 | `_tmp/e2e-run/hl-verify-exact-both.png` |
+
+结论：红色代表大小写不敏感的字面精确命中（含多词查询逐词精确命中），蓝色只代表
+ASCII 词的编辑距离近似命中；两者重叠时红色优先。颜色仅存在于呈现层，不改索引结构，
+**不需要重索引**。
