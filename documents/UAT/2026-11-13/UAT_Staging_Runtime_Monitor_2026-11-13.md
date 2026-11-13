@@ -109,19 +109,22 @@ ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory \\?\
 
 ## 6. 本轮前端改动验证
 
-### 6.1 命中高亮（`3cafd50`）
+### 6.1 命中高亮（`3cafd50` -> `fb6eeff`）
 
 - 精确命中红色、词相似命中蓝色；同时作用于 `TitleText` 与 `LocationText`。
 - 暗色主题：精确 `#FF6B6B`，相似 `#4CC2FF`；亮色主题：精确 `#C42B1C`，相似 `#0078D4`。
 - 精确优先，重叠区间合并；ASCII 编辑距离 1–2 视为相似；CJK 不参与模糊匹配；含 `| - ! " < >` 的查询不产生蓝色。
-- `LogicProbe case=searchhighlight`：**passed=461 failed=0**，输出 `_tmp/probe/searchhighlight-20261113b.txt`。
-- 颜色映射由源码审计与 LogicProbe 确认；屏幕上的实际观感需人工目视确认（本轮未做像素抓取）。
+- `fb6eeff` 追加：字面 needle 最多 64 个 UTF-16 单元；超长单一 CJK 词条不再被跳过而是整条标红；含 CJK 的多段词条逐段加入字面 needle，`中兴人物报告4097` 合并为一个红 span。
+- wash 底色加浓：暗色 exact `0x3D/FF6B6B`、similar `0x36/4CC2FF`；亮色 exact `0x2E/C42B1C`、similar `0x24/0078D4`。
+- `LogicProbe case=searchhighlight`：**passed=6031 failed=0**，输出 `_tmp/probe/highlight-audit-084644.txt`（早先 461/461 为旧用例集）。
+- 目视确认（staging 制品，PrintWindow 抓图、未抢焦点）：`_tmp/e2e-run/hl-red-staging.png`（查询“报告”，标题与路径中的“报告”均为红色）、`_tmp/e2e-run/hl-blue-staging.png`（查询 `Principlse`，`Principles` 为蓝色，其余精确项为红色）。
+- 观察：长文件名尾部命中超出行宽时被直接裁切而无省略号，属既有 TextBlock 内联高亮裁剪行为，不影响命中判定，记为低优先级 UI 细节。
 
 ### 6.2 预览版面润色（`2c70e08`）
 
 - `PreviewBox` 圆角 10、内边距 14、1 px 细边框。
 - `DetailsPreview` 字号 13、行高 20、允许文本选择；内层 Grid 列间距 10。
-- 当前 HEAD 即 `2c70e08`，已推送 `origin/master`。
+- 该次提交之后 HEAD 为 `fb6eeff`（命中高亮补丁），已推送 `origin/master`。
 
 ## 7. 索引体积与磁盘
 
