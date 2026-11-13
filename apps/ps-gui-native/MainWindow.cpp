@@ -126,7 +126,7 @@ namespace winrt::OmniRepere::implementation
             auto const appendTone = [&inlines, &toneBrush](std::wstring const& text) {
                 Documents::Run run;
                 run.Text(winrt::hstring{ text });
-                run.FontSize(12.0);
+                run.FontSize(12.5);
                 run.FontStyle(Windows::UI::Text::FontStyle::Italic);
                 run.Foreground(toneBrush);
                 inlines.Append(run);
@@ -141,6 +141,9 @@ namespace winrt::OmniRepere::implementation
             if (!view.notice.empty()) {
                 appendTone(view.notice);
                 appendBreak();
+                // The notice is a caption over the passage, not part of it: one blank line keeps the
+                // evidence starting on a fresh rhythm instead of reading as a continuation.
+                appendBreak();
             }
             bool first = true;
             for (insights::DocumentPreviewPiece const& piece : view.pieces) {
@@ -152,7 +155,7 @@ namespace winrt::OmniRepere::implementation
                 if (!piece.label.empty()) {
                     Documents::Run label;
                     label.Text(winrt::hstring{ piece.label });
-                    label.FontSize(12.0);
+                    label.FontSize(12.5);
                     label.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
                     label.Foreground(labelBrush);
                     inlines.Append(label);
@@ -9123,10 +9126,13 @@ namespace winrt::OmniRepere::implementation
                     extent = scroll.ExtentHeight();
                 }
                 // The scroll extent is the snippet laid out at the width it has, so it moves with the
-                // column width and never with the card height.  The box's own 12 dp padding, both
-                // faces, is what turns a text height into a box height.
+                // column width and never with the card height.  The box's own vertical padding, both
+                // faces, is what turns a text height into a box height; reading it off the element
+                // keeps the demand correct when the padding token changes rather than baking a
+                // second copy of the number into this arithmetic.
+                const double boxPaddingDp = box.Padding().Top + box.Padding().Bottom;
                 if (extent > 0.0) {
-                    wantedDp = static_cast<int>(extent + 24.0 + 0.5);
+                    wantedDp = static_cast<int>(extent + boxPaddingDp + 0.5);
                 }
             }
             demandDp = launcher::PreviewBodyDemandDp(

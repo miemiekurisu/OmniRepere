@@ -43,6 +43,7 @@
                           line, lighter than the metadata text and darker than the row hairline; sampled
                           from the mock at #A5A9BF. -->
                     <SolidColorBrush x:Key="LauncherTreeLineBrush" Color="#A6AAC0" />
+                    <SolidColorBrush x:Key="LauncherQuoteRailBrush" Color="#D5DCE8" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
                     <SolidColorBrush x:Key="LauncherSurfaceBrush" Color="#2D2D2D" />
@@ -66,6 +67,7 @@
                     <SolidColorBrush x:Key="LauncherRowSelectedPressedBrush" Color="#2E5382" />
                     <SolidColorBrush x:Key="LauncherPreviewFillBrush" Color="#252525" />
                     <SolidColorBrush x:Key="LauncherTreeLineBrush" Color="#6E7488" />
+                    <SolidColorBrush x:Key="LauncherQuoteRailBrush" Color="#4A4A4A" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="HighContrast">
                     <SolidColorBrush x:Key="LauncherSurfaceBrush" Color="{ThemeResource SystemColorWindowColor}" />
@@ -89,6 +91,7 @@
                     <SolidColorBrush x:Key="LauncherRowSelectedPressedBrush" Color="{ThemeResource SystemColorHighlightColor}" />
                     <SolidColorBrush x:Key="LauncherPreviewFillBrush" Color="{ThemeResource SystemColorWindowColor}" />
                     <SolidColorBrush x:Key="LauncherTreeLineBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="LauncherQuoteRailBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
         <!-- 3.1/mock1: a selected type tab is accent text plus a 2dp accent underline on the
@@ -764,7 +767,7 @@
                     Grid.Row="1"
                     Grid.Column="2"
                     Width="448"
-                    Padding="16,8,16,10"
+                    Padding="16,8,16,8"
                     Background="Transparent"
                     BorderBrush="{ThemeResource LauncherDividerBrush}"
                     BorderThickness="1,0,0,0"
@@ -772,7 +775,7 @@
                     <!-- The preview box is the only region with slack: guide 6.1 fixes the order
                          and the card fixes the height, so the box shrinks before 文件信息 falls
                          outside the clip. -->
-                    <Grid RowSpacing="12">
+                    <Grid RowSpacing="10">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
@@ -814,7 +817,7 @@
                                         VerticalAlignment="Center"
                                         Foreground="{ThemeResource LauncherAccentOnBrush}" />
                                 </Border>
-                                <StackPanel Grid.Column="1" Spacing="3">
+                                <StackPanel Grid.Column="1" Spacing="2">
                                     <TextBlock
                                         x:Name="DetailsTitle"
                                         FontSize="16"
@@ -841,13 +844,13 @@
                                 AutomationProperties.AutomationId="PreviewBox"
                                 Grid.Row="1"
                                 CornerRadius="10"
-                                Padding="14"
+                                Padding="16"
                                 BorderBrush="{ThemeResource LauncherHairlineBrush}"
                                 BorderThickness="1"
                                 HorizontalAlignment="Stretch"
                                 VerticalAlignment="Stretch"
                                 Background="{ThemeResource LauncherPreviewFillBrush}">
-                                <Grid ColumnSpacing="10">
+                                <Grid ColumnSpacing="12">
                                     <!-- Two columns for a PDF page hit: the evidence text keeps the
                                          left band and the rendered page takes the right one.  A hit
                                          without a page leaves both controls spanning the full width,
@@ -862,14 +865,22 @@
                                         Grid.Column="0"
                                         Grid.ColumnSpan="2"
                                         VerticalScrollBarVisibility="Auto">
-                                        <TextBlock
-                                            x:Name="DetailsPreview"
-                                            AutomationProperties.AutomationId="EvidenceText"
-                                            FontSize="13"
-                                            LineHeight="20"
-                                            TextWrapping="Wrap"
-                                            IsTextSelectionEnabled="True"
-                                            Foreground="{ThemeResource LauncherMetaValueBrush}" />
+                                        <!-- A neutral rail marks the excerpt as quoted evidence rather
+                                             than a second paragraph of the panel; the highlight brushes
+                                             stay the only colour in the passage. -->
+                                        <Border
+                                            Padding="12,0,0,0"
+                                            BorderBrush="{ThemeResource LauncherQuoteRailBrush}"
+                                            BorderThickness="3,0,0,0">
+                                            <TextBlock
+                                                x:Name="DetailsPreview"
+                                                AutomationProperties.AutomationId="EvidenceText"
+                                                FontSize="14"
+                                                LineHeight="22"
+                                                TextWrapping="Wrap"
+                                                IsTextSelectionEnabled="True"
+                                                Foreground="{ThemeResource LauncherMetaValueBrush}" />
+                                        </Border>
                                     </ScrollViewer>
                                     <Image
                                         x:Name="DetailsPreviewImage"
@@ -958,7 +969,7 @@
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
-                                <StackPanel Grid.Column="0" Spacing="8">
+                                <StackPanel Grid.Column="0" Spacing="6">
                                     <TextBlock Text="位置" FontSize="13" Foreground="{ThemeResource LauncherMetaLabelBrush}" />
                                     <TextBlock Text="修改时间" FontSize="13" Foreground="{ThemeResource LauncherMetaLabelBrush}" />
                                     <TextBlock Text="大小" FontSize="13" Foreground="{ThemeResource LauncherMetaLabelBrush}" />
@@ -976,7 +987,7 @@
                                         Foreground="{ThemeResource LauncherMetaLabelBrush}"
                                         Visibility="Collapsed" />
                                 </StackPanel>
-                                <StackPanel Grid.Column="1" Spacing="8">
+                                <StackPanel Grid.Column="1" Spacing="6">
                                     <TextBlock x:Name="DetailsPathText" AutomationProperties.AutomationId="DetailsPathText" FontSize="13" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource LauncherMetaValueBrush}" />
                                     <TextBlock x:Name="DetailsModifiedText" FontSize="13" Foreground="{ThemeResource LauncherMetaValueBrush}" />
                                     <TextBlock x:Name="DetailsSizeText" FontSize="13" Foreground="{ThemeResource LauncherMetaValueBrush}" />

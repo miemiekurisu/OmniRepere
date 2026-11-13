@@ -162,3 +162,44 @@ ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory \\?\
 - 未发生崩溃；真实 ERROR 仅 4 条 SMB 通知失效，且有 reconcile 兜底。
 - 索引结构未变更，不需要重索引；staging 索引继续作为后续压测基线保留。
 - 前端命中高亮与预览版面已提交并进入 staging 制品；高亮逻辑探针 461/461 通过。
+
+## 10. 预览版面润色补充验证（2026-11-13 10:56）
+
+### 10.1 排版改动
+
+| 元素 | 调整前 | 调整后 | 目的 |
+|---|---|---|---|
+| `DetailsPanel.Padding` 下边距 | 10 | 8 | 把高度让给预览正文 |
+| `DetailsPanel` 行间距 | 12 | 10 | 压缩纵向空隙 |
+| 标题/副标题 `Spacing` | 3 | 2 | 标题块更紧凑 |
+| `PreviewBox.Padding` | 14 | 16 | 正文与边框留白更舒展 |
+| 预览内层 `ColumnSpacing` | 10 | 12 | 文本与页面图分栏更清楚 |
+| `DetailsPreview` 字号 | 13 | 14 | 正文可读性 |
+| `DetailsPreview` 行高 | 20 | 22 | 中文长段落不挤 |
+| 文件信息两列 `Spacing` | 8 | 6 | 元信息块收紧 |
+
+- 提示语（tone）与分段标签字号 12.0 → 12.5；提示语后追加一个空行，使证据正文与说明分开。
+- `UpdatePreviewBodyDp` 改为从 `PreviewBox.Padding()` 读取上下内边距，不再把 24 dp 写死在算术里。
+- 预览正文左侧新增 3 dp 引用竖线（`LauncherQuoteRailBrush`）：浅色 `#D5DCE8`、深色 `#4A4A4A`、高对比度使用 `SystemColorWindowTextColor`，不参与命中着色。
+
+### 10.2 UIA 实测
+
+| 元素 | 矩形 | 结果 |
+|---|---|---|
+| 窗口 | `910,303 1120x560` | 正常 |
+| `DetailsPreviewScroll` | `1615,485 381x146` | 视口由 127 dp 增至 146 dp（+19 dp，约多 2 行） |
+| `EvidenceText` | `1630,485 366x146` | 提示语、空行、证据均可见 |
+| `DetailsPathText` | `1666,739 347x35` | 两行路径完整显示 |
+
+### 10.3 截图与探针
+
+- `_tmp/e2e-run/preview-polish6.png`
+- `_tmp/e2e-run/preview-polish6-hit.png`
+- `_tmp/e2e-run/preview-polish6-crop.png`（2x 放大预览区）
+- LogicProbe：`all` 6031/0、`searchhighlight` 470/0、`launcherlayout` 206/0、`details` 300/0。
+- staging 健康：`object_docs=141156`、`content_docs=1293247`、`pending=0`、`heavy=0`、模型 `6/6` 就绪。
+
+### 10.4 结论
+
+- 本次仅改 XAML 排版与 C++ 预览绘制，不涉及索引结构、PARSER_VERSION 或数据格式，**不需要重索引**，staging 索引继续沿用。
+- 高亮语义不变：100% 连续字面命中为红色，ASCII 词近似（编辑距离 1–2）为蓝色；引用竖线为中性灰，不干扰高亮辨识。
