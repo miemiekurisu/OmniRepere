@@ -32,6 +32,7 @@
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05） |
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
+| KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改） |
 
 ---
 
@@ -2603,3 +2604,21 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   （此前 `passed=5994 failed=2`）。
 - 说明：本次只补齐客户端协议能力与契约驱动；GUI 上“重新分析该文件”的具体入口仍属于
   PR-5 的后续接线，未在本条目中新增用户可见动作。
+
+---
+
+## KI-2026-11-13-02 — `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败
+
+- 严重性：P3（测试稳定性；不影响 production 运行时行为）
+- 发现时间：2026-11-13 15:10 CST
+- 状态：**已记录（未修改）**
+- 现象：`cargo test -p ps-engine --lib` 在全量并行执行时，`tests::duplicate_relation_filter_hard_cut` 偶发失败一次；随后整库复跑 1092 passed / 0 failed。
+- 证据：
+  - 失败只出现在一次全量并行运行；该次输出的具体断言文本未保留（后续复跑均通过）。
+  - 隔离复跑 10 次（`--exact`）全部通过，单次耗时 0.38–0.52 s。
+  - 测试本身已有 90 s 收敛 deadline 与 150 s watchdog，注释明确说明该断言是 "eventually" 语义、并行 runner 下可能被拖慢。
+- 根因（待确认）：最可能是并行 oversubscription 下 duplicate plane 的发布/查询窗口被拖长，触及 90 s 收敛 deadline；`tmp_dir` 已按进程 + 计数器 + 纳秒生成唯一目录，排除目录共享碰撞。
+- 影响：全量测试偶发变红，降低门禁信号价值；不涉及用户可见功能。
+- 修复方向：下次复现时保留完整失败输出与 `--test-threads` 配置；若确认为收敛 deadline，将断言改为带明确超时错误的轮询，并把该测试标记为需要较低并行度（或延长 deadline，同时保持 watchdog 严格大于 in-body deadline）。
+- 验收要点：并行全量连续运行 10 次无失败；不降低断言强度；失败时能直接看到未收敛的具体 probe 内容。
+- 代码参考：`crates/ps-engine/src/lib.rs:17386`；`crates/ps-engine/src/test_support.rs:223`（`timed_test!`）。

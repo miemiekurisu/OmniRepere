@@ -298,3 +298,76 @@ GUI（UIA 设置查询、`PrintWindow` 截图，不抢键鼠与前台焦点）�
 
 - 结论：PDF 页级预览仍是唯一百毫秒级路径，对应 OBS-2026-11-13-04（vNext 回填 segment map）；PPTX 这类已有 segment map 的格式在毫秒级。
 - 本次仅测量，未改索引结构与数据格式，**不需要重索引**。
+
+## 15. DOCX 标题分节（PR-5.3，2026-11-13 15:40）
+
+### 15.1 实现
+DOCX 没有稳定的页号，不能沿用 PDF 的 `page:N`；改为按标题分节，locator 为 `section:<标题>`。
+
+| 环节 | 规则 |
+|---|---|
+| 样式来源 | `w:pPr/w:outlineLvl` 优先；缺失时回退 `w:pPr/w:pStyle` 对应的样式表 `w:name` |
+| 样式名识别 | `Heading1`…`Heading6`、`heading 1`、`HeadingLevel2`、`标题1` / `标题 1`、`H3`（大小写不敏感） |
+| outlineLvl | `0..=5` → Heading 1..6；`9` = 正文，显式阻断样式名兜底；其它值忽略 |
+| 分节 | 有效标题 ≥2 → 每个标题一个 section；0 或 1 → 单个 flat section（`section=""`） |
+| 前言 | 首个标题之前的正文 → 空 label 的 preamble chunk |
+| 重名 | 按出现顺序 `引言`、`引言 #2`；与字面同名标题冲突时继续顺延（`used_labels` 去重） |
+| 机器锚点 | 标题文本形如 `page-3` 时前缀 `标题：`，避免与 PDF 风格 locator 混淆 |
+| 上限 | `MAX_DOCX_HEADINGS = 512`；标题文本截断为 `DOCX_HEADING_TITLE_CHARS = 48` 个 char（代理对不切半） |
+| 空标题 | 忽略，不产生 section |
+
+### 15.2 Fixture
+`_tmp/uat/scanprobe/docx-heading-probe.docx`（1801 B，由 `_tmp/scripts/_make_docx_probe.py` 生成）
+
+结构：preamble → `引言` → `引言` → `page-3` → `BodyText`（`pStyle=Heading1` 但 `outlineLvl=9`）→ `方法`（Heading2），每段均含 `zebraquux` 标记。
+
+### 15.3 doc-preview 实测
+命令：`ps.exe <staging config> doc-preview <fixture> --locator <locator> --rounds 10 --warmup 2`
+
+| locator | source | p50(ms) | p95(ms) | 输出（节选） |
+|---|---|---:|---:|---|
+| `section:引言` | Segment | 2.820 | 3.050 | `引言 第一章信号 zebraquux alpha` |
+| `section:引言 #2` | Segment | 2.922 | 3.330 | `引言 第二章信号 zebraquux beta` |
+| `section:标题：page-3` | Segment | 3.150 | 3.411 | `page-3 保留锚点信号 zebraquux gamma 正文样式 zebraquux delta 不应成为标题` |
+| `section:方法` | Segment | 3.138 | 3.911 | `方法 方法信号 zebraquux epsilon` |
+| `section:不存在` | BodyPrefix（回退） | 6.053 | 6.776 | 整篇正文前缀（232 bytes） |
+
+要点：`BodyText` 段落带 `pStyle=Heading1` 但 `outlineLvl=9`，被正确并入上一节而非误判为标题。
+
+### 15.4 检索证据
+`ps.exe <staging config> search zebraquux` →
+
+```
+[file] #eb9d3a3c28f41357  docx-heading-probe.docx
+      [正文] "前言段落 zebraquux zero 引言 ..." 章节 标题：page-3 另有 4 处匹配
+```
+
+证据栏给出的是 DOCX 标题 locator（`章节 标题：page-3`），不是页码。
+
+### 15.5 影响面
+- `PARSER_VERSION` 仍为 `3`，持久化结构未变；**不需要全库重索引**，staging 现有索引继续沿用。
+- 旧 DOCX 需定向 `ReanalyzeObject` 才会生成标题 locator；未重抽取的文件继续按原有正文证据展示。
+- 新增 32 个 DOCX 相关单元测试（标题名解析、outlineLvl 优先级、正文样式阻断、重名顺延、字面后缀撞名、上限、Unicode 截断）。
+
+### 15.6 检查与构建
+
+| 检查 | 结果 |
+|---|---|
+| `cargo test -p ps-engine --lib docx_` | 32 passed / 0 failed |
+| `cargo test -p ps-engine --lib` | 1092 passed / 0 failed |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | PASS |
+| `cargo build --release --workspace` | PASS（3m06s，仅 `linker_messages` 提示） |
+
+已知 flaky：`tests::duplicate_relation_filter_hard_cut` 在并行全量跑中偶发失败一次；隔离复跑 3 次通过，随后全量 1092/0 通过。判定为既有并行负载 flaky，与本次 DOCX 改动无关，记入问题日志待后续单独收敛。
+
+### 15.7 staging 重新部署
+| 项 | 值 |
+|---|---|
+| `gui_exe_sha256` | `A19A61C40E7F4B149D08BB269CEB2384B93FF7B48E4E65A96C7360527A69FF52` |
+| `daemon_sha256` | `010481BEF7B1871F4D714DDA1A17C2082AE0230D01998F746B200AA82D969649` |
+| roots | 6 个（沿用，未重复添加） |
+| models | ready 5/6，`asr off — ASR 运行时未编译` |
+| `self_contained` | false（`models/`、`runtime/` 仍为 junction） |
+
+部署顺序注意：旧 staging 进程运行时 `Stage.ps1` 会因文件锁失败；必须先 `Run-Staging.ps1 -StopOnly`，再 `Stage.ps1`，最后 `Run-Staging.ps1 -SkipRoots`。
