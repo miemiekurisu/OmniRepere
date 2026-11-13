@@ -2589,7 +2589,10 @@ struct ContentFoldRow {
     rank: usize,
     name: String,
     path: String,
-    /// Best segment's matched fields.
+    /// Union of the matched fields across the folded segments, deduped
+    /// and ordered by evidence priority. Nothing here is capped by the
+    /// count of sibling hits: it stays bounded by `MAX_EVIDENCE_FIELDS`
+    /// (one slot per field kind), so widening it cannot grow the row.
     fields: Vec<LexicalField>,
     /// Number of content hits folded to this parent (bounded by plane K).
     match_count: u32,
@@ -2601,9 +2604,52 @@ struct ContentFoldRow {
     /// §40.2 scene list + best timestamp resolve through the timeline
     /// sidecar.
     seg_ids: Vec<u64>,
-    /// Section label of the front-most matched segment (`page-17` for the
-    /// PDF page lane); front-most wins, later sibling hits do not override.
+    /// Section label of the first segment that matched indexed text
+    /// (`slide-4` for the PPTX lane, `page-17` for the PDF page lane).
+    /// Name/path-only sibling hits carry no content locator, so they can
+    /// never claim a page or slide; the first text hit wins and later
+    /// text hits do not override it.
     section: Option<String>,
+}
+
+impl ContentFoldRow {
+    /// Folds one sibling hit into the row: matched-field union plus the
+    /// text-hit bookkeeping ("另有 N 处匹配", timeline ids, first text
+    /// section). A row that matched both the stored name and the body must
+    /// report both: `merge_content` re-sorts by priority, so the body /
+    /// section / ocr field becomes the primary kind and earns the snippet.
+    fn absorb(&mut self, hit: &ps_search::LexicalHit) {
+        self.match_count = self.match_count.saturating_add(1);
+        for field in &hit.matched {
+            if !self.fields.contains(field) {
+                self.fields.push(*field);
+            }
+        }
+        // One slot per field kind, so the set cannot grow past the wire cap
+        // no matter how many siblings the plane folded into this row.
+        self.fields.sort_by_key(|f| evidence_priority(*f));
+        self.fields.truncate(MAX_EVIDENCE_FIELDS);
+        if !hit.matched.iter().any(|f| {
+            matches!(
+                f,
+                LexicalField::Body | LexicalField::Section | LexicalField::Ocr
+            )
+        }) {
+            return;
+        }
+        self.text_match_count = self.text_match_count.saturating_add(1);
+        // Only a text hit is a content locator. A name/path-only segment
+        // knows its page too, but pointing the preview at it would claim a
+        // body hit that does not exist there. First text hit wins.
+        if self.section.is_none() {
+            self.section = hit.section.clone();
+        }
+        // doc §40.2: keep the matched segment ids (front-most first,
+        // capped) so the timeline sidecar can resolve the scene timestamps.
+        if self.seg_ids.len() < TIMELINE_SCENE_IDS_MAX {
+            self.seg_ids.push(hit.object_id.0);
+        }
+    }
 }
 
 /// Bounded request bundle for one filtered/lane fetch round.
@@ -5427,27 +5473,13 @@ impl Engine {
                     rank: rank + 1,
                     name: hit.name.clone(),
                     path: hit.path.clone(),
-                    fields: hit.matched.clone(),
+                    fields: Vec::new(),
                     match_count: 0,
                     text_match_count: 0,
                     seg_ids: Vec::new(),
-                    section: hit.section.clone(),
+                    section: None,
                 });
-            row.match_count = row.match_count.saturating_add(1);
-            if hit.matched.iter().any(|f| {
-                matches!(
-                    f,
-                    LexicalField::Body | LexicalField::Section | LexicalField::Ocr
-                )
-            }) {
-                row.text_match_count = row.text_match_count.saturating_add(1);
-                // doc §40.2: keep the matched segment ids (front-most
-                // first, capped) so the timeline sidecar can resolve the
-                // scene timestamps.
-                if row.seg_ids.len() < TIMELINE_SCENE_IDS_MAX {
-                    row.seg_ids.push(hit.object_id.0);
-                }
-            }
+            row.absorb(hit);
         }
         for (object_id, row) in content_fold {
             let contrib = rrf_contribution(self.ranking.rrf_k, row.rank);
@@ -16427,6 +16459,168 @@ mod tests {
         assert_eq!(ev.kind, ps_ipc::evidence_kind::BODY, "{ev:?}");
         assert_eq!(ev.slide_no, Some(4), "{ev:?}");
         assert!(ev.snippet.contains("追回金额"), "{ev:?}");
+    }
+
+    /// Minimal `LexicalHit` for the fold tests: identity, matched fields
+    /// and section label are all `ContentFoldRow::absorb` reads.
+    fn fold_lexical_hit(
+        object_id: u64,
+        parent: u64,
+        matched: &[LexicalField],
+        section: Option<&str>,
+    ) -> ps_search::backend::LexicalHit {
+        ps_search::backend::LexicalHit {
+            object_id: ObjectId(object_id),
+            parent: Some(ObjectId(parent)),
+            score: 1.0,
+            matched: matched.to_vec(),
+            section: section.map(str::to_owned),
+            name: "汇报.pptx".to_owned(),
+            path: "/docs/汇报.pptx".to_owned(),
+        }
+    }
+
+    fn empty_fold_row() -> ContentFoldRow {
+        ContentFoldRow {
+            rank: 1,
+            name: "汇报.pptx".to_owned(),
+            path: "/docs/汇报.pptx".to_owned(),
+            fields: Vec::new(),
+            match_count: 0,
+            text_match_count: 0,
+            seg_ids: Vec::new(),
+            section: None,
+        }
+    }
+
+    #[test]
+    fn content_fold_row_absorbs_name_only_then_body_hit_into_one_evidence_set() {
+        // The real PPTX shape: every slide segment carries the file name, so
+        // a name-matching query can put a name/path-only segment front-most
+        // while the body hit sits on a later slide. The row must report the
+        // body (primary kind + snippet) and the body hit's slide locator,
+        // never the name-only segment's slide-1.
+        let mut row = empty_fold_row();
+        row.absorb(&fold_lexical_hit(
+            0x80_00,
+            0x90_00,
+            &[LexicalField::Name],
+            Some("slide-1"),
+        ));
+        row.absorb(&fold_lexical_hit(
+            0x80_01,
+            0x90_00,
+            &[
+                LexicalField::Name,
+                LexicalField::Body,
+                LexicalField::Section,
+            ],
+            Some("slide-4"),
+        ));
+
+        assert_eq!(
+            row.fields,
+            vec![
+                LexicalField::Body,
+                LexicalField::Section,
+                LexicalField::Name
+            ],
+            "body/section sort ahead of name, so the evidence kind is BODY"
+        );
+        assert_eq!(row.section.as_deref(), Some("slide-4"));
+        assert_eq!(
+            row.text_match_count, 1,
+            "name-only siblings are not separate text matches"
+        );
+        assert_eq!(row.match_count, 2);
+        assert_eq!(
+            row.seg_ids,
+            vec![0x80_01],
+            "only text hits feed the timeline lookup"
+        );
+    }
+
+    #[test]
+    fn content_fold_row_keeps_the_first_text_section() {
+        let mut row = empty_fold_row();
+        row.absorb(&fold_lexical_hit(
+            0x81_00,
+            0x91_00,
+            &[LexicalField::Path],
+            Some("slide-2"),
+        ));
+        assert_eq!(
+            row.section, None,
+            "a path-only segment is not a content locator"
+        );
+        assert_eq!(row.text_match_count, 0);
+        assert_eq!(row.fields, vec![LexicalField::Path]);
+
+        row.absorb(&fold_lexical_hit(
+            0x81_01,
+            0x91_00,
+            &[LexicalField::Body],
+            Some("page-7"),
+        ));
+        row.absorb(&fold_lexical_hit(
+            0x81_02,
+            0x91_00,
+            &[LexicalField::Body],
+            Some("page-9"),
+        ));
+        assert_eq!(
+            row.section.as_deref(),
+            Some("page-7"),
+            "the first text hit wins; later siblings never override it"
+        );
+        assert_eq!(row.text_match_count, 2);
+        assert_eq!(row.seg_ids, vec![0x81_01, 0x81_02]);
+    }
+
+    #[test]
+    fn content_fold_row_absorb_is_bounded_for_many_siblings() {
+        let mut row = empty_fold_row();
+        // One slot per field kind plus repeated siblings: the field set
+        // cannot grow past the wire cap, the segment ids stay capped, and
+        // the counters saturate instead of overflowing.
+        let all_fields = [
+            LexicalField::Ocr,
+            LexicalField::Body,
+            LexicalField::Section,
+            LexicalField::Name,
+            LexicalField::Path,
+            LexicalField::Extension,
+            LexicalField::SourceAsr,
+        ];
+        let siblings = TIMELINE_SCENE_IDS_MAX + 5;
+        for index in 0..siblings {
+            let object_id = 0xA0_00 + u64::try_from(index).expect("sibling index fits u64");
+            row.absorb(&fold_lexical_hit(
+                object_id,
+                0xB0_00,
+                &all_fields,
+                Some("slide-1"),
+            ));
+        }
+        assert_eq!(row.fields.len(), MAX_EVIDENCE_FIELDS);
+        assert_eq!(row.fields[0], LexicalField::Ocr);
+        assert_eq!(row.seg_ids.len(), TIMELINE_SCENE_IDS_MAX);
+        assert_eq!(
+            row.text_match_count,
+            u32::try_from(siblings).expect("sibling count fits u32")
+        );
+        assert_eq!(row.section.as_deref(), Some("slide-1"));
+
+        row.text_match_count = u32::MAX;
+        row.match_count = u32::MAX;
+        row.absorb(&fold_lexical_hit(
+            0x1_00,
+            0xB0_00,
+            &[LexicalField::Body],
+            None,
+        ));
+        assert_eq!(row.text_match_count, u32::MAX);
+        assert_eq!(row.match_count, u32::MAX);
     }
 
     #[test]

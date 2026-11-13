@@ -1304,11 +1304,16 @@ fn format_evidence_line(evidence: Option<ps_ipc::MatchEvidence>) -> String {
     if !evidence.snippet.is_empty() {
         out.push_str(&format!(" \"{}\"", sanitize_cli_text(&evidence.snippet)));
     }
-    // v30: the front-most content hit's section label (EPUB chapter, heading
-    // lane).  Distinct from `kind`: a body hit inside chapter 3 is still a
-    // body hit, and printing the chapter is what lets a CLI caller verify the
-    // same locator the GUI forwards to the preview pane.
-    if let Some(section) = evidence.section.as_deref() {
+    // Typed locators first, then the free-form label (v30 section label:
+    // EPUB chapter / heading lane). The engine strips the `page-N` /
+    // `slide-N` anchors out of `section`, so one hit never prints its
+    // position twice, and a CLI caller sees the identical locator the GUI
+    // forwards to the preview pane.
+    if let Some(page) = evidence.page_no.filter(|page| *page > 0) {
+        out.push_str(&format!(" 第 {page} 页"));
+    } else if let Some(slide) = evidence.slide_no.filter(|slide| *slide > 0) {
+        out.push_str(&format!(" 第 {slide} 张幻灯片"));
+    } else if let Some(section) = evidence.section.as_deref() {
         out.push_str(&format!(" 章节 {}", sanitize_cli_text(section)));
     }
     if evidence.extra_matches > 0 {
@@ -2744,6 +2749,45 @@ mod tests {
             "      [正文] \"第一章\" 章节 chapter-2:初 另有 3 处匹配\n"
         );
     }
+    #[test]
+    fn evidence_line_prefers_typed_page_and_slide_locators_over_section() {
+        // Both typed locators present: page wins, and the free-form section
+        // label is suppressed so one hit never prints two positions.
+        let both = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.to_string(),
+            snippet: "第一页".into(),
+            page_no: Some(17),
+            slide_no: Some(4),
+            section: Some("chapter-2:初雪".into()),
+            extra_matches: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_evidence_line(Some(both)),
+            "      [正文] \"第一页\" 第 17 页 另有 1 处匹配\n"
+        );
+
+        let slide_only = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.to_string(),
+            slide_no: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_evidence_line(Some(slide_only)),
+            "      [正文] 第 4 张幻灯片\n"
+        );
+
+        // Zero is not a legal 1-based position; it degrades to "no locator"
+        // instead of printing "第 0 页".
+        let zero = ps_ipc::MatchEvidence {
+            kind: ps_ipc::evidence_kind::BODY.to_string(),
+            page_no: Some(0),
+            slide_no: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(format_evidence_line(Some(zero)), "      [正文]\n");
+    }
+
     #[test]
     fn parse_preview_locator_accepts_every_wire_form_and_rejects_bad_ones() {
         assert_eq!(

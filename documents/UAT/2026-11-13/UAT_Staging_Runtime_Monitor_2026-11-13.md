@@ -210,3 +210,61 @@ ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory \\?\
 - 查询 `Principlse`：`Principles` 为蓝色前景 + 蓝色底纹（编辑距离 1 的 ASCII 近似），精确项仍为红色；证据 `_tmp/e2e-run/hl-blue-1115.png`。
 - 同屏 PDF 预览显示“第 2 页”、页面正文与页面缩略图，说明页定位与页渲染在 staging 生效；`DetailsPanel` 仍无 `AutomationId`，仅影响 UIA 定位，不影响用户。
 - 结论：红/蓝二色的语义与用户要求一致，浅色与深色主题各有一组配色，不涉及索引结构，staging 索引继续沿用。
+XPROBE
+
+## 12. 证据定位复核：CLI 与 GUI 同步输出幻灯片位置（2026-11-13 12:50）
+
+### 12.1 修复内容
+
+| 位置 | 修改 | 目的 |
+|---|---|---|
+| `crates/ps-engine/src/lib.rs` | `ContentFoldRow::absorb` 统一折叠兄弟 hit：字段取并集并按证据优先级排序；只有 Body/Section/Ocr hit 才计入正文匹配数与 `seg_ids`；section 只由第一个正文型 hit 提供 | 文件名 hit 先到、正文 hit 后到时，不再丢失 `slide-4`，也不会把 name-only 段的 `slide-1` 当成正文位置 |
+| `crates/ps-engine/src/lib.rs` | 字段并集按 `evidence_priority` 排序并截断到 `MAX_EVIDENCE_FIELDS`，计数器 saturating，`seg_ids` 受 `TIMELINE_SCENE_IDS_MAX` 限制 | 折叠行不随兄弟 hit 数量增长，保持有界 |
+| `apps/ps-cli/src/main.rs` | `format_evidence_line` 优先打印 typed `page_no` / `slide_no`，再回退到自由文本 `section`；`0` 视为无定位 | CLI 与 GUI 看到同一位置，且同一 hit 不重复打印两个位置 |
+
+### 12.2 实测证据
+
+CLI（staging 制品、staging 索引）：
+
+```text
+ps.exe config.toml search "工作重复性高" --ext pptx --top-k 3
+[正文] "报告平台介绍 ... 一、工作重复性高、耗时费力： ..." 第 4 张幻灯片
+```
+
+GUI（UIA 设置查询、`PrintWindow` 截图，不抢键鼠与前台焦点）：
+
+| 检查项 | 结果 |
+|---|---|
+| 搜索结果 | `智能分析报告平台.pptx`，1 行 |
+| 证据栏首行 | `第 4 张幻灯片` |
+| 文件信息 | `匹配幻灯片  第 4 张幻灯片` |
+| 截图 | `_tmp/e2e-run/evidence-slide-1113.png` |
+
+### 12.3 静态检查与测试
+
+| 检查 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | PASS |
+| `cargo check` | PASS |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | PASS |
+| `cargo test -p ps-engine` | PASS（含 3 个新增 fold 测试） |
+| `cargo test -p ps-cli` | PASS（42 项，含新增 typed locator 测试） |
+| `cargo build --release --workspace` | PASS |
+
+### 12.4 重启后资源采样（2026-11-13 12:52）
+
+| 进程 | Working Set | Private Bytes |
+|---|---:|---:|
+| `OmniRepere`（GUI） | 104.3 MB | 93.8 MB |
+| `personal-indexd` | 179.0 MB | 167.1 MB |
+| `personal-queryd` | 202.4 MB | 174.6 MB |
+| `personal-searchd` | 23.9 MB | 2.3 MB |
+| 合计 | 约 509.6 MB | 约 437.8 MB |
+
+索引状态：`object_docs=141156`、`content_docs=1293256`、`pending=0`、`heavy=0`；6 个测试根目录全部启用，模型 5/6（ASR 未编译）。
+
+### 12.5 结论
+
+ - 只改查询期折叠与 CLI 文本格式化，未改索引结构、PARSER_VERSION 或数据格式，**不需要重索引**；staging 索引继续沿用。
+ - 红/蓝高亮（§11）在本次重新部署的 staging 制品中保持生效：精确命中红色，ASCII 近似命中蓝色。
+ - staging 目录中的 `models/` 与 `runtime/` 仍为指向 `_tmp` 共享存储的 junction（磁盘受限），其余二进制与 `data/` 均在 staging 树内；正式发布打包时使用 `Stage.ps1 -SelfContained` 复制为完整绿色安装目录。
