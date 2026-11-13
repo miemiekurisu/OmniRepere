@@ -371,3 +371,37 @@ DOCX 没有稳定的页号，不能沿用 PDF 的 `page:N`；改为按标题分�
 | `self_contained` | false（`models/`、`runtime/` 仍为 junction） |
 
 部署顺序注意：旧 staging 进程运行时 `Stage.ps1` 会因文件锁失败；必须先 `Run-Staging.ps1 -StopOnly`，再 `Stage.ps1`，最后 `Run-Staging.ps1 -SkipRoots`。
+
+## 16. 延长采样窗口（2026-11-13 16:02–16:55）
+
+### 16.1 采样口径
+- 16:02:28 重新拉起 staging 四进程；采样器沿用 `_tmp/scripts/Monitor-Staging.ps1`，间隔 30 s。
+- 窗口 16:02:28–16:55:36；每进程 106 个采样点（`samples.csv` 424 行 = 106 × 4 进程）。
+- 期间无重启（`restarts.csv` 无新增）；未做 UI 自动化、未注入键鼠、窗口保持隐藏。
+
+### 16.2 资源占用
+
+| 进程 | WS 平均 | WS 最小 | WS 最大 | Private 平均 | Private 最大 | CPU 秒 | 平均核数 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OmniRepere | 78.80 MB | 78.80 | 79.00 | 78.70 MB | 78.80 | 0.53 | 0.0002 |
+| personal-indexd | 175.10 MB | 173.50 | 190.20 | 165.30 MB | 177.40 | 49.97 | 0.018 |
+| personal-queryd | 196.90 MB | 88.30 | 347.60 | 172.90 MB | 326.30 | 1.11 | 0.0004 |
+| personal-searchd | 7.70 MB | 7.70 | 7.80 | 2.10 MB | 2.20 | 0.00 | 0.000 |
+
+- `personal-queryd` 峰值出现在 16:03:54（WS 347.63 MB / Private 326.27 MB），是重启后首批模型与索引 mmap 预热；随后回落并稳定在约 193 MB WS / 169 MB Private。
+- `personal-indexd` 的 49.97 s CPU 是 16:02–16:55 的累计值，折算约 0.018 核，属于停顿后的重校验与后台补齐，不是全量重索引。
+- 四进程 Private 合计约 **419 MB**，WS 合计约 **458 MB**（稳态，不含 queryd 启动峰值）。
+
+### 16.3 索引状态
+- 16:02:54 起 `object_docs` 141156 → 141157、`content_docs` 1293256 → 1293261；16:05:54 `census_settled` false → true。
+- 之后 90 余个采样点完全不变：`pending=0 heavy=0 heavy_in_flight=0 heavy_done=20557 parse_failures=318 extract_errors_session=0`。
+- 与 §2 基线（141156 / 1293247）相比 +1 object / +14 content，来源是 16:02 重启后 watcher 对少量已变更文件的补齐提交；未改变持久化结构，staging 索引继续作为压测基线沿用。
+
+### 16.4 错误与模型
+- 16:02 之后 `errors.csv` 新增 **0** 条。
+- `models.csv` 末条（16:52:35）：`models ready 5/6`，`asr off — ASR 运行时未编译`；`bge`、`picodet` 已装载，`ocr`、`clip`、`vlm` 工件就绪、按需装载。
+
+### 16.5 前台高亮复核
+- 用户要求确认「100% 命中红、词相似蓝」。当前 staging 制品 SHA-256 `A19A61C40E7F4B149D08BB269CEB2384B93FF7B48E4E65A96C7360527A69FF52`，与 §13 验证时同一制品；`SearchMatchHighlight.h` 与 `MainWindow.cpp` 自本轮起未改动。
+- 复核 13:19 截图：`_tmp/e2e-run/hl-red-1320.png`（查询「报告」：文件夹行与文件行的标题、路径均红）；`_tmp/e2e-run/hl-blue-1321.png`（`Principlse` → `Principles` 蓝，精确项仍红）。
+- 结论：红/蓝分色在当前制品生效，无需新增代码改动。
