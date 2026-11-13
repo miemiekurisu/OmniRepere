@@ -11666,7 +11666,37 @@ namespace omni::diagnostics
         {
             const std::wstring nine =
                 L"\u8fd9\u662f\u4e5d\u4e2a\u6c49\u5b57\u6d4b\u8bd5\u7528\u7684";
-            Check(spans(nine, nine).empty(), L"hl.long_cjk_term_has_no_ngram");
+            // Past the engine's n-gram ceiling a CJK run has no indexed substring unit, but when
+            // the row literally spells the whole term out it is still a 100% hit and must be red.
+            const auto out = spans(nine, nine);
+            CheckCount(out.size(), 1u, L"hl.long_cjk_literal_is_one_span");
+            Check(out.size() == 1u && out[0].start == 0
+                    && out[0].length == static_cast<std::int32_t>(nine.size())
+                    && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.long_cjk_literal_is_red");
+            Check(spans(L"\u53e6\u4e00\u4e2a\u6587\u4ef6.txt", nine).empty(),
+                L"hl.long_cjk_literal_absent_is_empty");
+        }
+        {
+            // A mixed CJK/ASCII term past the ceiling is not one indexed unit, but both runs still
+            // appear literally in the name.  Painting neither is what made a matched row look
+            // unrelated to the query.
+            const auto out = spans(L"\u4e2d\u5174\u4eba\u7269\u62a5\u544a4097.txt",
+                L"\u4e2d\u5174\u4eba\u7269\u62a5\u544a4097");
+            // The two runs are adjacent in the name, so the red pass merges them into one span.
+            CheckCount(out.size(), 1u, L"hl.mixed_long_term_paints_both_runs");
+            Check(out.size() == 1u && out[0].start == 0 && out[0].length == 10
+                    && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.mixed_long_term_runs_are_red");
+        }
+        {
+            // The literal needle cap is inclusive and bounds the per-row scan.
+            const std::wstring atCap(MaxHighlightNeedleUnits, L'\u62a5');
+            const std::wstring pastCap(MaxHighlightNeedleUnits + 1, L'\u62a5');
+            Check(BuildMatchHighlightPlan(atCap).exact.size() == 1u,
+                L"hl.needle_cap_accepts_boundary");
+            Check(BuildMatchHighlightPlan(pastCap).Empty(),
+                L"hl.needle_cap_rejects_boundary_plus_one");
         }
         {
             const auto out = spans(L"IMG-2024.jpg", L"IMG-2024");

@@ -6145,11 +6145,11 @@ namespace winrt::OmniRepere::implementation
         // of LauncherMetaBrush.  Alpha stays low enough that the row does not turn into a marker
         // stripe, and the two hues keep the red/blue distinction the reader is meant to see.
         implementation->exactHighlightBackgroundBrush = Media::SolidColorBrush{
-            dark ? Windows::UI::Color{ 0x33, 0xFF, 0x6B, 0x6B }
-                 : Windows::UI::Color{ 0x22, 0xC4, 0x2B, 0x1C } };
+            dark ? Windows::UI::Color{ 0x3D, 0xFF, 0x6B, 0x6B }
+                 : Windows::UI::Color{ 0x2E, 0xC4, 0x2B, 0x1C } };
         implementation->similarHighlightBackgroundBrush = Media::SolidColorBrush{
-            dark ? Windows::UI::Color{ 0x30, 0x4C, 0xC2, 0xFF }
-                 : Windows::UI::Color{ 0x1C, 0x00, 0x78, 0xD4 } };
+            dark ? Windows::UI::Color{ 0x36, 0x4C, 0xC2, 0xFF }
+                 : Windows::UI::Color{ 0x24, 0x00, 0x78, 0xD4 } };
     }
 
     void MainWindow::EnsurePreviewBrushes()

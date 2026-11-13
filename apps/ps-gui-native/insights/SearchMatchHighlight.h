@@ -34,6 +34,10 @@ namespace omni::insights
     inline constexpr std::size_t MaxHighlightSpans = 64;
     inline constexpr std::size_t MaxHighlightOccurrencesPerNeedle = 16;
     inline constexpr std::size_t MaxFuzzyWordUnits = 64;
+    // An exact needle is searched literally, so its cost is text_units * needle_units.  A pasted
+    // sentence would otherwise make one row pay a quadratic scan; the cap keeps that product
+    // bounded while still covering any file-name-sized phrase.
+    inline constexpr std::size_t MaxHighlightNeedleUnits = 64;
     inline constexpr std::size_t MinHighlightNgram = 2;
     inline constexpr std::size_t MaxHighlightNgram = 8;
     // Two-letter ASCII query tokens never paint blue: one edit turns almost any of them into
@@ -183,7 +187,8 @@ namespace omni::insights
 
     inline void AddExactNeedle(MatchHighlightPlan& plan, std::wstring_view text, bool wholeWord)
     {
-        if (text.empty() || plan.exact.size() >= MaxHighlightExactNeedles) {
+        if (text.empty() || text.size() > MaxHighlightNeedleUnits
+            || plan.exact.size() >= MaxHighlightExactNeedles) {
             return;
         }
         for (auto& existing : plan.exact) {
@@ -258,9 +263,11 @@ namespace omni::insights
                 return;
             }
             if (points > MaxHighlightNgram) {
-                if (run.ascii) {
-                    AddExactNeedle(plan, body.substr(run.start, run.length), true);
-                }
+                // Past the n-gram ceiling the engine only reaches an ASCII token through the exact
+                // word field, so the needle keeps the word boundary.  A CJK run has no word field:
+                // its full literal spelling is still a 100% hit when the displayed text contains
+                // it, and that is exactly the case the reader must see painted red.
+                AddExactNeedle(plan, body.substr(run.start, run.length), run.ascii);
                 return;
             }
             AddExactNeedle(plan, body.substr(run.start, run.length), false);
@@ -278,8 +285,12 @@ namespace omni::insights
             const std::size_t points = CodePointLength(joined);
             if (points >= MinHighlightNgram && points <= MaxHighlightNgram) {
                 AddExactNeedle(plan, joined, false);
+                return;
             }
-            return;
+            // Past the ceiling the concatenation is not an indexed unit.  Fall through to the
+            // per-run pass: a query such as `中兴人物报告4097` still spells out `中兴人物报告`
+            // and `4097` in a name, and leaving those unpainted is what makes a matched row look
+            // unrelated to the query.
         }
 
         for (auto const& run : runs) {
@@ -288,7 +299,9 @@ namespace omni::insights
                 continue;
             }
             if (points > MaxHighlightNgram) {
-                AddExactNeedle(plan, body.substr(run.start, run.length), true);
+                // Only an ASCII token needs the engine's exact word field; a CJK run is painted
+                // by literal spelling, exactly as in the single-run branch above.
+                AddExactNeedle(plan, body.substr(run.start, run.length), run.ascii);
                 continue;
             }
             AddExactNeedle(plan, body.substr(run.start, run.length), false);
