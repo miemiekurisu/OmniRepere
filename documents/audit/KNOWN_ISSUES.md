@@ -33,6 +33,7 @@
 | KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05） |
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
 | KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改） |
+| KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已记录（未修改） |
 
 ---
 
@@ -2622,3 +2623,18 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 修复方向：下次复现时保留完整失败输出与 `--test-threads` 配置；若确认为收敛 deadline，将断言改为带明确超时错误的轮询，并把该测试标记为需要较低并行度（或延长 deadline，同时保持 watchdog 严格大于 in-body deadline）。
 - 验收要点：并行全量连续运行 10 次无失败；不降低断言强度；失败时能直接看到未收敛的具体 probe 内容。
 - 代码参考：`crates/ps-engine/src/lib.rs:17386`；`crates/ps-engine/src/test_support.rs:223`（`timed_test!`）。
+
+---
+
+## KI-2026-11-13-03 — XLSX 段落丢弃单元格坐标，证据只能到 `sheet-N`
+
+- 严重性：P3（vNext 能力缺失；不影响 RC 的 sheet 级证据）
+- 发现时间：2026-11-13 16:40 CST
+- 状态：**已记录（未修改）**
+- 现象：`scan_sheet_cells` 只把 `<c>` 内的文本追加到输出，`r="B42"` 的坐标被丢弃；预览与证据栏只能给出 `sheet-N`，不能给出 `Sheet2!B42`。
+- 证据：`crates/ps-engine/src/office.rs:1327` 起的扫描器不读取 `r` 属性；表征测试 `xlsx_sheet_cells_use_shared_and_inline_text_and_skip_numbers`（`office.rs:2576`）只断言文本内容。
+- 根因：PR-5.1 的最小实现只承诺 sheet 级定位；cell 级定位需要同时保存坐标并扩展证据字段。
+- 影响：RC Tier 0/1 不受影响；方案文档 §7 的 PR-5（vNext）中 `Sheet2!B42` 定位不可用。
+- 修复方向：在 `scan_sheet_cells` 保留 `(row, col)` 或原始 `r` 值，再评估证据字段扩展是否改变持久化结构；若改变，须先给出迁移与重索引方案并向用户报告。
+- 验收要点：数字单元格不产出文本但坐标可用于定位；`sharedStrings` 与 inline string 都能定位；截断时坐标与文本保持一致。
+- 代码参考：`crates/ps-engine/src/office.rs:1029`、`:1327`、`:2576`。

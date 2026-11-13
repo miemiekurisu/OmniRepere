@@ -405,3 +405,18 @@ DOCX 没有稳定的页号，不能沿用 PDF 的 `page:N`；改为按标题分�
 - 用户要求确认「100% 命中红、词相似蓝」。当前 staging 制品 SHA-256 `A19A61C40E7F4B149D08BB269CEB2384B93FF7B48E4E65A96C7360527A69FF52`，与 §13 验证时同一制品；`SearchMatchHighlight.h` 与 `MainWindow.cpp` 自本轮起未改动。
 - 复核 13:19 截图：`_tmp/e2e-run/hl-red-1320.png`（查询「报告」：文件夹行与文件行的标题、路径均红）；`_tmp/e2e-run/hl-blue-1321.png`（`Principlse` → `Principles` 蓝，精确项仍红）。
 - 结论：红/蓝分色在当前制品生效，无需新增代码改动。
+
+## 17. PR-5 剩余范围核对（2026-11-13 16:58）
+
+| 能力 | 状态 | 证据 |
+|---|---|---|
+| PDF 单页原版面 | 已交付（PR-3） | §12 渲染与 UIA 实测 |
+| PPTX `slide-N` 放映顺序 | 已交付（PR-4） | §12 证据定位复核 |
+| DOCX 标题分节 | 已交付（PR-5.3） | §15 |
+| OCR bbox 持久化 + IPC + GUI 叠加层 | 已交付（PR-5.2） | `crates/ps-engine/src/ocrbbox.rs`（编解码硬上限）；`MainWindow.cpp:8190 PaintOcrOverlay`（绿色描边 + 填充，128 帧上限，页面光栅缩放居中换算） |
+| XLSX `sheet-N` | 已交付（PR-5.1） | §15 同批实现 |
+| XLSX 单元格坐标 `Sheet2!B42` | vNext，未实现 | `scan_sheet_cells` 丢弃 `r` 属性；见 `KI-2026-11-13-03` |
+
+- 方案文档 §7 把「DOCX 页级排版、XLSX sheet/cell、PDF 文本 bbox 与扫描 OCR bbox 的独立评测」整体列为 PR-5（vNext）。本轮已提前交付 sheet 级定位与扫描件 OCR bbox 叠加层，单元格级定位保持 vNext。
+- 该项不改变持久化结构，不在 RC 门禁内；staging 索引无需重索引。
+- OCR 叠加层为静态接线核对（代码路径与上限），实机渲染需在有 OCR geometry 的扫描件命中时目视复核，列入后续观察项。
