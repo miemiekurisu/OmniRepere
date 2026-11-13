@@ -16315,6 +16315,16 @@ mod tests {
             preview_locator_for_label("chapter-2:初雪"),
             PreviewLocator::Section("chapter-2:初雪".to_owned())
         );
+        // PR-5.3: DOCX heading text is a human locator and must survive the
+        // wire unchanged, including the deterministic duplicate suffix.
+        assert_eq!(
+            preview_locator_for_label("引言"),
+            PreviewLocator::Section("引言".to_owned())
+        );
+        assert_eq!(
+            preview_locator_for_label("引言 #2"),
+            PreviewLocator::Section("引言 #2".to_owned())
+        );
         // Machine anchors with an invalid ordinal stay positional-free instead
         // of leaking `page-0` / `slide-0` to the GUI.
         assert_eq!(preview_locator_for_label("page-0"), PreviewLocator::None);

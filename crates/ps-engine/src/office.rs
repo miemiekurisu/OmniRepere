@@ -15,7 +15,7 @@
 //! (.doc/.ppt/.xls) and macro variants (.docm/…) stay object-only:
 //! macros and obfuscation make them a separate later surface.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use flate2::read::DeflateDecoder;
@@ -144,15 +144,23 @@ pub fn extract_office(
     let (sections, truncated) = extract_office_sections(bytes, ext, max_text_chars)?;
     let mut out = String::new();
     for section in sections {
+        // Sections come from independent parts (slides, sheets, headings);
+        // without a separator the last word of one section would fuse into
+        // the first word of the next. Parts that already end their text with
+        // whitespace keep their historical exact spelling.
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push('\n');
+        }
         out.push_str(&section.text);
     }
     Ok((out, truncated))
 }
 
 /// One ordered text unit of an OOXML container. `section` is the verified
-/// locator (`slide-N` in presentation order, `sheet-N` in workbook order,
-/// both 1-based) or empty for flat kinds (docx, and a pptx/xlsx whose order
-/// cannot be proven); `text` is its body.
+/// locator: `slide-N` in presentation order, `sheet-N` in workbook order
+/// (both 1-based), or the author-declared DOCX heading text. It is empty for
+/// flat kinds, for a pptx/xlsx whose order cannot be proven, and for the
+/// DOCX preamble before the first heading. `text` is its body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OfficeSection {
     pub section: String,
@@ -160,9 +168,10 @@ pub struct OfficeSection {
 }
 
 /// Extracts ordered text sections from an OOXML container. PPTX follows the
-/// presentation part's playback order, XLSX the workbook manifest order;
-/// every other kind — and a PPTX/XLSX whose order cannot be verified —
-/// returns one flat, label-less section, so a corrupt manifest degrades to
+/// presentation part's playback order, XLSX the workbook manifest order, and
+/// DOCX its heading paragraphs when at least two are readable. A PPTX/XLSX
+/// whose order cannot be verified, and a DOCX with fewer than two headings,
+/// return one flat, label-less section, so a corrupt manifest degrades to
 /// text recall instead of a fabricated `slide-N` / `sheet-N`.
 pub fn extract_office_sections(
     bytes: &[u8],
@@ -182,6 +191,11 @@ pub fn extract_office_sections(
     {
         return Ok(ordered);
     }
+    if format.ext == "docx"
+        && let Some(ordered) = extract_docx_sections(bytes, max_text_chars)?
+    {
+        return Ok(ordered);
+    }
     let (text, truncated) = extract_office_flat(bytes, format, max_text_chars)?;
     Ok((
         vec![OfficeSection {
@@ -190,6 +204,459 @@ pub fn extract_office_sections(
         }],
         truncated,
     ))
+}
+
+// -- DOCX heading sections (PR-5.3) --------------------------------------
+//
+// DOCX has no trustworthy page numbers: a page break in the XML reflects the
+// author's original layout, not the reader's rendering. Minting `page-N` from
+// it would name text the user cannot find in Word. Heading styles are the one
+// stable, author-declared structure a DOCX carries, so only those become
+// sections; a document with fewer than two readable headings stays flat.
+
+/// Style-table part cap: definitions only, never document text.
+const DOCX_STYLES_CAP: u64 = 4 * 1024 * 1024;
+/// Hard cap on style definitions mapped from one table.
+const MAX_DOCX_STYLES: usize = 4_096;
+/// Hard cap on heading sections minted from one document.
+const MAX_DOCX_HEADINGS: usize = 512;
+/// Label budget: leaves room for a deterministic ` #N` duplicate suffix.
+const DOCX_HEADING_TITLE_CHARS: usize = 48;
+
+fn extract_docx_sections(
+    bytes: &[u8],
+    max_text_chars: usize,
+) -> Result<Option<(Vec<OfficeSection>, bool)>, OfficeError> {
+    let entries = all_zip_entries(bytes)?;
+    let Some(document) = find_zip_entry_ci(&entries, "word/document.xml") else {
+        return Ok(None);
+    };
+    let budget = max_text_chars.saturating_add(usize::try_from(XML_SLACK).unwrap_or(usize::MAX));
+    let (body, cut) = entry_bytes(bytes, document, u64::try_from(budget).unwrap_or(u64::MAX))?;
+    let styles = docx_heading_styles(bytes, &entries);
+    let xml = String::from_utf8_lossy(&body);
+    Ok(parse_docx_sections(&xml, &styles, max_text_chars, cut))
+}
+
+/// Maps `w:styleId` to its heading level from `word/styles.xml`. A missing,
+/// corrupt, or unreadable table yields an empty map, which leaves style-id
+/// spelling (`Heading2`) as the only signal; that is the honest fallback.
+fn docx_heading_styles(bytes: &[u8], entries: &[ZipEntry<'_>]) -> HashMap<String, Option<u8>> {
+    let Some(entry) = find_zip_entry_ci(entries, "word/styles.xml") else {
+        return HashMap::new();
+    };
+    let Ok((body, cut)) = entry_bytes(bytes, entry, DOCX_STYLES_CAP) else {
+        return HashMap::new();
+    };
+    // A partial style table cannot be trusted: the entry that was cut may be
+    // the definition that marks a body style as outline level 9, so keeping
+    // the prefix would silently promote body text to headings. Degrade to the
+    // style-id spelling fallback instead.
+    if cut {
+        return HashMap::new();
+    }
+    parse_docx_style_map(&String::from_utf8_lossy(&body))
+}
+
+/// One paragraph-style definition being assembled.
+struct DocxStyleEntry {
+    id: String,
+    paragraph: bool,
+    name_level: Option<u8>,
+    outline_seen: bool,
+    outline_level: Option<u8>,
+}
+
+impl DocxStyleEntry {
+    /// `outlineLvl` is authoritative when present: value 9 means body text,
+    /// and a style must not resurrect a heading from its name afterwards.
+    /// A `None` level is still recorded so a known body style blocks the
+    /// style-id spelling fallback for the same id.
+    fn into_style(self) -> Option<(String, Option<u8>)> {
+        if !self.paragraph || self.id.is_empty() {
+            return None;
+        }
+        let level = if self.outline_seen {
+            self.outline_level
+        } else {
+            self.name_level
+        };
+        Some((self.id, level))
+    }
+}
+
+fn parse_docx_style_map(xml: &str) -> HashMap<String, Option<u8>> {
+    let mut map: HashMap<String, Option<u8>> = HashMap::new();
+    let mut pos = 0usize;
+    let mut current: Option<DocxStyleEntry> = None;
+    let flush = |current: &mut Option<DocxStyleEntry>, map: &mut HashMap<String, Option<u8>>| {
+        if let Some(done) = current.take()
+            && let Some((id, level)) = done.into_style()
+        {
+            map.insert(id, level);
+        }
+    };
+    while let Some(tag) = next_tag(xml, &mut pos) {
+        let local = local_name(tag.name);
+        if local == "style" {
+            flush(&mut current, &mut map);
+            if tag.closing || tag.self_closing {
+                continue;
+            }
+            if map.len() >= MAX_DOCX_STYLES {
+                break;
+            }
+            let id = xml_attribute_value(tag.attrs, "styleId").unwrap_or("");
+            let paragraph = xml_attribute_value(tag.attrs, "type")
+                .is_none_or(|kind| kind.eq_ignore_ascii_case("paragraph"));
+            current = Some(DocxStyleEntry {
+                id: id.to_owned(),
+                paragraph,
+                name_level: None,
+                outline_seen: false,
+                outline_level: None,
+            });
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        if tag.closing {
+            continue;
+        }
+        match local {
+            "name" => {
+                if let Some(value) = xml_attribute_value(tag.attrs, "val") {
+                    entry.name_level = docx_heading_level_from_name(value);
+                }
+            }
+            "outlineLvl" => {
+                if let Some(value) = xml_attribute_value(tag.attrs, "val") {
+                    entry.outline_seen = true;
+                    entry.outline_level = docx_heading_level_from_outline(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut current, &mut map);
+    map
+}
+
+/// Reads an attribute by name, accepting both the bare and the namespace-
+/// prefixed spelling (`val` / `w:val`) case-insensitively.
+fn xml_attribute_value<'a>(attrs: &'a str, wanted: &str) -> Option<&'a str> {
+    let mut pos = 0usize;
+    while let Some((name, value)) = next_attribute(attrs, &mut pos) {
+        if name.eq_ignore_ascii_case(wanted) || local_name(name).eq_ignore_ascii_case(wanted) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Recognizes the English and Chinese spellings Word writes for heading
+/// styles: `Heading1`, `heading 1`, `HeadingLevel2`, `标题 1`, `H3`.
+fn docx_heading_level_from_name(name: &str) -> Option<u8> {
+    let mut prefix = String::new();
+    let mut number = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_ascii_digit() || matches!(ch, '一' | '二' | '三' | '四' | '五' | '六') {
+            number.push(ch);
+        } else if !ch.is_whitespace() && ch != '-' && ch != '_' && ch != '.' {
+            prefix.push(ch.to_ascii_lowercase());
+        }
+    }
+    let level = match number.as_str() {
+        "1" | "一" => 1,
+        "2" | "二" => 2,
+        "3" | "三" => 3,
+        "4" | "四" => 4,
+        "5" | "五" => 5,
+        "6" | "六" => 6,
+        _ => return None,
+    };
+    matches!(
+        prefix.as_str(),
+        "heading" | "headinglevel" | "h" | "title" | "标题" | "标题级别"
+    )
+    .then_some(level)
+}
+
+/// `w:outlineLvl` 0..=5 are Heading 1..6; 9 is body text and every other
+/// value names a level this product does not surface.
+fn docx_heading_level_from_outline(value: &str) -> Option<u8> {
+    let level: u8 = value.trim().parse().ok()?;
+    (level <= 5).then_some(level.saturating_add(1))
+}
+
+/// Returns the heading level the paragraph declares, read from its own
+/// `w:pPr`: an explicit `w:outlineLvl` wins over a named style, and a named
+/// style wins over the spelling of the style id itself.
+fn docx_paragraph_heading_level(slice: &str, styles: &HashMap<String, Option<u8>>) -> Option<u8> {
+    let mut pos = 0usize;
+    let mut in_ppr = false;
+    let mut style_id: Option<&str> = None;
+    let mut outline_seen = false;
+    let mut outline_level: Option<u8> = None;
+    while let Some(tag) = next_tag(slice, &mut pos) {
+        let local = local_name(tag.name);
+        if local == "pPr" {
+            in_ppr = !tag.closing && !tag.self_closing;
+            continue;
+        }
+        // `w:pStyle` and `w:outlineLvl` carry only attributes, so Word
+        // writes them self-closing. Rejecting self-closing tags here would
+        // silently disable heading detection for every real document.
+        if !in_ppr || tag.closing {
+            continue;
+        }
+        match local {
+            "pStyle" => {
+                if let Some(value) = xml_attribute_value(tag.attrs, "val") {
+                    style_id = Some(value);
+                }
+            }
+            "outlineLvl" => {
+                if let Some(value) = xml_attribute_value(tag.attrs, "val") {
+                    outline_seen = true;
+                    outline_level = docx_heading_level_from_outline(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    if outline_seen {
+        return outline_level;
+    }
+    let id = style_id?;
+    match styles.get(id) {
+        Some(level) => *level,
+        None => docx_heading_level_from_name(id),
+    }
+}
+
+fn push_docx_line(dest: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !dest.is_empty() {
+        dest.push('\n');
+    }
+    dest.push_str(text);
+}
+
+/// True when a label starts with the prefix reserved by a machine anchor
+/// lane (`page-N`, `slide-N`, `scene-N`). Such labels are never forwarded
+/// as a `PreviewLocator::Section`, so a DOCX heading that spells one must be
+/// renamed before it reaches the index.
+fn docx_label_is_reserved(label: &str) -> bool {
+    ["page-", "slide-", "scene-"]
+        .iter()
+        .any(|prefix| label.starts_with(prefix))
+}
+
+/// Accumulates one document's paragraphs into heading-delimited sections.
+/// Every field is bounded: text by `max_text_chars`, labels by
+/// [`MAX_DOCX_HEADINGS`], and the title text inside each label by
+/// [`DOCX_HEADING_TITLE_CHARS`].
+struct DocxSectionBuilder<'a> {
+    styles: &'a HashMap<String, Option<u8>>,
+    max_text_chars: usize,
+    out: Vec<OfficeSection>,
+    preamble: String,
+    current: Option<(String, String)>,
+    labels: HashMap<String, usize>,
+    used_labels: HashSet<String>,
+    headings: usize,
+    used: usize,
+    truncated: bool,
+    stopped: bool,
+}
+
+impl<'a> DocxSectionBuilder<'a> {
+    fn new(styles: &'a HashMap<String, Option<u8>>, max_text_chars: usize) -> Self {
+        Self {
+            styles,
+            max_text_chars,
+            out: Vec::new(),
+            preamble: String::new(),
+            current: None,
+            labels: HashMap::new(),
+            used_labels: HashSet::new(),
+            headings: 0,
+            used: 0,
+            truncated: false,
+            stopped: false,
+        }
+    }
+
+    /// Deterministic duplicate disambiguation: the second `引言` becomes
+    /// `引言 #2`, the third `引言 #3`, and the numbering never depends on
+    /// hash iteration order.
+    fn heading_label(&mut self, title: &str) -> String {
+        let base: String = title.chars().take(DOCX_HEADING_TITLE_CHARS).collect();
+        let mut base = base.trim().to_owned();
+        // A heading that spells a machine anchor (`page-3`, `slide-2`,
+        // `scene-1`) would be read as a typed locator and could navigate the
+        // preview to a page the document does not have. Disambiguate it
+        // deterministically instead of dropping the locator.
+        if docx_label_is_reserved(&base) {
+            // Appending a suffix is not enough: the wire lane drops every
+            // label whose prefix is reserved, so the heading is prefixed
+            // instead and keeps its text verbatim after the marker.
+            base.insert_str(0, "标题：");
+        }
+        let count = self.labels.entry(base.clone()).or_insert(1);
+        loop {
+            let candidate = if *count == 1 {
+                base.clone()
+            } else {
+                format!("{base} #{}", *count)
+            };
+            *count = count.saturating_add(1);
+            if self.used_labels.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    fn flush_current(&mut self) {
+        if let Some((label, body)) = self.current.take() {
+            self.out.push(OfficeSection {
+                section: label,
+                text: body,
+            });
+        }
+    }
+
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    /// Returns `false` when no further paragraph can be accepted.
+    fn push_paragraph(&mut self, slice: &str) -> bool {
+        if self.stopped {
+            return false;
+        }
+        let remaining = self.max_text_chars.saturating_sub(self.used);
+        if remaining == 0 {
+            self.truncated = true;
+            self.stopped = true;
+            return false;
+        }
+        let mut scanner = XmlScanner::new(slice, remaining);
+        scanner.scan_text(&[]);
+        let (text, capped) = scanner.into_text();
+        let text = text.trim().to_owned();
+        self.used = self.used.saturating_add(text.chars().count());
+        if capped {
+            self.truncated = true;
+        }
+        match docx_paragraph_heading_level(slice, self.styles) {
+            Some(_level) if !text.is_empty() => {
+                if self.headings >= MAX_DOCX_HEADINGS {
+                    self.truncated = true;
+                    self.stopped = true;
+                    return false;
+                }
+                self.flush_current();
+                let label = self.heading_label(&text);
+                self.headings = self.headings.saturating_add(1);
+                self.current = Some((label, text));
+            }
+            // An empty heading names nothing: keeping it would mint a
+            // duplicate of the previous section, so it is skipped.
+            Some(_) => {}
+            None if !text.is_empty() => match &mut self.current {
+                Some((_, body)) => push_docx_line(body, &text),
+                None => push_docx_line(&mut self.preamble, &text),
+            },
+            None => {}
+        }
+        if capped {
+            self.stopped = true;
+            return false;
+        }
+        true
+    }
+
+    fn finish(mut self) -> (Vec<OfficeSection>, bool) {
+        self.flush_current();
+        if !self.preamble.is_empty() {
+            self.out.insert(
+                0,
+                OfficeSection {
+                    section: String::new(),
+                    text: std::mem::take(&mut self.preamble),
+                },
+            );
+        }
+        (self.out, self.truncated)
+    }
+}
+
+/// Splits `word/document.xml` on heading paragraphs. Returns `None` when the
+/// document carries fewer than two readable headings: one heading has no
+/// boundary to section against, so the flat lane keeps the legacy shape.
+fn parse_docx_sections(
+    xml: &str,
+    styles: &HashMap<String, Option<u8>>,
+    max_text_chars: usize,
+    cut: bool,
+) -> Option<(Vec<OfficeSection>, bool)> {
+    let mut builder = DocxSectionBuilder::new(styles, max_text_chars);
+    let mut pos = 0usize;
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    while let Some(tag) = next_tag(xml, &mut pos) {
+        if local_name(tag.name) != "p" {
+            continue;
+        }
+        if tag.closing {
+            if depth == 0 {
+                continue;
+            }
+            depth -= 1;
+            if depth == 0
+                && let Some(begin) = start.take()
+                && begin <= tag.start
+                && xml.is_char_boundary(begin)
+                && xml.is_char_boundary(tag.start)
+                && !builder.push_paragraph(&xml[begin..tag.start])
+            {
+                break;
+            }
+            continue;
+        }
+        if tag.self_closing {
+            continue;
+        }
+        if depth == 0 {
+            start = Some(tag.end);
+        }
+        depth = depth.saturating_add(1);
+    }
+    // A tail paragraph without its closing tag means the XML was either cut
+    // by the container budget or is malformed. Either way the text it does
+    // carry is a usable prefix, exactly like an oversized plaintext, so it
+    // is kept and the result is reported as truncated rather than silently
+    // dropped (the flat lane would have kept it).
+    if cut || start.is_some() {
+        builder.mark_truncated();
+    }
+    if let Some(begin) = start
+        && begin < xml.len()
+        && xml.is_char_boundary(begin)
+    {
+        builder.push_paragraph(&xml[begin..]);
+    }
+    let (sections, truncated) = builder.finish();
+    let headings = sections
+        .iter()
+        .filter(|section| !section.section.is_empty())
+        .count();
+    (headings >= 2).then_some((sections, truncated || cut))
 }
 
 fn extract_office_flat(
@@ -1741,6 +2208,49 @@ mod tests {
         r#"</w:body></w:document>"#
     );
 
+    fn docx_p(text: &str) -> String {
+        format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
+    fn docx_heading(text: &str, style_id: &str) -> String {
+        format!(
+            "<w:p><w:pPr><w:pStyle w:val=\"{style_id}\"/></w:pPr>\
+             <w:r><w:t>{text}</w:t></w:r></w:p>"
+        )
+    }
+
+    fn docx_outline_paragraph(text: &str, outline: u8) -> String {
+        format!(
+            "<w:p><w:pPr><w:outlineLvl w:val=\"{outline}\"/></w:pPr>\
+             <w:r><w:t>{text}</w:t></w:r></w:p>"
+        )
+    }
+
+    fn docx_document(body: &str) -> String {
+        format!("<w:document xmlns:w=\"ns\"><w:body>{body}</w:body></w:document>")
+    }
+
+    fn docx_styles(entries: &[(&str, &str)]) -> String {
+        let mut out = String::from("<w:styles xmlns:w=\"ns\">");
+        for (id, name) in entries {
+            out.push_str(&format!(
+                "<w:style w:type=\"paragraph\" w:styleId=\"{id}\">\
+                 <w:name w:val=\"{name}\"/></w:style>"
+            ));
+        }
+        out.push_str("</w:styles>");
+        out
+    }
+
+    fn docx_container(document_xml: &str, styles_xml: Option<&str>) -> Vec<u8> {
+        let mut builder =
+            ZipWriter::new().add_deflated("word/document.xml", document_xml.as_bytes());
+        if let Some(styles) = styles_xml {
+            builder = builder.add_deflated("word/styles.xml", styles.as_bytes());
+        }
+        builder.finish()
+    }
+
     const PPTX_REL_TYPE: &str =
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide";
 
@@ -2409,6 +2919,422 @@ mod tests {
         assert_eq!(sections[0].section, "");
         assert!(sections[0].text.contains("first page"));
         assert!(sections[0].text.contains("second page"));
+    }
+
+    #[test]
+    fn docx_heading_styles_mint_sections() {
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("引言", "Heading1"),
+            docx_p("正文一"),
+            docx_heading("方法", "Heading2"),
+            docx_p("正文二"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, truncated) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].section, "引言");
+        assert!(sections[0].text.contains("正文一"), "{sections:?}");
+        assert_eq!(sections[1].section, "方法");
+        assert!(sections[1].text.contains("正文二"), "{sections:?}");
+    }
+
+    #[test]
+    fn docx_no_headings_returns_flat_single_section() {
+        let body = format!("{}{}", docx_p("第一段"), docx_p("第二段"));
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, truncated) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].section.is_empty());
+        assert!(sections[0].text.contains("第一段"));
+        assert!(sections[0].text.contains("第二段"));
+    }
+
+    #[test]
+    fn docx_styles_xml_maps_numeric_style_id_to_heading() {
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("引言", "1"),
+            docx_p("正文一"),
+            docx_heading("方法", "2"),
+            docx_p("正文二"),
+        );
+        let styles = docx_styles(&[("1", "heading 1"), ("2", "Heading 2")]);
+        let container = docx_container(&docx_document(&body), Some(&styles));
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].section, "引言");
+        assert_eq!(sections[1].section, "方法");
+    }
+
+    #[test]
+    fn docx_truncated_style_table_falls_back_to_flat_lane() {
+        // The style table is cut by DOCX_STYLES_CAP after both definitions.
+        // Keeping the prefix would trust a table whose end was never read, so
+        // the whole map must be discarded and the style ids lose their names.
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("引言", "1"),
+            docx_p("正文一"),
+            docx_heading("方法", "2"),
+            docx_p("正文二"),
+        );
+        let mut styles = docx_styles(&[("1", "heading 1"), ("2", "Heading 2")]);
+        styles.push_str(&" ".repeat(usize::try_from(DOCX_STYLES_CAP).unwrap() + 1));
+        let container = docx_container(&docx_document(&body), Some(&styles));
+        let (sections, truncated) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert!(sections[0].section.is_empty());
+        assert!(sections[0].text.contains("引言"));
+        assert!(sections[0].text.contains("方法"));
+    }
+
+    #[test]
+    fn docx_outline_level_heading_is_recognized() {
+        let body = format!(
+            "{}{}{}{}",
+            docx_outline_paragraph("引言", 0),
+            docx_p("正文一"),
+            docx_outline_paragraph("方法", 1),
+            docx_p("正文二"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[0].section, "引言");
+        assert_eq!(sections[1].section, "方法");
+    }
+
+    #[test]
+    fn docx_body_outline_level_overrides_heading_style_name() {
+        // outlineLvl 9 is authoritative body text: the style name must not
+        // resurrect it as a heading.
+        let paragraph = |text: &str| {
+            format!(
+                "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/>\
+                 <w:outlineLvl w:val=\"9\"/></w:pPr>\
+                 <w:r><w:t>{text}</w:t></w:r></w:p>"
+            )
+        };
+        let body = format!("{}{}", paragraph("普通段落一"), paragraph("普通段落二"));
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].section.is_empty());
+    }
+
+    #[test]
+    fn docx_heading_cap_and_truncation() {
+        let mut body = String::new();
+        for index in 0..(MAX_DOCX_HEADINGS + 50) {
+            body.push_str(&docx_heading(&format!("标题{index}"), "Heading1"));
+        }
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, truncated) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert!(truncated);
+        let labeled = sections
+            .iter()
+            .filter(|section| !section.section.is_empty())
+            .count();
+        assert_eq!(labeled, MAX_DOCX_HEADINGS);
+    }
+
+    #[test]
+    fn docx_duplicate_heading_labels_are_disambiguated() {
+        let body = format!(
+            "{}{}{}{}{}",
+            docx_heading("引言", "Heading1"),
+            docx_p("一"),
+            docx_heading("引言", "Heading1"),
+            docx_p("二"),
+            docx_heading("引言", "Heading1"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        let labels: Vec<&str> = sections.iter().map(|s| s.section.as_str()).collect();
+        assert_eq!(labels, vec!["引言", "引言 #2", "引言 #3"]);
+    }
+
+    #[test]
+    fn docx_heading_label_avoids_literal_suffix_collision() {
+        let body = format!(
+            "{}{}{}{}{}{}",
+            docx_heading("引言 #2", "Heading1"),
+            docx_p("一"),
+            docx_heading("引言", "Heading1"),
+            docx_p("二"),
+            docx_heading("引言", "Heading1"),
+            docx_p("三"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        let labels: Vec<&str> = sections.iter().map(|s| s.section.as_str()).collect();
+        assert_eq!(labels, vec!["引言 #2", "引言", "引言 #3"]);
+    }
+
+    #[test]
+    fn docx_heading_label_avoids_machine_anchor_prefix() {
+        // A heading that spells `page-3` must not present itself as the typed
+        // page anchor, or the preview would navigate to a page the document
+        // does not have.
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("page-3", "Heading1"),
+            docx_p("正文一"),
+            docx_heading("方法", "Heading2"),
+            docx_p("正文二"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections[0].section, "标题：page-3");
+        assert_eq!(
+            crate::preview_locator_for_label(&sections[0].section),
+            ps_ipc::PreviewLocator::Section("标题：page-3".to_owned())
+        );
+        assert_eq!(sections[1].section, "方法");
+    }
+
+    #[test]
+    fn docx_heading_label_is_capped_at_docx_heading_title_chars() {
+        let long = "长".repeat(DOCX_HEADING_TITLE_CHARS + 20);
+        let body = format!(
+            "{}{}{}",
+            docx_heading(&long, "Heading1"),
+            docx_p("一"),
+            docx_heading("短", "Heading2"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(
+            sections[0].section.chars().count(),
+            DOCX_HEADING_TITLE_CHARS
+        );
+    }
+
+    #[test]
+    fn docx_heading_label_survives_the_ipc_section_cap() {
+        // The label budget is characters while the wire cap is bytes: a
+        // 4-byte-per-char title plus a duplicate suffix must still fit, or
+        // the preview locator would silently degrade to `None`.
+        let wide = "😀".repeat(DOCX_HEADING_TITLE_CHARS);
+        let body = format!(
+            "{}{}{}{}{}",
+            docx_heading(&wide, "Heading1"),
+            docx_p("一"),
+            docx_heading(&wide, "Heading1"),
+            docx_p("二"),
+            docx_heading(&wide, "Heading1"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections.len(), 3, "{sections:?}");
+        for section in &sections {
+            assert!(
+                section.section.len() <= ps_ipc::MAX_EVIDENCE_SECTION_LEN,
+                "label is {} bytes: {} chars",
+                section.section.len(),
+                section.section.chars().count()
+            );
+        }
+    }
+    #[test]
+    fn docx_empty_heading_is_ignored() {
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("引言", "Heading1"),
+            docx_p("正文一"),
+            docx_heading("", "Heading1"),
+            docx_heading("方法", "Heading2"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        let labels: Vec<&str> = sections.iter().map(|s| s.section.as_str()).collect();
+        assert_eq!(labels, vec!["引言", "方法"]);
+    }
+
+    #[test]
+    fn docx_malformed_styles_falls_back_to_flat() {
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("一", "1"),
+            docx_p("正文一"),
+            docx_heading("二", "2"),
+            docx_p("正文二"),
+        );
+        let container = docx_container(&docx_document(&body), Some("<not-xml"));
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert!(sections[0].section.is_empty());
+    }
+
+    #[test]
+    fn docx_single_heading_stays_flat() {
+        let body = format!("{}{}", docx_heading("引言", "Heading1"), docx_p("正文"));
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].section.is_empty());
+        assert!(sections[0].text.contains("引言"));
+        assert!(sections[0].text.contains("正文"));
+    }
+
+    #[test]
+    fn docx_preamble_keeps_empty_section() {
+        let body = format!(
+            "{}{}{}{}",
+            docx_p("前言正文"),
+            docx_heading("引言", "Heading1"),
+            docx_p("正文一"),
+            docx_heading("方法", "Heading2"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections.len(), 3, "{sections:?}");
+        assert!(sections[0].section.is_empty());
+        assert!(sections[0].text.contains("前言正文"));
+        assert_eq!(sections[1].section, "引言");
+        assert_eq!(sections[2].section, "方法");
+    }
+
+    #[test]
+    fn docx_extract_office_separates_section_boundaries() {
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("引言", "Heading1"),
+            docx_p("正文一"),
+            docx_heading("方法", "Heading2"),
+            docx_p("正文二"),
+        );
+        let container = docx_container(&docx_document(&body), None);
+        let (text, _) = extract_office(&container, "docx", 65536).unwrap();
+        assert!(text.contains("正文一\n方法"), "{text:?}");
+    }
+
+    #[test]
+    fn docx_text_budget_caps_and_reports_truncated() {
+        // Call the splitter directly: the container reader's own byte budget
+        // would cut the XML before any paragraph is visible.
+        let xml = docx_document(&format!(
+            "{}{}{}{}",
+            docx_heading("引言", "Heading1"),
+            docx_p("正文一"),
+            docx_heading("方法", "Heading2"),
+            docx_p("正文二"),
+        ));
+        let (sections, truncated) = parse_docx_sections(&xml, &HashMap::new(), 6, false).unwrap();
+        assert!(truncated);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+    }
+
+    #[test]
+    fn docx_cut_tail_paragraph_is_kept() {
+        let xml = format!(
+            "<w:body>{}{}<w:p><w:pPr><w:pStyle w:val=\"Heading3\"/></w:pPr>\
+             <w:r><w:t>尾部",
+            docx_heading("引言", "Heading1"),
+            docx_heading("方法", "Heading2"),
+        );
+        let (sections, truncated) =
+            parse_docx_sections(&xml, &HashMap::new(), 65536, true).unwrap();
+        assert!(truncated);
+        assert_eq!(sections.len(), 3, "{sections:?}");
+        assert_eq!(sections[2].section, "尾部");
+    }
+
+    #[test]
+    fn docx_malformed_tail_paragraph_is_kept_and_reported() {
+        // No budget cut (`cut = false`): the missing `</w:p>` is malformed
+        // XML, and its readable prefix must not vanish from recall.
+        let xml = format!(
+            "<w:body>{}{}<w:p><w:r><w:t>尾部正文",
+            docx_heading("引言", "Heading1"),
+            docx_heading("方法", "Heading2"),
+        );
+        let (sections, truncated) =
+            parse_docx_sections(&xml, &HashMap::new(), 65536, false).unwrap();
+        assert!(truncated);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert_eq!(sections[1].section, "方法");
+        assert!(sections[1].text.contains("尾部正文"), "{sections:?}");
+    }
+    #[test]
+    fn docx_heading_level_from_name_recognizes_spellings() {
+        assert_eq!(docx_heading_level_from_name("Heading1"), Some(1));
+        assert_eq!(docx_heading_level_from_name("heading 1"), Some(1));
+        assert_eq!(docx_heading_level_from_name("HeadingLevel2"), Some(2));
+        assert_eq!(docx_heading_level_from_name("H3"), Some(3));
+        assert_eq!(docx_heading_level_from_name("标题4"), Some(4));
+        assert_eq!(docx_heading_level_from_name("标题级别5"), Some(5));
+        assert_eq!(docx_heading_level_from_name("标题 六"), Some(6));
+        assert_eq!(docx_heading_level_from_name("heading-2"), Some(2));
+        assert_eq!(docx_heading_level_from_name("Normal"), None);
+        assert_eq!(docx_heading_level_from_name("Heading7"), None);
+        assert_eq!(docx_heading_level_from_name("Heading"), None);
+        assert_eq!(docx_heading_level_from_name(""), None);
+    }
+
+    #[test]
+    fn docx_heading_level_from_outline_maps_only_levels_zero_to_five() {
+        assert_eq!(docx_heading_level_from_outline("0"), Some(1));
+        assert_eq!(docx_heading_level_from_outline("5"), Some(6));
+        assert_eq!(docx_heading_level_from_outline("6"), None);
+        assert_eq!(docx_heading_level_from_outline("9"), None);
+        assert_eq!(docx_heading_level_from_outline("x"), None);
+    }
+
+    #[test]
+    fn docx_style_map_skips_non_paragraph_and_unnamed_styles() {
+        let xml = concat!(
+            "<w:styles>",
+            "<w:style w:type=\"paragraph\" w:styleId=\"Body\">",
+            "<w:name w:val=\"heading 1\"/><w:pPr><w:outlineLvl w:val=\"9\"/></w:pPr></w:style>",
+            "<w:style w:type=\"character\" w:styleId=\"Char\">",
+            "<w:name w:val=\"heading 1\"/></w:style>",
+            "<w:style w:type=\"paragraph\" w:styleId=\"\">",
+            "<w:name w:val=\"heading 2\"/></w:style>",
+            "</w:styles>"
+        );
+        let map = parse_docx_style_map(xml);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get("Body"), Some(&None));
+        assert!(!map.contains_key("Char"));
+    }
+
+    #[test]
+    fn docx_known_body_style_blocks_heading_spelling_fallback() {
+        let styles = concat!(
+            "<w:styles>",
+            "<w:style w:type=\"paragraph\" w:styleId=\"Heading1\">",
+            "<w:pPr><w:outlineLvl w:val=\"9\"/></w:pPr></w:style>",
+            "</w:styles>"
+        );
+        let body = format!(
+            "{}{}",
+            docx_heading("正文一", "Heading1"),
+            docx_heading("正文二", "Heading1")
+        );
+        let container = docx_container(&docx_document(&body), Some(styles));
+        let (sections, _) = extract_office_sections(&container, "docx", 65536).unwrap();
+        assert_eq!(sections.len(), 1, "{sections:?}");
+        assert!(sections[0].section.is_empty());
+        assert!(sections[0].text.contains("正文一"));
+        assert!(sections[0].text.contains("正文二"));
+    }
+
+    #[test]
+    fn docx_style_map_stops_at_the_style_cap() {
+        let mut xml = String::from("<w:styles>");
+        for index in 0..(MAX_DOCX_STYLES + 10) {
+            xml.push_str(&format!(
+                "<w:style w:type=\"paragraph\" w:styleId=\"s{index}\">\
+                 <w:name w:val=\"heading 1\"/></w:style>"
+            ));
+        }
+        xml.push_str("</w:styles>");
+        assert_eq!(parse_docx_style_map(&xml).len(), MAX_DOCX_STYLES);
     }
 
     #[test]

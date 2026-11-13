@@ -164,19 +164,19 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
         let extracted = crate::ebook::extract_epub(&bytes, budget)?;
         (extracted.text, extracted.truncated, None)
-    } else if let Some(format) = crate::office::format_for(&lowered) {
+    } else if crate::office::format_for(&lowered).is_some() {
         // registry-driven container kinds: budget = the same cap as the
         // container read, chars (not bytes) since output is text
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
         let (sections, truncated) =
             crate::office::extract_office_sections(&bytes, &lowered, budget)?;
-        if (format.ext == "pptx" || format.ext == "xlsx")
-            && sections.iter().any(|section| !section.section.is_empty())
-        {
-            // Verified position order: each slide/sheet is chunked on its own
-            // so no chunk crosses a boundary, and every chunk carries the
-            // exact `slide-N` / `sheet-N` locator (empty slides and chartsheet
-            // slots mint no chunks but keep their position in the numbering).
+        if sections.iter().any(|section| !section.section.is_empty()) {
+            // Ordered lanes: each slide/sheet/heading section is chunked on
+            // its own so no chunk crosses a boundary, and every chunk carries
+            // its author-declared locator — `slide-N` / `sheet-N` from a
+            // verified manifest order, or the DOCX heading text (PR-5.3).
+            // Empty slides, chartsheet slots, and DOCX preamble keep their
+            // position in the flow but mint no labeled chunk.
             let mut ordered: Vec<HiChunk> = Vec::new();
             for section in sections {
                 ordered.extend(
@@ -930,6 +930,92 @@ mod tests {
         );
         assert!(got.segments[0].contains("one"), "{:?}", got.segments);
         assert!(got.segments[1].contains("three"), "{:?}", got.segments);
+    });
+
+    // ---- DOCX heading lane (PR-5.3) ------------------------------------
+
+    fn docx_heading(text: &str, style_id: &str) -> String {
+        format!(
+            "<w:p><w:pPr><w:pStyle w:val=\"{style_id}\"/></w:pPr>\
+             <w:r><w:t>{text}</w:t></w:r></w:p>"
+        )
+    }
+
+    fn docx_p(text: &str) -> String {
+        format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+    }
+
+    fn docx_file(body: &str) -> Vec<u8> {
+        let document = format!("<w:document xmlns:w=\"ns\"><w:body>{body}</w:body></w:document>");
+        crate::test_support::TestZipBuilder::new()
+            .add_deflated("word/document.xml", document.as_bytes())
+            .finish()
+    }
+
+    timed_test!(docx_headings_get_their_own_locators, 30, {
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("引言", "Heading1"),
+            docx_p("正文一"),
+            docx_heading("方法", "Heading2"),
+            docx_p("正文二"),
+        );
+        let file = tmp_file("headings.docx", &docx_file(&body));
+        let got = extract(&file, "docx", &limits(4096, 200)).unwrap();
+        assert_eq!(got.sections, vec!["引言".to_string(), "方法".to_string()]);
+        assert_eq!(got.segments.len(), got.sections.len());
+        assert!(got.segments[0].contains("正文一"), "{:?}", got.segments);
+        assert!(got.segments[1].contains("正文二"), "{:?}", got.segments);
+    });
+
+    timed_test!(docx_chunks_never_cross_heading_boundaries, 30, {
+        let body = format!(
+            "{}{}{}{}",
+            docx_heading("第一节", "Heading1"),
+            docx_p(&"alpha ".repeat(40)),
+            docx_heading("第二节", "Heading2"),
+            docx_p(&"beta ".repeat(40)),
+        );
+        let file = tmp_file("split.docx", &docx_file(&body));
+        let got = extract(&file, "docx", &limits(4096, 20)).unwrap();
+        assert_eq!(got.segments.len(), got.sections.len());
+        for (segment, section) in got.segments.iter().zip(got.sections.iter()) {
+            match section.as_str() {
+                "第一节" => assert!(!segment.contains("beta"), "{segment}"),
+                "第二节" => assert!(!segment.contains("alpha"), "{segment}"),
+                other => panic!("unexpected section {other}"),
+            }
+        }
+    });
+
+    timed_test!(docx_single_heading_stays_flat, 30, {
+        let body = format!("{}{}", docx_heading("引言", "Heading1"), docx_p("正文"));
+        let file = tmp_file("single.docx", &docx_file(&body));
+        let got = extract(&file, "docx", &limits(4096, 200)).unwrap();
+        assert_eq!(got.segments.len(), got.sections.len());
+        assert!(got.sections.iter().all(|section| section.is_empty()));
+        assert!(
+            got.segments.iter().any(|segment| segment.contains("正文")),
+            "{:?}",
+            got.segments
+        );
+    });
+
+    timed_test!(docx_preamble_keeps_empty_locator, 30, {
+        let body = format!(
+            "{}{}{}{}",
+            docx_p("前言正文"),
+            docx_heading("引言", "Heading1"),
+            docx_p("正文一"),
+            docx_heading("方法", "Heading2"),
+        );
+        let file = tmp_file("preamble.docx", &docx_file(&body));
+        let got = extract(&file, "docx", &limits(4096, 200)).unwrap();
+        assert_eq!(
+            got.sections,
+            vec!["".to_string(), "引言".to_string(), "方法".to_string()]
+        );
+        assert!(got.segments[0].contains("前言正文"), "{:?}", got.segments);
     });
 
     // ---- XLSX sheet-order lane (PR-5.1) -------------------------------
