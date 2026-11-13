@@ -1309,14 +1309,16 @@ enum CellCapture {
 }
 
 /// How a cell's captured text becomes index text: a shared-string index or
-/// the literal cell body (inline string, number, boolean, string formula
-/// result).
+/// the literal cell body (inline string, string formula result, ISO date).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CellValue {
     Shared,
     Literal,
-    /// Numeric / boolean / error cells carry a machine value, not text:
-    /// indexing raw numbers would flood the text lane with noise.
+    /// Excel stores numeric cells as machine text, but invoice numbers, order
+    /// ids and amounts are real search targets (plan §3.1), so they join the
+    /// lane. Only boolean and error cells stay out.
+    Number,
+    /// Boolean / error cells carry no searchable text.
     Skip,
 }
 
@@ -1429,13 +1431,15 @@ fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut Strin
                     cell.clear();
                     cell_chars = 0;
                     cell_capped = false;
-                    // Only text-bearing cells feed the lane: shared strings,
-                    // inline strings, string formula results and ISO dates.
-                    // Plain numbers, booleans and errors stay out.
+                    // Shared strings, inline strings, string formula results
+                    // and ISO dates are text; numeric cells keep their machine
+                    // text so id lookups work; booleans and errors stay out.
                     kind = match attribute_value(attrs, "t") {
                         Some("s") => CellValue::Shared,
                         Some("inlineStr") | Some("str") | Some("d") => CellValue::Literal,
-                        _ => CellValue::Skip,
+                        Some("b") | Some("e") => CellValue::Skip,
+                        Some("n") | None => CellValue::Number,
+                        Some(_) => CellValue::Skip,
                     };
                     capture = CellCapture::None;
                     rph_depth = 0;
@@ -1503,6 +1507,13 @@ fn emit_cell(
             append_normalized(out, remaining, capped, text);
         }
         CellValue::Literal => append_normalized(out, remaining, capped, cell),
+        CellValue::Number => {
+            // A malformed cell can carry a non-numeric body; only keep bodies
+            // that actually hold a digit so the lane never gains bare noise.
+            if cell.chars().any(|c: char| c.is_ascii_digit()) {
+                append_normalized(out, remaining, capped, cell);
+            }
+        }
         CellValue::Skip => {}
     }
 }
@@ -2411,10 +2422,11 @@ mod tests {
         builder.finish()
     }
 
-    /// The sheet lane indexes visible cell text in manifest order and drops
-    /// machine values (numbers, booleans) plus unreferenced shared strings.
+    /// The sheet lane indexes visible cell text in manifest order, keeps
+    /// numeric cell bodies so id/amount lookups work, and drops boolean and
+    /// error cells plus unreferenced shared strings.
     #[test]
-    fn xlsx_sheet_cells_follow_manifest_order_and_skip_machine_values() {
+    fn xlsx_sheet_cells_follow_manifest_order_and_keep_numeric_cells() {
         let first = concat!(
             "<worksheet><sheetData><row r=\"1\">",
             "<c r=\"A1\" t=\"s\"><v>0</v></c>",
@@ -2448,16 +2460,16 @@ mod tests {
         assert_eq!(sections[0].section, "sheet-1");
         assert_eq!(
             sections[0].text,
-            "alpha inline-cell formula-text 2026-11-12"
+            "alpha inline-cell 12345 formula-text 2026-11-12"
         );
         assert_eq!(sections[1].section, "sheet-2");
         assert_eq!(sections[1].text, "beta");
         for section in &sections {
-            assert!(!section.text.contains("12345"));
             assert!(!section.text.contains("#N/A"));
             assert!(!section.text.contains("unused"));
             assert!(!section.text.contains("name0"));
         }
+        assert!(sections[0].text.contains("12345"));
     }
 
     /// `sheet-N` follows the workbook manifest (playback order), not the
@@ -2577,13 +2589,13 @@ mod tests {
     }
 
     /// PR-5 baseline. The xlsx lane reads exactly one member
-    /// (`xl/sharedStrings.xml`), so a workbook's sheet names, cell
-    /// references, inline strings and numeric cell values never reach the
-    /// index. Pinning the loss here gives the PR-5 `sheet-cell` locator a
-    /// measurable before-picture and turns an accidental behaviour change
-    /// into a failing test.
+    /// (`xl/sharedStrings.xml`), so a workbook's sheet names and cell
+    /// references never reach the index. Inline strings and numeric cell
+    /// bodies do reach it, because order ids and amounts are search targets
+    /// (plan 3.1); pinning both halves keeps an accidental behaviour change
+    /// from passing silently.
     #[test]
-    fn xlsx_sheet_cells_use_shared_and_inline_text_and_skip_numbers() {
+    fn xlsx_sheet_cells_use_shared_and_inline_text_and_keep_numbers() {
         let shared = "<sst><si><t>shared-only</t></si></sst>";
         let sheet = concat!(
             "<worksheet><sheetData><row r=\"1\">",
@@ -2609,9 +2621,33 @@ mod tests {
             .finish();
         let (text, truncated) = extract_office(&container, "xlsx", 65536).unwrap();
         assert!(!truncated);
-        assert_eq!(text, "shared-only inline-cell");
+        assert_eq!(text, "shared-only inline-cell 12345");
         assert!(!text.contains("sheet-name"));
-        assert!(!text.contains("12345"));
+    }
+
+    /// Numeric cell bodies keep their machine text, including sign and
+    /// decimal point; empty or non-numeric bodies and boolean/error cells
+    /// stay out so the lane never gains bare noise.
+    #[test]
+    fn xlsx_numeric_cells_keep_sign_and_decimal_and_skip_empty_bodies() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row r=\"1\">",
+            "<c r=\"A1\" t=\"n\"><v>-12.5</v></c>",
+            "<c r=\"B1\" t=\"n\"><v></v></c>",
+            "<c r=\"C1\" t=\"n\"/>",
+            "<c r=\"D1\" t=\"n\"><v>nan</v></c>",
+            "<c r=\"E1\" t=\"b\"><v>0</v></c>",
+            "<c r=\"F1\" t=\"e\"><v>#DIV/0!</v></c>",
+            "<c r=\"G1\" t=\"str\"><v>42</v></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(&[("rId1", "xl/worksheets/first.xml", false, sheet)], None);
+        let (sections, truncated) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert!(!truncated);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].text, "-12.5 42");
+        assert!(!sections[0].text.contains('#'));
+        assert!(!sections[0].text.contains("nan"));
     }
 
     /// Without a verifiable manifest the flat lane (shared table) is still

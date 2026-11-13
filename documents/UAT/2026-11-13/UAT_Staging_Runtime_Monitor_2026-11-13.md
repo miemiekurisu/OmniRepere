@@ -535,3 +535,95 @@ DOCX 没有稳定的页号，不能沿用 PDF 的 `page:N`；改为按标题分�
 | 加密 PDF | 延后 | 需构造带密码的 PDF 夹具，计划与 500 MB 项同批执行 |
 | NAS 离线 | 延后 | 需断开/阻塞受测根目录，会干扰当前 6 个根的持续索引观察 |
 | 改名/更新后缓存失效 | 延后 | 需 GUI 持有旧 `object_id`/`size`/`mtime` 的场景，须配合 UIA 探针，单独一轮做 |
+
+---
+
+## 21. XLSX 数字单元格可检索修复（PR-5.1 补口，方案 §3.1）
+
+### 21.1 问题
+
+方案 §3.1 要求 XLSX 数字单元格可被搜索命中（例如在"进口合同"里找 `12345`）。修复前
+`crates/ps-engine/src/office.rs` 的 `scan_sheet_cells` 把 `t="n"` 以及**不带 `t` 属性**的
+单元格一律当成机器值丢弃：`match attribute_value(attrs, "t") { ... _ => CellValue::Skip }`。
+结果 `xl/worksheets/sheetN.xml` 里的数字正文从未进入文本行，单号、金额、合同号都搜不到。
+
+### 21.2 修法
+
+| 单元格类型 | 修复前 | 修复后 |
+|---|---|---|
+| `t="s"` 共享字符串 | 入正文 | 入正文（不变） |
+| `t="inlineStr"` / `t="str"` / `t="d"` | 入正文 | 入正文（不变） |
+| `t="n"` / 无 `t`（Excel 默认数字） | 丢弃 | **入正文**（`CellValue::Number`） |
+| `t="b"` 布尔 / `t="e"` 错误 | 丢弃 | 丢弃（不变） |
+| 其他未知 `t` | 丢弃 | 丢弃（不变） |
+
+`CellValue::Number` 还加了一道数字门：单元格正文必须至少含一个 ASCII 数字才追加，
+因此空 `<v></v>`、`<c t="n"/>` 自闭合、`nan` 之类的畸形体不会给正文添噪声。
+正文仍走原有 `append_normalized`（空白折叠 + 单元格分隔符 + `remaining` 预算），
+每格仍有 `MAX_CELL_CHARS` 上限，预算耗尽照旧置 `capped` 上报截断。
+
+### 21.3 单元测试
+
+- `xlsx_sheet_cells_follow_manifest_order_and_keep_numeric_cells`（改名自
+  `..._skip_machine_values`）：`12345` 进入正文，`#N/A`、`unused`、`name0`、
+  布尔 `1` 仍被排除。
+- `xlsx_sheet_cells_use_shared_and_inline_text_and_keep_numbers`（改名自
+  `..._skip_numbers`）：扁平回退通道同样保留 `12345`。
+- 新增 `xlsx_numeric_cells_keep_sign_and_decimal_and_skip_empty_bodies`：`-12.5`
+  原样保留，空 `<v></v>`、自闭合 `<c/>`、`nan`、布尔、`#DIV/0!` 均不进入正文。
+
+`cargo test -p ps-engine office`：102 passed / 0 failed。
+
+### 21.4 端到端证据（staging，Release，重启后）
+
+19:58 用新二进制重启 staging（GUI 拉起 supervisor，协议 0.32）。重启后
+`models ready 6/6`——本次 Release 构建带 sherpa 运行时，**ASR 首次装载成功**
+（此前一直是 `5/6`、`asr off — ASR运行时未编译`）。
+
+| 探针 | 内容 | 修复前 | 修复后 |
+|---|---|---|---|
+| `xlsx-cells-probe.xlsx`（v1，旧索引行） | `B2 t="n"` = `987654321` | 搜 `987654321` 不召回 | 未 `reanalyze` 时仍不召回 |
+| `xlsx-cells-probe-v2.xlsx`（新文件，新代码提取） | `987654321`、`-42.75`、布尔、`#N/A` | — | 搜 `987654321` 召回，正文 `"续保单号 987654321 numeric-cell-regression-v2 -42.75"` |
+| v1 执行 `reanalyze 10 #897b11609340ad20` | 同一旧对象原地重提取 | — | 约 18 s 后召回，正文 `"续保单号 987654321 policy renewal inline token"` |
+
+- 布尔 `1` 与错误 `#N/A` 未出现在正文，符合修复目标。
+- `-42.75` 的负号与小数点原样保留。
+- 检索两条都以 `--ext xlsx` 限定，排除 OCR 文本里的偶然数字串。
+
+### 21.5 索引计数与资源
+
+| 指标 | 重启前 | 重启后（census 收敛） |
+|---|---:|---:|
+| object_docs | 141160 | 141161 |
+| content_docs | 1293362 | 1293363 |
+| parse_failures | 319 | 319 |
+| pending / heavy | 0 / 0 | 0 / 0 |
+| census_settled | false | true |
+
+增量只有 v2 探针的 `+1` 对象、`+1` 段；v1 的 `reanalyze` 是原地替换，不增加计数。
+
+重启后 20:03:29 / 20:03:59 两个采样点（30 s 间隔，census 期间）：
+
+| 进程 | WorkingSet | Private | CPU |
+|---|---:|---:|---:|
+| OmniRepere | 78.7 / 78.9 MB | 79.5 / 79.7 MB | 0.78 % |
+| personal-searchd | 7.7 / 7.7 MB | 2.1 / 2.2 MB | 0.02 % |
+| personal-indexd | 322.8 / 325.0 MB | 308.0 / 309.1 MB | 23.9 / 26.1 % |
+| personal-queryd | 351.4 / 196.0 MB | 326.6 / 173.3 MB | 1.8 / 1.9 % |
+
+`queryd` 从 351 MB 回落到 196 MB，与 6/6 模型装载后的一次性峰值一致；census 期间
+indexd 单核占用约 24–26 %，属扫描/校验阶段，索引空闲后回落（§19 已记录空闲 0.015 核）。
+
+### 21.6 缓存语义与重索引影响（需决策）
+
+`PARSER_VERSION` 仍为 3（`crates/ps-engine/src/content.rs:19`），所以本次修复**不改变**
+已入库 XLSX 的正文：它们要等各自被重新提取才会带上数字。两条补数据路径：
+
+| 路径 | 成本 | 适用 |
+|---|---|---|
+| `ps.exe reanalyze <root> <object>`（PR-5.0） | 单文件排队，后台维护道消化，实测约 18 s/文件往返 | 精确修补少量合同/保单类表格 |
+| 提升 `PARSER_VERSION` 到 4 | 全库 extraction 失效 → 1,293,363 个 content 文档重提取 | 正式发版前一次性对齐 |
+
+**未擅自执行**：提升版本会把当前冻结的压测索引整体重提取，破坏与基线（§19/§20）的
+可比性。建议在用户确认"基线已采完"后再提升版本并重索引；在此之前，真实语料里的旧
+XLSX 数字需要按需 `reanalyze`。
