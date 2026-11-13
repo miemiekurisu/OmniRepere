@@ -117,8 +117,20 @@ namespace winrt::OmniRepere::implementation
         // control stays the TextBlock the XAML declares, so the scroll extent the card measures is
         // the same value it measured before, and every string was already bounded by
         // BuildDocumentPreviewView rather than by this painter.
+        //
+        // The result rows paint an exact hit red and a fuzzy near-miss blue; the passage uses the
+        // same rule so a reader can see why the answer surfaced.  A Run carries no Background, so
+        // a hit is marked with colour plus SemiBold, and the body is split into Runs rather than
+        // handed over as one string.  Spans arrive grouped (all exact, then all similar) and the
+        // matcher truncates its scan to MaxHighlightTextUnits, so they are sorted and clipped here
+        // before any Run is built; the span cap keeps one passage from exploding into thousands of
+        // inlines on the UI thread.
+        constexpr std::size_t MaxPreviewHighlightSpans = 24;
+
         void PaintDocumentPreview(TextBlock const& block, insights::DocumentPreviewView const& view,
-            Media::SolidColorBrush const& labelBrush, Media::SolidColorBrush const& toneBrush)
+            Media::SolidColorBrush const& labelBrush, Media::SolidColorBrush const& toneBrush,
+            std::wstring_view query, Media::SolidColorBrush const& exactBrush,
+            Media::SolidColorBrush const& similarBrush)
         {
             auto inlines = block.Inlines();
             inlines.Clear();
@@ -130,6 +142,65 @@ namespace winrt::OmniRepere::implementation
                 run.FontStyle(Windows::UI::Text::FontStyle::Italic);
                 run.Foreground(toneBrush);
                 inlines.Append(run);
+            };
+            // One contiguous slice of the passage.  A false `matched` means plain body text;
+            // otherwise the slice is a hit and gets the red/blue foreground plus the weight that
+            // stays legible in a screenshot without a background wash behind it.
+            auto const appendSlice = [&inlines](std::wstring const& text, std::size_t start,
+                                          std::size_t length,
+                                          Media::SolidColorBrush const& matchBrush,
+                                          bool matched) {
+                if (length == 0) {
+                    return;
+                }
+                Documents::Run run;
+                run.Text(winrt::hstring{ text.substr(start, length) });
+                if (matched) {
+                    run.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
+                    run.Foreground(matchBrush);
+                }
+                inlines.Append(run);
+            };
+            auto const appendBody = [&appendSlice, &query, &exactBrush,
+                                     &similarBrush](std::wstring const& text) {
+                std::vector<omni::insights::MatchHighlightSpan> spans;
+                if (!query.empty() && !text.empty()) {
+                    spans = omni::insights::FindMatchHighlights(std::wstring_view{ text }, query);
+                    std::sort(spans.begin(), spans.end(),
+                        [](omni::insights::MatchHighlightSpan const& left,
+                            omni::insights::MatchHighlightSpan const& right) {
+                            return left.start < right.start;
+                        });
+                }
+                const std::size_t textUnits = text.size();
+                std::size_t cursor = 0;
+                std::size_t painted = 0;
+                for (omni::insights::MatchHighlightSpan const& span : spans) {
+                    if (painted >= MaxPreviewHighlightSpans) {
+                        break;
+                    }
+                    if (span.start < 0 || span.length <= 0) {
+                        continue;
+                    }
+                    const std::size_t start = static_cast<std::size_t>(span.start);
+                    const std::size_t length = static_cast<std::size_t>(span.length);
+                    if (start >= textUnits || length > textUnits - start) {
+                        continue;
+                    }
+                    if (start < cursor) {
+                        // A later span that starts inside an already painted hit would duplicate
+                        // text if it were honoured; red is emitted first and owns that overlap.
+                        continue;
+                    }
+                    appendSlice(text, cursor, start - cursor, exactBrush, false);
+                    appendSlice(text, start, length,
+                        span.kind == omni::insights::MatchHighlightKind::Exact ? exactBrush
+                                                                               : similarBrush,
+                        true);
+                    cursor = start + length;
+                    ++painted;
+                }
+                appendSlice(text, cursor, textUnits - cursor, exactBrush, false);
             };
             if (!view.status.empty()) {
                 Documents::Run run;
@@ -161,9 +232,7 @@ namespace winrt::OmniRepere::implementation
                     inlines.Append(label);
                     appendBreak();
                 }
-                Documents::Run text;
-                text.Text(winrt::hstring{ piece.text });
-                inlines.Append(text);
+                appendBody(piece.text);
             }
             if (!view.footer.empty()) {
                 appendBreak();
@@ -4872,6 +4941,21 @@ namespace winrt::OmniRepere::implementation
         if (implementation->highlightQuery != batchQuery) {
             implementation->highlightQuery = batchQuery;
             implementation->rowNamesDirty = true;
+            // The passage is painted from the same query as the rows.  A streamed frame can replace
+            // the answer while the selected row itself is not re-prepared, so the text column is
+            // repainted here instead of keeping the previous question's colours.  The painter is
+            // bounded, and this block only runs when the query actually changed.
+            if (implementation->documentPreviewShown) {
+                if (auto preview = DetailsPreview()) {
+                    EnsurePreviewBrushes();
+                    EnsureHighlightBrushes();
+                    PaintDocumentPreview(preview, implementation->documentPreviewView,
+                        implementation->previewLabelBrush, implementation->previewToneBrush,
+                        implementation->highlightQuery,
+                        implementation->exactHighlightBrush,
+                        implementation->similarHighlightBrush);
+                }
+            }
         }
         // A page window belongs to an answer, not to a render pass.  A new generation is a new
         // question and a different type tab is a different narrowing of it, so either one starts
@@ -5954,8 +6038,11 @@ namespace winrt::OmniRepere::implementation
                 && implementation->documentPreviewObjectId == hit->objectId
                 && implementation->documentPreviewPath == hit->path) {
                 EnsurePreviewBrushes();
+                EnsureHighlightBrushes();
                 PaintDocumentPreview(preview, implementation->documentPreviewView,
-                    implementation->previewLabelBrush, implementation->previewToneBrush);
+                    implementation->previewLabelBrush, implementation->previewToneBrush,
+                    implementation->highlightQuery,
+                    implementation->exactHighlightBrush, implementation->similarHighlightBrush);
             }
             else {
                 preview.Text(item.Evidence());
@@ -7901,8 +7988,11 @@ namespace winrt::OmniRepere::implementation
             // The body goes in through the element the XAML already declares rather than through
             // ApplyPreview, whose contract is a picture; the column measures itself afterwards.
             EnsurePreviewBrushes();
+            EnsureHighlightBrushes();
             PaintDocumentPreview(preview, implementation->documentPreviewView,
-                implementation->previewLabelBrush, implementation->previewToneBrush);
+                implementation->previewLabelBrush, implementation->previewToneBrush,
+                implementation->highlightQuery,
+                implementation->exactHighlightBrush, implementation->similarHighlightBrush);
         }
         ApplyPreview(generation);
         if (hit.page && *hit.page > 0) {
