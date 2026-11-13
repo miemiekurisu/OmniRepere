@@ -481,3 +481,57 @@ DOCX 没有稳定的页号，不能沿用 PDF 的 `page:N`；改为按标题分�
 - 模型状态恒为 `5/6 READY`，`asr off - ASR运行时未编译`；无新增 restarts（末条仍为 17:48）。
 - `errors.csv` 无窗口内新增条目；末条仍为 07:40 的 lopdf `InvalidEncodingDifferenceGlyph` WARN（旧数据，非本轮引入）。
 - 制品：`OmniRepere.exe` 2,828,800 B，SHA-256 `4F8EB6354BC4BC0DA5E32BBC9E936629A62E3344F4E00073FE01768EF49CF453`。
+
+## 20. §7 验收补充：多页 PDF 定位与损坏 PDF（2026-11-13 18:50 CST）
+
+### 20.1 探针
+
+| 文件 | 说明 |
+|---|---|
+| `_tmp/uat/scanprobe/multipage-probe.pdf` | 合成 100 页 PDF（54,124 B），第 1 页 `zebra marker first`、第 17 页 `zebra marker seventeen`、第 80 页 `zebra marker seventy` |
+| `_tmp/uat/scanprobe/corrupt-probe.pdf` | 故意截断的 PDF（缺 xref/页对象） |
+
+生成脚本：`_tmp/scripts/gen_multipage_pdf.py`（纯标准库，无外部依赖），可重复生成。
+
+### 20.2 索引增量
+
+| 时点 | object_docs | content_docs | parse_failures |
+|---|---:|---:|---:|
+| 探针前（冻结基线） | 141157 | 1293261 | 318 |
+| multipage-probe 落盘后 25 s | 141158 | 1293361 | 318 |
+| corrupt-probe 落盘后 25 s | 141159 | 1293361 | 319 |
+
+- 100 页全部进入页级 segment（content +100），说明页级切分与入库正常。
+- 损坏 PDF 仅登记对象（object +1），不产生正文（content +0），`parse_failures` 318→319、`extract_errors_session` 0→1；indexd 未崩溃、未重启，其余根目录不受影响。
+- 若需与压测基线口径对比，从当前计数扣除 `+2` 对象、`+100` 页段、`+1` parse_failure。
+
+### 20.3 `page:N` 文本预览定位计时（warmup 2 / rounds 20）
+
+| locator | p50 | p95 | p99 | source |
+|---|---:|---:|---:|---|
+| `none`（正文前缀） | 2.631 ms | 3.044 ms | 3.244 ms | `BodyPrefix` |
+| `page:1` | 2.799 ms | 3.328 ms | 3.597 ms | `Segment` |
+| `page:17` | 2.750 ms | 3.396 ms | 3.399 ms | `Segment` |
+| `page:80` | 2.765 ms | 3.206 ms | 3.437 ms | `Segment` |
+| `page:100` | 2.808 ms | 3.203 ms | 3.507 ms | `Segment` |
+
+冷启动单轮（无 warmup）：`none` 2.726 ms、`page:1` 3.997 ms、`page:80` 3.480 ms。
+
+结论：
+
+- 页级文本预览走已存 segment（`PreviewSource::Segment`，`crates/ps-engine/src/lib.rs:10050`），**不重新解析 PDF**，因此耗时与页号无关（1/17/80/100 页同一量级）。
+- 与 §12 记录的 PDF `page:N` 100–120 ms p50 并不矛盾：那是 PR-3 的**页面光栅渲染**路径（需重新解析 + 渲染位图），而本节测的是文本预览通道。
+- 之前 UAT 里 `pdf_page_ready_p95` 应继续按渲染路径统计，文本预览不应混入该指标。
+
+### 20.4 损坏 PDF 的预览行为
+
+`doc-preview ... corrupt-probe.pdf` → `status=NoText segments=0 source=- p50 2.768 ms`，daemon `ping` 正常（protocol 0.32）。即：损坏文件返回结构化 `NoText`，不 panic、不拖垮守护进程、不影响其他文档预览。
+
+### 20.5 本轮未做与原因
+
+| §7 项 | 状态 | 原因 |
+|---|---|---|
+| 500 MB 大文件 | 延后 | D: 仅剩 24.7 GB，且磁盘已被要求优先清理；待磁盘腾出后再做，避免污染压测环境 |
+| 加密 PDF | 延后 | 需构造带密码的 PDF 夹具，计划与 500 MB 项同批执行 |
+| NAS 离线 | 延后 | 需断开/阻塞受测根目录，会干扰当前 6 个根的持续索引观察 |
+| 改名/更新后缓存失效 | 延后 | 需 GUI 持有旧 `object_id`/`size`/`mtime` 的场景，须配合 UIA 探针，单独一轮做 |
