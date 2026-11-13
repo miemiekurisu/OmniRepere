@@ -2751,3 +2751,26 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 修复方向：为组增加 `expandedAll` 状态，点击后按分页拉取剩余重复（遵守 64 条上限的分页协议）；滚动区承载全部行；再次点击可收起；保持虚拟化与行数上限。
 - 验收要点：点击后能看到全部重复（分页加载）；行数上限与分页状态可见；收起后恢复折叠；不做无界分配；不改索引结构。
 - 代码参考：`apps/ps-gui-native/MainWindow.cpp:6783`、`apps/ps-gui-native/ipc/SearchClient.cpp:24`。
+## KI-2026-11-14-05 — 文档预览没有取消请求，选择变化后旧预览仍占后端解析线程
+
+- 严重性：P1（快速上下切换会串行排队，预览延迟叠加）
+- 发现时间：2026-11-14 05:35 CST
+- 状态：**已记录（未修改）**
+- 现象：快速在多条文档结果间移动时，后端仍会把先前目标的 `DocumentPreview` 解析完；GUI 只靠 generation 丢弃回包，无法让后端停止工作，预览出现排队与长尾。
+- 证据：`crates/ps-ipc/src/messages.rs:1103` 只有 `CancelSearch`（MSG 53 / 变体 56），没有 `CancelDocumentPreview`；`crates/ps-engine/src/lib.rs:10310 handle_with_request_id_emit` 仅对搜索类请求注册 `cancel_tokens`，`DocumentPreview` 走通用 `handle_with_cancel(other, None)`；`apps/ps-gui-native/MainWindow.cpp:7833 RequestDocumentPreview` 只做 generation 比较。
+- 根因：预览通道没有请求级取消令牌；协议 minor 32 未定义取消帧。
+- 影响：预览响应时间在连续切换时不可控；后台解析与用户当前意图脱节，浪费 CPU 与 I/O。
+- 修复方向：新增 `CancelDocumentPreview { request_id }`（协议 minor 33，新增帧类型 106，追加变体避免索引位移）；引擎复用 `MAX_ACTIVE_SEARCHES=256` 的有界令牌表；GUI 记录在飞预览 request id，选择变化或 `ClearPreview` 时入队取消，并在 `DrainControlQueues` 与搜索取消同批发送；取消以终态 `PreviewStatus` 返回，不返回 IPC 错误。
+- 验收要点：切换后旧请求 1 个控制帧内被取消；取消不破坏索引；并发预览数有上限；取消后仍能用同一 request id 语义正确回包；逻辑探针与 wire 夹具同步更新。
+
+## KI-2026-11-14-06 — 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析
+
+- 严重性：P1（预览可能长时间无响应）
+- 发现时间：2026-11-14 05:35 CST
+- 状态：**已记录（未修改）**
+- 现象：`preview_reparse` 只受 `ContentLimits::default()`（25 MiB 上限）约束，没有耗时上限；损坏 PDF/超长 DOCX 解析期间无法让出，用户看不到“已超时/已取消”的终态。
+- 证据：`crates/ps-engine/src/lib.rs:10076 preview_reparse` 调用 `content::extract(...)`（约 `:10158`），无 elapsed 检查；`MAX_PREVIEW_CHARS=8192`、`MAX_PREVIEW_SEGMENTS=3` 仅限制输出量。
+- 根因：预览路径只按大小限流，没有时间预算。
+- 影响：个别异常文件可让预览长时间 pending；与 KI-2026-11-14-05 叠加后更难恢复。
+- 修复方向：为 Tier 1 重解析设置 2–3 s 软预算，在抽取前后与片段选择循环中检查截止时间与取消令牌；到期限返回“超时/已取消”终态并回退 Tier 0 片段；在 ZIP/PDF 条目循环中加协作式检查点；明确记录 OS 级单次解析不可中断的边界。
+- 验收要点：超时在预算 ±20% 内返回终态；不产生 IPC 错误风暴；回退内容仍可见；重复选中不累积工作；有实测 cancel-to-stop 与超时延迟数据。

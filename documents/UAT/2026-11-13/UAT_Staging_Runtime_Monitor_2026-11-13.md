@@ -914,3 +914,82 @@ ASCII 词的编辑距离近似命中；两者重叠时红色优先。颜色仅�
 - 24.4 的四个未实现项均为 GUI/配置层，落地后同样不需要重索引。
 - `_tmp/staging/OmniRepere/Release/data` 作为冻结压测基线继续有效，不应删除。
 - 当前 staging 制品可以继续真实目录压力测试；本轮没有中断或重启现有进程。
+## 25. 追加需求与运行读数补充（2026-11-14 05:31 CST）
+
+本节回应用户在 §24 之后追加的确认项，并给出当前实测读数。本轮仍未修改生产代码；
+staging 四进程保持运行，未重启、未重索引。
+
+### 25.1 运行快照（05:31 CST）
+
+| 进程 | PID | Working Set | Private | 累计 CPU |
+|---|---:|---:|---:|---:|
+| OmniRepere | 110248 | 90.3 MB | 149.7 MB | 51.81 s |
+| personal-indexd | 17020 | 89.0 MB | 313.9 MB | 735.77 s |
+| personal-queryd | 98856 | 129.0 MB | 182.8 MB | 17.13 s |
+| personal-searchd | 82276 | 7.2 MB | 2.2 MB | 0.02 s |
+
+Private 合计约 655 MB，Working Set 合计约 315 MB；`llama-server` 不在进程表，VLM 空闲已卸载。
+索引读数：`object_docs=141161`、`content_docs=1293363`、`pending=0`、`heavy=0`、
+`heavy_done=20557`、`parse_failures=319`、`census_settled=true`；模型 `ready 6/6`
+（bge/picodet/asr 已装载，ocr/clip/vlm 工件就绪按需装载）。监控 CSV 仍在 30 s 节奏写入。
+
+### 25.2 文档索引错误盘点（回答“文档索引有没有报错”）
+
+统计窗口：2026-11-13 20:00 → 2026-11-14 05:31，来源 `_tmp/monitor/2026-11-13/errors.csv`。
+
+| 类别 | 次数 | 判定 |
+|---|---:|---|
+| `lopdf` WARN（`Could not parse the encoding; InvalidEncodingDifferenceGlyph` 等） | 839 | 非致命。异常字体编码 PDF 的文本层告警，该文件仍可入索引，只是该文件的文本抽取质量下降 |
+| `notify` ERROR（`ReadDirectoryChangesW ... 64`，ERROR_NETNAME_DELETED） | 4 | UNC 网络盘 watcher 断链（OneDrive / 电影 / zhcn / music 四个根各 1 次），03:58 集中出现，属 SMB 瞬断；索引数据未受损，稳态普查仍为 settled |
+| indexd panic / crash / extract_errors_session | 0 | 无 |
+
+另有持久计数 `parse_failures=319`（自冻结基线以来未增长），属于已登记的历史解析失败对象，
+不是本轮新增错误。结论：文档索引无致命错误；PDF 字体编码告警与 KI-2026-11-13-04 的扫描件
+OCR 间距问题同源，属已知质量边界，不影响索引完整性。
+
+### 25.3 索引库体积（回答“索引数据库文件大小”）
+
+`_tmp/staging/OmniRepere/Release/data` 合计 **2,226.3 MB**。
+
+| 子目录 | 体积 |
+|---|---:|
+| content-index | 1,119.6 MB |
+| textstore | 351.7 MB |
+| object-index | 285.3 MB |
+| previews | 181.0 MB |
+| engine-state | 126.3 MB |
+| dup-plane | 28.5 MB |
+| timeline | 1.3 MB |
+| logs | 1.2 MB |
+| business | 0.2 MB |
+| segments | 0.1 MB |
+| tmp | 0.0 MB |
+
+单文件最大为 `engine-state/engine.redb` 126.25 MB；content-index 分片最大 90.24 MB。
+该目录为冻结压测基线，保留不删。
+
+### 25.4 §24 之后追加需求的落地状态
+
+| 追加项 | 状态 | 证据 |
+|---|---|---|
+| 命中高亮：100% 精确命中红色，词相似命中蓝色（重叠时红色优先） | 已完成 | `aeee8f0`、`c397de1`、`bc63727`；预览正文近似词定位 `0c9d774`，`--logic-probe --case all` 6051/6051 |
+| 预览版面润色 | 已完成 | `2c70e08`；§6.2、§10 实机验证 |
+| 文档索引是否报错 | 已回答 | §25.2 |
+| 索引数据库大小 | 已回答 | §25.3 |
+| 预览取消帧 `CancelDocumentPreview` | 未实现 | KI-2026-11-14-05；需协议 minor 33 |
+| 预览墙钟超时 | 未实现 | KI-2026-11-14-06 |
+
+### 25.5 仍未实现清单（合计 6 项，全部 GUI/配置层，均不改索引结构）
+
+| 编号 | 项 | 层 |
+|---|---|---|
+| KI-2026-11-14-01 | 高级选项“只在空闲时索引”（<30% / <90% / 300 s） | 配置 + 引擎门控 + GUI |
+| KI-2026-11-14-02 | 右键“多文件操作”二级菜单（删除其他重复 / 删除全部） | GUI |
+| KI-2026-11-14-03 | 重复列表右键“删除当前文件” | GUI |
+| KI-2026-11-14-04 | “另有 X 个文件”点击展开全部重复 | GUI |
+| KI-2026-11-14-05 | 文档预览取消请求 | 协议 + 引擎 + GUI |
+| KI-2026-11-14-06 | 文档预览墙钟超时 | 引擎 |
+
+落地顺序建议：02/03/04（纯 GUI，可独立验证）→ 05/06（协议 minor 33，需同步 C++ 契约与
+wire 夹具）→ 01（配置 + 门控，需 300 s 采样与 CPU 排除本进程树）。
+其中 01/02/03/04 不需要重索引；05/06 不改索引结构，同样不需要重索引。
