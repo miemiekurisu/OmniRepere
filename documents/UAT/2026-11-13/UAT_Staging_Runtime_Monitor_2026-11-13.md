@@ -203,3 +203,10 @@ ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory \\?\
 
 - 本次仅改 XAML 排版与 C++ 预览绘制，不涉及索引结构、PARSER_VERSION 或数据格式，**不需要重索引**，staging 索引继续沿用。
 - 高亮语义不变：100% 连续字面命中为红色，ASCII 词近似（编辑距离 1–2）为蓝色；引用竖线为中性灰，不干扰高亮辨识。
+
+## 11. 高亮红/蓝复核（2026-11-13 11:15，staging 当前制品）
+
+- 查询 `报告`：标题与路径中的连续字面命中均为红色前景 + 红色底纹，折叠行 `×2` / `×3` 行为正常；证据 `_tmp/e2e-run/hl-red-1115.png`。
+- 查询 `Principlse`：`Principles` 为蓝色前景 + 蓝色底纹（编辑距离 1 的 ASCII 近似），精确项仍为红色；证据 `_tmp/e2e-run/hl-blue-1115.png`。
+- 同屏 PDF 预览显示“第 2 页”、页面正文与页面缩略图，说明页定位与页渲染在 staging 生效；`DetailsPanel` 仍无 `AutomationId`，仅影响 UIA 定位，不影响用户。
+- 结论：红/蓝二色的语义与用户要求一致，浅色与深色主题各有一组配色，不涉及索引结构，staging 索引继续沿用。
