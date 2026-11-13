@@ -265,6 +265,36 @@ GUI（UIA 设置查询、`PrintWindow` 截图，不抢键鼠与前台焦点）�
 
 ### 12.5 结论
 
- - 只改查询期折叠与 CLI 文本格式化，未改索引结构、PARSER_VERSION 或数据格式，**不需要重索引**；staging 索引继续沿用。
- - 红/蓝高亮（§11）在本次重新部署的 staging 制品中保持生效：精确命中红色，ASCII 近似命中蓝色。
- - staging 目录中的 `models/` 与 `runtime/` 仍为指向 `_tmp` 共享存储的 junction（磁盘受限），其余二进制与 `data/` 均在 staging 树内；正式发布打包时使用 `Stage.ps1 -SelfContained` 复制为完整绿色安装目录。
+- 只改查询期折叠与 CLI 文本格式化，未改索引结构、PARSER_VERSION 或数据格式，**不需要重索引**；staging 索引继续沿用。
+- 红/蓝高亮（§11）在本次重新部署的 staging 制品中保持生效：精确命中红色，ASCII 近似命中蓝色。
+- staging 目录中的 `models/` 与 `runtime/` 仍为指向 `_tmp` 共享存储的 junction（磁盘受限），其余二进制与 `data/` 均在 staging 树内；正式发布打包时使用 `Stage.ps1 -SelfContained` 复制为完整绿色安装目录。
+
+## 13. 命中高亮配色复核（2026-11-13 13:20，staging 当前制品）
+
+- 要求：100% 字面命中标红，词相似命中标蓝，让读者在文件列表与目录行中一眼看出“为什么这一行出现”。
+- 现状：实现已符合，本轮未改代码。逻辑在 `apps/ps-gui-native/insights/SearchMatchHighlight.h`，着色在 `apps/ps-gui-native/MainWindow.cpp` 的 `ApplyTextHighlight` 与 `EnsureHighlightBrushes`。
+- 作用范围：`TitleText`（文件名或文件夹名）与 `LocationText`（中间省略路径）均着色；命中文件夹的行同样着色，例如 `需求梳理及规划报告` 整词标红。
+- 配色：
+
+| 类型 | 浅色主题 | 深色主题 | 浅色底纹 | 深色底纹 |
+|---|---|---|---|---|
+| Exact（字面命中） | `#C42B1C` | `#FF6B6B` | 0x2E | 0x3D |
+| Similar（词相似） | `#0078D4` | `#4CC2FF` | 0x24 | 0x36 |
+
+- 判定规则：连续字面命中为 Exact（红）；仅 ASCII 词、编辑距离 1–2、长度至少 3 个单元时为 Similar（蓝）；CJK 不参与模糊匹配；查询含 `| - ! " < >` 时不产生蓝色；Exact span 优先，蓝色只覆盖不与红色重叠的区间。
+- 硬上限：needle 64 个 UTF-16 单元、Exact needle 64 个、Similar token 8 个、span 64 个、文本 8192 个单元；不切断代理对。
+- 证据：`_tmp/e2e-run/hl-red-1320.png`（查询 `报告`，标题、路径与文件夹行均为红色）、`_tmp/e2e-run/hl-blue-1321.png`（查询 `Principlse`，`Principles` 为蓝色，同屏精确项仍为红色）。
+- 证据抓取使用 UIA 与 `PrintWindow`，未抢占真实鼠标键盘与窗口焦点。
+- 不涉及索引结构、`PARSER_VERSION` 或数据格式，staging 索引继续沿用。
+
+## 14. 文档预览延迟复测（2026-11-13 13:24）
+
+命令：`ps.exe <config> doc-preview <绝对路径> --locator <locator> --rounds 10 --warmup 2`
+
+| 样本 | locator | source | segments | p50(ms) | p95(ms) | p99(ms) | 备注 |
+|---|---|---:|---:|---:|---:|---:|---|
+| `Z:\OneDrive\文档\书籍\女士品茶.pdf` | `page:3` | Reparse | 1 | 608.317 | 941.097 | 941.097 | 无 sidecar segment map，页请求退化为单文件有界解析（上限 25 MiB）；与 12:42 的 575 / 840 ms 同量级 |
+| `Z:\OneDrive\文档\大地\Project\技术评估\智能分析报告平台.pptx` | `slide:4` | Segment | 1 | 2.621 | 3.213 | 3.213 | 幻灯片走 segment map，亚 3 ms |
+
+- 结论：PDF 页级预览仍是唯一百毫秒级路径，对应 OBS-2026-11-13-04（vNext 回填 segment map）；PPTX 这类已有 segment map 的格式在毫秒级。
+- 本次仅测量，未改索引结构与数据格式，**不需要重索引**。
