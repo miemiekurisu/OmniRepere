@@ -35,6 +35,7 @@
 | KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改） |
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已记录（未修改） |
 | KI-2026-11-13-04 | 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词 | P3 | 已记录（未修改） |
+| KI-2026-11-13-05 | 文档预览片段定位只认精确词，近似词命中会回退到正文开头 | P3 | 已修复（2026-11-13，见同节「实施记录」） |
 
 ---
 
@@ -2663,7 +2664,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P3（呈现；不影响检索召回与命中判定）
 - 发现时间：2026-11-13 21:00 CST
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-13，见本节「实施记录」）**
 - 现象：查询 `paranormal activty` 命中 `Paranormal.Activity.720p.BluRay.x264.YIFY.srt` 时，列表行的标题与路径正常显示 `Paranormal` 红、`Activity` 蓝，但右侧正文回退为「正文开头（未定位命中片段）」；正文前缀的前几行字幕不含命中词，因此正文没有蓝色高亮。
 - 证据：`_tmp/e2e-run/hl-verify-srt-preview.png`；同一查询的列表行证据为 `_tmp/e2e-run/hl-verify-redblue.png`。
 - 根因：预览请求的定位器只携带精确查询词；后台找不到精确词时返回 `BodyPrefix`，而 GUI 的近似词着色只作用于已返回的正文前缀（`apps/ps-gui-native/insights/Insights.cpp` 的 `FormatDocumentPreview` / `BuildDocumentPreviewView`，`DocumentPreviewSource::BodyPrefix`）。
@@ -2673,3 +2674,22 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   2. 呈现侧：GUI 在 `BodyPrefix` 内用同一 `MatchHighlightPlan` 定位首个近似 span，并从该位置开始裁剪展示；不触碰后台与持久化结构。
 - 验收要点：近似词命中时正文出现蓝色高亮；精确词行为不变；正文确实不含任何候选词时仍明确提示「正文开头（未定位命中片段）」；裁剪后 span 仍按 UTF-16 code unit 定位且不跨 surrogate pair；不改索引结构。
 - 代码参考：`apps/ps-gui-native/insights/Insights.cpp:807`、`apps/ps-gui-native/MainWindow.cpp:130`、`apps/ps-gui-native/insights/SearchMatchHighlight.h:506`。
+
+### 实施记录（2026-11-13）
+
+- 采用修复方向 2（呈现侧），不触碰后台协议与持久化结构，因此不需要重索引。
+- `apps/ps-gui-native/insights/SearchMatchHighlight.h` 新增 `CropToFirstMatch`：在正文片段内按
+  `MatchHighlightPlan` 定位首个命中 span，Exact（红）优先于 Similar（蓝），同类型取最早位置；
+  无命中时返回原文。裁剪窗口受 `MaxPreviewCropUnits = 1200` 约束，保留
+  `PreviewCropLeadUnits = 240` 的前导上下文；裁剪边界不切断 UTF-16 surrogate pair，
+  并修剪边缘空白而不删除命中词本身。
+- `apps/ps-gui-native/insights/Insights.cpp` 新增 `LocateDocumentPreviewMatch`：只处理
+  `DocumentPreviewSource::BodyPrefix`（Segment 已由引擎证明位置，不裁剪），命中后把 notice
+  改为「正文片段（命中词已标出，位置未验证）」，不谎称后台已验证位置。
+- `apps/ps-gui-native/MainWindow.cpp` 在 `PresentDocumentPreview` 中读取查询词后，在窗口锁外
+  执行裁剪扫描，避免匹配过程占用 `implementation->mutex`。
+- 测试：`--logic-probe --case docpreview` 78/78 通过，`--case searchhighlight` 470/470 通过，
+  `--case all` 6051/6051 通过（见 `_tmp/probe/all-ki05.txt`）。
+- 影响面：仅 `BodyPrefix` 预览；列表行、路径、文件夹行高亮与精确词行为不变；不改索引结构。
+- 已知限制：近似词匹配仍基于 GUI 侧同一 `MatchHighlightPlan`；PDF 文本层 bbox 与扫描件
+  单字空格问题仍分别由 vNext 与 KI-2026-11-13-04 跟踪。

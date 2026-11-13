@@ -7962,6 +7962,20 @@ namespace winrt::OmniRepere::implementation
         if (!ok) {
             view.status = L"文档预览暂时不可用。";
         }
+        if (ok && view.bodyPrefix) {
+            // The crop scans a bounded body prefix with the same matcher the painter uses.  Read
+            // the query under the lock, but run the scan outside it so the window mutex is never
+            // held for a match pass.
+            std::wstring highlightQuery;
+            {
+                std::lock_guard lock{ implementation->mutex };
+                if (implementation->exitRequested) {
+                    return;
+                }
+                highlightQuery = implementation->highlightQuery;
+            }
+            omni::insights::LocateDocumentPreviewMatch(view, highlightQuery);
+        }
         {
             std::lock_guard lock{ implementation->mutex };
             if (implementation->exitRequested) {

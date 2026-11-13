@@ -2836,6 +2836,95 @@ namespace
             L"docpreview.view_section_label_is_clamped");
         Check(starvedView.pieces[0].text.size() == budget - labelCost - 1u,
             L"docpreview.view_starved_piece_is_not_clamped");
+
+        // KI-2026-11-13-05: a BodyPrefix answer is the opening of the file, not a passage the
+        // daemon proved.  A hit past the painted window must still reach the column, so the crop
+        // keeps a bounded excerpt around the first Exact (red) or Similar (blue) span and reports
+        // honestly that the position is ours, not the engine's.
+        Check(prefixView.bodyPrefix, L"docpreview.view_body_prefix_flag_is_set");
+        Check(!view.bodyPrefix, L"docpreview.view_segment_is_not_a_body_prefix");
+
+        MatchCropResult const emptyCrop = CropToFirstMatch(L"", L"needle");
+        Check(!emptyCrop.matched && !emptyCrop.cropped && emptyCrop.text.empty(),
+            L"docpreview.crop_empty_text_keeps_text");
+        MatchCropResult const emptyQueryCrop = CropToFirstMatch(L"plain delta", L"");
+        Check(!emptyQueryCrop.matched && emptyQueryCrop.text == L"plain delta",
+            L"docpreview.crop_empty_query_keeps_text");
+        MatchCropResult const missCrop = CropToFirstMatch(L"nothing here", L"needle");
+        Check(!missCrop.matched && !missCrop.cropped && missCrop.text == L"nothing here",
+            L"docpreview.crop_no_match_keeps_text");
+        MatchCropResult const startCrop = CropToFirstMatch(L"needle in the opening", L"needle");
+        Check(startCrop.matched && !startCrop.cropped
+                && startCrop.text == L"needle in the opening",
+            L"docpreview.crop_hit_at_start_keeps_text");
+
+        // A hit past the window keeps a bounded lead-in plus its own trailing context, never the
+        // whole file.
+        std::wstring const farText = std::wstring(3000u, L'x') + L" needle tail";
+        MatchCropResult const farCrop = CropToFirstMatch(farText, L"needle");
+        Check(farCrop.matched && farCrop.cropped
+                && farCrop.text.size() <= MaxPreviewCropUnits,
+            L"docpreview.crop_hit_far_keeps_a_bounded_window");
+        Check(farCrop.text.find(L"needle tail") != std::wstring::npos,
+            L"docpreview.crop_hit_far_keeps_the_hit_and_its_tail");
+        Check(farCrop.text.size() < farText.size(),
+            L"docpreview.crop_hit_far_drops_the_earlier_body");
+
+        // Red outranks blue: an earlier near-miss must not drag the window away from the exact hit,
+        // because the painter would then mark only the typo and the reader would still wonder why
+        // the row matched.
+        std::wstring const exactLater = L"activty" + std::wstring(3000u, L'x') + L" activity";
+        MatchCropResult const exactLaterCrop = CropToFirstMatch(exactLater, L"activity");
+        Check(exactLaterCrop.matched
+                && exactLaterCrop.text.find(L"activity") != std::wstring::npos
+                && exactLaterCrop.text.find(L"activty") == std::wstring::npos,
+            L"docpreview.crop_prefers_exact_over_earlier_similar");
+        MatchCropResult const similarOnly = CropToFirstMatch(L"the activty log", L"activity");
+        Check(similarOnly.matched && !similarOnly.cropped
+                && similarOnly.text == L"the activty log",
+            L"docpreview.crop_similar_hit_is_reported");
+
+        // The window is measured in UTF-16 units, so a cut must not land between a surrogate pair.
+        std::wstring paired;
+        paired.append(759u, L'x');
+        paired.push_back(static_cast<wchar_t>(0xD83D));
+        paired.push_back(static_cast<wchar_t>(0xDE00));
+        paired.append(239u, L'x');
+        paired += L"needle";
+        MatchCropResult const pairedCrop = CropToFirstMatch(paired, L"needle");
+        Check(pairedCrop.matched && !pairedCrop.text.empty()
+                && !IsLowSurrogate(pairedCrop.text.front()),
+            L"docpreview.crop_surrogate_pair_is_not_split");
+
+        // Whitespace the cut exposed is trimmed, but never the hit itself.
+        std::wstring const spaced = L"prefix" + std::wstring(300u, L' ') + L"needle";
+        MatchCropResult const spacedCrop = CropToFirstMatch(spaced, L"needle");
+        Check(spacedCrop.matched && spacedCrop.text == L"needle",
+            L"docpreview.crop_leading_whitespace_is_trimmed");
+
+        // The locator only touches the unverified opening; a Segment answer keeps the engine's own
+        // notice and excerpts intact.
+        DocumentPreviewView located = prefixView;
+        LocateDocumentPreviewMatch(located, L"delta");
+        CheckEq(located.notice, L"正文片段（命中词已标出，位置未验证）",
+            L"docpreview.locate_rewrites_notice_on_match");
+        CheckEq(located.pieces[0].text, L"plain delta",
+            L"docpreview.locate_keeps_a_near_hit_intact");
+        DocumentPreviewView locatedMiss = prefixView;
+        LocateDocumentPreviewMatch(locatedMiss, L"zzz");
+        CheckEq(locatedMiss.notice, L"正文开头（未定位命中片段）",
+            L"docpreview.locate_keeps_notice_when_no_match");
+        CheckEq(locatedMiss.pieces[0].text, L"plain delta",
+            L"docpreview.locate_keeps_text_when_no_match");
+        DocumentPreviewView locatedEmpty = prefixView;
+        LocateDocumentPreviewMatch(locatedEmpty, L"");
+        CheckEq(locatedEmpty.notice, L"正文开头（未定位命中片段）",
+            L"docpreview.locate_ignores_empty_query");
+        DocumentPreviewView segmentView = view;
+        LocateDocumentPreviewMatch(segmentView, L"alpha");
+        CheckEq(segmentView.notice, L"", L"docpreview.locate_ignores_segment_source");
+        CheckEq(segmentView.pieces[0].text, L"page alpha",
+            L"docpreview.locate_keeps_segment_text");
     }
 
     void RunInfo()

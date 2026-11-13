@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "insights/Insights.h"
 #include "insights/KindGlyph.h"
+#include "insights/SearchMatchHighlight.h"
 
 #include <algorithm>
 #include <cmath>
@@ -890,6 +891,7 @@ namespace omni::insights
         }
         bool const bodyPrefix = content.source.has_value()
             && *content.source == omni::ipc::DocumentPreviewSource::BodyPrefix;
+        view.bodyPrefix = bodyPrefix;
         if (bodyPrefix) {
             view.notice = L"正文开头（未定位命中片段）";
         }
@@ -947,6 +949,32 @@ namespace omni::insights
             }
         }
         return view;
+    }
+
+    void LocateDocumentPreviewMatch(DocumentPreviewView& view, std::wstring_view query)
+    {
+        // Only the unverified opening needs this: a Segment answer already names a passage the
+        // engine proved, and cropping it would throw away the locator context the daemon sent.
+        if (!view.bodyPrefix || view.pieces.empty() || query.empty()) {
+            return;
+        }
+        bool matched = false;
+        for (DocumentPreviewPiece& piece : view.pieces) {
+            if (piece.text.empty()) {
+                continue;
+            }
+            MatchCropResult crop = CropToFirstMatch(piece.text, query);
+            if (!crop.matched) {
+                continue;
+            }
+            piece.text = std::move(crop.text);
+            matched = true;
+        }
+        if (matched) {
+            // The daemon still did not prove where the hit is, so the caption must not claim it
+            // did.  It only reports what this side can see: the hit word is now on screen.
+            view.notice = L"正文片段（命中词已标出，位置未验证）";
+        }
     }
 
     std::int64_t NeighborWindowMs(std::uint32_t scopeIndex)

@@ -241,6 +241,9 @@ namespace omni::insights
         std::wstring notice;
         std::vector<DocumentPreviewPiece> pieces;
         std::wstring footer;
+        // True when the daemon answered with the bounded opening of the body rather than a
+        // passage whose position it verified (DocumentPreviewSource::BodyPrefix).
+        bool bodyPrefix{ false };
 
         bool HasContent() const noexcept
         {
@@ -249,6 +252,13 @@ namespace omni::insights
     };
 
     DocumentPreviewView BuildDocumentPreviewView(omni::ipc::DocumentPreviewContent const& content);
+
+    // KI-2026-11-13-05: a body prefix is the opening of the file, so a match can sit past what
+    // the column shows and the reader sees no red or blue mark.  Crops each body-prefix piece
+    // around its first Exact (red) or Similar (blue) span and rewrites the notice to the honest
+    // "position not verified" wording when a hit is found.  Every other source is untouched, and
+    // the crop is bounded by MaxPreviewCropUnits, so the column keeps a stable size.
+    void LocateDocumentPreviewMatch(DocumentPreviewView& view, std::wstring_view query);
 
     // Doc 17.3: the half-window in milliseconds for the three documented time scopes.
     // 0 means "no scope", the other three are the only values the backend may be asked

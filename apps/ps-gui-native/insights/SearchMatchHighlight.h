@@ -46,6 +46,14 @@ namespace omni::insights
     // by the needle pass above, which keeps the n-gram floor and still paints red.
     inline constexpr std::size_t MinSimilarTokenUnits = 3;
 
+    // The document inspector's BodyPrefix answer is the first N units of the file, not a passage
+    // the daemon proved to contain the hit.  A query word that sits past that opening therefore
+    // arrives with no mark on screen, and the reader cannot see why the row surfaced.  This window
+    // keeps a bounded excerpt around the first visible hit instead.  Both numbers are small enough
+    // that one crop costs a fixed scan and the painted passage keeps a stable size.
+    inline constexpr std::size_t MaxPreviewCropUnits = 1200;
+    inline constexpr std::size_t PreviewCropLeadUnits = 240;
+
     enum class MatchHighlightKind : std::uint8_t
     {
         Exact,
@@ -58,6 +66,25 @@ namespace omni::insights
         std::int32_t length;
         MatchHighlightKind kind;
     };
+
+    struct MatchCropResult
+    {
+        std::wstring text;
+        // True when the excerpt carries an Exact or Similar span, i.e. the painter will mark it.
+        bool matched{ false };
+        // True when the excerpt is a sub-range of the input rather than the whole input.
+        bool cropped{ false };
+    };
+
+    inline bool IsHighSurrogate(wchar_t unit) noexcept
+    {
+        return unit >= 0xD800 && unit <= 0xDBFF;
+    }
+
+    inline bool IsLowSurrogate(wchar_t unit) noexcept
+    {
+        return unit >= 0xDC00 && unit <= 0xDFFF;
+    }
 
     struct MatchHighlightNeedle
     {
@@ -617,5 +644,71 @@ namespace omni::insights
         std::wstring_view query)
     {
         return FindMatchHighlights(text, BuildMatchHighlightPlan(query));
+    }
+
+    // KI-2026-11-13-05: the inspector's BodyPrefix answer is the opening of the file, not a
+    // passage the daemon proved contains the hit.  A query word that appears past that opening
+    // therefore reaches the column with no mark at all, and the reader cannot see why the row
+    // surfaced.  This keeps a bounded excerpt around the first visible hit instead.  Exact
+    // outranks an earlier near-miss, mirroring the painter's red-over-blue rule, and a miss
+    // returns the input untouched so the caller keeps its honest "nothing located" notice.
+    inline MatchCropResult CropToFirstMatch(std::wstring_view text, std::wstring_view query)
+    {
+        MatchCropResult result;
+        result.text.assign(text.begin(), text.end());
+        if (text.empty() || query.empty()) {
+            return result;
+        }
+        const std::vector<MatchHighlightSpan> spans = FindMatchHighlights(text, query);
+        if (spans.empty()) {
+            return result;
+        }
+        // Spans arrive grouped exact-then-similar and each group is in scan order, so the first
+        // usable span of a kind is the earliest one of that kind.  text.size() is a safe "no hit"
+        // sentinel: a span needs length >= 1, so it can never start at the end of the text.
+        std::size_t hitStart = text.size();
+        std::size_t hitLength = 0u;
+        for (MatchHighlightKind kind : { MatchHighlightKind::Exact, MatchHighlightKind::Similar }) {
+            for (MatchHighlightSpan const& span : spans) {
+                if (span.kind != kind || span.start < 0 || span.length <= 0) {
+                    continue;
+                }
+                hitStart = static_cast<std::size_t>(span.start);
+                hitLength = static_cast<std::size_t>(span.length);
+                break;
+            }
+            if (hitStart != text.size()) {
+                break;
+            }
+        }
+        if (hitStart == text.size() || hitLength > text.size() - hitStart) {
+            return result;
+        }
+        const std::size_t size = text.size();
+        std::size_t start = hitStart > PreviewCropLeadUnits ? hitStart - PreviewCropLeadUnits : 0u;
+        std::size_t end = start + MaxPreviewCropUnits;
+        if (end > size) {
+            end = size;
+        }
+        // Never hand the painter half a surrogate pair at either edge of the window.
+        if (start > 0u && start < size && IsLowSurrogate(text[start])
+            && IsHighSurrogate(text[start - 1u])) {
+            ++start;
+        }
+        if (end > start && end < size && IsLowSurrogate(text[end])
+            && IsHighSurrogate(text[end - 1u])) {
+            --end;
+        }
+        // Trim the whitespace the cut may have exposed, but never eat into the hit itself.
+        while (start < hitStart && IsQuerySpace(text[start])) {
+            ++start;
+        }
+        while (end > hitStart + hitLength && IsQuerySpace(text[end - 1u])) {
+            --end;
+        }
+        result.matched = true;
+        result.cropped = start > 0u || end < size;
+        result.text.assign(text.data() + start, end - start);
+        return result;
     }
 }
