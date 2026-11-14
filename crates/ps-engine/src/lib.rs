@@ -10139,7 +10139,13 @@ impl Engine {
         // reinterpreted as a matching generation.
         let mtime_mismatch =
             expected_mtime_ms.is_some_and(|mtime| u64::try_from(mtime) != Ok(record.mtime_ms));
-        if size_mismatch || mtime_mismatch {
+        // Size+mtime pin the file bytes, but the segment sidecar is only
+        // trustworthy for the state layout and parser generation that wrote
+        // it. A row from an older (or newer) build must degrade to Stale
+        // instead of answering with text an unknown parser produced.
+        let generation_mismatch = record.content_ver != crate::state::STATE_VERSION
+            || record.parser_ver != crate::content::PARSER_VERSION;
+        if size_mismatch || mtime_mismatch || generation_mismatch {
             return Ok(terminal(PreviewStatus::Stale));
         }
         if record.seg_count == 0 {
@@ -23294,8 +23300,9 @@ mod tests {
         let row = crate::state::FileRecord {
             size,
             mtime_ms,
+            content_ver: crate::state::STATE_VERSION,
+            parser_ver: crate::content::PARSER_VERSION,
             seg_count,
-            ..crate::state::FileRecord::ZERO
         }
         .encode();
         engine
@@ -24450,6 +24457,61 @@ mod tests {
 
         assert_eq!(content.status, PreviewStatus::Stale);
         assert!(content.segments.is_empty());
+    }
+
+    /// A size+mtime match alone does not prove the segment sidecar belongs to
+    /// this build's extraction: a row stamped by an older (or newer) state
+    /// layout or parser must degrade to `Stale` instead of previewing text it
+    /// cannot vouch for.
+    #[test]
+    fn document_preview_reports_stale_for_a_foreign_index_generation() {
+        let engine = make_engine("document-preview-stale-generation");
+        let dir = tmp_dir("ps-engine", "document-preview-stale-generation-fixture");
+        let file = write_pdf_fixture(&dir, "generation.pdf", &["page one"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        let key = crate::state::file_key(root, object_id);
+
+        for (content_ver, parser_ver) in [
+            (
+                crate::state::STATE_VERSION,
+                crate::content::PARSER_VERSION.saturating_sub(1),
+            ),
+            (
+                crate::state::STATE_VERSION,
+                crate::content::PARSER_VERSION + 1,
+            ),
+            (
+                crate::state::STATE_VERSION + 1,
+                crate::content::PARSER_VERSION,
+            ),
+        ] {
+            let mut record = crate::state::state_get(engine.state.as_ref(), root, object_id)
+                .expect("state read")
+                .expect("forged row");
+            record.content_ver = content_ver;
+            record.parser_ver = parser_ver;
+            engine
+                .state
+                .put_batch(&[(key.clone(), record.encode().to_vec())])
+                .expect("generation rewrite");
+
+            let content = preview_locator(
+                &engine,
+                root,
+                object_id,
+                &path,
+                &file,
+                PreviewLocator::Page(1),
+                MAX_PREVIEW_CHARS as u32,
+            );
+            assert_eq!(
+                content.status,
+                PreviewStatus::Stale,
+                "content_ver={content_ver} parser_ver={parser_ver} must not preview"
+            );
+            assert!(content.segments.is_empty());
+        }
     }
 
     #[test]
