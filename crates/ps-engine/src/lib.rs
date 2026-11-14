@@ -25409,6 +25409,54 @@ mod tests {
     }
 
     #[test]
+    fn preview_cancel_before_reparse_never_opens_the_file() {
+        let engine = make_engine("preview-cancel-before-reparse");
+        let dir = tmp_dir("ps-engine", "preview-cancel-before-reparse-fixture");
+        let file = write_pdf_fixture(&dir, "two-pages.pdf", &["alpha page", "beta page"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 2);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "indexed prefix body".as_bytes(),
+            )
+            .expect("textstore put");
+        let (size, mtime) = preview_expectations(&file);
+        // Tier 0 has no sidecar here, so only the re-parse lane could open the
+        // file.  A token that is already set must skip that lane entirely and
+        // answer from the indexed prefix.
+        let token = Arc::new(AtomicBool::new(true));
+        let content = engine
+            .document_preview_controlled(
+                root,
+                object_id,
+                &path,
+                size,
+                mtime,
+                None,
+                PreviewLocator::Page(2),
+                ps_ipc::PreviewMode::TextContext,
+                MAX_PREVIEW_CHARS as u32,
+                Some(&token),
+                Instant::now() + std::time::Duration::from_millis(DEFAULT_PREVIEW_DEADLINE_MS),
+            )
+            .expect("a cancelled preview is never an IPC error");
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(
+            content.source,
+            Some(PreviewSource::BodyPrefix),
+            "a cancelled request must not report re-parsed file text"
+        );
+        assert_eq!(content.segments.len(), 1);
+        assert!(content.segments[0].text.contains("indexed prefix body"));
+        assert!(
+            !content.segments[0].text.contains("beta page"),
+            "file text must not be parsed after cancellation"
+        );
+    }
+
+    #[test]
     fn preview_deadline_expiry_returns_terminal_tier0() {
         let engine = make_engine("preview-deadline-expired");
         let path = "D:\\docs\\expired.pdf";
