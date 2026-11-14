@@ -2841,6 +2841,60 @@ mod tests {
     }
 
     #[test]
+    fn cancel_document_preview_wire_validation_and_id_bounds() {
+        let req = Request::CancelDocumentPreview { request_id: 7 };
+        assert_eq!(message_type_of_request(&req), MSG_CANCEL_DOCUMENT_PREVIEW);
+        assert_eq!(expected_response_type(&req), MSG_ACK);
+        // Mirrors CancelSearch: zero is the "no frame id" sentinel (S8.3).
+        assert_eq!(
+            Request::CancelDocumentPreview { request_id: 0 }.validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+        assert_eq!(
+            Request::CancelDocumentPreview { request_id: 1 }.validate(),
+            Ok(())
+        );
+        let max_id = u64::MAX;
+        assert_eq!(
+            Request::CancelDocumentPreview { request_id: max_id }.validate(),
+            Ok(())
+        );
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        // Appended after ReanalyzeObject so existing postcard indices stay
+        // stable; the GUI/decoder contract pins this value.
+        assert_eq!(bytes[0], 70, "CancelDocumentPreview postcard index");
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+    }
+
+    #[test]
+    fn set_idle_policy_action_roundtrip_and_validation() {
+        for idle_only in [false, true] {
+            for interval in [0u64, 1, 300, 3600, u64::MAX] {
+                let action = IndexAction::SetIdlePolicy {
+                    idle_only,
+                    idle_probe_interval_secs: interval,
+                };
+                // The wire layer accepts any u64; the engine clamps to
+                // [300, 3600] so persistence round-trips what was applied.
+                let bytes = postcard::to_allocvec(&action).expect("encode idle policy");
+                assert_eq!(
+                    postcard::from_bytes::<IndexAction>(&bytes).expect("decode idle policy"),
+                    action
+                );
+            }
+        }
+        let request = Request::IndexControl {
+            action: IndexAction::SetIdlePolicy {
+                idle_only: true,
+                idle_probe_interval_secs: 600,
+            },
+        };
+        assert_eq!(message_type_of_request(&request), MSG_INDEX_CONTROL);
+        assert_eq!(expected_response_type(&request), MSG_ACK);
+        assert_eq!(request.validate(), Ok(()));
+    }
+
+    #[test]
     fn capabilities_wire_roundtrip() {
         let resp = Response::CapabilitiesList {
             capabilities: vec!["stream".into(), "filters".into()],

@@ -142,6 +142,17 @@ fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("open engine planes: {e}"))
             .context("open engine planes")?,
     );
+    // KI-2026-11-14-01: seed the idle-only gate before any worker, watcher
+    // or maintenance tick can decide. The interval is clamped by the engine
+    // to [300, 3600] s, so a bad config value can never create a CPU poll.
+    let idle_probe_interval_secs = engine.set_idle_policy(
+        config.index.idle_only,
+        config.index.idle_probe_interval_secs,
+    );
+    info!(
+        idle_only = config.index.idle_only,
+        idle_probe_interval_secs, "idle-only indexing policy seeded"
+    );
     let shutdown = Arc::new(ServerShutdown::for_endpoint(&ps_engine::indexd_endpoint()));
     info!(
         version = Engine::version(),
@@ -207,6 +218,8 @@ mod tests {
             video_asr_seconds: 11,
             concepts: false,
             priority: "above_normal",
+            idle_only: true,
+            idle_probe_interval_secs: 600,
         };
 
         let mapped = index_service_config(&config);

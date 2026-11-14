@@ -95,6 +95,12 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t ReanalyzeObjectReplyMessageType = 105;
 
+    // v33 (KI-2026-11-14-05): cancel a preview still running under a frame
+    // request id.  The daemon answers Ack whether or not that preview is live
+    // and always sends the original preview its normal terminal reply, so the
+    // GUI can abandon a stale read without leaking a request slot.
+    inline constexpr std::uint16_t CancelDocumentPreviewRequestMessageType = 106;
+
     inline constexpr std::uint16_t CancelSearchRequestMessageType = 53;
 
     inline constexpr std::uint16_t CapabilitiesRequestMessageType = 51;
@@ -364,6 +370,9 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint64_t ResponseReanalyzeStatus = 35;
 
+    // Appended after ReanalyzeObject in messages.rs (v33).
+    inline constexpr std::uint64_t RequestCancelDocumentPreview = 70;
+
     inline constexpr std::uint64_t ResponseAck = 18;
 
     inline constexpr std::uint64_t ResponseRootList = 19;
@@ -393,6 +402,9 @@ namespace omni::ipc::wire
     // daemon persists these, so a saved GUI choice survives a restart; the
     // backend still clamps video_asr_seconds to its own ceiling.
     inline constexpr std::uint64_t IndexActionSetAnalysisLanes = 8;
+
+    // KI-2026-11-14-01 idle-only indexing (messages.rs IndexAction::SetIdlePolicy).
+    inline constexpr std::uint64_t IndexActionSetIdlePolicy = 9;
 
     // SearchFilter variants the launcher categories and the path filter write
     // (messages.rs SearchFilter, declaration order).
@@ -486,7 +498,9 @@ namespace omni::ipc::wire
     // request/reply family (ReanalyzeObject / ReanalyzeStatus). v32 adds the
     // per-passage OCR geometry inside `DocumentPreviewSegment`; because the
     // field sits inside the segment record, decoders gate it on this floor.
-    inline constexpr std::uint16_t ProtocolMinor = 32;
+    // v33 adds `Request::CancelDocumentPreview` (MSG 106) and the trailing
+    // idle-policy tail on `IndexStatus`; decoders gate that tail on this floor.
+    inline constexpr std::uint16_t ProtocolMinor = 33;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not

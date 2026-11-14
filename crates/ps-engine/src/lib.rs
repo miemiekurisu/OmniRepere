@@ -1775,6 +1775,13 @@ pub struct Engine {
     /// Collisions among concurrent same-id searches flip every token under
     /// that id (documented worst case); the map total is hard-capped.
     cancel_tokens: Mutex<HashMap<u64, Vec<Arc<AtomicBool>>>>,
+    /// KI-2026-11-14-05: frame-request-id → live document-preview cancel
+    /// tokens. Kept separate from `cancel_tokens` so a preview storm can
+    /// never consume the search quota; this registry has its own hard cap.
+    preview_cancel_tokens: Mutex<HashMap<u64, Vec<Arc<AtomicBool>>>>,
+    /// KI-2026-11-14-06: wall-clock budget for one document preview,
+    /// already clamped to `[MIN_PREVIEW_DEADLINE_MS, MAX_PREVIEW_DEADLINE_MS]`.
+    preview_deadline_ms: AtomicU64,
     /// Bounded LRU query-result cache (doc 附录 A.3.1), invalidated by the
     /// plane signature so a hit can never be stale.
     query_cache: query_cache::QueryCache,
@@ -1787,6 +1794,31 @@ pub struct Engine {
 
 /// Hard cap on concurrently cancelable in-flight searches (bounded map, §6).
 pub(crate) const MAX_ACTIVE_SEARCHES: usize = 256;
+
+/// Hard cap on concurrently cancelable document previews (KI-2026-11-14-05).
+/// Separate from [`MAX_ACTIVE_SEARCHES`], so preview traffic can never starve
+/// search cancellation; the registry itself is a bounded map.
+pub(crate) const MAX_ACTIVE_PREVIEWS: usize = 64;
+
+/// Default wall-clock budget for one preview before it degrades to the
+/// terminal Tier-0/prefix answer (KI-2026-11-14-06).
+pub(crate) const DEFAULT_PREVIEW_DEADLINE_MS: u64 = 2_500;
+/// A sub-second budget would abort almost every real extraction.
+pub(crate) const MIN_PREVIEW_DEADLINE_MS: u64 = 1_000;
+/// A multi-second budget would hold the connection thread too long.
+pub(crate) const MAX_PREVIEW_DEADLINE_MS: u64 = 5_000;
+
+/// Clamps a preview wall-clock budget to `[1000, 5000]` ms.
+#[must_use]
+pub const fn clamp_preview_deadline_ms(ms: u64) -> u64 {
+    if ms < MIN_PREVIEW_DEADLINE_MS {
+        MIN_PREVIEW_DEADLINE_MS
+    } else if ms > MAX_PREVIEW_DEADLINE_MS {
+        MAX_PREVIEW_DEADLINE_MS
+    } else {
+        ms
+    }
+}
 
 /// Identity-row ceiling a single metadata-filter scan may walk. Exceeding
 /// it is a typed query error (narrow the filter) — never a silent scale
@@ -2044,6 +2076,10 @@ const SIGNAL_SAMPLE_WINDOW: std::time::Duration = std::time::Duration::from_secs
 struct SignalSampler {
     cpu_sample: Option<ps_exec::cpu_load::CpuSample>,
     cpu_busy: Option<f32>,
+    /// Host-wide busy fraction INCLUDING this process over the same window.
+    /// Only the idle-only gate reads it: "the machine is idle" must count
+    /// our own indexing too, unlike the self-excluded tier signal.
+    cpu_busy_total: Option<f32>,
     hysteresis: ps_exec::governor::CpuHysteresis,
     on_battery: Option<bool>,
     mem_available: Option<u64>,
@@ -2055,6 +2091,7 @@ struct SignalSampler {
 /// exercised without touching the host counters.
 struct OsSample {
     cpu_busy: Option<f32>,
+    cpu_busy_total: Option<f32>,
     on_battery: Option<bool>,
     mem_available: Option<u64>,
     user_uninterruptible: Option<bool>,
@@ -2065,6 +2102,7 @@ impl SignalSampler {
         Self {
             cpu_sample: None,
             cpu_busy: None,
+            cpu_busy_total: None,
             hysteresis: ps_exec::governor::CpuHysteresis::default(),
             on_battery: None,
             mem_available: None,
@@ -2082,11 +2120,23 @@ impl SignalSampler {
         window: std::time::Duration,
     ) -> ps_exec::governor::Signals {
         let mut cpu_sample = self.cpu_sample;
+        // Captured before the counter snapshot is replaced so the same OS
+        // read yields both the self-excluded tier signal and the total
+        // idle-gate signal (no second counter read, no extra cadence).
+        let previous_sample = cpu_sample;
         let signals = self.refresh_with(now, window, || {
             // Self-excluded CPU: the governor schedules our own work, so
             // our own work must not read as "the machine is busy".
+            let cpu_busy = ps_exec::cpu_load::cpu_busy_excluding_self_percent(&mut cpu_sample);
+            let cpu_busy_total = match (previous_sample, cpu_sample) {
+                (Some(previous), Some(current)) => {
+                    ps_exec::governor::total_busy_from_samples(previous, current)
+                }
+                _ => None,
+            };
             OsSample {
-                cpu_busy: ps_exec::cpu_load::cpu_busy_excluding_self_percent(&mut cpu_sample),
+                cpu_busy,
+                cpu_busy_total,
                 on_battery: ps_exec::governor::read_on_battery(),
                 mem_available: ps_exec::governor::read_mem_available(),
                 user_uninterruptible: ps_exec::governor::read_user_uninterruptible(),
@@ -2111,6 +2161,7 @@ impl SignalSampler {
             self.last_at = Some(now);
             let sample = read();
             self.cpu_busy = sample.cpu_busy;
+            self.cpu_busy_total = sample.cpu_busy_total;
             self.hysteresis.observe(self.cpu_busy);
             self.on_battery = sample.on_battery;
             self.mem_available = sample.mem_available;
@@ -2124,6 +2175,50 @@ impl SignalSampler {
             user_uninterruptible: self.user_uninterruptible,
             foreground_queries: 0,
         }
+    }
+}
+
+/// Latches the host-wide CPU sample for the idle-only gate.
+///
+/// The governor's tier sampler runs every [`SIGNAL_SAMPLE_WINDOW`] for
+/// hysteresis; that cadence must stay. The idle gate is a *separate*
+/// consumer that only latches the latest sample once per configured probe
+/// interval (hard floor 5 minutes), so the gate itself never polls and its
+/// verdict cannot flicker between ticks.
+struct IdleGate {
+    started_at: std::time::Instant,
+    probe: ps_exec::governor::IdleProbe,
+}
+
+impl IdleGate {
+    fn new(interval_secs: u64) -> Self {
+        Self {
+            started_at: std::time::Instant::now(),
+            probe: ps_exec::governor::IdleProbe::new(interval_secs),
+        }
+    }
+
+    /// Offers a sample; accepted only when the interval elapsed and the
+    /// sample is finite (see `IdleProbe::observe`).
+    fn latch(&mut self, now: std::time::Instant, sample: Option<f32>) {
+        let millis = u64::try_from(now.saturating_duration_since(self.started_at).as_millis())
+            .unwrap_or(u64::MAX);
+        self.probe.observe(millis, sample);
+    }
+
+    fn cached(&self) -> Option<f32> {
+        self.probe.cached()
+    }
+
+    fn set_interval_secs(&mut self, interval_secs: u64) {
+        self.probe.set_interval_secs(interval_secs);
+    }
+
+    /// Re-arms the next probe so a policy change is reflected on the very
+    /// next tick instead of after the old interval. Only the *gate* is
+    /// re-armed; the OS sampler keeps its existing 2 s cadence.
+    fn force_next(&mut self) {
+        self.probe.force_next();
     }
 }
 
@@ -2144,6 +2239,13 @@ pub struct ResourcePolicy {
     /// The tick can run many times per second, so the log needs a
     /// transition ledger rather than a per-tick flood.
     logged_mode: AtomicU8,
+    /// KI-2026-11-14-01: user opt-in to index only while the machine is
+    /// idle (< 30 % total CPU).
+    idle_only: AtomicBool,
+    /// Effective idle probe cadence after clamping (300..=3600 s).
+    idle_probe_interval_secs: AtomicU64,
+    /// Latched idle-gate CPU sample; reused between probes.
+    idle_gate: std::sync::Mutex<IdleGate>,
 }
 
 impl Default for ResourcePolicy {
@@ -2161,6 +2263,13 @@ impl ResourcePolicy {
             sampler: std::sync::Mutex::new(SignalSampler::new()),
             cached: std::sync::Mutex::new(ps_exec::governor::Signals::idle()),
             logged_mode: AtomicU8::new(0),
+            idle_only: AtomicBool::new(false),
+            idle_probe_interval_secs: AtomicU64::new(
+                ps_exec::governor::MIN_IDLE_PROBE_INTERVAL_SECS,
+            ),
+            idle_gate: std::sync::Mutex::new(IdleGate::new(
+                ps_exec::governor::MIN_IDLE_PROBE_INTERVAL_SECS,
+            )),
         }
     }
 
@@ -2184,12 +2293,100 @@ impl ResourcePolicy {
         // Lock poisoning here is impossible in practice (no panics under
         // either lock), and a governor sampling failure must never take the
         // daemon down: recover the inner value like the rest of the crate.
-        let next = {
+        let now = std::time::Instant::now();
+        let (next, total_busy) = {
             let mut sampler = self.sampler.lock().unwrap_or_else(|p| p.into_inner());
-            sampler.refresh(std::time::Instant::now(), SIGNAL_SAMPLE_WINDOW)
+            let signals = sampler.refresh(now, SIGNAL_SAMPLE_WINDOW);
+            (signals, sampler.cpu_busy_total)
         };
         *self.cached.lock().unwrap_or_else(|p| p.into_inner()) = next;
+        // The idle gate consumes the already-sampled total figure; it
+        // performs no OS read of its own and latches at most once per
+        // configured interval.
+        self.idle_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .latch(now, total_busy);
         self.log_governor_state(&next);
+    }
+
+    /// KI-2026-11-14-01: applies the idle-only policy. Returns the effective
+    /// probe interval after clamping to `[300, 3600]`.
+    ///
+    /// The gate is re-armed exactly once so the next tick latches the
+    /// already-sampled CPU snapshot; the OS sampler itself keeps its 2 s
+    /// cadence, so a user toggling the switch cannot create a polling loop.
+    pub fn set_idle_policy(&self, idle_only: bool, interval_secs: u64) -> u64 {
+        let effective = ps_exec::governor::clamp_idle_probe_interval_secs(interval_secs);
+        self.idle_only.store(idle_only, Ordering::SeqCst);
+        self.idle_probe_interval_secs
+            .store(effective, Ordering::SeqCst);
+        {
+            let mut gate = self.idle_gate.lock().unwrap_or_else(|p| p.into_inner());
+            gate.set_interval_secs(effective);
+            gate.force_next();
+        }
+        effective
+    }
+
+    /// The user-selected idle-only policy.
+    #[must_use]
+    pub fn idle_only(&self) -> bool {
+        self.idle_only.load(Ordering::SeqCst)
+    }
+
+    /// Effective idle probe cadence (already clamped).
+    #[must_use]
+    pub fn idle_probe_interval_secs(&self) -> u64 {
+        self.idle_probe_interval_secs.load(Ordering::SeqCst)
+    }
+
+    /// Cached total-CPU busy percentage from the last idle probe
+    /// (`0..=100`); `None` before the first sample or when unreadable.
+    #[must_use]
+    pub fn cpu_busy_percent(&self) -> Option<u8> {
+        let sample = self
+            .idle_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cached();
+        sample
+            .filter(|value| value.is_finite())
+            .map(|value| (value.clamp(0.0, 1.0) * 100.0).round() as u8)
+    }
+
+    /// True when ingest is parked by the idle gate right now.
+    #[must_use]
+    pub fn idle_wait(&self) -> bool {
+        let cpu = self
+            .idle_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cached();
+        !ps_exec::governor::idle_index_allowed(self.idle_only(), cpu)
+    }
+
+    /// Ingest lanes are the only pools the idle gate may park; queries and
+    /// their IO always run.
+    fn ingest_allowed(&self) -> bool {
+        !self.idle_wait()
+    }
+
+    /// Per-pool decision (§49.2/§49.3) from the live snapshot, with the
+    /// idle gate layered on top of the tier decision. `Query` is never
+    /// gated: search must stay responsive while indexing waits.
+    #[must_use]
+    pub fn decide(&self, pool: ps_exec::governor::Pool) -> ps_exec::governor::Decision {
+        if matches!(
+            pool,
+            ps_exec::governor::Pool::Parser
+                | ps_exec::governor::Pool::Model
+                | ps_exec::governor::Pool::Maintenance
+        ) && !self.ingest_allowed()
+        {
+            return ps_exec::governor::Decision::Defer;
+        }
+        ps_exec::governor::decide(self.current_mode(), &self.signals(), pool)
     }
 
     /// Current snapshot with the live foreground count.
@@ -2204,12 +2401,6 @@ impl ResourcePolicy {
     #[must_use]
     pub fn current_mode(&self) -> ps_exec::governor::GovernorMode {
         ps_exec::governor::effective_mode(self.decode_override(), &self.signals())
-    }
-
-    /// Per-pool decision (§49.2/§49.3) from the live snapshot.
-    #[must_use]
-    pub fn decide(&self, pool: ps_exec::governor::Pool) -> ps_exec::governor::Decision {
-        ps_exec::governor::decide(self.current_mode(), &self.signals(), pool)
     }
 
     /// Tier code for the log ledger; 1..=4 mirrors `override_mode` so the
@@ -2961,12 +3152,83 @@ fn snippet_window(text: &str, byte_pos: usize, ctx: usize, max_chars: usize) -> 
 
 type MergedHit = (u64, (f64, String, String, bool, HitEvidence));
 
-/// Loads the two user-controlled backend policies shared by every root.
+/// KI-2026-11-14-01: idle-only policy loaded from the state plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdlePolicy {
+    idle_only: bool,
+    interval_secs: u64,
+}
+
+/// Durable rows for the idle-only policy. They use the same unambiguous
+/// string-key form as the other backend policy rows and stay disjoint from
+/// the numeric root/file/object layouts.
+const IDLE_ONLY_POLICY_KEY: &[u8] = b"policy/idle_only";
+const IDLE_PROBE_INTERVAL_POLICY_KEY: &[u8] = b"policy/idle_probe_interval_secs";
+
+/// Reads the raw durable idle-policy rows as `(flag, interval)`; either half
+/// may be absent. The interval is normalized to the probe floor: an older or
+/// hand-edited below-floor row must not fail startup, and a shorter cadence
+/// would only add polling. Width and ceiling violations still surface as
+/// corruption from `u64_policy_get`.
+fn read_idle_policy(
+    state: &dyn ps_engine_state::EngineStateStore,
+) -> Result<(Option<bool>, Option<u64>), String> {
+    let idle_only = state::bool_policy_get(state, IDLE_ONLY_POLICY_KEY, "idle-only indexing")
+        .map_err(|error| error.to_string())?;
+    let interval = state::u64_policy_get(
+        state,
+        IDLE_PROBE_INTERVAL_POLICY_KEY,
+        "idle probe interval",
+        ps_exec::governor::MAX_IDLE_PROBE_INTERVAL_SECS,
+    )
+    .map_err(|error| error.to_string())?
+    .map(ps_exec::governor::clamp_idle_probe_interval_secs);
+    Ok((idle_only, interval))
+}
+
+/// Loads the durable idle policy with the documented defaults for missing
+/// rows (`false`, 300 s).
+fn load_idle_policy(state: &dyn ps_engine_state::EngineStateStore) -> Result<IdlePolicy, String> {
+    let (idle_only, interval) = read_idle_policy(state)?;
+    Ok(IdlePolicy {
+        idle_only: idle_only.unwrap_or(false),
+        interval_secs: interval.unwrap_or(ps_exec::governor::MIN_IDLE_PROBE_INTERVAL_SECS),
+    })
+}
+
+/// Durably writes the idle policy. Both rows share one batch so a restart
+/// can never observe a flag from one save and an interval from the previous
+/// one. The interval must already be clamped; an out-of-range value is
+/// rejected so the persisted row can never decode as corruption later.
+fn store_idle_policy(
+    state: &dyn ps_engine_state::EngineStateStore,
+    idle_only: bool,
+    interval_secs: u64,
+) -> Result<(), String> {
+    if ps_exec::governor::clamp_idle_probe_interval_secs(interval_secs) != interval_secs {
+        return Err("idle probe interval policy value out of range".to_owned());
+    }
+    state
+        .put_batch(&[
+            (IDLE_ONLY_POLICY_KEY.to_vec(), vec![u8::from(idle_only)]),
+            (
+                IDLE_PROBE_INTERVAL_POLICY_KEY.to_vec(),
+                interval_secs.to_be_bytes().to_vec(),
+            ),
+        ])
+        .map_err(|error| error.to_string())
+}
+
+/// Loads the durable backend policies shared by every root.
 /// Missing keys retain their historical defaults; corrupt keys fail startup
 /// so a stale or damaged state row cannot silently alter indexing scope.
+///
+/// The idle-only policy is durable state written by the GUI. `ps-indexd`
+/// only seeds a missing row from `IndexConfig`, so a restart keeps the user's
+/// last save even when the config file still carries an older default.
 fn load_runtime_policy(
     state: &dyn ps_engine_state::EngineStateStore,
-) -> Result<(bool, IndexMode), String> {
+) -> Result<(bool, IndexMode, IdlePolicy), String> {
     let include_hidden =
         state::bool_policy_get(state, state::INCLUDE_HIDDEN_KEY, "hidden file indexing")
             .map_err(|e| e.to_string())?
@@ -2980,7 +3242,8 @@ fn load_runtime_policy(
         2 => IndexMode::Fast,
         _ => return Err("index mode policy value out of range".to_owned()),
     };
-    Ok((include_hidden, index_mode))
+    let idle_policy = load_idle_policy(state)?;
+    Ok((include_hidden, index_mode, idle_policy))
 }
 
 fn policy_override_mode(mode: IndexMode) -> Option<ps_exec::governor::GovernorMode> {
@@ -3171,6 +3434,12 @@ fn load_caption_prompt(business_path: &Path) -> Arc<RwLock<Arc<String>>> {
     Arc::new(RwLock::new(Arc::new(prompt)))
 }
 
+/// True when a document preview must stop: the caller flipped its cancel
+/// token or the wall-clock budget elapsed. Cheap, non-blocking, no I/O.
+fn preview_aborted(cancel: Option<&Arc<AtomicBool>>, deadline: Instant) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
+}
+
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
@@ -3292,9 +3561,10 @@ impl Engine {
             heavy_available.then(|| Arc::new(heavy::HeavyQueue::new(HEAVY_QUEUE_CAP)));
         let heavy_router = Arc::new(HeavyRouter::new());
         let heavy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (include_hidden, index_mode) = load_runtime_policy(state.as_ref())?;
+        let (include_hidden, index_mode, idle_policy) = load_runtime_policy(state.as_ref())?;
         let policy = Arc::new(ResourcePolicy::new());
         policy.set_mode_override(policy_override_mode(index_mode));
+        policy.set_idle_policy(idle_policy.idle_only, idle_policy.interval_secs);
         let content_groups = Arc::new(ContentGroupCoordinator::new());
         if let Some(queue) = heavy_queue.as_ref() {
             Self::load_heavy_pending(state.as_ref(), queue)?;
@@ -3396,6 +3666,8 @@ impl Engine {
             business_lock: Arc::new(Mutex::new(())),
             content_groups,
             cancel_tokens: Mutex::new(HashMap::new()),
+            preview_cancel_tokens: Mutex::new(HashMap::new()),
+            preview_deadline_ms: AtomicU64::new(DEFAULT_PREVIEW_DEADLINE_MS),
             query_cache: query_cache::QueryCache::new(),
             embed_cache: Arc::new(embed_cache::EmbedCache::new()),
         };
@@ -3769,6 +4041,8 @@ impl Engine {
             business_lock: Arc::new(Mutex::new(())),
             content_groups: Arc::new(ContentGroupCoordinator::new()),
             cancel_tokens: Mutex::new(HashMap::new()),
+            preview_cancel_tokens: Mutex::new(HashMap::new()),
+            preview_deadline_ms: AtomicU64::new(DEFAULT_PREVIEW_DEADLINE_MS),
             // Query mirror: no cache — its generation cannot observe
             // cross-process commits, so a hit could be stale (doc 附录 A.3.1).
             query_cache: query_cache::QueryCache::disabled(),
@@ -9436,6 +9710,10 @@ impl Engine {
             video_frames: self.video_frames.load(Ordering::SeqCst),
             video_asr_seconds: self.video_asr_seconds.load(Ordering::SeqCst),
             concepts: self.concept_lane.load(Ordering::SeqCst),
+            idle_only: self.policy.idle_only(),
+            idle_wait: self.policy.idle_wait(),
+            cpu_busy_percent: self.policy.cpu_busy_percent(),
+            idle_probe_interval_secs: self.policy.idle_probe_interval_secs(),
         })
     }
 
@@ -9808,9 +10086,42 @@ impl Engine {
         expected_mtime_ms: Option<i64>,
         segment_id: Option<u64>,
         requested_locator: PreviewLocator,
+        mode: ps_ipc::PreviewMode,
+        max_chars: u32,
+    ) -> Result<DocumentPreviewContent, String> {
+        self.document_preview_controlled(
+            root_id,
+            object_id,
+            path,
+            expected_size,
+            expected_mtime_ms,
+            segment_id,
+            requested_locator,
+            mode,
+            max_chars,
+            None,
+            self.preview_deadline(),
+        )
+    }
+
+    /// Cancel- and deadline-aware preview. Every checkpoint degrades to a
+    /// terminal [`DocumentPreviewContent`]: a cancelled or timed-out request
+    /// never becomes an IPC or framework error.
+    #[allow(clippy::too_many_arguments)]
+    fn document_preview_controlled(
+        &self,
+        root_id: u64,
+        object_id: u64,
+        path: &str,
+        expected_size: Option<u64>,
+        expected_mtime_ms: Option<i64>,
+        segment_id: Option<u64>,
+        requested_locator: PreviewLocator,
         // `ps_ipc::PreviewMode` shadows the ingest `crate::preview::PreviewMode`.
         mode: ps_ipc::PreviewMode,
         max_chars: u32,
+        cancel: Option<&Arc<AtomicBool>>,
+        deadline: Instant,
     ) -> Result<DocumentPreviewContent, String> {
         let terminal = |status: PreviewStatus| DocumentPreviewContent {
             object_id,
@@ -9820,6 +10131,15 @@ impl Engine {
             segments: Vec::new(),
             more_segments: 0,
         };
+        if preview_aborted(cancel, deadline) {
+            return Ok(self.preview_terminal_content(
+                object_id,
+                path,
+                segment_id,
+                &requested_locator,
+                max_chars,
+            ));
+        }
         if mode == ps_ipc::PreviewMode::RenderPage {
             // PR-3 owns rasterisation; a v26 daemon says so instead of
             // failing the frame, so the client degrades to text context.
@@ -9844,9 +10164,15 @@ impl Engine {
         // Tier 0: the segment sidecar answers an exact segment/page/slide/
         // section request without opening the file. Any mismatch (no map,
         // corrupt map, body rewritten under an older map) falls through.
-        if let Some(content) =
-            self.preview_from_segments(object_id, path, segment_id, &requested_locator, max_chars)
-        {
+        let mut aborted = || preview_aborted(cancel, deadline);
+        if let Some(content) = self.preview_from_segments(
+            object_id,
+            path,
+            segment_id,
+            &requested_locator,
+            max_chars,
+            &mut aborted,
+        ) {
             return Ok(content);
         }
         // Tier 1: a verified position turns the preview into one bounded
@@ -9858,11 +10184,42 @@ impl Engine {
             &record,
             &requested_locator,
             max_chars,
+            cancel,
+            deadline,
         )? {
             PreviewReparse::Hit(content) => return Ok(content),
             PreviewReparse::Stale => return Ok(terminal(PreviewStatus::Stale)),
             PreviewReparse::Fallback => {}
         }
+        if preview_aborted(cancel, deadline) {
+            return Ok(self.preview_terminal_content(
+                object_id,
+                path,
+                segment_id,
+                &requested_locator,
+                max_chars,
+            ));
+        }
+        self.preview_body_prefix(object_id, path, max_chars)
+    }
+
+    /// Bounded last-resort preview text: the prefix of the object's indexed
+    /// body. A missing blob is `NoText`; any other store failure stays an
+    /// error on the normal (non-aborted) path.
+    fn preview_body_prefix(
+        &self,
+        object_id: u64,
+        path: &str,
+        max_chars: u32,
+    ) -> Result<DocumentPreviewContent, String> {
+        let terminal = |status: PreviewStatus| DocumentPreviewContent {
+            object_id,
+            path: path.to_owned(),
+            status,
+            source: None,
+            segments: Vec::new(),
+            more_segments: 0,
+        };
         let budget = (max_chars as usize).min(MAX_PREVIEW_CHARS);
         let body = match self
             .textstore
@@ -9911,6 +10268,42 @@ impl Engine {
         })
     }
 
+    /// Terminal content for a preview that must stop early: Tier 0 if the
+    /// caller named a position, otherwise the bounded body prefix. Never an
+    /// error, so cancel/deadline always produce a normal reply frame.
+    fn preview_terminal_content(
+        &self,
+        object_id: u64,
+        path: &str,
+        segment_id: Option<u64>,
+        requested_locator: &PreviewLocator,
+        max_chars: u32,
+    ) -> DocumentPreviewContent {
+        if let Some(content) = self.preview_from_segments(
+            object_id,
+            path,
+            segment_id,
+            requested_locator,
+            max_chars,
+            &mut || false,
+        ) {
+            return content;
+        }
+        match self.preview_body_prefix(object_id, path, max_chars) {
+            Ok(content) => content,
+            // An aborted preview must never surface an IPC error; a store
+            // that cannot be read is simply "no text" here.
+            Err(_) => DocumentPreviewContent {
+                object_id,
+                path: path.to_owned(),
+                status: PreviewStatus::NoText,
+                source: None,
+                segments: Vec::new(),
+                more_segments: 0,
+            },
+        }
+    }
+
     /// Tier 0: answer an exact segment / page / slide / section request from
     /// the committed body through the per-object segment byte-range sidecar.
     ///
@@ -9932,6 +10325,7 @@ impl Engine {
         segment_id: Option<u64>,
         requested_locator: &PreviewLocator,
         max_chars: u32,
+        aborted: &mut dyn FnMut() -> bool,
     ) -> Option<DocumentPreviewContent> {
         let budget = (max_chars as usize).min(MAX_PREVIEW_CHARS);
         if budget == 0 {
@@ -9956,7 +10350,7 @@ impl Engine {
         if let Some(seg_id) = segment_id {
             let entry = map.find(seg_id)?;
             let selected = [(entry, map.find_geometry(seg_id))];
-            return self.segment_preview_content(object_id, path, &selected, 1, budget);
+            return self.segment_preview_content(object_id, path, &selected, 1, budget, aborted);
         }
         let label = wanted_label?;
         let selected: Vec<(
@@ -9973,7 +10367,7 @@ impl Engine {
             return None;
         }
         let matches = selected.len();
-        self.segment_preview_content(object_id, path, &selected, matches, budget)
+        self.segment_preview_content(object_id, path, &selected, matches, budget, aborted)
     }
 
     /// Renders at most [`MAX_PREVIEW_SEGMENTS`] of the `selected` entries from
@@ -9989,12 +10383,18 @@ impl Engine {
         )],
         matches: usize,
         budget: usize,
+        aborted: &mut dyn FnMut() -> bool,
     ) -> Option<DocumentPreviewContent> {
         let id = ps_search::ContentId(object_id);
         let mut segments: Vec<DocumentPreviewSegment> = Vec::new();
         let mut used = 0usize;
         let mut truncated_segments = 0u32;
         for (entry, geometry) in selected {
+            // Deadline/cancel checkpoint inside the selection loop; a partial
+            // render is still a valid terminal reply.
+            if aborted() {
+                break;
+            }
             if segments.len() >= MAX_PREVIEW_SEGMENTS || used >= budget {
                 break;
             }
@@ -10037,6 +10437,11 @@ impl Engine {
                 truncated_segments = truncated_segments.saturating_add(1);
             }
         }
+        // A cancel/deadline that landed inside the loop must degrade to the
+        // terminal fallback (Tier 0 / body prefix), never a partial "Ok".
+        if aborted() {
+            return None;
+        }
         if segments.is_empty() {
             return None;
         }
@@ -10073,6 +10478,7 @@ impl Engine {
     ///
     /// Any failure degrades to `Fallback` (the bounded TextStore prefix), so a
     /// corrupt or unreadable file never turns a preview into an IPC error.
+    #[allow(clippy::too_many_arguments)]
     fn preview_reparse(
         &self,
         owner_root: u64,
@@ -10081,7 +10487,14 @@ impl Engine {
         record: &crate::state::FileRecord,
         requested_locator: &PreviewLocator,
         max_chars: u32,
+        cancel: Option<&Arc<AtomicBool>>,
+        deadline: Instant,
     ) -> Result<PreviewReparse, String> {
+        // Checkpoint before any file I/O: a request cancelled or expired
+        // while it queued must not open the file at all.
+        if preview_aborted(cancel, deadline) {
+            return Ok(PreviewReparse::Fallback);
+        }
         let (locator, page, section_label): (PreviewLocator, Option<u32>, Option<String>) =
             match requested_locator {
                 PreviewLocator::Page(page) => (PreviewLocator::Page(*page), Some(*page), None),
@@ -10177,10 +10590,18 @@ impl Engine {
         if self.refuse_cloud_path(file_path, "previewed").is_err() {
             return Ok(PreviewReparse::Fallback);
         }
+        if preview_aborted(cancel, deadline) {
+            return Ok(PreviewReparse::Fallback);
+        }
         let Ok(extracted) = content::extract(file_path, &ext, &content::ContentLimits::default())
         else {
             return Ok(PreviewReparse::Fallback);
         };
+        // Extraction is the single expensive phase; the budget is checked the
+        // moment it returns so a slow parse still answers promptly.
+        if preview_aborted(cancel, deadline) {
+            return Ok(PreviewReparse::Fallback);
+        }
         let page_label = page.map(|page| format!("page-{page}"));
         let wanted_label = page_label.as_deref().or(section_label.as_deref());
         let matches: Vec<usize> = extracted
@@ -10211,6 +10632,10 @@ impl Engine {
         let mut used = 0usize;
         let mut truncated_segments = 0u32;
         for index in selected {
+            // Deadline/cancel checkpoint inside the segment-selection loop.
+            if preview_aborted(cancel, deadline) {
+                break;
+            }
             let text = extracted.segments[index].trim();
             if text.is_empty() || used >= budget {
                 continue;
@@ -10238,6 +10663,11 @@ impl Engine {
             if truncated {
                 truncated_segments = truncated_segments.saturating_add(1);
             }
+        }
+        // Aborted during selection: the caller's tier-0/prefix fallback is the
+        // only terminal answer. Never return the partially filled list.
+        if preview_aborted(cancel, deadline) {
+            return Ok(PreviewReparse::Fallback);
         }
         if segments.is_empty() {
             return Ok(PreviewReparse::Fallback);
@@ -10331,6 +10761,18 @@ impl Engine {
                     },
                 });
             }
+            // KI-2026-11-14-05: document previews use a dedicated bounded
+            // registry. A stale id is harmless and answers 0.
+            Request::CancelDocumentPreview { request_id } => {
+                let cancelled = self.cancel_document_preview(request_id);
+                emit(Response::Ack {
+                    message: if cancelled == 0 {
+                        format!("no active preview {request_id}")
+                    } else {
+                        format!("cancelled {cancelled} preview(s) under {request_id}")
+                    },
+                });
+            }
             Request::StreamSearch { query, top_k } => {
                 let Some(token) = self.begin_search_token(request_id) else {
                     emit(Self::quota_error());
@@ -10407,6 +10849,59 @@ impl Engine {
                 self.end_search_token(request_id, &token);
                 emit(response);
             }
+            Request::DocumentPreview {
+                root_id,
+                object_id,
+                path,
+                expected_size,
+                expected_mtime_ms,
+                segment_id,
+                locator,
+                mode,
+                max_chars,
+            } => {
+                let deadline = self.preview_deadline();
+                if let Some(token) = self.begin_preview_token(request_id) {
+                    let result = self.document_preview_controlled(
+                        root_id,
+                        object_id,
+                        &path,
+                        expected_size,
+                        expected_mtime_ms,
+                        segment_id,
+                        locator,
+                        mode,
+                        max_chars,
+                        Some(&token),
+                        deadline,
+                    );
+                    // Deregister on every exit path (success, error, cancel,
+                    // timeout) so the registry can never grow.
+                    self.end_preview_token(request_id, &token);
+                    emit(match result {
+                        Ok(content) => Response::DocumentPreviewContent { content },
+                        Err(e) => Response::Error { message: e },
+                    });
+                } else {
+                    // Preview quota exhausted: answer a bounded terminal frame
+                    // instead of an error, and never register an extra token.
+                    let content = if mode == ps_ipc::PreviewMode::RenderPage {
+                        DocumentPreviewContent {
+                            object_id,
+                            path: path.clone(),
+                            status: PreviewStatus::Unsupported,
+                            source: None,
+                            segments: Vec::new(),
+                            more_segments: 0,
+                        }
+                    } else {
+                        self.preview_terminal_content(
+                            object_id, &path, segment_id, &locator, max_chars,
+                        )
+                    };
+                    emit(Response::DocumentPreviewContent { content });
+                }
+            }
             other => {
                 emit(self.handle_with_cancel(other, None));
             }
@@ -10461,6 +10956,78 @@ impl Engine {
             token.store(true, Ordering::SeqCst);
         }
         flipped
+    }
+
+    /// KI-2026-11-14-05: registers a bounded cancel token for one document
+    /// preview. `None` means the dedicated preview quota is exhausted; the
+    /// caller then answers a normal (still deadline-bounded) terminal preview
+    /// instead of panicking or failing the frame.
+    fn begin_preview_token(&self, request_id: u64) -> Option<Arc<AtomicBool>> {
+        let mut map = self
+            .preview_cancel_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let live: usize = map.values().map(Vec::len).sum();
+        if live >= MAX_ACTIVE_PREVIEWS {
+            return None;
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        map.entry(request_id).or_default().push(Arc::clone(&token));
+        Some(token)
+    }
+
+    /// Removes exactly this call's preview token (idempotent; another preview
+    /// that happens to share the frame id stays cancelable).
+    fn end_preview_token(&self, request_id: u64, token: &Arc<AtomicBool>) {
+        let mut map = self
+            .preview_cancel_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut remove_entry = false;
+        if let Some(tokens) = map.get_mut(&request_id) {
+            tokens.retain(|t| !Arc::ptr_eq(t, token));
+            remove_entry = tokens.is_empty();
+        }
+        if remove_entry {
+            map.remove(&request_id);
+        }
+    }
+
+    /// KI-2026-11-14-05: flips every live preview token under `request_id`.
+    /// Returns the number of affected previews; a stale id is harmless and
+    /// answers 0.
+    pub fn cancel_document_preview(&self, request_id: u64) -> usize {
+        let mut map = self
+            .preview_cancel_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tokens) = map.get_mut(&request_id) else {
+            return 0;
+        };
+        let flipped = tokens.len();
+        for token in tokens.iter() {
+            token.store(true, Ordering::SeqCst);
+        }
+        flipped
+    }
+
+    /// KI-2026-11-14-06: current preview wall-clock budget (already clamped).
+    #[must_use]
+    pub fn preview_deadline_ms(&self) -> u64 {
+        self.preview_deadline_ms.load(Ordering::SeqCst)
+    }
+
+    /// KI-2026-11-14-06: sets the preview wall-clock budget, clamped to
+    /// `[1000, 5000]` ms. Returns the effective value.
+    pub fn set_preview_deadline_ms(&self, ms: u64) -> u64 {
+        let effective = clamp_preview_deadline_ms(ms);
+        self.preview_deadline_ms.store(effective, Ordering::SeqCst);
+        effective
+    }
+
+    /// Absolute deadline for one preview request, from the current budget.
+    fn preview_deadline(&self) -> Instant {
+        Instant::now() + std::time::Duration::from_millis(self.preview_deadline_ms())
     }
 
     /// Cancellation checkpoint at plane boundaries (bounded granularity:
@@ -10590,6 +11157,16 @@ impl Engine {
                     message: format!("cancelled {cancelled} search(es) under {request_id}"),
                 },
             },
+            Request::CancelDocumentPreview { request_id } => {
+                match self.cancel_document_preview(request_id) {
+                    0 => Response::Ack {
+                        message: format!("no active preview {request_id}"),
+                    },
+                    cancelled => Response::Ack {
+                        message: format!("cancelled {cancelled} preview(s) under {request_id}"),
+                    },
+                }
+            }
             Request::SearchPage {
                 query,
                 top_k,
@@ -10967,6 +11544,19 @@ impl Engine {
                     },
                     Err(e) => Response::Error { message: e },
                 },
+                IndexAction::SetIdlePolicy {
+                    idle_only,
+                    idle_probe_interval_secs,
+                } => match self.persist_idle_policy(idle_only, idle_probe_interval_secs) {
+                    Ok(effective) => Response::Ack {
+                        message: format!(
+                            "idle-only indexing {} (probe {}s)",
+                            if idle_only { "enabled" } else { "disabled" },
+                            effective
+                        ),
+                    },
+                    Err(e) => Response::Error { message: e },
+                },
                 IndexAction::SetAnalysisLanes {
                     l2,
                     l2_clip,
@@ -11317,6 +11907,59 @@ impl Engine {
             video_asr_seconds,
             concepts,
         });
+    }
+
+    /// KI-2026-11-14-01: persists and applies a GUI idle-policy change.
+    ///
+    /// State IO happens before any policy atomic or gate lock is taken, so a
+    /// slow state write cannot stall maintenance or query critical sections.
+    /// A failed write leaves the previous runtime policy intact and surfaces
+    /// to the caller; it never arms a rescan.
+    fn persist_idle_policy(&self, idle_only: bool, interval_secs: u64) -> Result<u64, String> {
+        let effective = ps_exec::governor::clamp_idle_probe_interval_secs(interval_secs);
+        store_idle_policy(self.state.as_ref(), idle_only, effective)?;
+        Ok(self.policy.set_idle_policy(idle_only, effective))
+    }
+
+    /// KI-2026-11-14-01: seeds the idle-only indexing policy at startup.
+    /// `interval_secs` is clamped to `[300, 3600]`; the return value is the
+    /// effective probe cadence.
+    ///
+    /// Durable state is the authority: once the GUI has saved a policy,
+    /// `Engine::open` already loaded it and a config seed must not overwrite
+    /// it on the next restart. Config only seeds a missing row. A failed seed
+    /// write is logged, and the runtime gate still applies, so indexing can
+    /// never wedge on a state write error. Never touches the index or arms a
+    /// rescan: the gate applies from the next maintenance tick.
+    pub fn set_idle_policy(&self, idle_only: bool, interval_secs: u64) -> u64 {
+        let effective = ps_exec::governor::clamp_idle_probe_interval_secs(interval_secs);
+        match read_idle_policy(self.state.as_ref()) {
+            // Neither row exists: first run, so the config seed becomes the
+            // durable value. A failed write is logged and the runtime gate
+            // still applies, so indexing cannot wedge on state IO.
+            Ok((None, None)) => {
+                if let Err(error) = store_idle_policy(self.state.as_ref(), idle_only, effective) {
+                    tracing::warn!(error = %error, "idle policy seed could not be persisted");
+                }
+                self.policy.set_idle_policy(idle_only, effective)
+            }
+            // At least one row exists: durable state wins. A missing half
+            // keeps its documented default rather than the config seed.
+            Ok((stored_flag, stored_interval)) => self.policy.set_idle_policy(
+                stored_flag.unwrap_or(false),
+                stored_interval.unwrap_or(ps_exec::governor::MIN_IDLE_PROBE_INTERVAL_SECS),
+            ),
+            // A corrupt row must never be silently overwritten by a config
+            // seed: log it and apply the seed at runtime only. Startup
+            // already surfaced the corruption before workers started.
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "idle policy state unreadable; config seed applied at runtime only"
+                );
+                self.policy.set_idle_policy(idle_only, effective)
+            }
+        }
     }
 
     /// Current runtime lane policy (the atomics the query path gates on).
@@ -12288,6 +12931,11 @@ impl Engine {
     /// The extra test also removes a full durable state scan from every tick
     /// while the worker is grinding through a backlog.
     pub(crate) fn refill_heavy_backlog(&self) -> Result<(), String> {
+        // KI-2026-11-14-01: while the idle gate is parked, no new heavy
+        // work is armed. The check reads the latched CPU sample only.
+        if self.policy.idle_wait() {
+            return Ok(());
+        }
         if let Some(queue) = self.heavy_queue.as_ref()
             && queue.is_empty()
             && queue.in_flight_len() == 0
@@ -19394,6 +20042,182 @@ mod tests {
         assert_eq!(status(&engine).index_mode, IndexMode::Quiet);
     });
 
+    /// Injects a CPU verdict into the idle gate without touching the OS, then
+    /// arms the probe an hour out so a later `refresh()` cannot replace it.
+    fn latch_idle_cpu(policy: &ResourcePolicy, sample: f32) {
+        let mut gate = policy
+            .idle_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        gate.probe.force_next();
+        assert!(
+            gate.probe.observe(0, Some(sample)),
+            "a re-armed probe must accept the first finite sample"
+        );
+        gate.probe.set_interval_secs(3_600);
+    }
+
+    fn idle_status(engine: &Engine) -> IndexStatus {
+        match engine.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status,
+            other => panic!("IndexStatus failed: {other:?}"),
+        }
+    }
+
+    fn stored_idle_policy(engine: &Engine) -> (bool, u64) {
+        let policy = load_idle_policy(engine.state.as_ref()).expect("idle policy loads");
+        (policy.idle_only, policy.interval_secs)
+    }
+
+    timed_test!(index_status_reports_idle_defaults_before_any_probe, 30, {
+        let engine = make_engine("idle-default");
+        let status = idle_status(&engine);
+        assert!(!status.idle_only);
+        assert!(!status.idle_wait);
+        assert_eq!(status.cpu_busy_percent, None, "no probe sample yet");
+        assert_eq!(status.idle_probe_interval_secs, 300);
+    });
+
+    timed_test!(set_idle_policy_is_durable_across_restart, 60, {
+        let dir = tmp_dir("ps-engine", "idle-policy-restart");
+        {
+            let engine = Engine::open(&dir).expect("initial engine opens");
+            let before = idle_status(&engine);
+            assert!(!before.idle_only);
+            assert_eq!(before.idle_probe_interval_secs, 300);
+
+            assert!(matches!(
+                engine.handle(Request::IndexControl {
+                    action: IndexAction::SetIdlePolicy {
+                        idle_only: true,
+                        idle_probe_interval_secs: 600,
+                    },
+                }),
+                Response::Ack { .. }
+            ));
+            let after = idle_status(&engine);
+            assert!(after.idle_only);
+            assert_eq!(after.idle_probe_interval_secs, 600);
+            // The policy change must not arm an index pass.
+            assert_eq!(after.object_generation, before.object_generation);
+            assert_eq!(stored_idle_policy(&engine), (true, 600));
+        }
+
+        let engine = Engine::open(&dir).expect("reopened engine");
+        let status = idle_status(&engine);
+        assert!(status.idle_only, "a restart must keep the user's choice");
+        assert_eq!(status.idle_probe_interval_secs, 600);
+
+        // `ps-indexd` seeds config after open; a saved GUI policy wins.
+        assert_eq!(engine.set_idle_policy(false, 300), 600);
+        let seeded = idle_status(&engine);
+        assert!(seeded.idle_only, "config seed must not overwrite state");
+        assert_eq!(seeded.idle_probe_interval_secs, 600);
+    });
+
+    timed_test!(set_idle_policy_clamps_bounds_and_persists, 60, {
+        let engine = make_engine("idle-clamp");
+        for (requested, effective) in [(299u64, 300u64), (300, 300), (3_601, 3_600)] {
+            assert!(
+                matches!(
+                    engine.handle(Request::IndexControl {
+                        action: IndexAction::SetIdlePolicy {
+                            idle_only: true,
+                            idle_probe_interval_secs: requested,
+                        },
+                    }),
+                    Response::Ack { .. }
+                ),
+                "requested {requested} must be accepted after clamping"
+            );
+            let status = idle_status(&engine);
+            assert_eq!(
+                status.idle_probe_interval_secs, effective,
+                "requested {requested}"
+            );
+            assert!(status.idle_only);
+            assert_eq!(stored_idle_policy(&engine), (true, effective));
+        }
+    });
+
+    #[test]
+    fn resource_policy_idle_gate_thresholds_match_the_adr() {
+        let policy = ResourcePolicy::new();
+        policy.set_idle_policy(true, 300);
+        for (cpu, allowed) in [(0.29f32, true), (0.30, false), (0.31, false)] {
+            latch_idle_cpu(&policy, cpu);
+            assert_eq!(!policy.idle_wait(), allowed, "idle-only at {cpu}");
+        }
+
+        policy.set_idle_policy(false, 300);
+        for (cpu, allowed) in [(0.89f32, true), (0.90, false), (0.91, false)] {
+            latch_idle_cpu(&policy, cpu);
+            assert_eq!(!policy.idle_wait(), allowed, "normal mode at {cpu}");
+        }
+
+        // Unknown CPU degrades toward less background work: idle-only parks,
+        // normal mode runs.
+        let unknown_idle_only = ResourcePolicy::new();
+        unknown_idle_only.set_idle_policy(true, 300);
+        assert!(unknown_idle_only.idle_wait());
+        let unknown_normal = ResourcePolicy::new();
+        assert!(!unknown_normal.idle_wait());
+    }
+
+    #[test]
+    fn resource_policy_cpu_percent_saturates_and_rounds() {
+        let policy = ResourcePolicy::new();
+        assert_eq!(policy.cpu_busy_percent(), None);
+
+        latch_idle_cpu(&policy, 0.30);
+        assert_eq!(policy.cpu_busy_percent(), Some(30));
+        latch_idle_cpu(&policy, 1.5);
+        assert_eq!(policy.cpu_busy_percent(), Some(100));
+        latch_idle_cpu(&policy, -0.2);
+        assert_eq!(policy.cpu_busy_percent(), Some(0));
+    }
+
+    #[test]
+    fn idle_probe_latches_only_when_due_and_rearms_on_policy_change() {
+        let mut probe = ps_exec::governor::IdleProbe::new(300);
+        assert!(probe.due(0), "the first observation is always due");
+        assert!(probe.observe(0, Some(0.10)));
+        assert_eq!(probe.cached(), Some(0.10));
+
+        assert!(!probe.due(299_999), "boundary - 1 ms is not due");
+        assert!(!probe.observe(299_999, Some(0.90)));
+        assert_eq!(probe.cached(), Some(0.10), "a rejected sample is inert");
+
+        assert!(probe.due(300_000), "the boundary itself is due");
+        assert!(probe.observe(300_000, Some(0.90)));
+        assert_eq!(probe.cached(), Some(0.90));
+
+        // A non-finite sample never consumes the probe slot.
+        probe.force_next();
+        assert!(!probe.observe(300_001, Some(f32::NAN)));
+        assert_eq!(probe.cached(), Some(0.90));
+        assert!(probe.due(300_002));
+        assert!(probe.observe(300_002, Some(0.20)));
+        assert_eq!(probe.cached(), Some(0.20));
+
+        // `force_next` is what a policy change calls: the next tick latches.
+        probe.set_interval_secs(3_600);
+        probe.force_next();
+        assert!(probe.due(300_003));
+    }
+
+    timed_test!(index_status_reports_idle_policy_snapshot, 30, {
+        let engine = make_engine("idle-status-fields");
+        engine.policy.set_idle_policy(true, 300);
+        latch_idle_cpu(&engine.policy, 0.42);
+
+        let status = idle_status(&engine);
+        assert!(status.idle_only);
+        assert!(status.idle_wait, "42 % exceeds the 30 % idle-only floor");
+        assert_eq!(status.cpu_busy_percent, Some(42));
+        assert_eq!(status.idle_probe_interval_secs, 300);
+    });
+
     timed_test!(index_status_reports_durable_heavy_backlog_count, 60, {
         let mut engine = make_engine("index-status-heavy");
         engine.heavy_queue = Some(Arc::new(heavy::HeavyQueue::new(16)));
@@ -22361,6 +23185,7 @@ mod tests {
             reads.set(reads.get() + 1);
             OsSample {
                 cpu_busy: Some(cpu_busy),
+                cpu_busy_total: Some(cpu_busy),
                 on_battery: Some(false),
                 mem_available: Some(8 << 30),
                 user_uninterruptible: Some(false),
@@ -22404,6 +23229,7 @@ mod tests {
         let window = Duration::from_secs(2);
         let sample = |cpu_busy| OsSample {
             cpu_busy: Some(cpu_busy),
+            cpu_busy_total: Some(cpu_busy),
             on_battery: Some(false),
             mem_available: Some(8 << 30),
             user_uninterruptible: Some(false),
@@ -24476,5 +25302,371 @@ mod tests {
                 "seg_id={seg_id:?} locator={locator:?}"
             );
         }
+    }
+
+    // ---- KI-2026-11-14-05/06: cancel, wall-clock deadline and the bounded
+    // preview registry. Every abort is a terminal preview frame, never an
+    // IPC/framework error, and every registration is released. ----
+
+    fn preview_registry_live(engine: &Engine) -> usize {
+        engine
+            .preview_cancel_tokens
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    fn forge_preview_body(engine: &Engine, root_id: u64, path: &str, body: &str) -> u64 {
+        let path = Path::new(path);
+        let object_id = path_object_id(path);
+        forge_doc_row(
+            engine,
+            root_id,
+            path,
+            u64::try_from(body.len()).expect("test body length"),
+            100,
+            2,
+        );
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), body.as_bytes())
+            .expect("body put");
+        object_id
+    }
+
+    #[test]
+    fn preview_cancel_before_start_returns_terminal_tier0() {
+        let engine = make_engine("preview-cancel-before-start");
+        let path = "D:\\docs\\cancel.pdf";
+        let object_id = path_object_id(Path::new(path));
+        forge_segment_sidecar(
+            &engine,
+            object_id,
+            "cancel body",
+            &[(700, 0, 0, 11, "page-1")],
+        );
+        let token = Arc::new(AtomicBool::new(true));
+        let content = engine
+            .document_preview_controlled(
+                41,
+                object_id,
+                path,
+                None,
+                None,
+                Some(700),
+                PreviewLocator::Page(1),
+                ps_ipc::PreviewMode::TextContext,
+                MAX_PREVIEW_CHARS as u32,
+                Some(&token),
+                Instant::now() + std::time::Duration::from_millis(DEFAULT_PREVIEW_DEADLINE_MS),
+            )
+            .expect("cancel never becomes an IPC error");
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments.len(), 1);
+        assert_eq!(content.segments[0].locator, PreviewLocator::Page(1));
+        assert_eq!(content.segments[0].text, "cancel body");
+    }
+
+    #[test]
+    fn preview_cancel_inside_segment_loop_degrades_to_terminal() {
+        let engine = make_engine("preview-cancel-loop");
+        let path = "D:\\docs\\loop.pdf";
+        let object_id = path_object_id(Path::new(path));
+        forge_segment_sidecar(
+            &engine,
+            object_id,
+            "alpha beta gamma",
+            &[
+                (1, 0, 0, 5, "page-1"),
+                (2, 1, 6, 4, "page-2"),
+                (3, 2, 11, 5, "page-3"),
+            ],
+        );
+        let first = crate::segmentmap::SegmentEntry {
+            seg_id: 1,
+            ordinal: 0,
+            offset: 0,
+            len: 5,
+            label: "page-1".to_owned(),
+        };
+        let second = crate::segmentmap::SegmentEntry {
+            seg_id: 2,
+            ordinal: 1,
+            offset: 6,
+            len: 4,
+            label: "page-2".to_owned(),
+        };
+        let third = crate::segmentmap::SegmentEntry {
+            seg_id: 3,
+            ordinal: 2,
+            offset: 11,
+            len: 5,
+            label: "page-3".to_owned(),
+        };
+        let selected = [(&first, None), (&second, None), (&third, None)];
+        let mut calls = 0usize;
+        // Cancellation lands after the first passage: the loop renders one
+        // segment, hits the checkpoint on the second, then the post-loop
+        // checkpoint reports the abort so the caller falls back instead of
+        // returning a partial "Ok".
+        let mut aborted = || {
+            calls += 1;
+            calls >= 2
+        };
+        assert!(
+            engine
+                .segment_preview_content(object_id, path, &selected, 3, 100, &mut aborted)
+                .is_none(),
+            "a cancelled segment render must not be emitted as partial content"
+        );
+        assert!(calls >= 3, "loop and post-loop checkpoints both ran");
+    }
+
+    #[test]
+    fn preview_deadline_expiry_returns_terminal_tier0() {
+        let engine = make_engine("preview-deadline-expired");
+        let path = "D:\\docs\\expired.pdf";
+        let object_id = path_object_id(Path::new(path));
+        forge_segment_sidecar(
+            &engine,
+            object_id,
+            "deadline body",
+            &[(701, 0, 0, 13, "page-1")],
+        );
+        // `now >= deadline` is already true: the request expires before any I/O.
+        let content = engine
+            .document_preview_controlled(
+                42,
+                object_id,
+                path,
+                None,
+                None,
+                Some(701),
+                PreviewLocator::Page(1),
+                ps_ipc::PreviewMode::TextContext,
+                MAX_PREVIEW_CHARS as u32,
+                None,
+                Instant::now(),
+            )
+            .expect("deadline expiry never becomes an IPC error");
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::Segment));
+        assert_eq!(content.segments[0].text, "deadline body");
+
+        // No Tier-0 map: the same expiry still answers the bounded prefix.
+        let no_map = path_object_id(Path::new("D:\\docs\\expired-plain.pdf"));
+        let plain_path = "D:\\docs\\expired-plain.pdf";
+        forge_doc_row(&engine, 43, Path::new(plain_path), 5, 100, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(no_map), b"plain")
+            .expect("plain body put");
+        let content = engine
+            .document_preview_controlled(
+                43,
+                no_map,
+                plain_path,
+                None,
+                None,
+                None,
+                PreviewLocator::Page(2),
+                ps_ipc::PreviewMode::TextContext,
+                MAX_PREVIEW_CHARS as u32,
+                None,
+                Instant::now(),
+            )
+            .expect("expired prefix still answers");
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+    }
+
+    #[test]
+    fn preview_deadline_clamps_to_the_bounded_window() {
+        for (input, want) in [
+            (0u64, 1_000u64),
+            (999, 1_000),
+            (1_000, 1_000),
+            (1_001, 1_001),
+            (4_999, 4_999),
+            (5_000, 5_000),
+            (5_001, 5_000),
+            (u64::MAX, 5_000),
+        ] {
+            assert_eq!(clamp_preview_deadline_ms(input), want, "input {input}");
+        }
+
+        let engine = make_engine("preview-deadline-clamp");
+        assert_eq!(engine.set_preview_deadline_ms(999), 1_000);
+        assert_eq!(engine.preview_deadline_ms(), 1_000);
+        assert_eq!(engine.set_preview_deadline_ms(5_001), 5_000);
+        assert_eq!(engine.preview_deadline_ms(), 5_000);
+        assert_eq!(engine.set_preview_deadline_ms(2_500), 2_500);
+        assert_eq!(engine.preview_deadline_ms(), 2_500);
+    }
+
+    #[test]
+    fn preview_registry_cap_is_sixty_four_and_recovers() {
+        let engine = make_engine("preview-registry-cap");
+        let mut tokens = Vec::with_capacity(MAX_ACTIVE_PREVIEWS);
+        for request_id in 1..=63u64 {
+            let token = engine
+                .begin_preview_token(request_id)
+                .expect("preview 63 and below fit");
+            tokens.push((request_id, token));
+        }
+        assert_eq!(preview_registry_live(&engine), 63);
+        // Boundary: the 64th preview is the last one admitted.
+        let boundary = engine
+            .begin_preview_token(64)
+            .expect("64th preview is the last slot");
+        tokens.push((64, boundary));
+        assert_eq!(preview_registry_live(&engine), 64);
+        // Cap + 1 is refused without panicking.
+        assert!(engine.begin_preview_token(65).is_none());
+        assert_eq!(preview_registry_live(&engine), 64);
+
+        for (request_id, token) in &tokens {
+            engine.end_preview_token(*request_id, token);
+        }
+        assert_eq!(preview_registry_live(&engine), 0);
+        assert!(engine.begin_preview_token(65).is_some(), "capacity recovers");
+        assert_eq!(preview_registry_live(&engine), 1);
+    }
+
+    #[test]
+    fn stale_preview_cancel_acks_without_side_effects() {
+        let engine = make_engine("preview-cancel-stale");
+        let live = engine.begin_preview_token(5).expect("live token");
+        let mut responses = Vec::new();
+        engine.handle_with_request_id_emit(
+            Request::CancelDocumentPreview { request_id: 999 },
+            999,
+            &mut |response| {
+                responses.push(response);
+                true
+            },
+        );
+        assert_eq!(responses.len(), 1);
+        match &responses[0] {
+            Response::Ack { message } => assert_eq!(message, "no active preview 999"),
+            other => panic!("unexpected cancel reply: {other:?}"),
+        }
+        assert!(
+            !live.load(Ordering::SeqCst),
+            "a stale id must not cancel live work"
+        );
+        assert_eq!(engine.cancel_document_preview(5), 1);
+        assert!(live.load(Ordering::SeqCst));
+        engine.end_preview_token(5, &live);
+        assert_eq!(preview_registry_live(&engine), 0);
+    }
+
+    fn preview_request(root_id: u64, object_id: u64, path: &str) -> Request {
+        Request::DocumentPreview {
+            root_id,
+            object_id,
+            path: path.to_owned(),
+            expected_size: None,
+            expected_mtime_ms: None,
+            segment_id: None,
+            locator: PreviewLocator::None,
+            mode: ps_ipc::PreviewMode::TextContext,
+            max_chars: MAX_PREVIEW_CHARS as u32,
+        }
+    }
+
+    #[test]
+    fn preview_gateway_unregisters_on_success_and_error() {
+        let engine = make_engine("preview-gateway-unregister");
+        let path = "D:\\docs\\gateway.txt";
+        let object_id = forge_preview_body(&engine, 44, path, "gateway body");
+
+        let mut responses = Vec::new();
+        engine.handle_with_request_id_emit(
+            preview_request(44, object_id, path),
+            12,
+            &mut |response| {
+                responses.push(response);
+                true
+            },
+        );
+        assert!(
+            matches!(
+                responses.as_slice(),
+                [Response::DocumentPreviewContent { content }]
+                    if content.source == Some(PreviewSource::BodyPrefix)
+            ),
+            "unexpected success reply: {responses:?}"
+        );
+        assert_eq!(preview_registry_live(&engine), 0, "success releases the token");
+
+        // A corrupt state row forces the only error branch in the controlled
+        // preview; the handler must still release its registration.
+        let corrupt_root = 45u64;
+        engine
+            .state
+            .put_batch(&[(crate::state::file_key(corrupt_root, object_id), vec![1, 2, 3])])
+            .expect("corrupt row lands");
+        responses.clear();
+        engine.handle_with_request_id_emit(
+            preview_request(corrupt_root, object_id, path),
+            13,
+            &mut |response| {
+                responses.push(response);
+                true
+            },
+        );
+        assert!(
+            matches!(responses.as_slice(), [Response::Error { .. }]),
+            "unexpected error reply: {responses:?}"
+        );
+        assert_eq!(preview_registry_live(&engine), 0, "error releases the token");
+    }
+
+    #[test]
+    fn preview_quota_exhaustion_answers_a_terminal_frame_without_registering() {
+        let engine = make_engine("preview-quota-terminal");
+        let path = "D:\\docs\\quota.txt";
+        let object_id = forge_preview_body(&engine, 46, path, "quota body");
+        let mut tokens = Vec::with_capacity(MAX_ACTIVE_PREVIEWS);
+        for request_id in 1..=MAX_ACTIVE_PREVIEWS as u64 {
+            tokens.push((
+                request_id,
+                engine
+                    .begin_preview_token(request_id)
+                    .expect("fill the preview quota"),
+            ));
+        }
+
+        let mut responses = Vec::new();
+        engine.handle_with_request_id_emit(
+            preview_request(46, object_id, path),
+            999,
+            &mut |response| {
+                responses.push(response);
+                true
+            },
+        );
+        assert!(
+            matches!(
+                responses.as_slice(),
+                [Response::DocumentPreviewContent { content }]
+                    if content.source == Some(PreviewSource::BodyPrefix)
+            ),
+            "quota exhaustion must still answer a normal frame: {responses:?}"
+        );
+        assert_eq!(
+            preview_registry_live(&engine),
+            MAX_ACTIVE_PREVIEWS,
+            "the refused preview must not add a token"
+        );
+
+        for (request_id, token) in &tokens {
+            engine.end_preview_token(*request_id, token);
+        }
+        assert_eq!(preview_registry_live(&engine), 0);
     }
 }
