@@ -124,6 +124,120 @@ pub const CPU_HYSTERESIS_HIGH_SAMPLES: u32 = 3;
 /// before Eco releases back to Balanced (~6 s at the 2 s cadence).
 pub const CPU_HYSTERESIS_LOW_SAMPLES: u32 = 3;
 
+/// KI-2026-11-14-01 idle-only ceiling: when the user opts into idle-only
+/// indexing every ingest lane runs strictly below this busy fraction and
+/// parks at or above it. The 90 % floor from [`CPU_BUSY_ECO_FLOOR`] still
+/// applies in both modes.
+pub const IDLE_ONLY_CPU_CEILING: f32 = 0.30;
+
+/// Probe cadence bounds for the idle gate. Probing faster than 5 minutes
+/// would compete with the foreground and with indexing itself.
+pub const MIN_IDLE_PROBE_INTERVAL_SECS: u64 = 300;
+pub const MAX_IDLE_PROBE_INTERVAL_SECS: u64 = 3_600;
+
+/// Clamps a configured idle probe cadence to the hard 5-minute floor and
+/// the one-hour ceiling.
+#[must_use]
+pub const fn clamp_idle_probe_interval_secs(secs: u64) -> u64 {
+    if secs < MIN_IDLE_PROBE_INTERVAL_SECS {
+        MIN_IDLE_PROBE_INTERVAL_SECS
+    } else if secs > MAX_IDLE_PROBE_INTERVAL_SECS {
+        MAX_IDLE_PROBE_INTERVAL_SECS
+    } else {
+        secs
+    }
+}
+
+/// Whether ingest work may proceed under the idle gate.
+///
+/// - Any mode parks at `>= CPU_BUSY_ECO_FLOOR` (0.90).
+/// - `idle_only` parks at `>= IDLE_ONLY_CPU_CEILING` (0.30).
+/// - Unknown CPU defers idle-only work (fail toward less background work)
+///   but lets normal indexing proceed: the gate must never deadlock a
+///   machine whose CPU counters are unreadable.
+#[must_use]
+pub fn idle_index_allowed(idle_only: bool, cpu_busy: Option<f32>) -> bool {
+    let Some(cpu) = cpu_busy else {
+        return !idle_only;
+    };
+    if cpu >= CPU_BUSY_ECO_FLOOR {
+        return false;
+    }
+    !idle_only || cpu < IDLE_ONLY_CPU_CEILING
+}
+
+/// Cached idle-gate CPU sample with a hard probe interval.
+///
+/// The engine calls [`IdleProbe::due`] on every maintenance tick but only
+/// [`IdleProbe::observe`]s when due, so between probes the previous value is
+/// reused and the OS CPU counters are never read faster than the interval.
+/// Time is caller-supplied monotonic milliseconds (testable, no clock I/O).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IdleProbe {
+    interval_millis: u64,
+    last_probe_millis: Option<u64>,
+    cached_cpu_busy: Option<f32>,
+}
+
+impl IdleProbe {
+    /// Builds a probe with a clamped interval (see
+    /// [`clamp_idle_probe_interval_secs`]).
+    #[must_use]
+    pub const fn new(interval_secs: u64) -> Self {
+        Self {
+            interval_millis: clamp_idle_probe_interval_secs(interval_secs) * 1_000,
+            last_probe_millis: None,
+            cached_cpu_busy: None,
+        }
+    }
+
+    /// Effective interval in seconds after clamping.
+    #[must_use]
+    pub const fn interval_secs(&self) -> u64 {
+        self.interval_millis / 1_000
+    }
+
+    /// Last accepted sample (reused between probes).
+    #[must_use]
+    pub const fn cached(&self) -> Option<f32> {
+        self.cached_cpu_busy
+    }
+
+    /// True when `now_millis` is at or past the next probe boundary. The
+    /// first call is always due.
+    #[must_use]
+    pub fn due(&self, now_millis: u64) -> bool {
+        match self.last_probe_millis {
+            None => true,
+            Some(last) => now_millis.saturating_sub(last) >= self.interval_millis,
+        }
+    }
+
+    /// Records `sample` only when the interval has elapsed. Returns true
+    /// when the sample was accepted; false means the cached value stands.
+    pub fn observe(&mut self, now_millis: u64, sample: Option<f32>) -> bool {
+        if !self.due(now_millis) {
+            return false;
+        }
+        self.cached_cpu_busy = sample;
+        self.last_probe_millis = Some(now_millis);
+        true
+    }
+
+    /// Applies a new configured cadence (clamped) without discarding the
+    /// cached sample. The next probe is scheduled from the new interval.
+    pub fn set_interval_secs(&mut self, interval_secs: u64) {
+        self.interval_millis = clamp_idle_probe_interval_secs(interval_secs) * 1_000;
+    }
+
+    /// Forces the next [`IdleProbe::due`] call to sample; used after the
+    /// user flips the idle toggle so the gate reflects the new policy at
+    /// once instead of after the stale interval.
+    pub fn force_next(&mut self) {
+        self.last_probe_millis = None;
+    }
+}
+
 /// Latched CPU verdict of the auto tier.
 ///
 /// A raw `cpu_busy` fraction is one *sample*. Feeding it straight into the
@@ -1724,5 +1838,120 @@ mod tests {
         assert_eq!(h.observe(Some(0.10)), CpuPressure::High);
         assert_eq!(h.observe(Some(0.10)), CpuPressure::High);
         assert_eq!(h.observe(Some(0.10)), CpuPressure::Normal);
+    }
+
+    // ---- KI-2026-11-14-01 idle gate --------------------------------------
+
+    #[test]
+    fn idle_gate_normal_mode_boundaries() {
+        assert!(idle_index_allowed(false, Some(0.89)));
+        assert!(!idle_index_allowed(false, Some(0.90)));
+        assert!(!idle_index_allowed(false, Some(0.91)));
+        assert!(idle_index_allowed(false, Some(0.0)));
+        assert!(idle_index_allowed(false, Some(0.299)));
+        assert!(idle_index_allowed(false, Some(0.899)));
+    }
+
+    #[test]
+    fn idle_gate_idle_only_boundaries() {
+        assert!(idle_index_allowed(true, Some(0.29)));
+        assert!(!idle_index_allowed(true, Some(0.30)));
+        assert!(!idle_index_allowed(true, Some(0.31)));
+        assert!(idle_index_allowed(true, Some(0.0)));
+        assert!(!idle_index_allowed(true, Some(0.89)));
+        assert!(!idle_index_allowed(true, Some(0.90)));
+        assert!(!idle_index_allowed(true, Some(1.0)));
+    }
+
+    #[test]
+    fn idle_gate_unknown_cpu_degrades_toward_less_work() {
+        assert!(!idle_index_allowed(true, None));
+        assert!(idle_index_allowed(false, None));
+    }
+
+    #[test]
+    fn idle_gate_is_independent_of_mode_hysteresis() {
+        // The latched tier may still say Normal for a few windows, but a
+        // single >=0.90 sample must park ingest immediately in both modes.
+        let mut h = CpuHysteresis::default();
+        h.observe(Some(0.10));
+        h.observe(Some(0.10));
+        assert_eq!(h.observe(Some(0.10)), CpuPressure::Normal);
+        assert!(!idle_index_allowed(false, Some(0.95)));
+        assert!(!idle_index_allowed(true, Some(0.95)));
+    }
+
+    #[test]
+    fn idle_probe_interval_is_clamped_to_hard_floor() {
+        for (input, want) in [
+            (0_u64, 300_u64),
+            (299, 300),
+            (300, 300),
+            (301, 301),
+            (3_600, 3_600),
+            (3_601, 3_600),
+            (u64::MAX, 3_600),
+        ] {
+            assert_eq!(clamp_idle_probe_interval_secs(input), want, "{input}");
+            assert_eq!(IdleProbe::new(input).interval_secs(), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn idle_probe_reuses_the_sample_within_the_interval() {
+        let mut probe = IdleProbe::new(300);
+        assert!(probe.due(0));
+        assert!(probe.observe(0, Some(0.12)));
+        assert_eq!(probe.cached(), Some(0.12));
+
+        // 299_999 ms is still inside the window: no OS read, cached value.
+        assert!(!probe.due(299_999));
+        assert!(!probe.observe(299_999, Some(0.99)));
+        assert_eq!(probe.cached(), Some(0.12));
+
+        // Boundary and one past it.
+        assert!(probe.due(300_000));
+        assert!(probe.observe(300_000, Some(0.44)));
+        assert_eq!(probe.cached(), Some(0.44));
+        assert!(!probe.due(300_001));
+    }
+
+    #[test]
+    fn idle_probe_force_next_and_interval_change_keep_cache() {
+        let mut probe = IdleProbe::new(300);
+        assert!(probe.observe(0, Some(0.05)));
+        assert!(!probe.due(1_000));
+        probe.force_next();
+        assert!(probe.due(1_000));
+        assert_eq!(probe.cached(), Some(0.05));
+        probe.set_interval_secs(10_000);
+        assert_eq!(probe.interval_secs(), 3_600);
+        probe.set_interval_secs(1);
+        assert_eq!(probe.interval_secs(), 300);
+    }
+
+    #[test]
+    fn idle_probe_handles_monotonic_time_wraparound_without_panicking() {
+        let mut probe = IdleProbe::new(300);
+        assert!(probe.observe(500_000, Some(0.2)));
+        // A caller clock that went backwards must not underflow; saturating
+        // subtraction keeps the cached sample until a full interval elapses.
+        assert!(!probe.due(0));
+        assert_eq!(probe.cached(), Some(0.2));
+    }
+
+    #[test]
+    fn idle_bounds_match_ps_config_single_source() {
+        // ps-exec does not depend on ps-config at runtime, so this dev-only
+        // check keeps the two literal tables in lockstep.
+        assert_eq!(
+            MIN_IDLE_PROBE_INTERVAL_SECS,
+            ps_config::MIN_IDLE_PROBE_INTERVAL_SECS
+        );
+        assert_eq!(
+            MAX_IDLE_PROBE_INTERVAL_SECS,
+            ps_config::MAX_IDLE_PROBE_INTERVAL_SECS
+        );
+        assert_eq!(IDLE_ONLY_CPU_CEILING, ps_config::IDLE_ONLY_CPU_CEILING);
     }
 }

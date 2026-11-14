@@ -512,6 +512,10 @@ mod tests {
                     parse_failures: 0,
                     parse_failures_saturated: false,
                     extract_errors_session: 0,
+                    idle_only: false,
+                    idle_wait: false,
+                    cpu_busy_percent: None,
+                    idle_probe_interval_secs: 300,
                 },
             },
             Request::ObjectStatus { root_id, object_id } => Response::ObjectStatus {
@@ -579,6 +583,9 @@ mod tests {
                 evidence: vec![],
             },
             Request::BackupBusiness { .. } | Request::RestoreBusiness { .. } => Response::Ack {
+                message: "mock".into(),
+            },
+            Request::CancelDocumentPreview { .. } => Response::Ack {
                 message: "mock".into(),
             },
             Request::Capabilities => Response::CapabilitiesList {

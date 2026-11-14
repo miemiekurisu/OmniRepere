@@ -73,7 +73,11 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// (PR-5.2). The field is `Option`, but it sits *inside* the segment record
 /// after `text`, so a v31 frame has no byte for it: decoders must gate on
 /// `protocol_minor >= 32` instead of probing for a trailing remainder.
-pub const PROTOCOL_MINOR: u16 = 32;
+/// v33: adds `Request::CancelDocumentPreview` (MSG 106) and the trailing
+/// `IndexStatus` idle-gate fields. Additive: a v32 peer sees neither, and
+/// the request variant is appended after `ReanalyzeObject` so no postcard
+/// index moves.
+pub const PROTOCOL_MINOR: u16 = 33;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -333,7 +337,9 @@ mod tests {
     // `PreviewSource::BodyPrefix` variant; v29 adds trailing
     // `MatchEvidence.slide_no`; v30 adds trailing `MatchEvidence.section`;
     // v31 adds the targeted re-analysis request/reply family (PR-5.0);
-    // v32 adds `DocumentPreviewSegment.geometry` (PR-5.2).
+    // v32 adds `DocumentPreviewSegment.geometry` (PR-5.2); v33 adds the
+    // preview-cancel request (MSG 106) and the trailing idle-gate status
+    // fields (KI-2026-11-14-01/05).
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -345,7 +351,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x20, 0x00, // protocol_minor = 32 (v32: preview OCR geometry), LE
+                0x21, 0x00, // protocol_minor = 33 (v33: preview cancel + idle gate), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

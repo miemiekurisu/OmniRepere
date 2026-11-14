@@ -47,6 +47,15 @@ pub const MIN_DEBOUNCE_MAX_MS: u64 = 100;
 pub const MAX_DEBOUNCE_MAX_MS: u64 = 3_600_000;
 pub const MIN_RECONCILE_CADENCE_SECS: u64 = 60;
 pub const MAX_RECONCILE_CADENCE_SECS: u64 = 86_400;
+/// Idle-only indexing probe cadence. The floor is a hard 5 minutes: probing
+/// system CPU faster competes with the foreground and with indexing itself
+/// (KI-2026-11-14-01). The ceiling keeps a latched sample from going stale
+/// for more than an hour.
+pub const MIN_IDLE_PROBE_INTERVAL_SECS: u64 = 300;
+pub const MAX_IDLE_PROBE_INTERVAL_SECS: u64 = 3_600;
+pub const DEFAULT_IDLE_PROBE_INTERVAL_SECS: u64 = 300;
+/// Host CPU busy fraction at or above which idle-only indexing parks.
+pub const IDLE_ONLY_CPU_CEILING: f32 = 0.30;
 /// 4B-4 track ASR ceiling (aligns with the engine clamp: 1 h).
 pub const MAX_VIDEO_ASR_SECONDS: u64 = 3_600;
 
@@ -139,6 +148,13 @@ pub struct IndexConfig {
     /// default: the store records photo concept hits; the query-side
     /// boost lever is separately off until calibration.
     pub concepts: bool,
+    /// KI-2026-11-14-01 idle-only indexing. `false` (default) runs every
+    /// lane while host CPU stays below 90 %; `true` only while below 30 %.
+    pub idle_only: bool,
+    /// CPU sample cadence for the idle gate, clamped to
+    /// `[MIN_IDLE_PROBE_INTERVAL_SECS, MAX_IDLE_PROBE_INTERVAL_SECS]`.
+    /// The engine reuses the cached sample between probes.
+    pub idle_probe_interval_secs: u64,
     /// Scheduling class for the ingest process; see
     /// [`PROCESS_PRIORITY_TOKENS`]. `parse_index` rejects every other
     /// spelling, so the value is always one of that static table and can
@@ -220,6 +236,8 @@ impl Default for IndexConfig {
             video_frames: true,
             video_asr_seconds: 600,
             concepts: true,
+            idle_only: false,
+            idle_probe_interval_secs: DEFAULT_IDLE_PROBE_INTERVAL_SECS,
             priority: DEFAULT_INDEX_PRIORITY,
         }
     }
@@ -300,6 +318,10 @@ struct FileIndex {
     video_asr_seconds: Option<u64>,
     /// 70A §5.1 concept store ledger writes on/off.
     concepts: Option<bool>,
+    /// Idle-only indexing gate (KI-2026-11-14-01).
+    idle_only: Option<bool>,
+    /// Idle gate CPU probe cadence; clamped to 300..=3600 seconds.
+    idle_probe_interval_secs: Option<u64>,
     /// Ingest process scheduling class (one of PROCESS_PRIORITY_TOKENS).
     priority: Option<String>,
 }
@@ -494,6 +516,11 @@ impl Config {
             .unwrap_or(cfg.video_asr_seconds)
             .clamp(0, MAX_VIDEO_ASR_SECONDS);
         cfg.concepts = file.concepts.unwrap_or(cfg.concepts);
+        cfg.idle_only = file.idle_only.unwrap_or(cfg.idle_only);
+        cfg.idle_probe_interval_secs = file
+            .idle_probe_interval_secs
+            .unwrap_or(cfg.idle_probe_interval_secs)
+            .clamp(MIN_IDLE_PROBE_INTERVAL_SECS, MAX_IDLE_PROBE_INTERVAL_SECS);
         Ok(cfg)
     }
 }
@@ -856,5 +883,64 @@ mod tests {
             Config::parse("[index]\nbogus = 1\n"),
             Err(ConfigError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn index_idle_only_defaults_off_and_probe_defaults_to_floor() {
+        let cfg = IndexConfig::default();
+        assert!(!cfg.idle_only);
+        assert_eq!(cfg.idle_probe_interval_secs, 300);
+        assert_eq!(cfg.idle_probe_interval_secs, MIN_IDLE_PROBE_INTERVAL_SECS);
+        assert_eq!(
+            cfg.idle_probe_interval_secs,
+            DEFAULT_IDLE_PROBE_INTERVAL_SECS
+        );
+    }
+
+    #[test]
+    fn index_idle_only_round_trips_and_rejects_unknown_fields() {
+        let raw = "[index]\nidle_only = true\nidle_probe_interval_secs = 600\n";
+        let first = Config::parse(raw).unwrap();
+        assert!(first.index.idle_only);
+        assert_eq!(first.index.idle_probe_interval_secs, 600);
+        // Persistence round-trip: re-parsing the same persisted text yields
+        // the same in-memory value (no hidden normalization drift).
+        let second = Config::parse(raw).unwrap();
+        assert_eq!(first.index, second.index);
+        assert!(matches!(
+            Config::parse("[index]\nidle_onlyy = true\n"),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn index_idle_probe_interval_boundary_and_out_of_range_clamped() {
+        for (raw, want) in [
+            (299_u64, MIN_IDLE_PROBE_INTERVAL_SECS),
+            (300, 300),
+            (301, 301),
+            (3_600, 3_600),
+            (3_601, MAX_IDLE_PROBE_INTERVAL_SECS),
+        ] {
+            let text = format!("[index]\nidle_probe_interval_secs = {raw}\n");
+            let cfg = Config::parse(&text).unwrap().index;
+            assert_eq!(cfg.idle_probe_interval_secs, want, "input {raw}");
+        }
+    }
+
+    #[test]
+    fn index_idle_only_absent_keeps_default_and_explicit_false() {
+        assert!(
+            !Config::parse("[index]\ntick_ms = 100\n")
+                .unwrap()
+                .index
+                .idle_only
+        );
+        assert!(
+            !Config::parse("[index]\nidle_only = false\n")
+                .unwrap()
+                .index
+                .idle_only
+        );
     }
 }

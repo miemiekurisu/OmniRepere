@@ -168,6 +168,10 @@ pub const MSG_DOCUMENT_PREVIEW_REPLY: u16 = 103;
 // already done costs one state read instead of another extraction.
 pub const MSG_REANALYZE_OBJECT: u16 = 104;
 pub const MSG_REANALYZE_OBJECT_REPLY: u16 = 105;
+// v33 (KI-2026-11-14-05/06): cancel one in-flight document preview by its
+// frame request id. Distinct from MSG_CANCEL_SEARCH so a cancelled preview
+// never consumes a search-cancellation slot; the reply is MSG_ACK.
+pub const MSG_CANCEL_DOCUMENT_PREVIEW: u16 = 106;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -269,6 +273,13 @@ pub enum IndexAction {
         video_frames: bool,
         video_asr_seconds: u64,
         concepts: bool,
+    },
+    /// KI-2026-11-14-01 idle-only indexing policy. `idle_probe_interval_secs`
+    /// is clamped to the hard 5-minute floor at the engine; the toggle takes
+    /// effect on the next maintenance tick without an implicit rescan.
+    SetIdlePolicy {
+        idle_only: bool,
+        idle_probe_interval_secs: u64,
     },
 }
 
@@ -760,6 +771,24 @@ pub struct IndexStatus {
     /// failure that a later retry recovered still counts for the session.
     #[serde(default)]
     pub extract_errors_session: u64,
+    /// KI-2026-11-14-01: idle-only indexing policy in force. Trailing
+    /// additive field (ADR-IPC-WIRE-003); older clients ignore it.
+    #[serde(default)]
+    pub idle_only: bool,
+    /// `true` when ingest is parked by the idle gate right now. The GUI
+    /// renders "等待系统空闲（CPU xx%）" from this plus `cpu_busy_percent`.
+    /// Trailing additive field.
+    #[serde(default)]
+    pub idle_wait: bool,
+    /// Cached host CPU busy percentage from the last idle probe
+    /// (0..=100); `None` before the first sample or when unreadable.
+    /// Trailing additive field.
+    #[serde(default)]
+    pub cpu_busy_percent: Option<u8>,
+    /// Effective idle-probe cadence after clamping (300..=3600 seconds).
+    /// Trailing additive field.
+    #[serde(default)]
+    pub idle_probe_interval_secs: u64,
 }
 
 /// `heavy_enabled` defaults to `true`: an all-zero status must never read as
@@ -794,6 +823,10 @@ impl Default for IndexStatus {
             parse_failures: 0,
             parse_failures_saturated: false,
             extract_errors_session: 0,
+            idle_only: false,
+            idle_wait: false,
+            cpu_busy_percent: None,
+            idle_probe_interval_secs: 300,
         }
     }
 }
@@ -1221,6 +1254,13 @@ pub enum Request {
     ReanalyzeObject {
         root_id: u64,
         object_id: u64,
+    },
+    /// KI-2026-11-14-05: cancel a still-running document preview issued under
+    /// the frame request id `request_id`. Answers Ack whether or not a live
+    /// preview exists (stale ids are harmless); the cancelled preview itself
+    /// always receives its normal terminal reply frame.
+    CancelDocumentPreview {
+        request_id: u64,
     },
 }
 
@@ -1818,6 +1858,14 @@ impl Request {
                 }
                 Ok(())
             }
+            // Same identity rule as `CancelSearch`: zero is the "no request"
+            // sentinel and must never reach the preview registry.
+            Request::CancelDocumentPreview { request_id } => {
+                if *request_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+                Ok(())
+            }
             Request::PutFileNote { path, title, body } => {
                 validate_path(path)?;
                 if title.is_empty() {
@@ -2408,6 +2456,7 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::ObjectStatus { .. } => MSG_OBJECT_STATUS,
         Request::DocumentPreview { .. } => MSG_DOCUMENT_PREVIEW,
         Request::ReanalyzeObject { .. } => MSG_REANALYZE_OBJECT,
+        Request::CancelDocumentPreview { .. } => MSG_CANCEL_DOCUMENT_PREVIEW,
     }
 }
 
@@ -2513,6 +2562,7 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::ObjectStatus { .. } => MSG_OBJECT_STATUS_REPLY,
         Request::DocumentPreview { .. } => MSG_DOCUMENT_PREVIEW_REPLY,
         Request::ReanalyzeObject { .. } => MSG_REANALYZE_OBJECT_REPLY,
+        Request::CancelDocumentPreview { .. } => MSG_ACK,
         Request::ListSchedule => MSG_SCHEDULE_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
@@ -4089,6 +4139,10 @@ mod tests {
                 parse_failures: 2,
                 parse_failures_saturated: false,
                 extract_errors_session: 3,
+                idle_only: false,
+                idle_wait: false,
+                cpu_busy_percent: Some(12),
+                idle_probe_interval_secs: 300,
             },
         };
         let resp_back: Response =
@@ -4140,6 +4194,10 @@ mod tests {
             parse_failures: u64::MAX,
             parse_failures_saturated: true,
             extract_errors_session: u64::MAX,
+            idle_only: true,
+            idle_wait: true,
+            cpu_busy_percent: Some(255),
+            idle_probe_interval_secs: 3_600,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);
