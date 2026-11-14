@@ -4,6 +4,7 @@
 #include "insights/AnalysisPrompt.h"
 #include "insights/Appearance.h"
 #include "insights/BoundedActionQueue.h"
+#include "insights/DuplicateFileActions.h"
 #include "insights/DuplicatePresentation.h"
 #include "insights/FileOperations.h"
 #include "insights/History.h"
@@ -11948,6 +11949,281 @@ namespace omni::diagnostics
         }
     }
 
+    // KI-2026-11-14-02/03: the duplicate-group menu verbs are only safe when the plan can name
+    // every physical location it claims to remove.  A search reply carries samples, not a census,
+    // so the completeness proof gets the same treatment as the presentation rules above.
+    void RunDuplicateFileActions()
+    {
+        namespace dup = omni::insights::duplicates;
+
+        const auto location = [](wchar_t const* path)
+        {
+            dup::DuplicateLocation item;
+            item.path = path;
+            item.key = path;
+            return item;
+        };
+        const auto group = [&](std::size_t count)
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/g/0.txt";
+            input.locations.reserve(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                const std::wstring path = L"c:/g/" + std::to_wstring(index) + L".txt";
+                dup::DuplicateLocation item;
+                item.path = path;
+                item.key = path;
+                input.locations.push_back(std::move(item));
+            }
+            input.declaredTotal = count;
+            input.expansionComplete = true;
+            return input;
+        };
+
+        // An empty group cannot name a file, and an empty Recycle call would be indistinguishable
+        // from a group that silently lost its members.
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/a.txt";
+            input.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed && plan.targets.empty(), L"dupactions/empty_group_is_refused");
+            Check(!plan.refusal.empty()
+                && plan.refusal.size() <= dup::kMaxDuplicateActionRefusalChars,
+                L"dupactions/refusal_is_bounded");
+            Check(plan.action == dup::DuplicateAction::DeleteCurrent,
+                L"dupactions/refusal_echoes_the_action");
+        }
+        // A single physical file has no other copy to remove, but deleting it is well defined.
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/a.txt";
+            input.locations = { location(L"c:/a.txt") };
+            input.declaredTotal = 1;
+            input.action = dup::DuplicateAction::DeleteOtherCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed, L"dupactions/one_location_has_no_other_copy");
+
+            input.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan single = dup::PlanDuplicateAction(input);
+            Check(single.allowed, L"dupactions/one_location_can_be_deleted");
+            CheckCount(single.targets.size(), 1u, L"dupactions/current_only_names_one_file");
+            Check(single.targets.size() == 1u && single.targets[0].path == L"c:/a.txt",
+                L"dupactions/current_target_is_the_row");
+        }
+        // The parent row and an expanded child can describe the same physical file; key dedupe
+        // keeps that from becoming two Recycle entries.
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/a.txt";
+            input.locations = { location(L"c:/a.txt"), location(L"c:/a.txt"),
+                location(L"d:/b.txt") };
+            input.declaredTotal = 2;
+            input.expansionComplete = true;
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(plan.allowed && plan.knownComplete, L"dupactions/key_dedupe_completes_the_census");
+            CheckCount(plan.knownLocations, 2u, L"dupactions/duplicate_key_is_one_location");
+            CheckCount(plan.targets.size(), 2u, L"dupactions/all_copies_names_each_location");
+        }
+        // The menu was opened on one file; a group that no longer contains it must not be deleted.
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/missing.txt";
+            input.locations = { location(L"c:/a.txt"), location(L"d:/b.txt") };
+            input.declaredTotal = 2;
+            input.expansionComplete = true;
+            input.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed, L"dupactions/current_must_be_a_member");
+        }
+        {
+            dup::DuplicateActionInput input;
+            input.locations = { location(L"c:/a.txt") };
+            input.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed, L"dupactions/empty_current_key_is_refused");
+        }
+        // A sample with no path names nothing to open or delete, but it must not cost the group.
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/a.txt";
+            dup::DuplicateLocation blank;
+            blank.key = L"c:/ghost.txt";
+            input.locations = { location(L"c:/a.txt"), blank, location(L"d:/b.txt") };
+            input.declaredTotal = 2;
+            input.expansionComplete = true;
+            input.action = dup::DuplicateAction::DeleteOtherCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(plan.allowed, L"dupactions/pathless_sample_is_not_a_target");
+            CheckCount(plan.knownLocations, 2u, L"dupactions/pathless_sample_is_dropped");
+            CheckCount(plan.targets.size(), 1u, L"dupactions/other_copies_excludes_current");
+            Check(plan.targets.size() == 1u && plan.targets[0].path == L"d:/b.txt",
+                L"dupactions/other_copies_names_the_other_file");
+        }
+        // The engine stores at most 64 members, so a saturated group is a floor.  No batch verb can
+        // honestly claim to remove every location, but one physical file is still actionable.
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/a.txt";
+            input.locations = { location(L"c:/a.txt"), location(L"d:/b.txt") };
+            input.declaredTotal = 65;
+            input.groupSaturated = true;
+            input.expansionComplete = true;
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed && !plan.knownComplete, L"dupactions/saturated_group_refuses_batch");
+
+            input.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan one = dup::PlanDuplicateAction(input);
+            Check(one.allowed && one.targets.size() == 1u,
+                L"dupactions/saturated_group_still_allows_one_file");
+        }
+        // A search reply carries samples.  Without an enumeration for this token the known list is
+        // shorter than the wire's own count, and "delete all" would leave copies behind.
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/a.txt";
+            input.locations = { location(L"c:/a.txt"), location(L"d:/b.txt"),
+                location(L"e:/c.txt"), location(L"f:/d.txt") };
+            input.declaredTotal = 5;
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed && !plan.knownComplete,
+                L"dupactions/sample_list_cannot_prove_a_census");
+            CheckCount(plan.knownLocations, 4u, L"dupactions/samples_are_still_counted");
+
+            input.expansionComplete = true;
+            const dup::DuplicateActionPlan short_list = dup::PlanDuplicateAction(input);
+            Check(!short_list.allowed,
+                L"dupactions/enumeration_shorter_than_the_census_is_refused");
+
+            input.locations.push_back(location(L"g:/e.txt"));
+            const dup::DuplicateActionPlan census = dup::PlanDuplicateAction(input);
+            Check(census.allowed && census.knownComplete, L"dupactions/a_full_census_allows_batch");
+            CheckCount(census.targets.size(), 5u, L"dupactions/all_copies_names_the_census");
+
+            input.action = dup::DuplicateAction::DeleteOtherCopies;
+            const dup::DuplicateActionPlan others = dup::PlanDuplicateAction(input);
+            Check(others.allowed, L"dupactions/other_copies_after_a_census");
+            CheckCount(others.targets.size(), 4u, L"dupactions/other_copies_names_the_census_minus_one");
+            Check(others.targets.size() == 4u
+                && others.targets[0].path == L"d:/b.txt",
+                L"dupactions/other_copies_starts_after_the_current_file");
+        }
+        // A list longer than the engine census means rows from another group leaked in; deleting
+        // them would be worse than refusing, so equality is required.
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/a.txt";
+            input.locations = { location(L"c:/a.txt"), location(L"d:/b.txt"),
+                location(L"e:/c.txt") };
+            input.declaredTotal = 2;
+            input.expansionComplete = true;
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed, L"dupactions/a_longer_list_than_the_census_is_refused");
+
+            input.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan one = dup::PlanDuplicateAction(input);
+            Check(one.allowed && one.targets.size() == 1u,
+                L"dupactions/the_single_file_verb_survives_an_inconsistent_census");
+        }
+        // Boundaries: 63/64/65 known locations, and the declared total around the storage ceiling.
+        {
+            dup::DuplicateActionInput input = group(63);
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan below = dup::PlanDuplicateAction(input);
+            Check(below.allowed && below.knownComplete && !below.truncated,
+                L"dupactions/63_locations_is_a_complete_census");
+            CheckCount(below.targets.size(), 63u, L"dupactions/63_targets");
+
+            input = group(64);
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan ceiling = dup::PlanDuplicateAction(input);
+            Check(ceiling.allowed && ceiling.knownComplete && !ceiling.truncated,
+                L"dupactions/64_locations_is_still_a_complete_census");
+            CheckCount(ceiling.targets.size(), 64u, L"dupactions/64_targets");
+
+            input = group(65);
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan over = dup::PlanDuplicateAction(input);
+            Check(!over.allowed && over.truncated, L"dupactions/65_locations_is_truncated");
+            CheckCount(over.knownLocations, 64u, L"dupactions/truncation_keeps_the_ceiling");
+
+            input.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan one = dup::PlanDuplicateAction(input);
+            Check(one.allowed, L"dupactions/truncated_group_still_allows_the_current_file");
+
+            input = group(64);
+            input.declaredTotal = 65;
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan mismatch = dup::PlanDuplicateAction(input);
+            Check(!mismatch.allowed && !mismatch.knownComplete,
+                L"dupactions/declared_total_past_the_ceiling_is_refused");
+        }
+        // The caller bound: 128 rows are inspected, 129 are refused before any per-row work.
+        {
+            dup::DuplicateActionInput input = group(dup::kMaxDuplicateActionInputs);
+            input.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan atBound = dup::PlanDuplicateAction(input);
+            Check(atBound.allowed && atBound.truncated,
+                L"dupactions/128_inputs_is_still_inspected");
+
+            dup::DuplicateActionInput over = group(dup::kMaxDuplicateActionInputs + 1u);
+            over.action = dup::DuplicateAction::DeleteCurrent;
+            const dup::DuplicateActionPlan refused = dup::PlanDuplicateAction(over);
+            Check(!refused.allowed && refused.targets.empty(),
+                L"dupactions/129_inputs_is_refused");
+        }
+        // Property: no accepted plan names more than the ceiling, and no accepted plan repeats a
+        // path; no refused plan carries targets.
+        {
+            std::uint32_t state = 0x1D2C3B4Au;
+            for (int iteration = 0; iteration < 300; ++iteration) {
+                state = state * 1664525u + 1013904223u;
+                const std::size_t count = 1u + state % 70u;
+                dup::DuplicateActionInput input = group(count);
+                state = state * 1664525u + 1013904223u;
+                input.declaredTotal = state % 3u == 0u ? count : (state % 70u);
+                state = state * 1664525u + 1013904223u;
+                input.groupSaturated = state % 7u == 0u;
+                input.expansionComplete = state % 5u != 0u;
+                state = state * 1664525u + 1013904223u;
+                input.action = static_cast<dup::DuplicateAction>(state % 3u);
+                const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+                if (!plan.allowed) {
+                    Check(plan.targets.empty(), L"dupactions/property_refusal_has_no_targets",
+                        L"iteration=" + std::to_wstring(iteration));
+                    continue;
+                }
+                Check(plan.targets.size() <= dup::kMaxDuplicateActionLocations,
+                    L"dupactions/property_targets_stay_bounded",
+                    L"iteration=" + std::to_wstring(iteration));
+                if (input.action != dup::DuplicateAction::DeleteCurrent) {
+                    Check(plan.knownComplete, L"dupactions/property_batch_is_complete",
+                        L"iteration=" + std::to_wstring(iteration));
+                }
+                for (std::size_t left = 0; left < plan.targets.size(); ++left) {
+                    for (std::size_t right = left + 1u; right < plan.targets.size(); ++right) {
+                        Check(dup::DuplicateLocationKey(plan.targets[left])
+                                != dup::DuplicateLocationKey(plan.targets[right]),
+                            L"dupactions/property_targets_are_distinct",
+                            L"iteration=" + std::to_wstring(iteration));
+                    }
+                }
+                if (input.action == dup::DuplicateAction::DeleteCurrent) {
+                    CheckCount(plan.targets.size(), 1u, L"dupactions/property_current_is_one");
+                }
+                if (input.action == dup::DuplicateAction::DeleteOtherCopies) {
+                    Check(plan.targets.size() + 1u == plan.knownLocations,
+                        L"dupactions/property_other_copies_is_the_rest",
+                        L"iteration=" + std::to_wstring(iteration));
+                }
+            }
+        }
+    }
+
     int RunLogicProbe()
     {
         const ProbeArguments arguments = ParseArguments();
@@ -11971,6 +12247,7 @@ namespace omni::diagnostics
         matched = run(L"launcherlayout", TestLauncherLayoutLogic) || matched;
         matched = run(L"spans", TestLauncherSpanLogic) || matched;
         matched = run(L"duplicate", TestDuplicatePresentationLogic) || matched;
+        matched = run(L"duplicateactions", RunDuplicateFileActions) || matched;
         matched = run(L"dpi", TestMonitorDpiLogic) || matched;
         matched = run(L"statusline", TestServiceStatusLine) || matched;
         matched = run(L"appearance", TestAppearanceLogic) || matched;
@@ -12020,6 +12297,7 @@ namespace omni::diagnostics
             TestLauncherLayoutLogic();
             TestLauncherSpanLogic();
             TestDuplicatePresentationLogic();
+            RunDuplicateFileActions();
             TestMonitorDpiLogic();
             TestAppearanceLogic();
             TestPreferencesLogic();
