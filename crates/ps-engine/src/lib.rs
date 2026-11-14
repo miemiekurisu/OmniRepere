@@ -2076,10 +2076,6 @@ const SIGNAL_SAMPLE_WINDOW: std::time::Duration = std::time::Duration::from_secs
 struct SignalSampler {
     cpu_sample: Option<ps_exec::cpu_load::CpuSample>,
     cpu_busy: Option<f32>,
-    /// Host-wide busy fraction INCLUDING this process over the same window.
-    /// Only the idle-only gate reads it: "the machine is idle" must count
-    /// our own indexing too, unlike the self-excluded tier signal.
-    cpu_busy_total: Option<f32>,
     hysteresis: ps_exec::governor::CpuHysteresis,
     on_battery: Option<bool>,
     mem_available: Option<u64>,
@@ -2091,7 +2087,6 @@ struct SignalSampler {
 /// exercised without touching the host counters.
 struct OsSample {
     cpu_busy: Option<f32>,
-    cpu_busy_total: Option<f32>,
     on_battery: Option<bool>,
     mem_available: Option<u64>,
     user_uninterruptible: Option<bool>,
@@ -2102,7 +2097,6 @@ impl SignalSampler {
         Self {
             cpu_sample: None,
             cpu_busy: None,
-            cpu_busy_total: None,
             hysteresis: ps_exec::governor::CpuHysteresis::default(),
             on_battery: None,
             mem_available: None,
@@ -2120,23 +2114,15 @@ impl SignalSampler {
         window: std::time::Duration,
     ) -> ps_exec::governor::Signals {
         let mut cpu_sample = self.cpu_sample;
-        // Captured before the counter snapshot is replaced so the same OS
-        // read yields both the self-excluded tier signal and the total
-        // idle-gate signal (no second counter read, no extra cadence).
-        let previous_sample = cpu_sample;
         let signals = self.refresh_with(now, window, || {
             // Self-excluded CPU: the governor schedules our own work, so
-            // our own work must not read as "the machine is busy".
+            // our own work must not read as "the machine is busy". The idle
+            // gate consumes this same figure: ADR-GOV-001 defines "system
+            // total CPU" as the host excluding the OmniRepere process tree,
+            // otherwise indexing raises the reading that parks indexing.
             let cpu_busy = ps_exec::cpu_load::cpu_busy_excluding_self_percent(&mut cpu_sample);
-            let cpu_busy_total = match (previous_sample, cpu_sample) {
-                (Some(previous), Some(current)) => {
-                    ps_exec::governor::total_busy_from_samples(previous, current)
-                }
-                _ => None,
-            };
             OsSample {
                 cpu_busy,
-                cpu_busy_total,
                 on_battery: ps_exec::governor::read_on_battery(),
                 mem_available: ps_exec::governor::read_mem_available(),
                 user_uninterruptible: ps_exec::governor::read_user_uninterruptible(),
@@ -2161,7 +2147,6 @@ impl SignalSampler {
             self.last_at = Some(now);
             let sample = read();
             self.cpu_busy = sample.cpu_busy;
-            self.cpu_busy_total = sample.cpu_busy_total;
             self.hysteresis.observe(self.cpu_busy);
             self.on_battery = sample.on_battery;
             self.mem_available = sample.mem_available;
@@ -2294,19 +2279,19 @@ impl ResourcePolicy {
         // either lock), and a governor sampling failure must never take the
         // daemon down: recover the inner value like the rest of the crate.
         let now = std::time::Instant::now();
-        let (next, total_busy) = {
+        let (next, gate_busy) = {
             let mut sampler = self.sampler.lock().unwrap_or_else(|p| p.into_inner());
             let signals = sampler.refresh(now, SIGNAL_SAMPLE_WINDOW);
-            (signals, sampler.cpu_busy_total)
+            (signals, sampler.cpu_busy)
         };
         *self.cached.lock().unwrap_or_else(|p| p.into_inner()) = next;
-        // The idle gate consumes the already-sampled total figure; it
-        // performs no OS read of its own and latches at most once per
+        // The idle gate consumes the already-sampled, self-excluded figure;
+        // it performs no OS read of its own and latches at most once per
         // configured interval.
         self.idle_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .latch(now, total_busy);
+            .latch(now, gate_busy);
         self.log_governor_state(&next);
     }
 
@@ -23185,7 +23170,6 @@ mod tests {
             reads.set(reads.get() + 1);
             OsSample {
                 cpu_busy: Some(cpu_busy),
-                cpu_busy_total: Some(cpu_busy),
                 on_battery: Some(false),
                 mem_available: Some(8 << 30),
                 user_uninterruptible: Some(false),
@@ -23229,7 +23213,6 @@ mod tests {
         let window = Duration::from_secs(2);
         let sample = |cpu_busy| OsSample {
             cpu_busy: Some(cpu_busy),
-            cpu_busy_total: Some(cpu_busy),
             on_battery: Some(false),
             mem_available: Some(8 << 30),
             user_uninterruptible: Some(false),
@@ -25532,7 +25515,10 @@ mod tests {
             engine.end_preview_token(*request_id, token);
         }
         assert_eq!(preview_registry_live(&engine), 0);
-        assert!(engine.begin_preview_token(65).is_some(), "capacity recovers");
+        assert!(
+            engine.begin_preview_token(65).is_some(),
+            "capacity recovers"
+        );
         assert_eq!(preview_registry_live(&engine), 1);
     }
 
@@ -25601,14 +25587,21 @@ mod tests {
             ),
             "unexpected success reply: {responses:?}"
         );
-        assert_eq!(preview_registry_live(&engine), 0, "success releases the token");
+        assert_eq!(
+            preview_registry_live(&engine),
+            0,
+            "success releases the token"
+        );
 
         // A corrupt state row forces the only error branch in the controlled
         // preview; the handler must still release its registration.
         let corrupt_root = 45u64;
         engine
             .state
-            .put_batch(&[(crate::state::file_key(corrupt_root, object_id), vec![1, 2, 3])])
+            .put_batch(&[(
+                crate::state::file_key(corrupt_root, object_id),
+                vec![1, 2, 3],
+            )])
             .expect("corrupt row lands");
         responses.clear();
         engine.handle_with_request_id_emit(
@@ -25623,7 +25616,11 @@ mod tests {
             matches!(responses.as_slice(), [Response::Error { .. }]),
             "unexpected error reply: {responses:?}"
         );
-        assert_eq!(preview_registry_live(&engine), 0, "error releases the token");
+        assert_eq!(
+            preview_registry_live(&engine),
+            0,
+            "error releases the token"
+        );
     }
 
     #[test]

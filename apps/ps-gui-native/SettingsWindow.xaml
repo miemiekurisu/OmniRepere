@@ -558,6 +558,15 @@
                                 TextWrapping="Wrap"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                 Text="总开关关闭并保存后，LLM/VLM、CLIP、视频关键帧、ASR 与概念库全部停止；新请求不会启动这些通道。总开关打开后，再用下方逐项开关选择允许的通道。" />
+                            <ToggleSwitch
+                                x:Name="AnalysisIdleOnlyToggle"
+                                AutomationProperties.AutomationId="AnalysisIdleOnlyToggle"
+                                Header="只在空闲时索引"
+                                IsOn="False" />
+                            <TextBlock
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="打开：仅当系统 CPU（不含本程序自身）低于 30% 时继续索引；关闭：低于 90% 时持续索引，达到 90% 自动暂停。CPU 每 5 分钟探测一次，暂停与恢复最多滞后一个探测周期。" />
                             <Grid ColumnSpacing="24" RowSpacing="8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />

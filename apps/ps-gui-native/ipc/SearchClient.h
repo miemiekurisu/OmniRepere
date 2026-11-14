@@ -224,6 +224,14 @@ namespace omni::ipc
         std::uint64_t parseFailures{};
         bool parseFailuresSaturated{};
         std::uint64_t extractErrorsSession{};
+        // KI-2026-11-14-01 idle-only indexing (trailing v33 fields).  A daemon
+        // older than v33 ends the frame at `extractErrorsSession`, so the
+        // defaults below render "policy off, probe every 300 s" -- the same
+        // behaviour that daemon actually had.
+        bool idleOnly{};
+        bool idleWait{};
+        std::optional<std::uint8_t> cpuBusyPercent;
+        std::uint64_t idleProbeIntervalSecs{ 300 };
     };
 
     struct SearchRequest
@@ -477,7 +485,16 @@ namespace omni::ipc
         // write landed rather than trusting the ack text.
         std::wstring SetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
             std::uint64_t videoAsrSeconds, bool concepts);
+        // KI-2026-11-14-01: idle-only ingest policy.  `intervalSecs` is the
+        // OS-probe cadence and must be inside [300, 3600]; the GUI always sends
+        // 300.  Like every control call it throws on transport failure, and the
+        // Ack is not proof of effect -- callers re-read GetIndexStatus.
+        std::wstring SetIdlePolicy(bool idleOnly, std::uint64_t intervalSecs);
         void CancelSearch(std::uint64_t requestId);
+        // KI-2026-11-14-05: drops one in-flight document preview.  A stale or
+        // already-finished id is Acked with no side effect, so the GUI can send
+        // this from a deadline timer without racing the reply.
+        void CancelDocumentPreview(std::uint64_t requestId);
         std::vector<std::wstring> Capabilities();
         std::wstring ClearPreviewCache();
 
@@ -569,11 +586,12 @@ namespace omni::ipc
         // NotIndexed, Stale or Unsupported answer is a successful call whose
         // status says why no text came back.
         bool RequestDocumentPreview(DocumentPreviewRequest const& request,
-            DocumentPreviewContent& content, std::wstring& error);
+            DocumentPreviewContent& content, std::wstring& error,
+            std::function<void(std::uint64_t)> const& onSent = {});
         // PR-5.0: queue one targeted re-extraction of an already-indexed
-        // object.  ootId may be zero, which asks the daemon to resolve the
+        // object.  rootId may be zero, which asks the daemon to resolve the
         // root from the object id.  Never throws: transport and decode
-        // failures fill rror, while a daemon-side rejection is a successful
+        // failures fill error, while a daemon-side rejection is a successful
         // call whose status has state Failed and a persisted error code.
         bool ReanalyzeObject(std::uint64_t rootId, std::uint64_t objectId,
             ReanalyzeJobStatus& status, std::wstring& error);

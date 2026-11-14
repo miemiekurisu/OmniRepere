@@ -36,12 +36,12 @@
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已记录（未修改） |
 | KI-2026-11-13-04 | 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词 | P3 | 已记录（未修改） |
 | KI-2026-11-13-05 | 文档预览片段定位只认精确词，近似词命中会回退到正文开头 | P3 | 已修复（2026-11-13，见同节「实施记录」） |
-| KI-2026-11-14-01 | 高级选项缺少“只在空闲时索引”开关（30%/90%/300 s 契约未落地） | P2 | 已记录（未修改） |
-| KI-2026-11-14-02 | 结果右键缺少“多文件操作”二级菜单（删除其他重复 / 删除全部含当前） | P1 | 已记录（未修改） |
-| KI-2026-11-14-03 | 重复列表右键缺少“删除当前文件”，无法只删除所点物理文件 | P1 | 已记录（未修改） |
-| KI-2026-11-14-04 | “另有 X 个文件”点击不能展开全部重复（只 pin 当前组，协议上限 64） | P2 | 已记录（未修改） |
-| KI-2026-11-14-05 | 文档预览没有取消请求，选择变化后旧预览仍占后端解析线程 | P1 | 已记录（未修改） |
-| KI-2026-11-14-06 | 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析 | P1 | 已记录（未修改） |
+| KI-2026-11-14-01 | 高级选项缺少“只在空闲时索引”开关（30%/90%/300 s 契约未落地） | P2 | 已修复（2026-11-14） |
+| KI-2026-11-14-02 | 结果右键缺少“多文件操作”二级菜单（删除其他重复 / 删除全部含当前） | P1 | 已修复（2026-11-15，见同节「实施记录」） |
+| KI-2026-11-14-03 | 重复列表右键缺少“删除当前文件”，无法只删除所点物理文件 | P1 | 已修复（2026-11-15，见同节「实施记录」） |
+| KI-2026-11-14-04 | “另有 X 个文件”点击不能展开全部重复（只 pin 当前组，协议上限 64） | P2 | 已修复（2026-11-15，见同节「实施记录」；引擎组成员上限仍为 64） |
+| KI-2026-11-14-05 | 文档预览没有取消请求，选择变化后旧预览仍占后端解析线程 | P1 | 已修复（2026-11-14） |
+| KI-2026-11-14-06 | 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析 | P1 | 已修复（2026-11-14） |
 | KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（未修改） |
 | KI-2026-11-14-08 | 视频预览只有首帧封面与场景字幕，没有应用内播放/分段抽帧预览 | P3 | 已记录（未修改，延后） |
 
@@ -2708,8 +2708,8 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P2（资源调度；用户无法主动让出 CPU）
 - 发现时间：2026-11-14 02:20 CST
-- 状态：**已记录（未修改）**
-- 现象：设置页「高级」没有“只在空闲时索引”开关或等价配置；索引是否继续只受内置 90% 上限约束，用户无法选择更保守的“仅系统空闲时索引”。
+- 状态：**已修复（2026-11-15，含 GUI 开关、保存回读与状态行）**
+- 现象（修复前）：设置页「高级」没有“只在空闲时索引”开关或等价配置；索引是否继续只受内置 90% 上限约束，用户无法选择更保守的“仅系统空闲时索引”。
 - 证据：`rg -i "idle_only|只在空闲|空闲时索引" apps crates` 0 命中；`ADR/ADR-GOV-001-resource-governor-v1.md` 已定稿契约（开启：系统总 CPU < 30% 才索引；关闭：< 90% 持续索引、≥ 90% 自动暂停；探测间隔 300 s）；`apps/ps-gui-native/SettingsWindow.xaml` 高级页无对应控件。
 - 根因：Resource Governor 契约先于 UI 与配置字段落地；当前只有全局 CPU 上限，没有“空闲门控”模式。
 - 影响：用户在上网、会议、编译等场景无法让索引完全退让，只能依赖 90% 阈值，仍可能与前台争抢 CPU。
@@ -2717,11 +2717,36 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 验收要点：开启时 CPU ≥ 30% 不启动新批次、回落到 < 30% 后恢复；关闭时 30%–90% 持续、≥ 90% 暂停；采样间隔 ≥ 300 s 且无高频探测；切换开关不需要重启或重索引；状态文案与采样值一致。
 - 代码参考：`ADR/ADR-GOV-001-resource-governor-v1.md`、`apps/ps-gui-native/SettingsWindow.xaml:553`（高级页起点）。
 
+- 实施记录（2026-11-14）：
+  - 配置：`IndexConfig` 新增 `idle_only: bool`（默认 `false`）与
+    `idle_probe_interval_secs: u64`（默认 300，钳制到 `[300, 3600]`）；
+    TOML `[index]` 往返测试覆盖 299/300/301/3600/3601。
+  - 门控：`ps_exec::governor::{IDLE_ONLY_CPU_CEILING, idle_index_allowed, IdleProbe}`
+    与 `ps-engine::ResourcePolicy`。开启时仅在缓存 CPU < 0.30 时放行
+    census/pending/heavy；关闭时 < 0.90 放行；两种模式在 >= 0.90 都暂停。
+    查询/IO 池从不被门控。
+  - 探测：门控最多按 `idle_probe_interval_secs` 锁存一次采样；区间内复用缓存，
+    不额外读取 OS；不可读样本不消耗区间。`SignalSampler` 的 2 s 窗口只服务
+    模式滞回，不是空闲探测。
+  - 可观测：`IndexStatus` 追加 `idle_only`、`idle_wait`、`cpu_busy_percent`
+    （`Option<u8>`）、`idle_probe_interval_secs`；GUI 由 `idle_wait` +
+    `cpu_busy_percent` 渲染“等待系统空闲（CPU xx%）”。
+  - IPC：`Request::IndexControl { action: IndexAction::SetIdlePolicy { idle_only,
+    idle_probe_interval_secs } }`（MSG 22）返回 Ack，引擎钳制后持久化并回显。
+  - 持久化：状态平面 `policy/idle_only`、`policy/idle_probe_interval_secs`，
+    重启后保留；不改搜索索引结构，无需重索引。
+  - GUI（2026-11-15）：高级页 `AnalysisIdleOnlyToggle`；保存流程
+    `SetAnalysisLanes(...)` → `SetIdlePolicy(idleOnly, 300)` → `GetIndexStatus()`
+    回读校验（`stored.idleOnly == action.idleOnly`）；状态行仅在
+    `connected && idleOnly` 时追加“空闲索引已启用 / 空闲索引等待（CPU xx%）/
+    空闲索引等待系统空闲”。开关文案明确 CPU 口径为“不含本程序自身”，
+    每 300 s 探测一次，暂停与恢复最多滞后一个周期。
+
 ## KI-2026-11-14-02 — 结果右键缺少“多文件操作”二级菜单
 
 - 严重性：P1（用户明确要求的批量删除能力缺失）
 - 发现时间：2026-11-14 02:20 CST
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-15，见本节「实施记录」）**
 - 现象：多选结果后右键，菜单只有「打开文件」「在文件管理器中显示」「系统右键菜单…」「在此处打开终端」；没有「多文件操作」二级菜单，也没有「删除其他重复」「删除全部（包括当前文件）」。
 - 证据：`apps/ps-gui-native/MainWindow.cpp:10123 ShowSelectedContextMenu` 仅追加上述四项，`AppendMenuW` 无子菜单；`rg "多文件操作|删除其他重复|删除全部" apps crates` 0 命中。
 - 根因：菜单能力集从未扩展批量删除命令；Shell 层也没有对应 command id。
@@ -2730,11 +2755,25 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 验收要点：多选 ≥ 2 时出现子菜单；单选时不出现；两个动作删除集合精确；删除失败的文件保留并提示；删除后索引与列表一致；不误删未选中文件。
 - 代码参考：`apps/ps-gui-native/MainWindow.cpp:10123`、`apps/ps-gui-native/MainWindow.cpp:10059`。
 
+- 实施记录（2026-11-15）：
+  - 命令：`CommandDeleteOtherCopies = 1005`、`CommandDeleteAllCopies = 1006`；
+    父行菜单追加二级子菜单「多文件操作」。子菜单创建失败时 `DestroyMenu`，
+    不留下半成品菜单。
+  - 目标捕获：`ShowSelectedContextMenu` 在 popup 前调用
+    `CaptureDuplicateMenuState(anchor)`；菜单命令只使用捕获的 anchor/state，
+    不读取 popup 期间的“当前选中”。
+  - 语义：`PlanDuplicateAction` 是唯一删除目标权威；「删除其他重复」保留当前
+    物理路径，「删除全部（包括当前文件）」包含当前行。`declaredTotal` 计入父行，
+    路径按 `NormalizePathKey` 去重。
+  - 安全：删除前二次确认（路径列表截断 4000 字符且不切断 surrogate）；
+    未展开且未 saturated 时先请求展开并中文提示；组超过 64 或 census 不完整时
+    拒绝批量，避免漏删；`QueueDuplicateDelete` 有界 4，后台逐项报告失败。
+
 ## KI-2026-11-14-03 — 重复列表右键缺少“删除当前文件”
 
 - 严重性：P1（无法只删除所指物理文件）
 - 发现时间：2026-11-14 02:20 CST
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-15，见本节「实施记录」）**
 - 现象：在重复折叠组展开的某一物理文件行上右键，菜单仍是通用四项，没有「删除当前文件」；用户只能通过文件管理器手动定位删除。
 - 证据：`rg "删除当前文件" apps crates` 0 命中；复制行右键复用 `ShowSelectedContextMenu`，未按物理文件身份生成删除项。
 - 根因：复制行只被当作展示行，右键动作没有携带物理文件路径。
@@ -2743,11 +2782,19 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 验收要点：只删除所点文件；其他副本仍可检索；组不自动合拢；路径显示完整；失败提示含路径与原因。
 - 代码参考：`apps/ps-gui-native/MainWindow.cpp:10123`、`apps/ps-gui-native/MainWindow.cpp:5494`。
 
+- 实施记录（2026-11-15）：
+  - 命令：`CommandDeleteCurrent = 1007`；复制行右键追加「删除当前文件」，
+    父行不出现该项。
+  - 锚点：`PinCopyRowForMenu` 在 popup 前把 hover 展开固定为 pin，并按
+    objectId + 物理路径把 Active Result 放回所点物理行；不自动合拢重复组。
+  - 语义：只删除 `anchor.path` 指向的物理文件；其他副本与组展开状态保持不变；
+    失败提示含路径与原因，逐项报告。
+
 ## KI-2026-11-14-04 — “另有 X 个文件”点击不能展开全部重复
 
 - 严重性：P2（可发现性；隐藏重复不可操作）
 - 发现时间：2026-11-14 02:20 CST
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-15，见本节「实施记录」；引擎组成员上限仍为 64）**
 - 现象：折叠组下方「另有 X 个文件」行可点击，但点击只是把 hover 展开固定为 pin，并不会把隐藏的重复全部列出来；用户无法看到或操作折叠上限以外的副本。
 - 证据：`apps/ps-gui-native/MainWindow.cpp:6783 PinOverflowGroup` 只设置 `pinnedObjectId` 并保持组展开；调用点 `:3692`、`:3770`；`apps/ps-gui-native/ipc/SearchClient.cpp:24 MaxInsightHits = 64` 限制单次返回条数。
 - 根因：折叠组只为“预览展开”设计，没有“展开全部”状态；隐藏位置没有对应行模型。
@@ -2755,29 +2802,60 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 修复方向：为组增加 `expandedAll` 状态，点击后按分页拉取剩余重复（遵守 64 条上限的分页协议）；滚动区承载全部行；再次点击可收起；保持虚拟化与行数上限。
 - 验收要点：点击后能看到全部重复（分页加载）；行数上限与分页状态可见；收起后恢复折叠；不做无界分配；不改索引结构。
 - 代码参考：`apps/ps-gui-native/MainWindow.cpp:6783`、`apps/ps-gui-native/ipc/SearchClient.cpp:24`。
+
+- 实施记录（2026-11-15）：
+  - 展开：点击「另有 X 个文件」时 `SetRowExpanded(parent, true, true)`；若行携带
+    `groupToken` 则 `RequestGroupExpansion(token, generation)`，通过
+    `client.ExpandContentGroup(token, 64, error)` 拉取完整组并写入
+    `DuplicateExpansionCache`，随后 `ApplyExpansionState / SyncRowSlots /
+    UpdateResultGeometry(true)`。
+  - 有界：`kMaxCachedGroups = 4`（newest wins）、`kMaxCachedGroupMembers = 64`；
+    超出成员直接丢弃而不是扩容；缓存条目按 generation 失效。
+  - 上限：引擎与 wire 仍只保证 64 个位置；超过 64 的组展示为 saturated，
+    批量删除拒绝并提示逐项删除，不宣称“已加载全部”。
 ## KI-2026-11-14-05 — 文档预览没有取消请求，选择变化后旧预览仍占后端解析线程
 
 - 严重性：P1（快速上下切换会串行排队，预览延迟叠加）
 - 发现时间：2026-11-14 05:35 CST
-- 状态：**已记录（未修改）**
-- 现象：快速在多条文档结果间移动时，后端仍会把先前目标的 `DocumentPreview` 解析完；GUI 只靠 generation 丢弃回包，无法让后端停止工作，预览出现排队与长尾。
+- 状态：**已修复（2026-11-15，含 GUI 取消帧发送与 deadline timer）**
+- 现象（修复前）：快速在多条文档结果间移动时，后端仍会把先前目标的 `DocumentPreview` 解析完；GUI 只靠 generation 丢弃回包，无法让后端停止工作，预览出现排队与长尾。
 - 证据：`crates/ps-ipc/src/messages.rs:1103` 只有 `CancelSearch`（MSG 53 / 变体 56），没有 `CancelDocumentPreview`；`crates/ps-engine/src/lib.rs:10310 handle_with_request_id_emit` 仅对搜索类请求注册 `cancel_tokens`，`DocumentPreview` 走通用 `handle_with_cancel(other, None)`；`apps/ps-gui-native/MainWindow.cpp:7833 RequestDocumentPreview` 只做 generation 比较。
 - 根因：预览通道没有请求级取消令牌；协议 minor 32 未定义取消帧。
 - 影响：预览响应时间在连续切换时不可控；后台解析与用户当前意图脱节，浪费 CPU 与 I/O。
 - 修复方向：新增 `CancelDocumentPreview { request_id }`（协议 minor 33，新增帧类型 106，追加变体避免索引位移）；引擎复用 `MAX_ACTIVE_SEARCHES=256` 的有界令牌表；GUI 记录在飞预览 request id，选择变化或 `ClearPreview` 时入队取消，并在 `DrainControlQueues` 与搜索取消同批发送；取消以终态 `PreviewStatus` 返回，不返回 IPC 错误。
 - 验收要点：切换后旧请求 1 个控制帧内被取消；取消不破坏索引；并发预览数有上限；取消后仍能用同一 request id 语义正确回包；逻辑探针与 wire 夹具同步更新。
 
+- 实施记录（2026-11-14）：
+  - 协议：`PROTOCOL_MINOR = 33`；`MSG_CANCEL_DOCUMENT_PREVIEW = 106`；
+    `Request::CancelDocumentPreview { request_id: u64 }` 追加在
+    `ReanalyzeObject` 之后（postcard 索引 70，既有变体不位移），映射到
+    `MSG_ACK`；`request_id == 0` 按既有 CancelSearch 规则返回 `InvalidId(0)`。
+  - 引擎：独立预览取消注册表上限 64（与 256 搜索配额分离；这是对原
+    “复用 256 表”方案的刻意偏离，避免预览突发挤压搜索）。达到上限时返回
+    正常终态 `DocumentPreviewContent`，不 panic、不注册多余令牌。
+  - 退出路径：成功、错误、取消、超时都会 `end_preview_token`，按 `Arc::ptr_eq`
+    只移除本次令牌；陈旧 request id 的取消返回 Ack 且无副作用。
+  - 终态：取消命中的预览仍通过正常回复帧返回 Tier 0 回退片段，不返回 IPC 错误。
+
 ## KI-2026-11-14-06 — 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析
 
 - 严重性：P1（预览可能长时间无响应）
 - 发现时间：2026-11-14 05:35 CST
-- 状态：**已记录（未修改）**
-- 现象：`preview_reparse` 只受 `ContentLimits::default()`（25 MiB 上限）约束，没有耗时上限；损坏 PDF/超长 DOCX 解析期间无法让出，用户看不到“已超时/已取消”的终态。
+- 状态：**已修复（2026-11-14）**
+- 现象（修复前）：`preview_reparse` 只受 `ContentLimits::default()`（25 MiB 上限）约束，没有耗时上限；损坏 PDF/超长 DOCX 解析期间无法让出，用户看不到“已超时/已取消”的终态。
 - 证据：`crates/ps-engine/src/lib.rs:10076 preview_reparse` 调用 `content::extract(...)`（约 `:10158`），无 elapsed 检查；`MAX_PREVIEW_CHARS=8192`、`MAX_PREVIEW_SEGMENTS=3` 仅限制输出量。
 - 根因：预览路径只按大小限流，没有时间预算。
 - 影响：个别异常文件可让预览长时间 pending；与 KI-2026-11-14-05 叠加后更难恢复。
 - 修复方向：为 Tier 1 重解析设置 2–3 s 软预算，在抽取前后与片段选择循环中检查截止时间与取消令牌；到期限返回“超时/已取消”终态并回退 Tier 0 片段；在 ZIP/PDF 条目循环中加协作式检查点；明确记录 OS 级单次解析不可中断的边界。
 - 验收要点：超时在预算 ±20% 内返回终态；不产生 IPC 错误风暴；回退内容仍可见；重复选中不累积工作；有实测 cancel-to-stop 与超时延迟数据。
+
+- 实施记录（2026-11-14）：
+  - 预算：默认 2500 ms，钳制 `[1000, 5000]`；`Engine::set_preview_deadline_ms`
+    返回生效值。
+  - 检查点：抽取前、抽取后、重解析段落选择循环内及循环后；`preview_aborted`
+    同时检查取消令牌与墙钟截止。
+  - 终态：到期或取消返回 Tier 0 / 现有回退片段（含原有终态文案），不产生
+    IPC 错误或框架错误；OS 级单次解析仍不可中断，这是已知粒度边界。
 ## KI-2026-11-14-07 — UNC 根目录 watcher 在网络中断后不重建
 
 - 严重性：P2（数据不丢，但近实时性丢失且无可观测状态）

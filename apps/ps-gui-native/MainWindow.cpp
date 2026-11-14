@@ -326,6 +326,14 @@ namespace winrt::OmniRepere::implementation
         constexpr std::size_t MaxRenderedResults = 1000;
         constexpr std::size_t MaxPendingCancels = 8;
         constexpr std::size_t MaxPendingControls = 4;
+        // v33: a document body that overruns its deadline is cancelled through the status worker,
+        // so its queue needs a hard bound of its own.  16 is more than one arrow-through can leave
+        // in flight: the request lane itself is newest-wins and only one send is ever outstanding.
+        constexpr std::size_t MaxPendingPreviewCancels = 16;
+        // KI-06: how long the column waits for a body before it asks the daemon to drop the work.
+        // The daemon clamps its own copy to [1000, 5000] and answers a terminal Tier-0 frame, so
+        // the column keeps the evidence sentence it already had instead of an empty box.
+        constexpr int DefaultPreviewDeadlineMs = 2500;
         constexpr std::size_t MaxOfflineRoots = 32;
         constexpr std::size_t MaxLocationChars = 96;
         // v30 evidence rows may name the chapter/heading a body hit came from.
@@ -2020,6 +2028,14 @@ namespace winrt::OmniRepere::implementation
         std::deque<std::uint64_t> pendingCancels;
         std::deque<std::uint32_t> pendingControls;
         std::uint64_t inFlightRequestId{};
+        // v33 KI-05/KI-06: the document lane gets the same discipline as search.  The request id is
+        // learned from RequestDocumentPreview's onSent hook (it has to be known even when the daemon
+        // never answers), a bounded cancel queue rides the status worker, and one dispatcher timer
+        // is armed per send.  The queue is guarded by the window mutex like pendingCancels; the id
+        // and the arm instant are UI-thread-only.
+        std::deque<std::uint64_t> pendingPreviewCancels;
+        std::uint64_t inFlightDocumentPreviewRequestId{};
+        std::chrono::steady_clock::time_point documentPreviewDeadlineAt{};
         bool searchInFlight{};
         bool indexPaused{};
         // Guide 6.1: the preview column.  previewActive only records that a generation is armed;
@@ -2102,6 +2118,7 @@ namespace winrt::OmniRepere::implementation
         std::deque<DocumentPreviewRequest> documentPreviewRequests;
         std::optional<std::thread> documentPreviewWorker;
         Microsoft::UI::Dispatching::DispatcherQueueTimer documentPreviewTimer{ nullptr };
+        Microsoft::UI::Dispatching::DispatcherQueueTimer documentPreviewDeadlineTimer{ nullptr };
         std::uint64_t documentPreviewObjectId{};
         std::wstring documentPreviewPath;
         // PR-5.4: the formatted answer, kept as the pieces the inspector paints.  The plain
@@ -2243,6 +2260,7 @@ namespace winrt::OmniRepere::implementation
             refineTimer = nullptr;
             previewTimer = nullptr;
             documentPreviewTimer = nullptr;
+            documentPreviewDeadlineTimer = nullptr;
             pdfPageTimer = nullptr;
             previewMeasureTimer = nullptr;
             geometryHoldTimer = nullptr;
@@ -2361,6 +2379,47 @@ namespace winrt::OmniRepere::implementation
             }
             RequestDocumentPreview(generation, hit);
         });
+        // KI-06: one shot per send.  A fire that belongs to an arm the previous request left behind
+        // re-arms for the remainder instead of cancelling a request that was only just made; only a
+        // fire at or past the recorded deadline clears the slot and queues the cancel.
+        implementation->documentPreviewDeadlineTimer = CreateTimer(DefaultPreviewDeadlineMs, false,
+            [this]
+            {
+                if (!implementation) {
+                    return;
+                }
+                std::chrono::milliseconds remaining{ 0 };
+                {
+                    std::lock_guard lock{ implementation->mutex };
+                    if (implementation->exitRequested || !implementation->previewActive
+                        || implementation->inFlightDocumentPreviewRequestId == 0) {
+                        return;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now < implementation->documentPreviewDeadlineAt) {
+                        remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            implementation->documentPreviewDeadlineAt - now)
+                            + std::chrono::milliseconds{ 1 };
+                    }
+                    else {
+                        const std::uint64_t requestId =
+                            implementation->inFlightDocumentPreviewRequestId;
+                        implementation->inFlightDocumentPreviewRequestId = 0;
+                        if (implementation->pendingPreviewCancels.size()
+                            < MaxPendingPreviewCancels) {
+                            implementation->pendingPreviewCancels.push_back(requestId);
+                        }
+                    }
+                }
+                if (remaining.count() > 0) {
+                    if (implementation->documentPreviewDeadlineTimer) {
+                        implementation->documentPreviewDeadlineTimer.Interval(remaining);
+                        implementation->documentPreviewDeadlineTimer.Start();
+                    }
+                    return;
+                }
+                implementation->signal.notify_all();
+            });
         // PR-3: the same settle pause in front of the page raster.  The timer reads the hit and the
         // generation at fire time, so a pointer that moved on before the pause expired never renders
         // a page for a row the person has left.
@@ -7163,6 +7222,15 @@ namespace winrt::OmniRepere::implementation
             implementation->previewContent = omni::insights::QuickLookContent{};
             implementation->previewPath.clear();
             implementation->documentPreviewRequests.clear();
+            // v33: the body already on the wire is told to stop.  The answer it still produces is
+            // refused by the generation below, so the cancel is a courtesy to the daemon's parser.
+            if (implementation->inFlightDocumentPreviewRequestId != 0) {
+                if (implementation->pendingPreviewCancels.size() < MaxPendingPreviewCancels) {
+                    implementation->pendingPreviewCancels.push_back(
+                        implementation->inFlightDocumentPreviewRequestId);
+                }
+                implementation->inFlightDocumentPreviewRequestId = 0;
+            }
             implementation->documentPreviewObjectId = 0;
             implementation->documentPreviewPath.clear();
             implementation->documentPreviewView = omni::insights::DocumentPreviewView{};
@@ -7180,11 +7248,15 @@ namespace winrt::OmniRepere::implementation
             }
             implementation->pdfPageRequests.clear();
         }
+        implementation->signal.notify_all();
         if (implementation->previewTimer) {
             implementation->previewTimer.Stop();
         }
         if (implementation->documentPreviewTimer) {
             implementation->documentPreviewTimer.Stop();
+        }
+        if (implementation->documentPreviewDeadlineTimer) {
+            implementation->documentPreviewDeadlineTimer.Stop();
         }
         if (implementation->pdfPageTimer) {
             implementation->pdfPageTimer.Stop();
@@ -7238,8 +7310,25 @@ namespace winrt::OmniRepere::implementation
         implementation->documentPreviewContent.reset();
         implementation->documentPreviewObjectId = 0;
         implementation->documentPreviewPath.clear();
+        // The previous row no longer owes its body.  The cancel is queued rather than sent here:
+        // ClearPreview and PreparePreview both run on the UI thread, and the status worker owns
+        // the only status connection.
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->inFlightDocumentPreviewRequestId != 0) {
+                if (implementation->pendingPreviewCancels.size() < MaxPendingPreviewCancels) {
+                    implementation->pendingPreviewCancels.push_back(
+                        implementation->inFlightDocumentPreviewRequestId);
+                }
+                implementation->inFlightDocumentPreviewRequestId = 0;
+            }
+        }
+        implementation->signal.notify_all();
         if (implementation->documentPreviewTimer) {
             implementation->documentPreviewTimer.Stop();
+        }
+        if (implementation->documentPreviewDeadlineTimer) {
+            implementation->documentPreviewDeadlineTimer.Stop();
         }
         if (implementation->pdfPageTimer) {
             implementation->pdfPageTimer.Stop();
@@ -8102,8 +8191,42 @@ namespace winrt::OmniRepere::implementation
             std::wstring error;
             bool ok = false;
             const auto ipcAt = std::chrono::steady_clock::now();
+            // v33 KI-06: the deadline starts when the frame leaves, not when the answer arrives.
+            // A daemon that stalls never calls back, so the id has to be captured on the send side.
+            const std::uint64_t requestGeneration = request.generation;
+            const std::uint64_t requestObjectId = request.hit.objectId;
+            const std::wstring requestPath = request.hit.path;
+            // onSent runs synchronously on this worker thread right after the frame leaves, so the
+            // id it hands back is the one this iteration has to reason about.
+            std::uint64_t sentRequestId = 0;
             try {
-                ok = client.RequestDocumentPreview(wire, content, error);
+                ok = client.RequestDocumentPreview(wire, content, error,
+                    [this, requestGeneration, requestObjectId, requestPath,
+                        &sentRequestId](std::uint64_t requestId)
+                    {
+                        sentRequestId = requestId;
+                        PostToUi([this, requestGeneration, requestObjectId, requestPath, requestId]
+                        {
+                            if (!implementation) {
+                                return;
+                            }
+                            std::lock_guard lock{ implementation->mutex };
+                            if (implementation->exitRequested || !implementation->previewActive
+                                || requestGeneration != implementation->previewGeneration
+                                || implementation->previewHit.objectId != requestObjectId
+                                || implementation->previewPath != requestPath) {
+                                return;
+                            }
+                            implementation->inFlightDocumentPreviewRequestId = requestId;
+                            implementation->documentPreviewDeadlineAt =
+                                std::chrono::steady_clock::now()
+                                + std::chrono::milliseconds{ DefaultPreviewDeadlineMs };
+                            if (implementation->documentPreviewDeadlineTimer) {
+                                implementation->documentPreviewDeadlineTimer.Stop();
+                                implementation->documentPreviewDeadlineTimer.Start();
+                            }
+                        });
+                    });
             }
             catch (...) {
                 // The column falls back to a fixed sentence; a transport failure is a missing
@@ -8114,9 +8237,9 @@ namespace winrt::OmniRepere::implementation
             omni::diag::LatencyLog::Instance().Phase("preview.document.ipc",
                 std::chrono::steady_clock::now() - ipcAt, ok ? 1u : 0u);
             PostToUi([this, generation = request.generation, hit = std::move(request.hit),
-                content = std::move(content), ok]
+                content = std::move(content), ok, requestId = sentRequestId]
             {
-                PresentDocumentPreview(generation, hit, content, ok);
+                PresentDocumentPreview(generation, hit, content, ok, requestId);
             });
         }
     }
@@ -8126,7 +8249,7 @@ namespace winrt::OmniRepere::implementation
     }
 
     void MainWindow::PresentDocumentPreview(std::uint64_t generation, SearchResult const& hit,
-        omni::ipc::DocumentPreviewContent const& content, bool ok)
+        omni::ipc::DocumentPreviewContent const& content, bool ok, std::uint64_t requestId)
     {
         if (!implementation) {
             return;
@@ -8166,6 +8289,14 @@ namespace winrt::OmniRepere::implementation
                 || implementation->previewPath != hit.path) {
                 return;
             }
+            // v33: a body that belongs to a superseded request for this same row is dropped.  Zero
+            // is not a mismatch: it means the local deadline already fired and cleared the slot, and
+            // the daemon's terminal Tier-0 answer is still the right body for this row.
+            if (implementation->inFlightDocumentPreviewRequestId != 0
+                && requestId != implementation->inFlightDocumentPreviewRequestId) {
+                return;
+            }
+            implementation->inFlightDocumentPreviewRequestId = 0;
             implementation->documentPreviewView = std::move(view);
             // PR-5.2: the geometry rides with the same reply, and keeping it here is what lets the
             // frames draw whether this answer beat the raster or arrived after it.
@@ -8174,6 +8305,9 @@ namespace winrt::OmniRepere::implementation
             implementation->documentPreviewObjectId = hit.objectId;
             implementation->documentPreviewPath = hit.path;
             implementation->documentPreviewShown = true;
+        }
+        if (implementation->documentPreviewDeadlineTimer) {
+            implementation->documentPreviewDeadlineTimer.Stop();
         }
         if (auto preview = DetailsPreview()) {
             // The body goes in through the element the XAML already declares rather than through
@@ -9972,10 +10106,12 @@ namespace winrt::OmniRepere::implementation
         }
         std::deque<std::uint64_t> cancels;
         std::deque<std::uint32_t> controls;
+        std::deque<std::uint64_t> previewCancels;
         {
             std::lock_guard lock{ implementation->mutex };
             cancels.swap(implementation->pendingCancels);
             controls.swap(implementation->pendingControls);
+            previewCancels.swap(implementation->pendingPreviewCancels);
         }
         for (const std::uint64_t requestId : cancels) {
             try {
@@ -9984,6 +10120,15 @@ namespace winrt::OmniRepere::implementation
             catch (...) {
                 // 9: cancelling a superseded request is best-effort; late results are
                 // already rejected by the search generation guard.
+            }
+        }
+        for (const std::uint64_t requestId : previewCancels) {
+            try {
+                client.CancelDocumentPreview(requestId);
+            }
+            catch (...) {
+                // v33: the daemon's own deadline still answers the request, so a lost cancel only
+                // costs the parser the work it was already doing.
             }
         }
         for (const std::uint32_t command : controls) {
@@ -10006,7 +10151,7 @@ namespace winrt::OmniRepere::implementation
         // pipe could answer, for the whole life of the process - hidden launcher
         // included - and every poll is a forwarded ingest-plane round trip whose
         // handler scans the durable heavy queue.
-        if (!cancels.empty() || !controls.empty()) {
+        if (!cancels.empty() || !controls.empty() || !previewCancels.empty()) {
             PostToUi([this] { RefreshStatus(); });
         }
     }
@@ -10805,6 +10950,7 @@ namespace winrt::OmniRepere::implementation
                     return implementation->exitRequested
                         || implementation->statusGeneration != generation
                         || !implementation->pendingCancels.empty()
+                        || !implementation->pendingPreviewCancels.empty()
                         || !implementation->pendingControls.empty();
                 });
                 if (implementation->exitRequested) {
@@ -10851,6 +10997,7 @@ namespace winrt::OmniRepere::implementation
                         return implementation->exitRequested
                             || implementation->statusGeneration != generation
                             || !implementation->pendingCancels.empty()
+                            || !implementation->pendingPreviewCancels.empty()
                             || !implementation->pendingControls.empty();
                     });
                 }

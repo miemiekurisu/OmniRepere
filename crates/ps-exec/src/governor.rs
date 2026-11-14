@@ -166,23 +166,6 @@ pub fn idle_index_allowed(idle_only: bool, cpu_busy: Option<f32>) -> bool {
     !idle_only || cpu < IDLE_ONLY_CPU_CEILING
 }
 
-/// Host-wide busy fraction *including* this process, from two counter
-/// samples. The idle gate uses this (a machine is only "idle" when nothing,
-/// including us, is busy); the tier governor keeps the self-excluded figure
-/// so its own indexing never reads as user load.
-#[must_use]
-pub fn total_busy_from_samples(
-    prev: crate::cpu_load::CpuSample,
-    now: crate::cpu_load::CpuSample,
-) -> Option<f32> {
-    let delta_idle = now.idle.checked_sub(prev.idle)?;
-    let delta_total = now.total.checked_sub(prev.total)?;
-    if delta_total == 0 {
-        return None;
-    }
-    Some((1.0f32 - (delta_idle as f32 / delta_total as f32)).clamp(0.0, 1.0))
-}
-
 /// Cached idle-gate CPU sample with a hard probe interval.
 ///
 /// The engine calls [`IdleProbe::due`] on every maintenance tick but only
@@ -1984,65 +1967,6 @@ mod tests {
         // subtraction keeps the cached sample until a full interval elapses.
         assert!(!probe.due(0));
         assert_eq!(probe.cached(), Some(0.2));
-    }
-
-    #[test]
-    fn total_busy_fraction_covers_boundaries_and_bad_counters() {
-        use crate::cpu_load::CpuSample;
-        let base = CpuSample {
-            idle: 0,
-            total: 0,
-            self_busy: 0,
-        };
-        // 300 idle / 1_000 total -> 70% busy.
-        let idle_mode = CpuSample {
-            idle: 300,
-            total: 1_000,
-            self_busy: 0,
-        };
-        assert_eq!(total_busy_from_samples(base, idle_mode), Some(0.7f32));
-        // 700 idle -> 30% busy (the idle-only ceiling boundary).
-        let at_ceiling = CpuSample {
-            idle: 700,
-            total: 1_000,
-            self_busy: 0,
-        };
-        let busy = total_busy_from_samples(base, at_ceiling).expect("sample");
-        assert!((busy - 0.3).abs() < 1e-6, "{busy}");
-        assert!(busy >= IDLE_ONLY_CPU_CEILING);
-        // Fully idle and fully busy clamp to 0.0 / 1.0.
-        let fully_idle = CpuSample {
-            idle: 1_000,
-            total: 1_000,
-            self_busy: 0,
-        };
-        assert_eq!(total_busy_from_samples(base, fully_idle), Some(0.0));
-        let fully_busy = CpuSample {
-            idle: 0,
-            total: 1_000,
-            self_busy: 0,
-        };
-        // (base has total 0, so fully_busy is a full 1_000-tick busy window.)
-        assert_eq!(total_busy_from_samples(base, fully_busy), Some(1.0));
-        // A stalled counter window answers None, never a bogus 0%.
-        let stalled = CpuSample {
-            idle: 5,
-            total: 0,
-            self_busy: 0,
-        };
-        assert_eq!(total_busy_from_samples(stalled, stalled), None);
-        // Backwards counters (stale/rolled) answer None instead of wrapping.
-        let later = CpuSample {
-            idle: 10,
-            total: 1_000,
-            self_busy: 0,
-        };
-        let backwards = CpuSample {
-            idle: 0,
-            total: 999,
-            self_busy: 0,
-        };
-        assert_eq!(total_busy_from_samples(later, backwards), None);
     }
 
     #[test]

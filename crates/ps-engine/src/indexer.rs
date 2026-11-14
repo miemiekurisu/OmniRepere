@@ -6779,7 +6779,7 @@ mod tests {
         write_file(&root, "visible.txt", "visible text");
         let indexer = make_indexer("census-published", &root);
 
-        // A fresh indexer has not walked the tree, so xpected_files is the
+        // A fresh indexer has not walked the tree, so expected_files is the
         // zero of an unregistered root and must never be used as a denominator
         // (KI-2026-11-08 startup frame).
         assert!(!indexer.census_published());

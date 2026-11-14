@@ -1,6 +1,7 @@
 #pragma once
 #include "SettingsWindow.g.h"
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace winrt::OmniRepere::implementation
@@ -90,6 +91,14 @@ namespace winrt::OmniRepere::implementation
         // two disagree (KI-2026-11-09 startup race).  It stays empty when IndexStatus could
         // not be read, because a failed probe is not evidence that the roots changed.
         std::wstring rootSignature;
+
+        // KI-2026-11-14-01 idle-only ingest policy, read back from IndexStatus.  `idleWait`
+        // is true while the daemon is holding ingest because the machine is busy;
+        // `cpuBusyPercent` is absent when the peer could not sample it.
+        bool idleOnly = false;
+        bool idleWait = false;
+        std::optional<std::uint8_t> cpuBusyPercent;
+        std::uint64_t idleProbeIntervalSecs = 300;
     };
 
     struct SettingsWindow : SettingsWindowT<SettingsWindow>
@@ -165,7 +174,8 @@ namespace winrt::OmniRepere::implementation
         // Runtime analysis lanes.  LLM and CLIP are the expensive lanes, so they stay off
         // until the user opts in here; video ASR is disabled by the number zero.
         void SubmitSetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
-            std::uint64_t videoAsrSeconds, bool concepts, std::wstring captionPrompt);
+            std::uint64_t videoAsrSeconds, bool concepts, bool idleOnly,
+            std::wstring captionPrompt);
         // The prompt box owns its own save button, so a wording change does not have to
         // ride on a lanes write that would restate values the user may not have looked at.
         void SubmitSetCaptionPrompt(std::wstring captionPrompt);

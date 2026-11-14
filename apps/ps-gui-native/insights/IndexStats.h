@@ -208,7 +208,7 @@ namespace omni::insights
         return hash;
     }
 
-    // nabled may be shorter than paths; a missing flag counts as disabled rather than
+    // Enabled may be shorter than paths; a missing flag counts as disabled rather than
     // reading past the end.  Returns "<root count>#<digest>", which is fixed-width, so the
     // snapshot never carries the paths themselves.
     inline std::wstring RootSetSignature(std::vector<std::wstring> const& paths,

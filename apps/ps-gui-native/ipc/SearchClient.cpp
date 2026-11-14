@@ -600,12 +600,20 @@ namespace omni::ipc
         // pooled handle to a dead plane must not survive for the next request to reuse.
         ControlReply RequestControl(std::uint16_t requestType, std::vector<std::uint8_t> const& payload,
             bool hangUp = false,
-            std::chrono::milliseconds timeout = std::chrono::milliseconds{ DefaultControlTimeoutMs })
+            std::chrono::milliseconds timeout = std::chrono::milliseconds{ DefaultControlTimeoutMs },
+            std::function<void(std::uint64_t)> const& onSent = {})
         {
             const Deadline deadline = DeadlineAfter(timeout);
             const std::uint64_t requestId = RequestSequence.fetch_add(1, std::memory_order_relaxed);
             PooledPipe pipe{ deadline };
             Transmit(pipe, BuildFrame(requestType, requestId, payload), deadline);
+            // KI-2026-11-14-05: the preview deadline has to be armed from the
+            // moment the frame leaves, not from the reply.  Bounding a daemon
+            // that never answers is exactly the case this exists for, and the
+            // request id is only knowable here.
+            if (onSent) {
+                onSent(requestId);
+            }
             std::uint16_t messageType = 0;
             std::uint64_t replyId = 0;
             std::vector<std::uint8_t> response;
@@ -1214,6 +1222,24 @@ namespace omni::ipc
             ByteWriter writer;
             writer.Varint(RequestCancelSearch);
             writer.Varint(requestId);
+            return writer.Bytes();
+        }
+
+        std::vector<std::uint8_t> EncodeCancelDocumentPreview(std::uint64_t requestId)
+        {
+            ByteWriter writer;
+            writer.Varint(RequestCancelDocumentPreview);
+            writer.Varint(requestId);
+            return writer.Bytes();
+        }
+
+        std::vector<std::uint8_t> EncodeSetIdlePolicy(bool idleOnly, std::uint64_t intervalSecs)
+        {
+            ByteWriter writer;
+            writer.Varint(RequestIndexControl);
+            writer.Varint(IndexActionSetIdlePolicy);
+            writer.Varint(idleOnly ? 1 : 0);
+            writer.Varint(intervalSecs);
             return writer.Bytes();
         }
 
@@ -1990,6 +2016,24 @@ namespace omni::ipc
         status.parseFailuresSaturated = reader.Byte() != 0;
         status.extractErrorsSession = reader.Varint();
         status.parseFailureKnown = true;
+        // KI-2026-11-14-01 idle-policy tail.  A v32 daemon ends right here and
+        // keeps the defaults above ("policy off, probe every 300 s"); a frame
+        // that stops inside this group still trips the reader's truncation
+        // check.  postcard models `Option<u8>` as one presence byte followed by
+        // the value, so the presence byte is read on its own.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.idleOnly = reader.Byte() != 0;
+        status.idleWait = reader.Byte() != 0;
+        if (reader.Byte() != 0) {
+            const std::uint64_t raw = reader.Varint();
+            if (raw > 100) {
+                throw std::runtime_error{ "IPC cpu busy percent is invalid" };
+            }
+            status.cpuBusyPercent = static_cast<std::uint8_t>(raw);
+        }
+        status.idleProbeIntervalSecs = reader.Varint();
         return status;
     }
 
@@ -1999,6 +2043,15 @@ namespace omni::ipc
             throw std::invalid_argument{ "request id is required" };
         }
         RequestControl(CancelSearchRequestMessageType, EncodeCancelSearch(requestId));
+    }
+
+    void SearchClient::CancelDocumentPreview(std::uint64_t requestId)
+    {
+        if (requestId == 0) {
+            throw std::invalid_argument{ "request id is required" };
+        }
+        RequestControl(CancelDocumentPreviewRequestMessageType,
+            EncodeCancelDocumentPreview(requestId));
     }
 
     std::vector<std::wstring> SearchClient::Capabilities()
@@ -2239,6 +2292,19 @@ namespace omni::ipc
                 EncodeIndexControlAnalysisLanes(
                     l2, l2Clip, videoFrames, videoAsrSeconds, concepts)),
             L"analysis lanes");
+    }
+
+    std::wstring SearchClient::SetIdlePolicy(bool idleOnly, std::uint64_t intervalSecs)
+    {
+        // The daemon clamps this too, but refusing here keeps an out-of-range
+        // value off the wire.  The GUI always sends the 300 s floor.
+        if (intervalSecs < 300 || intervalSecs > 3600) {
+            throw std::invalid_argument{ "idle probe interval is out of range" };
+        }
+        return ReadIndexControlAck(
+            RequestControl(IndexControlRequestMessageType,
+                EncodeSetIdlePolicy(idleOnly, intervalSecs)),
+            L"idle policy");
     }
 
     std::optional<FileNote> SearchClient::GetFileNote(std::wstring const& path, std::wstring& error)
@@ -2517,7 +2583,8 @@ namespace omni::ipc
     }
 
     bool SearchClient::RequestDocumentPreview(DocumentPreviewRequest const& request,
-        DocumentPreviewContent& content, std::wstring& error)
+        DocumentPreviewContent& content, std::wstring& error,
+        std::function<void(std::uint64_t)> const& onSent)
     {
         error.clear();
         content = DocumentPreviewContent{};
@@ -2555,7 +2622,8 @@ namespace omni::ipc
                 break;
             }
             ControlReply reply = RequestControl(DocumentPreviewRequestMessageType,
-                EncodeDocumentPreview(request));
+                EncodeDocumentPreview(request), false,
+                std::chrono::milliseconds{ DefaultControlTimeoutMs }, onSent);
             if (reply.messageType != DocumentPreviewReplyMessageType) {
                 throw std::runtime_error{ "unexpected IPC document preview response" };
             }

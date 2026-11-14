@@ -242,7 +242,7 @@ namespace winrt::OmniRepere::implementation
         // group may hold several paths under one object id; a stale body is dropped rather than
         // painted onto another row.
         void PresentDocumentPreview(std::uint64_t generation, omni::ipc::SearchResult const& hit,
-            omni::ipc::DocumentPreviewContent const& content, bool ok);
+            omni::ipc::DocumentPreviewContent const& content, bool ok, std::uint64_t requestId);
         // PR-3: the page raster lane.  A PDF hit carries a 1-based page number, and the inspector
         // draws that page beside the excerpt.  The request is newest-wins exactly like the document
         // lane; the worker renders off the UI thread and the UI thread only copies pixels.

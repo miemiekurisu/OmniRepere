@@ -413,3 +413,29 @@ gated by `SIGNAL_SAMPLE_WINDOW`), which issues one `GetSystemTimes` plus one
 idle gate's probe and costs no measurable CPU. If the stop side were moved to
 the 300 s cadence as well, pause latency would grow to up to 5 minutes; that
 is a config change, not an architecture change, and it is not adopted here.
+
+### Addendum: Round 53 — idle gate and preview cancellation shipped (2026-11-14)
+
+Decision record (implementation complete, unit-tested):
+
+- Idle-only gate: ON advances ingest only while cached host CPU is < 0.30;
+  OFF advances while < 0.90; both park at >= 0.90. Query and IO pools are
+  never gated. Unknown CPU parks idle-only work.
+- "Host CPU" means the host total excluding the OmniRepere process tree
+  (`cpu_busy_excluding_self_percent`), so our own indexing cannot raise the
+  reading that parks indexing. The gate latches the same 2 s
+  `SignalSampler` sample the tier governor uses; it performs no extra OS
+  read and re-latches only once per probe interval.
+- Probe cadence: one latched sample per `idle_probe_interval_secs`, clamped to
+  [300, 3600]; the cached value is reused between probes and the gate never
+  reads the OS itself. `SignalSampler`'s 2 s window remains tier-hysteresis
+  only. This supersedes the Round 45 "stop within ~6 s" note for the gate:
+  both directions now share the 300 s probe, per the user's no-busy-poll rule.
+- Durable state: state-plane rows `policy/idle_only` and
+  `policy/idle_probe_interval_secs`; no search-schema change, no reindex.
+- Transport: `IndexAction::SetIdlePolicy` under the existing MSG 22
+  index-control request returns Ack; status adds trailing `idle_only`,
+  `idle_wait`, `cpu_busy_percent`, `idle_probe_interval_secs`.
+- Preview: protocol minor 33, MSG 106 `CancelDocumentPreview` (postcard index
+  70), dedicated 64-entry registry, 2500 ms deadline clamped [1000, 5000].
+  Cancel/timeout answers a terminal Tier-0 preview frame, never an IPC error.

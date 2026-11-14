@@ -130,6 +130,8 @@ namespace winrt::OmniRepere::implementation
             bool videoFrames = true;
             std::uint64_t videoAsrSeconds = omni::insights::DefaultVideoAsrSeconds;
             bool concepts = true;
+            // KI-2026-11-14-01: rides on the same panel commit as the lanes.
+            bool idleOnly = false;
             // Requirement B: the caption prompt rides on the same click as the lanes, because
             // one click commits the whole visible panel.  An empty value is not a prompt: it
             // is the request to delete the row so the shipped default comes back.
@@ -651,6 +653,10 @@ namespace winrt::OmniRepere::implementation
                 snapshot.heavyDoneSaturated = index.heavyDoneSaturated;
                 snapshot.heavyEnabled = index.heavyEnabled;
                 snapshot.paused = index.paused;
+                snapshot.idleOnly = index.idleOnly;
+                snapshot.idleWait = index.idleWait;
+                snapshot.cpuBusyPercent = index.cpuBusyPercent;
+                snapshot.idleProbeIntervalSecs = index.idleProbeIntervalSecs;
                 snapshot.detail = L"索引服务已连接 · 服务版本 " + version;
             }
             catch (std::exception const& error) {
@@ -769,7 +775,7 @@ namespace winrt::OmniRepere::implementation
     {
         InitializeComponent();
         if (StatusBar() == nullptr) {
-            const std::array<const wchar_t*, 61> controlNames{
+            const std::array<const wchar_t*, 62> controlNames{
                 L"StatusBar", L"ServiceDot", L"StatusText", L"IndexProgressText",
                 L"LightProgressBar", L"HeavyLanePanel", L"HeavyProgressText",
                 L"HeavyProgressBar",
@@ -786,7 +792,8 @@ namespace winrt::OmniRepere::implementation
                 L"ClearPreviewCacheButton", L"DiagnosticsButton", L"DiagnosticsExpander",
                 L"DiagnosticsBox",
                 L"ExportDiagnosticsButton", L"RebuildIndexButton",
-                L"AnalysisMasterToggle", L"AnalysisLlmToggle", L"AnalysisClipToggle",
+                L"AnalysisMasterToggle", L"AnalysisIdleOnlyToggle", L"AnalysisLlmToggle",
+                L"AnalysisClipToggle",
                 L"AnalysisVideoFramesToggle", L"AnalysisAsrBox", L"AnalysisConceptsToggle",
                 L"AnalysisCaptionPromptBox",
                 L"SaveAnalysisLanesButton",
@@ -901,6 +908,7 @@ namespace winrt::OmniRepere::implementation
                 std::optional<bool> videoFrames;
                 std::optional<std::uint64_t> videoAsrSeconds;
                 std::optional<bool> concepts;
+                std::optional<bool> idleOnly;
                 std::optional<std::wstring> captionPrompt;
                 std::optional<std::wstring> diagnostics;
                 // The service strip travels as one snapshot so the lamp, the progress line and
@@ -978,6 +986,7 @@ namespace winrt::OmniRepere::implementation
                         videoFrames = indexStatus.videoFrames;
                         videoAsrSeconds = indexStatus.videoAsrSeconds;
                         concepts = indexStatus.concepts;
+                        idleOnly = indexStatus.idleOnly;
                         {
                             // An absent row means the shipped default is the policy in force,
                             // so the box shows that default rather than an empty editor that
@@ -1376,17 +1385,22 @@ namespace winrt::OmniRepere::implementation
                         // turns into a visible failure instead of a satisfied checkmark.
                         client.SetAnalysisLanes(action.l2, action.l2Clip, action.videoFrames,
                             action.videoAsrSeconds, action.concepts);
+                        // The ack is not the authority for the idle policy either: write it,
+                        // then verify the stored bit with the same read-back below.
+                        client.SetIdlePolicy(action.idleOnly, 300);
                         omni::ipc::IndexStatus const stored = client.GetIndexStatus();
                         l2 = stored.l2;
                         l2Clip = stored.l2Clip;
                         videoFrames = stored.videoFrames;
                         videoAsrSeconds = stored.videoAsrSeconds;
                         concepts = stored.concepts;
+                        idleOnly = stored.idleOnly;
                         bool accepted = stored.l2 == action.l2
                             && stored.l2Clip == action.l2Clip
                             && stored.videoFrames == action.videoFrames
                             && stored.videoAsrSeconds == action.videoAsrSeconds
-                            && stored.concepts == action.concepts;
+                            && stored.concepts == action.concepts
+                            && stored.idleOnly == action.idleOnly;
                         if (action.captionPrompt.has_value()) {
                             // The daemon trims what it stores and the panel trimmed the draft
                             // before sending, so comparing the strings is exact.  An empty
@@ -1400,11 +1414,11 @@ namespace winrt::OmniRepere::implementation
                                 : storedPrompt;
                         }
                         if (accepted) {
-                            status = L"高级分析设置已保存；只影响之后索引的文件，已有文件请重新扫描。";
+                            status = L"高级分析设置已保存；空闲索引策略已保存；只影响之后索引的文件，已有文件请重新扫描。";
                         }
                         else {
                             isError = true;
-                            status = L"后台没有接受高级分析设置，已回读当前状态。";
+                            status = L"后台没有接受高级分析或空闲索引设置，已回读当前状态。";
                         }
                         break;
                     }
@@ -1545,7 +1559,7 @@ namespace winrt::OmniRepere::implementation
                     fuzzySearch, semanticSearch, modeIndex, includeHidden, paused,
                     themeIndex, densityIndex, historyEnabled, historyRetentionDays,
                     previewDefault, previewRemember, previewHoverDelayMs, blurHide, invokeSelectAll,
-                    l2, l2Clip, videoFrames, videoAsrSeconds, concepts,
+                    l2, l2Clip, videoFrames, videoAsrSeconds, concepts, idleOnly,
                     captionPrompt,
                     diagnostics,
                     raisePreferencesChanged,
@@ -1642,6 +1656,9 @@ namespace winrt::OmniRepere::implementation
                     }
                     if (concepts.has_value()) {
                         window->AnalysisConceptsToggle().IsOn(*concepts);
+                    }
+                    if (idleOnly.has_value()) {
+                        window->AnalysisIdleOnlyToggle().IsOn(*idleOnly);
                     }
                     if (captionPrompt.has_value()) {
                         window->AnalysisCaptionPromptBox().Text(
@@ -1916,7 +1933,8 @@ namespace winrt::OmniRepere::implementation
         // malformed ASR number must not block the one action the operator asked for.  The
         // prompt is not a lane, so the same click still commits it.
         if (!AnalysisMasterToggle().IsOn()) {
-            SubmitSetAnalysisLanes(false, false, false, 0, false, std::move(prompt));
+            SubmitSetAnalysisLanes(false, false, false, 0, false,
+                AnalysisIdleOnlyToggle().IsOn(), std::move(prompt));
             return;
         }
         const std::optional<std::uint64_t> seconds =
@@ -1929,6 +1947,7 @@ namespace winrt::OmniRepere::implementation
         }
         SubmitSetAnalysisLanes(AnalysisLlmToggle().IsOn(), AnalysisClipToggle().IsOn(),
             AnalysisVideoFramesToggle().IsOn(), *seconds, AnalysisConceptsToggle().IsOn(),
+            AnalysisIdleOnlyToggle().IsOn(),
             std::move(prompt));
     }
 
@@ -2416,7 +2435,8 @@ namespace winrt::OmniRepere::implementation
     }
 
     void SettingsWindow::SubmitSetAnalysisLanes(bool l2, bool l2Clip, bool videoFrames,
-        std::uint64_t videoAsrSeconds, bool concepts, std::wstring captionPrompt)
+        std::uint64_t videoAsrSeconds, bool concepts, bool idleOnly,
+        std::wstring captionPrompt)
     {
         if (videoAsrSeconds > insights::MaximumVideoAsrSeconds) {
             return;
@@ -2428,6 +2448,7 @@ namespace winrt::OmniRepere::implementation
         action.videoFrames = videoFrames;
         action.videoAsrSeconds = videoAsrSeconds;
         action.concepts = concepts;
+        action.idleOnly = idleOnly;
         action.captionPrompt = std::move(captionPrompt);
         SettingsSubmitHelper::Submit(*this, std::move(action), L"正在应用高级分析设置…");
     }
@@ -2670,7 +2691,26 @@ namespace winrt::OmniRepere::implementation
             snapshot.paused,
             snapshot.censusPending,
             snapshot.censusSettled);
-        IndexProgressText().Text(winrt::hstring{ light });
+        // KI-2026-11-14-01: the idle policy is a state, not an action.  Only a connected
+        // daemon with idle-only enabled has something to say; every other combination
+        // leaves the existing line untouched.
+        std::wstring progress = light;
+        std::wstring idleNote;
+        if (snapshot.connected && snapshot.idleOnly) {
+            if (!snapshot.idleWait) {
+                idleNote = L"空闲索引已启用";
+            }
+            else if (snapshot.cpuBusyPercent.has_value()) {
+                idleNote = L"空闲索引等待（CPU "
+                    + std::to_wstring(static_cast<unsigned>(*snapshot.cpuBusyPercent))
+                    + L"%）";
+            }
+            else {
+                idleNote = L"空闲索引等待系统空闲";
+            }
+            progress += L" · " + idleNote;
+        }
+        IndexProgressText().Text(winrt::hstring{ progress });
         // Each lane owns a bar drawn from the same pure fraction as its sentence, so the
         // two percentages cannot drift apart and a lane with no honest denominator has no
         // bar at all.  This is the visual half of "light and heavy progress are separate".
@@ -2725,8 +2765,17 @@ namespace winrt::OmniRepere::implementation
         // SetToolTip rather than the XAML attached-property read: the projection exposes the
         // attached property only as Get/Set, and a null value is how the tip gets cleared again
         // once a failure reason turns into a healthy line.
-        winrt::Windows::Foundation::IInspectable const tip = snapshot.detail.empty()
-            ? nullptr : winrt::box_value(winrt::hstring{ snapshot.detail });
+        // Keep the service detail and fold in the idle state, so hovering the line
+        // explains why ingest is holding back instead of only naming the version.
+        std::wstring tooltip = snapshot.detail;
+        if (!idleNote.empty()) {
+            if (!tooltip.empty()) {
+                tooltip += L"\n";
+            }
+            tooltip += idleNote;
+        }
+        winrt::Windows::Foundation::IInspectable const tip = tooltip.empty()
+            ? nullptr : winrt::box_value(winrt::hstring{ tooltip });
         Microsoft::UI::Xaml::Controls::ToolTipService::SetToolTip(IndexProgressText(), tip);
 
         // The rows are painted from the initial Load and from mutation replies; the probe is
@@ -2792,6 +2841,9 @@ namespace winrt::OmniRepere::implementation
         ExportDiagnosticsButton().IsEnabled(!busy);
         RebuildIndexButton().IsEnabled(!busy);
         AnalysisMasterToggle().IsEnabled(!busy);
+        // Idle-only indexing is independent of the analysis master: it must stay
+        // reachable while deep analysis is off, and it only follows the busy flag.
+        AnalysisIdleOnlyToggle().IsEnabled(!busy);
         // Children follow both flags: a busy window parks them, and an off master keeps
         // them parked after the worker releases the panel.
         const bool lanesEditable = !busy && AnalysisMasterToggle().IsOn();
@@ -3026,6 +3078,11 @@ namespace winrt::OmniRepere::implementation
         else if (name == L"AnalysisMasterToggle") {
             AnalysisMasterToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
             AnalysisMasterToggle().Toggled({ self, &SettingsWindow::OnAnalysisMasterToggled });
+        }
+        else if (name == L"AnalysisIdleOnlyToggle") {
+            // No Toggled handler: Save commits the switch, and Load paints it, so a
+            // programmatic backfill cannot trigger a write-back loop.
+            AnalysisIdleOnlyToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
         }
         else if (name == L"AnalysisClipToggle") {
             AnalysisClipToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
