@@ -42,6 +42,7 @@
 | KI-2026-11-14-04 | “另有 X 个文件”点击不能展开全部重复（只 pin 当前组，协议上限 64） | P2 | 已记录（未修改） |
 | KI-2026-11-14-05 | 文档预览没有取消请求，选择变化后旧预览仍占后端解析线程 | P1 | 已记录（未修改） |
 | KI-2026-11-14-06 | 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析 | P1 | 已记录（未修改） |
+| KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（未修改） |
 
 ---
 
@@ -2776,3 +2777,23 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 影响：个别异常文件可让预览长时间 pending；与 KI-2026-11-14-05 叠加后更难恢复。
 - 修复方向：为 Tier 1 重解析设置 2–3 s 软预算，在抽取前后与片段选择循环中检查截止时间与取消令牌；到期限返回“超时/已取消”终态并回退 Tier 0 片段；在 ZIP/PDF 条目循环中加协作式检查点；明确记录 OS 级单次解析不可中断的边界。
 - 验收要点：超时在预算 ±20% 内返回终态；不产生 IPC 错误风暴；回退内容仍可见；重复选中不累积工作；有实测 cancel-to-stop 与超时延迟数据。
+## KI-2026-11-14-07 — UNC 根目录 watcher 在网络中断后不重建
+
+- 严重性：P2（数据不丢，但近实时性丢失且无可观测状态）
+- 发现时间：2026-11-14 10:06 CST（来自 staging `data/logs/indexd.log` 与 `_tmp/monitor/2026-11-13/errors.csv`）
+- 状态：**已记录（未修改）**
+- 现象：03:58:27Z（= 11-14 03:58 CST）四个 UNC 根目录同时报
+  `ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory ...: 64`，
+  之后日志再无 watcher 重建记录；`ps.exe index-status` 仍显示 `offline=no`、`census_settled=true`。
+- 证据：`errors.csv` 2026-11-14 仅 4 条 ERROR，全部为同一秒、同一 `ReadDirectoryChangesW` 失败；目标根为
+  `\\?\UNC\192.168.2.100\storage\OneDrive`、`...\Library\电影\Other\zhcn`、
+  `...\Library\电影3\Paranormal Activity (2007)`、`...\dailyUse\data1\complete\music`。
+- 根因：Windows 错误码 64 = `ERROR_NETNAME_DELETED`（网络名已不可用）。`notify` 在 SMB 断开时使 watcher 失效，
+  但当前逻辑只记录错误，没有按根重建 watcher，也没有把该根标记为 `degraded`。
+- 影响：NAS 短暂掉线后，新文件/改名/删除只能等 300 s 轮询 reconcile 才发现；用户看到的是"目录已就绪"，
+  实际近实时监控已失效。索引完整性不受影响。
+- 修复方向：watcher 失败后按根进入退避重建（上限与退避有界，例如 5 s→60 s，最多 N 次），重建期间该根
+  状态显示为 `degraded`；连续失败转为纯轮询并上报 `watch_degraded_roots` 计数；网络恢复事件或下一次
+  轮询成功时重置退避。不要把 64 静默吞掉。
+- 验收要点：断开 SMB 后状态行可见 degraded；恢复网络后 watcher 重建且 `watch_degraded_roots` 归零；
+  重建退避有上限，不形成忙循环；watcher 重建不触发重复入队。

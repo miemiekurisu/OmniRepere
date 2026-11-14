@@ -1076,3 +1076,60 @@ picodet 已装载、clip 按需、vlm 按需、asr 已装载。
 
 02/03/04（纯 GUI，可独立验证）→ 05/06（协议 minor 33，需同步 C++ 契约与 wire 夹具）→ 01
 （配置 + 引擎门控，300 s 采样且排除本进程树）。六项均不改索引结构，落地后无需重索引。
+## 27. 10:03 CST 运行读数与 UNC watcher 事件（2026-11-14）
+
+监控进程 PID 62808 持续在跑，本节为只读采样，未重启任何 staging 进程。
+
+### 27.1 进程与索引
+
+| 进程 | PID | Working Set | Private | 累计 CPU |
+|---|---:|---:|---:|---:|
+| OmniRepere | 110248 | 85.6 MB | 142.7 MB | 54.6 s |
+| personal-indexd | 17020 | 76.4 MB | 302.4 MB | 1028.6 s |
+| personal-queryd | 98856 | 123.8 MB | 182.8 MB | 17.3 s |
+| personal-searchd | 82276 | 21.4 MB | 2.1 MB | 0.02 s |
+
+四进程 Private 合计约 630 MB，Working Set 合计约 307 MB；`llama-server` 不在进程表（VLM 按需、空闲卸载）。
+
+索引（10:03:54）：`object_docs=141161`、`content_docs=1293363`、`pending=0`、`heavy=0`、
+`heavy_in_flight=0`、`heavy_done=20557`、`parse_failures=319`、`census_settled=true`、`paused=false`；
+`heavy_saturated=false`、`heavy_done_saturated=false`、`parse_failures_saturated=false`、
+`extract_errors_session=0`；`generations object=45278 content=44768`。
+
+与 08:47 相比：索引计数完全不变（仍为稳态），`parse_failures` 保持 319；
+`personal-indexd` Private +0.4 MB、CPU +87.8 s（约 76 分钟里占用 1.9% 单核，来自 journal/watcher 与轮询）。
+模型 `ready 6/6`：bge 已装载、ocr 按需、picodet 已装载、clip 按需、vlm 按需、asr 已装载。
+根目录 6 个全部 `offline=no`、`census_settled=true`，`expected_total=141300`、`skipped_total=144`。
+
+磁盘 D: 剩余 36,728,836,096 B（约 34.2 GiB）。
+
+### 27.2 新发现：UNC watcher 在网络中断后未重建
+
+`errors.csv` 在 2026-11-14 仅记录 4 条 ERROR，全部为同一秒（03:58:27Z = 03:58 CST）：
+
+```text
+ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory ...: 64
+```
+
+错误码 64 = `ERROR_NETNAME_DELETED`，四个受影响目录都是 UNC 根
+（`OneDrive`、`电影\Other\zhcn`、`电影3\Paranormal Activity (2007)`、`dailyUse\data1\complete\music`）。
+之后 `indexd.log` 没有 watcher 重建记录，而 `index-status` 仍显示 `offline=no`。
+
+结论：NAS 掉线期间 watcher 失效且**静默退化**为 300 s 轮询；索引完整性未受损，但近实时性丢失且用户
+不可见。已登记为 **KI-2026-11-14-07**（P2，建议按根退避重建并把该根标为 `degraded`）。
+同日 127 条 WARN 为 `lopdf` 字体编码告警（`InvalidEncodingDifferenceGlyph`），不影响索引结果。
+
+### 27.3 六项缺口的再次复核（10:06 CST）
+
+源码检索结果与 §26.4 一致，未发生变化：
+
+| 编号 | 复核 |
+|---|---|
+| KI-2026-11-14-01 | `idle_only` / `IdleOnly` 在 `apps`、`crates` 仍 0 命中 |
+| KI-2026-11-14-02 | `多文件操作` / `删除其他重复` / `删除全部` 仍 0 命中 |
+| KI-2026-11-14-03 | `删除当前文件` 仍 0 命中 |
+| KI-2026-11-14-04 | `PinOverflowGroup`（`MainWindow.cpp:6783`）仍只 `SetRowExpanded` |
+| KI-2026-11-14-05 | `CancelDocumentPreview` / `MSG_CANCEL_DOCUMENT_PREVIEW` 仍 0 命中 |
+| KI-2026-11-14-06 | `PREVIEW_WALL_BUDGET` / `preview_wall` 仍 0 命中；`PROTOCOL_MINOR=32` |
+
+六项均位于 GUI/配置/预览层，不改索引结构，修复后无需重索引，冻结压测基线继续有效。
