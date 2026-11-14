@@ -1300,3 +1300,73 @@ staging 制品仍早于 `0c9d774`（GUI 预览正文命中裁剪）：`OmniReper
 
 按风险与独立性排序：02/03/04（纯 GUI）→ 05/06（协议 minor 33，需同步 C++ 契约与 wire 夹具）
 → 01（配置 + 300 s 采样门控）→ 07（UNC watcher 退避重建）。
+
+## 30. 11:47 CST 需求完成度复核（结论不变，新读数）
+
+本节再次回应“看一下之前的要求实现了多少，并注意后追加的一些要求”。复核方式与 §29 相同：
+重新执行源码检索、读取 staging 运行态与监控 CSV，不转发旧结论。生产代码 0 改动，staging
+四进程未重启、未重索引、未中断监控。
+
+### 30.1 结论
+
+| 类别 | 数量 | 说明 |
+|---|---:|---|
+| 已完成并验证 | 34 | §24.3；关键项本轮再次抽查成立 |
+| 部分实现 | 1 | 视频预览仅首帧封面 + 场景字幕（KI-2026-11-14-08） |
+| 完全未实现 | 6 | KI-2026-11-14-01..06，全部 GUI/配置/预览层 |
+| 延后 | 6 | §24.5（用户已同意或不在 beta 承诺） |
+| 待裁决 | 3–4 | §24.6，另有日志轮转大小 |
+
+### 30.2 六项缺口复核（11:45，`git grep` apps crates）
+
+| 检索式 | 命中 | 结论 |
+|---|---:|---|
+| `idle_only` / `IdleOnly` / `只在空闲` / `空闲时索引` | 0 | KI-01 未实现 |
+| `多文件操作` / `删除其他重复` / `删除全部` | 0 | KI-02 未实现 |
+| `删除当前文件` | 0 | KI-03 未实现 |
+| `CancelDocumentPreview` | 0 | KI-05 未实现 |
+| `preview_wall` / `PREVIEW_WALL_BUDGET` | 0 | KI-06 未实现 |
+| `VideoThumb` / `VideoPreview` | 0 | 分段/播放预览未实现 |
+
+KI-04 的“另有 X 个文件”仍未接通：`MainWindow.cpp:6783 PinOverflowGroup` 只做
+`SetRowExpanded`；`ExpandContentGroup` 仅出现在 `ipc/SearchClient.cpp:2420`、
+`ipc/SearchClient.h:562`、`tests/LogicProbe.cpp:9560`，主窗口未调用。
+
+### 30.3 已完成项抽查（仍成立）
+
+| 项 | 证据 |
+|---|---|
+| 文档统计含 txt/htm/html | `insights/TypeFilter.h:64-66` 共 15 种扩展名 |
+| 精确红 / 近似蓝 | `insights/SearchMatchHighlight.h:59`；`MainWindow.cpp:195-198` 按 kind 选 brush，红色优先占重叠 |
+| 长名称 700/2000 ms 滚动 | `insights/Marquee.h:31/33` |
+| 文件夹匹配与优先排序 | `crates/ps-engine/src/folder_fold.rs:161`，边界用例 `:368-404` |
+| 设置页状态灯/进度/服务按钮 | `SettingsWindow.cpp:2638` 绿灯/红灯；`:2677` 轻任务条；`HeavyProgressBar` 独立 |
+| 目录增删自动刷新 | `SettingsWindow.cpp:995/1003/1009` 调 `RefreshServiceSnapshot`；1 Hz 探测 |
+| 提示词/分析总开关/诊断折叠 | `SettingsWindow.xaml` 的 `:645/:553/:679`，`SettingsWindow.cpp:1918/1958` |
+| 预览取消/超时之外的主体 | `crates/ps-engine/src/lib.rs:9814` `document_preview`、`:9928` Tier 0、`:10076` Tier 1；`PdfPageRender.h:16/24` 单页渲染 |
+
+### 30.4 运行读数（11:47 CST）
+
+| 进程 | PID | Working Set | Private | 累计 CPU |
+|---|---:|---:|---:|---:|
+| OmniRepere | 110248 | 84.5 MB | 142.7 MB | 55.72 s |
+| personal-indexd | 17020 | 74.6 MB | 301.7 MB | 1,149.61 s |
+| personal-queryd | 98856 | 123.8 MB | 182.8 MB | 17.52 s |
+| personal-searchd | 82276 | 21.4 MB | 2.1 MB | 0.02 s |
+
+Working Set 合计约 304 MB，Private 合计约 629 MB；`llama-server` 不在进程表，VLM 空闲已卸载。
+索引：`object_docs=141161`、`content_docs=1293363`、`pending=0`、`heavy=0`、`heavy_in_flight=0`、
+`heavy_done=20557`、`parse_failures=319`、`census_settled=true`、`paused=false`、
+`extract_errors_session=0`。模型 `ready 6/6`。监控 CSV 仍在 30 s 节奏写入（11:44:23）。
+磁盘 D: 剩余 34.21 GB；`Release/data` 2,226.3 MB（冻结基线，保留）。
+
+### 30.5 制品与重索引
+
+staging 制品仍为 2026-11-13 22:25:06（GUI）/19:56:41（indexd）/19:56:31（queryd）/
+19:54:24（searchd），不含 `0c9d774` 预览正文裁剪修复。六项缺口均在 GUI/配置/预览层，
+落地后不改索引结构与持久化格式，**不需要重索引**。
+
+### 30.6 下一步
+
+02/03/04（纯 GUI）→ 05/06（协议 minor 33，同步 `ProtocolContract.h`、`SearchClient`、
+LogicProbe 与 wire 夹具）→ 01（配置 + 300 s 采样门控）→ 07（UNC watcher 退避重建）。
