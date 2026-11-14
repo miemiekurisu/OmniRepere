@@ -5,6 +5,8 @@
 #include "insights/PreviewDecode.h"
 #include "insights/PdfPageRender.h"
 #include "insights/DuplicateExpansionCache.h"
+#include "insights/DuplicateFileActions.h"
+#include "insights/FileOperations.h"
 #include "insights/Marquee.h"
 #include "platform/ShellIcons.h"
 #include "MainWindow.g.h"
@@ -177,6 +179,28 @@ namespace winrt::OmniRepere::implementation
         void ShowContextMenuForActiveRow();
         void ShowSelectedContextMenu(omni::insights::MenuAnchor const& anchor);
         void ShowShellContextMenu(omni::insights::MenuAnchor const& anchor);
+        // KI-2026-11-14-02/03: what the duplicate-group menu knew when it opened.  A menu is a
+        // modal pump, and the answer can be replaced while it is up, so every verb acts on this
+        // snapshot rather than on the rows as they stand when the command returns.
+        struct DuplicateMenuState
+        {
+            omni::insights::duplicates::DuplicateActionInput input{};
+            omni::insights::duplicates::GroupToken token{};
+            std::uint64_t generation{ 0 };
+            bool hasToken{ false };
+        };
+        // The group census as the batch already describes it plus whatever the engine has
+        // enumerated for this token.  Nothing when the row names no duplicate group.
+        std::optional<DuplicateMenuState> CaptureDuplicateMenuState(
+            omni::insights::MenuAnchor const& anchor);
+        // Turns one menu verb into bounded physical targets and, after the confirmation, queues
+        // the Recycle call.  A batch verb that has no census is refused and asks the engine for
+        // the missing locations instead of deleting a sample set.
+        void ExecuteDuplicateAction(omni::insights::duplicates::DuplicateAction action,
+            DuplicateMenuState const& state);
+        // A destructive request is never dropped to make room: a full queue refuses the click.
+        bool QueueDuplicateDelete(std::vector<std::wstring> targets, std::uint64_t generation);
+        void DuplicateDeleteWorker();
         // The row the pointer named, with the click point it saw, or the Active Result centre
         // for the keyboard.  Resolved before the popup so the menu cannot drift to another row.
         std::optional<omni::insights::MenuAnchor> MenuAnchorForSlot(int slot,

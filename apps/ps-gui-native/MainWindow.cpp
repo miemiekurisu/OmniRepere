@@ -246,6 +246,11 @@ namespace winrt::OmniRepere::implementation
         constexpr int CommandReveal = 1002;
         constexpr int CommandSystemMenu = 1004;
         constexpr int CommandTerminal = 1003;
+        // KI-2026-11-14-02/03: the duplicate-group verbs.  1005 and 1006 arrive through the
+        // 多文件操作 submenu of a parent row; 1007 is the single-location verb of a copy row.
+        constexpr int CommandDeleteOtherCopies = 1005;
+        constexpr int CommandDeleteAllCopies = 1006;
+        constexpr int CommandDeleteCurrent = 1007;
         constexpr int TrayShow = 0x9001;
         constexpr int TrayHide = 0x9002;
         constexpr int TraySettings = 0x9004;
@@ -1707,6 +1712,17 @@ namespace winrt::OmniRepere::implementation
         };
         std::deque<GroupExpansionRequest> groupExpansionRequests; // guarded by mutex
         std::optional<std::thread> groupExpansionWorker;          // guarded by mutex
+        // KI-2026-11-14-02/03: one Recycle call at a time, four clicks deep at most.  The shell
+        // call runs off the UI thread and never under `mutex`; the queue is only ever touched
+        // under it.  A destructive job carries the generation whose rows asked for it so a reply
+        // that lands after a new query does not refresh the wrong list.
+        struct DuplicateDeleteJob
+        {
+            std::vector<std::wstring> targets;
+            std::uint64_t generation{ 0 };
+        };
+        std::deque<DuplicateDeleteJob> duplicateDeleteRequests; // guarded by mutex
+        std::optional<std::thread> duplicateDeleteWorker;      // guarded by mutex
         std::vector<std::wstring> offlineRootPrefixes;
         std::int64_t hoverObjectId{};
         std::int64_t pinnedObjectId{};
@@ -2168,6 +2184,7 @@ namespace winrt::OmniRepere::implementation
                     }
                 }
                 pdfPageRequests.clear();
+                duplicateDeleteRequests.clear();
             }
             signal.notify_all();
             if (worker) {
@@ -2187,6 +2204,9 @@ namespace winrt::OmniRepere::implementation
             }
             if (groupExpansionWorker) {
                 groupExpansionWorker->join();
+            }
+            if (duplicateDeleteWorker) {
+                duplicateDeleteWorker->join();
             }
             if (pdfPageWorker) {
                 pdfPageWorker->join();
@@ -10277,6 +10297,322 @@ namespace winrt::OmniRepere::implementation
         ShowSelectedContextMenu(*anchor);
     }
 
+    // KI-2026-11-14-02/03: what the duplicate menu has to know before it opens.  The popup is a
+    // modal pump, so the group is captured once here and every verb later acts on this snapshot --
+    // never on "whatever the list says now".  The capture is memory-only: no daemon call, no
+    // filesystem query, so a right-click costs one walk over the visible hits and nothing that a
+    // network volume could stall.
+    std::optional<MainWindow::DuplicateMenuState> MainWindow::CaptureDuplicateMenuState(
+        omni::insights::MenuAnchor const& anchor)
+    {
+        if (!implementation) {
+            return std::nullopt;
+        }
+        // A copy row shares its parent's object id, so the id names the parent hit for both kinds
+        // of row; the path is what separates the physical locations inside the group.
+        std::uint16_t duplicates = 0;
+        std::wstring parentPath;
+        std::optional<insights::duplicates::GroupToken> token;
+        std::vector<GroupSample> samples;
+        std::uint64_t generation = 0;
+        bool found = false;
+        {
+            std::lock_guard lock{ implementation->mutex };
+            generation = implementation->candidateGeneration;
+            const std::uint64_t objectId = static_cast<std::uint64_t>(anchor.objectId);
+            for (SearchResult const& listed : implementation->listedHits) {
+                if (listed.objectId != objectId) {
+                    continue;
+                }
+                duplicates = listed.duplicates;
+                parentPath = listed.path;
+                token = listed.groupToken;
+                samples = listed.duplicateSamples;
+                found = true;
+                break;
+            }
+        }
+        // A row without a wire count names no group, and a row without its own path cannot be one
+        // location of anything.  Both are "no menu", never a guess at a neighbouring row.
+        if (!found || parentPath.empty() || duplicates == 0) {
+            return std::nullopt;
+        }
+
+        DuplicateMenuState state;
+        state.generation = generation;
+        state.hasToken = token.has_value();
+        if (token) {
+            state.token = *token;
+        }
+        insights::duplicates::DuplicateActionInput& input = state.input;
+        // The wire count is the number of *additional* copies, so the group has one more location:
+        // the row itself.  At the engine's storage ceiling the count is a floor, and the batch
+        // verbs must not claim to have enumerated a group the engine stopped recording.
+        input.declaredTotal = static_cast<std::size_t>(duplicates) + 1u;
+        input.groupSaturated =
+            duplicates >= insights::duplicates::kSaturatedAdditionalLocations;
+        input.currentPath = anchor.path;
+        input.currentKey = NormalizePathKey(TrimTrailingSeparators(anchor.path));
+
+        // The caller may hand the parent path and the expanded child paths in any order; identity
+        // is the same normalized key the expansion uses, so one physical file can never become two
+        // targets because its casing or a trailing separator differs.
+        auto addLocation = [&input](std::wstring const& path)
+        {
+            if (path.empty()
+                || input.locations.size() >= insights::duplicates::kMaxDuplicateActionInputs) {
+                return;
+            }
+            insights::duplicates::DuplicateLocation location;
+            location.path = path;
+            location.key = NormalizePathKey(TrimTrailingSeparators(location.path));
+            for (insights::duplicates::DuplicateLocation const& kept : input.locations) {
+                if (insights::duplicates::DuplicateLocationKey(kept) == location.key) {
+                    return;
+                }
+            }
+            input.locations.push_back(std::move(location));
+        };
+
+        addLocation(parentPath);
+        if (token) {
+            // KI-2026-11-14-04 answered this token for this generation, so the cached list is a
+            // census of the group the engine stores and both batch verbs may name it.  Without an
+            // answer the list is only the handful of samples the search reply carried.
+            if (std::vector<insights::duplicates::CopySample> const* cached =
+                    implementation->expansionCache.Find(*token, generation)) {
+                input.expansionComplete = true;
+                for (insights::duplicates::CopySample const& location : *cached) {
+                    addLocation(location.path);
+                }
+            }
+        }
+        if (!input.expansionComplete) {
+            for (GroupSample const& sample : samples) {
+                addLocation(sample.path);
+            }
+        }
+        addLocation(anchor.path);
+        return state;
+    }
+
+    // KI-2026-11-14-02/03: one menu verb, from the captured group to a confirmed Recycle call.
+    // The plan is the only authority on what may be deleted; this function never builds a target
+    // list of its own.
+    void MainWindow::ExecuteDuplicateAction(insights::duplicates::DuplicateAction action,
+        DuplicateMenuState const& state)
+    {
+        if (!implementation) {
+            return;
+        }
+        insights::duplicates::DuplicateActionInput input = state.input;
+        input.action = action;
+        const insights::duplicates::DuplicateActionPlan plan =
+            insights::duplicates::PlanDuplicateAction(input);
+        if (!plan.allowed) {
+            // A batch verb was refused because the window never enumerated this group.  Asking the
+            // engine now is what makes the next click possible; at the storage ceiling a request
+            // cannot help, so it is not sent.
+            if (action != insights::duplicates::DuplicateAction::DeleteCurrent
+                && state.hasToken && !input.expansionComplete && !input.groupSaturated) {
+                RequestGroupExpansion(state.token, state.generation);
+            }
+            ShowStatus(hstring{ plan.refusal });
+            return;
+        }
+
+        insights::FileOperationRequest request;
+        request.operation = insights::FileOperation::Recycle;
+        request.targets.reserve(plan.targets.size());
+        bool sourceOffline = false;
+        for (insights::duplicates::DuplicateLocation const& target : plan.targets) {
+            insights::FileOperationTarget entry;
+            entry.name = PathLeafName(target.path);
+            entry.path = target.path;
+            entry.directory = false;
+            request.targets.push_back(std::move(entry));
+            // One offline source makes the whole batch refuse: a Recycle that half-succeeds is
+            // worse than a sentence saying the device is gone.
+            if (!sourceOffline && IsOfflinePath(target.path)) {
+                sourceOffline = true;
+            }
+        }
+        request.sourceOffline = sourceOffline;
+
+        const insights::FileOperationPlan filePlan = insights::PlanFileOperation(request);
+        if (!insights::PlanIsExecutable(filePlan)) {
+            ShowStatus(hstring{ filePlan.refusal });
+            return;
+        }
+        if (filePlan.needsConfirmation) {
+            // Doc 66 asks the confirmation to name every physical object, and the planner already
+            // bounded the list.  The message box is bounded too so a corrupt frame cannot make the
+            // dialog allocate without limit.
+            constexpr std::size_t kMaxConfirmationChars = 4000;
+            std::wstring text = filePlan.primaryLabel;
+            text += L"\n\n";
+            for (std::wstring const& line : filePlan.lines) {
+                if (text.size() + line.size() + 2u > kMaxConfirmationChars) {
+                    break;
+                }
+                text += line;
+                text += L'\n';
+            }
+            if (text.size() > kMaxConfirmationChars) {
+                text.resize(kMaxConfirmationChars);
+                // A path may end in an emoji or another astral character.  Cutting between the
+                // two UTF-16 units would leave an unpaired surrogate, which MessageBoxW renders
+                // as a replacement glyph and which is not a truthful description of any file.
+                if (!text.empty() && text.back() >= 0xD800 && text.back() <= 0xDBFF) {
+                    text.pop_back();
+                }
+            }
+            const int answer = MessageBoxW(implementation->windowHandle, text.c_str(),
+                filePlan.title.c_str(), MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND);
+            if (answer != IDOK) {
+                return;
+            }
+        }
+
+        std::vector<std::wstring> targets;
+        targets.reserve(plan.targets.size());
+        for (insights::duplicates::DuplicateLocation const& target : plan.targets) {
+            targets.push_back(target.path);
+        }
+        if (!QueueDuplicateDelete(std::move(targets), state.generation)) {
+            ShowStatus(L"删除任务繁忙，请稍后重试");
+        }
+    }
+
+    bool MainWindow::QueueDuplicateDelete(std::vector<std::wstring> targets,
+        std::uint64_t generation)
+    {
+        if (!implementation || targets.empty()) {
+            return false;
+        }
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested) {
+                return false;
+            }
+            // A destructive request is never dropped to make room for another: a full hand-off
+            // refuses the click and the user decides again.
+            constexpr std::size_t kMaxPendingDuplicateDeletes = 4;
+            if (implementation->duplicateDeleteRequests.size()
+                >= kMaxPendingDuplicateDeletes) {
+                return false;
+            }
+            Implementation::DuplicateDeleteJob job;
+            job.targets = std::move(targets);
+            job.generation = generation;
+            implementation->duplicateDeleteRequests.push_back(std::move(job));
+            if (!implementation->duplicateDeleteWorker) {
+                try {
+                    implementation->duplicateDeleteWorker =
+                        std::thread{ [this] { DuplicateDeleteWorker(); } };
+                }
+                catch (...) {
+                    implementation->duplicateDeleteRequests.pop_back();
+                    omni::diag::RecordBoundaryThrow("request.duplicateDelete.spawn",
+                        std::current_exception());
+                    return false;
+                }
+            }
+        }
+        implementation->signal.notify_all();
+        return true;
+    }
+
+    void MainWindow::DuplicateDeleteWorker()
+    // A worker thread is a thread entry point: an exception that escapes becomes std::terminate and
+    // the launcher disappears.  A failed batch loses one delete, and the log names the boundary.
+    try
+    {
+        while (true) {
+            Implementation::DuplicateDeleteJob job;
+            {
+                std::unique_lock lock{ implementation->mutex };
+                implementation->signal.wait(lock, [this]
+                {
+                    return implementation->exitRequested
+                        || !implementation->duplicateDeleteRequests.empty();
+                });
+                if (implementation->exitRequested) {
+                    return;
+                }
+                job = std::move(implementation->duplicateDeleteRequests.front());
+                implementation->duplicateDeleteRequests.pop_front();
+            }
+            try {
+                // Doc 66: a read-only source disables the action and says why.  The check runs on
+                // this worker, never on the UI thread, and a batch that touches one read-only
+                // volume is refused whole so it cannot half-succeed across volumes.
+                bool readOnlyVolume = false;
+                for (std::wstring const& target : job.targets) {
+                    if (omni::platform::ShellService::Current().VolumeIsReadOnly(target)) {
+                        readOnlyVolume = true;
+                        break;
+                    }
+                }
+                if (readOnlyVolume) {
+                    PostToUi([this]
+                    {
+                        if (implementation) {
+                            ShowStatus(L"所在卷为只读，未删除任何文件");
+                        }
+                    });
+                    continue;
+                }
+                // The shell call runs off the UI thread and never under `mutex`; the explorer
+                // Recycle dialog can take as long as the volume needs.
+                omni::platform::ShellFileOperationJob shell;
+                shell.operation = omni::platform::ShellFileOperation::Recycle;
+                shell.sources = std::move(job.targets);
+                shell.permanentDelete = false;
+                const omni::platform::ShellOutcome outcome =
+                    omni::platform::ShellService::Current().RunFileOperation(shell, nullptr);
+                if (outcome.Succeeded()) {
+                    PostToUi([this, generation = job.generation]
+                    {
+                        if (!implementation) {
+                            return;
+                        }
+                        ShowStatus(L"已移入回收站");
+                        if (generation == implementation->candidateGeneration) {
+                            // The token describes a group whose members just changed, so a cached
+                            // census is stale even when the token matches.
+                            implementation->expansionCache.Clear();
+                            {
+                                std::lock_guard lock{ implementation->mutex };
+                                implementation->groupExpansionRequests.clear();
+                            }
+                            SubmitPendingSearch();
+                        }
+                    });
+                }
+                else {
+                    const std::wstring message =
+                        omni::platform::ShellService::DescribeFailure(outcome, L"无法删除文件");
+                    PostToUi([this, message]
+                    {
+                        if (implementation) {
+                            ShowStatus(hstring{ message });
+                        }
+                    });
+                }
+            }
+            catch (...) {
+                omni::diag::RecordBoundaryThrow("worker.duplicateDelete.job",
+                    std::current_exception());
+            }
+        }
+    }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.duplicateDelete",
+            std::current_exception());
+    }
+
     void MainWindow::ShowSelectedContextMenu(omni::insights::MenuAnchor const& anchor)
     {
         if (!implementation || implementation->windowHandle == nullptr
@@ -10293,6 +10629,11 @@ namespace winrt::OmniRepere::implementation
         // reports the platform really provides it, so nothing is ever faked.
         const omni::platform::ShellCapabilitySet capabilities =
             omni::platform::ShellService::Current().Capabilities();
+        // KI-2026-11-14-02/03: captured before the popup pumps.  A group verb acts on this group,
+        // not on a row that a streaming answer may have put under the pointer meanwhile.  The
+        // menu only offers the verbs the platform can actually honour (50 #13).
+        const std::optional<DuplicateMenuState> duplicateState =
+            capabilities.canRecycle ? CaptureDuplicateMenuState(anchor) : std::nullopt;
         bool appended = false;
         if (capabilities.openPath) {
             AppendMenuW(menu, MF_STRING, CommandOpen, L"打开文件");
@@ -10301,6 +10642,43 @@ namespace winrt::OmniRepere::implementation
         if (capabilities.revealAndSelect) {
             AppendMenuW(menu, MF_STRING, CommandReveal, L"在文件管理器中显示");
             appended = true;
+        }
+        if (duplicateState.has_value()) {
+            if (anchor.copyRow) {
+                // One location of an open group: the honest verb names exactly this physical file.
+                const int position = GetMenuItemCount(menu);
+                if (AppendMenuW(menu, MF_STRING, CommandDeleteCurrent, L"删除当前文件") != FALSE) {
+                    if (position > 0) {
+                        InsertMenuW(menu, static_cast<UINT>(position),
+                            MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+                    }
+                    appended = true;
+                }
+            }
+            else {
+                // The parent row: the group verbs live in a submenu so the primary menu keeps the
+                // fixed Open / Reveal / shell / terminal shape.  A batch that has no census is
+                // refused at execution time and asks the engine to enumerate the group.
+                HMENU submenu = CreatePopupMenu();
+                if (submenu != nullptr) {
+                    AppendMenuW(submenu, MF_STRING, CommandDeleteOtherCopies, L"删除其他重复");
+                    AppendMenuW(submenu, MF_STRING, CommandDeleteAllCopies, L"删除全部（包括当前文件）");
+                    const int position = GetMenuItemCount(menu);
+                    if (AppendMenuW(menu, MF_POPUP,
+                            reinterpret_cast<UINT_PTR>(submenu), L"多文件操作") != FALSE) {
+                        if (position > 0) {
+                            InsertMenuW(menu, static_cast<UINT>(position),
+                                MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+                        }
+                        appended = true;
+                    }
+                    else {
+                        // The parent menu owns its items, but a popup that never became one is
+                        // ours to destroy; leaking it would leak a menu handle per click.
+                        DestroyMenu(submenu);
+                    }
+                }
+            }
         }
         const bool trailing = capabilities.systemContextMenu || capabilities.openTerminalHere;
         if (appended && trailing) {
@@ -10336,6 +10714,18 @@ namespace winrt::OmniRepere::implementation
         }
         else if (command == CommandTerminal) {
             OpenTerminalPath(anchor.path);
+        }
+        else if (command == CommandDeleteOtherCopies || command == CommandDeleteAllCopies
+            || command == CommandDeleteCurrent) {
+            if (duplicateState.has_value()) {
+                const insights::duplicates::DuplicateAction action =
+                    command == CommandDeleteOtherCopies
+                    ? insights::duplicates::DuplicateAction::DeleteOtherCopies
+                    : command == CommandDeleteAllCopies
+                    ? insights::duplicates::DuplicateAction::DeleteAllCopies
+                    : insights::duplicates::DuplicateAction::DeleteCurrent;
+                ExecuteDuplicateAction(action, *duplicateState);
+            }
         }
     }
 
