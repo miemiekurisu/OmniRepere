@@ -1133,3 +1133,92 @@ ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory ...:
 | KI-2026-11-14-06 | `PREVIEW_WALL_BUDGET` / `preview_wall` 仍 0 命中；`PROTOCOL_MINOR=32` |
 
 六项均位于 GUI/配置/预览层，不改索引结构，修复后无需重索引，冻结压测基线继续有效。
+
+## 28. 11:16 CST 完成度复核与一处更正（2026-11-14）
+
+本节回应用户“看一下之前的要求实现了多少，并注意后追加的一些要求”。核对方式仍为源码检索 +
+运行态读数，不采信“应该已实现”。本轮只改文档，生产代码 0 改动；staging 四进程未重启、未重索引。
+
+### 28.1 结论
+
+| 类别 | 数量 | 说明 |
+|---|---:|---|
+| 已完成并验证 | 34 | §24.3 抽查关键项仍成立 |
+| 部分实现（需更正此前口径） | 1 | 视频预览：已有首帧封面与场景字幕，无播放/分段预览 |
+| 完全未实现 | 6 | KI-2026-11-14-01..06，均为 GUI/配置/预览层 |
+| 延后 | 6 | §24.5 |
+| 待裁决 | 3–4 | §24.6 |
+| 新增登记 | 1 | KI-2026-11-14-07（UNC watcher），另见 KI-2026-11-14-08（视频预览剩余） |
+
+索引结构与持久化结构未变，**当前不需要重索引**。
+
+### 28.2 六项缺口的复核（源码证据，11:16 CST）
+
+| 编号 | 检索式 | 命中 | 结论 |
+|---|---|---:|---|
+| KI-2026-11-14-01 | `idle_only` / `IdleOnly`（apps、crates） | 0 | 未实现 |
+| KI-2026-11-14-02 | `多文件操作` | 0 | 未实现 |
+| KI-2026-11-14-03 | `删除当前文件` | 0 | 未实现 |
+| KI-2026-11-14-04 | `PinOverflowGroup` 是否调用 `ExpandContentGroup` | 仅 `SetRowExpanded` | 未实现 |
+| KI-2026-11-14-05 | `CancelDocumentPreview` | 0 | 未实现 |
+| KI-2026-11-14-06 | `PREVIEW_WALL_BUDGET` / `preview_wall` | 0 | 未实现 |
+
+### 28.3 后追加需求的复核
+
+| 追加要求 | 状态 | 源码证据 |
+|---|---|---|
+| 100% 精确命中红色、词相似命中蓝色（重叠红优先） | 已完成 | `SearchMatchHighlight.h:57` 的 `Exact`/`Similar`；`MainWindow.cpp:6227-6241` 红/蓝前景与底色（浅色 `0xC42B1C` / `0x0078D4`，深色 `0xFF6B6B` / `0x4CC2FF`）；`MainWindow.cpp:1075-1083` 分两套 `TextHighlighter` |
+| 预览版面润色 | 已完成 | `2c70e08`；本报告 §10 实机验证 |
+| 预览正文按首个命中裁剪 | 已完成（代码） | `0c9d774`；当前 staging 制品早于该提交，尚未包含 |
+| 文档统计含 txt/html | 已完成 | `TypeFilter.h:65-68` 共 15 种文档扩展名 |
+| 文件夹匹配类型、文件夹图标、文件夹优先排序 | 已完成 | `folder_fold.rs:161`；`lib.rs:1587` |
+| 首屏有限长度、总数提示、下滑延迟加载 | 已完成 | `LauncherLayout.h:240-269`；`MainWindow.cpp:4231 OnResultTrayLoadMore`、`:4472 WheelPullsNextPage` |
+| 长名称 700 ms / 2000 ms 循环滚动 | 已完成 | `Marquee.h` 的 `startHoldMs` / `tailHoldMs` |
+| 诊断折叠且收起不改宽度 | 已完成 | `SettingsWindow.xaml:679 DiagnosticsExpander` |
+| 提示词可配置并有保存按钮 | 已完成 | `SettingsWindow.xaml:645 SaveAnalysisPromptButton` |
+| 轻/重任务进度分离 | 已完成 | `SettingsWindow.xaml:760/792 LightProgressBar/HeavyProgressBar` |
+| 双词 AND（空格 AND、`|` OR、`-` 排除、引号短语） | 已完成 | `crates/ps-search/tests/multiword_query.rs` |
+| ASR 覆盖音频（录音/歌曲）与视频音轨 | 已完成 | `indexer.rs:4806` 音频直接解码进 ASR；`:4816` 视频受 `video_asr_seconds` 限制；注释明确“music/audio files unaffected” |
+| 视频首帧预览 | 已完成 | `Insights.cpp:713-716`：`cachedPreviewExists` 时设 `imagePath` 并标注“视频首帧”；`MainWindow.cpp:7662-7666` 不进程内解码视频 |
+| 完整视频播放/分段预览 | 未实现 | `VideoThumb` / `VideoPreview` 各 0 命中；仅首帧封面与场景字幕 |
+| “只在空闲时索引” | 未实现 | KI-2026-11-14-01 |
+
+### 28.4 更正：此前“视频预览未实现”表述过宽
+
+§26.5 写“视频预览未实现，仅 photo frame 解码”不准确。实际行为是：
+
+- 有缓存首帧时，预览栏显示该位图，页脚为“视频首帧”（`Insights.cpp:713-716`）。
+- 场景字幕按 `hit.scenes` 渲染，并显示“命中位置 mm:ss”（`Insights.cpp:722-736`）。
+- `content.playable = IsMediaKind(hit.kind)`，视频行可交给外部播放器打开。
+- 缺失的是应用内播放、逐段抽帧预览与时间轴拖动；这部分仍按“延后”处理。
+
+已据此新增 **KI-2026-11-14-08**（视频预览仅首帧，P3），避免把“部分实现”记成“完全未实现”。
+
+### 28.5 运行读数（11:14:45 CST）
+
+| 进程 | PID | Working Set | Private | 累计 CPU |
+|---|---:|---:|---:|---:|
+| OmniRepere | 110248 | 84.2 MB | 142.7 MB | 55.47 s |
+| personal-indexd | 17020 | 60.4 MB | 314.1 MB | 1113.06 s |
+| personal-queryd | 98856 | 123.8 MB | 182.8 MB | 17.47 s |
+| personal-searchd | 82276 | 21.4 MB | 2.1 MB | 0.02 s |
+
+Private 合计约 641.7 MB，Working Set 合计约 289.8 MB；`llama-server` 不在进程表，VLM 空闲已卸载。
+索引稳态：`object_docs=141161`、`content_docs=1293363`、`pending=0`、`heavy=0`、`heavy_done=20557`、
+`parse_failures=319`、`census_settled=true`、`paused=false`。
+
+### 28.6 制品新鲜度（未变）
+
+| 制品 | 时间 | 与 `0c9d774`（22:36:01）关系 |
+|---|---|---|
+| `OmniRepere.exe` | 2026-11-13 22:25:06 | 早于该提交 |
+| `personal-indexd.exe` | 2026-11-13 19:56:41 | 早于该提交 |
+| `personal-queryd.exe` | 2026-11-13 19:56:31 | 早于该提交 |
+| `personal-searchd.exe` | 2026-11-13 19:54:24 | 早于该提交 |
+
+即当前 staging 实例不含预览正文命中裁剪修复。重编译/重启需用户确认。
+
+### 28.7 下一步
+
+按风险与独立性排序：02/03/04（纯 GUI）→ 05/06（协议 minor 33，需同步 C++ 契约与 wire 夹具）→
+01（配置 + 300 s 采样门控）→ 07（UNC watcher 退避重建）。均不改索引结构，落地后无需重索引。
