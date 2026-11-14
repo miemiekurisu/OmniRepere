@@ -993,3 +993,86 @@ OCR 间距问题同源，属已知质量边界，不影响索引完整性。
 落地顺序建议：02/03/04（纯 GUI，可独立验证）→ 05/06（协议 minor 33，需同步 C++ 契约与
 wire 夹具）→ 01（配置 + 门控，需 300 s 采样与 CPU 排除本进程树）。
 其中 01/02/03/04 不需要重索引；05/06 不改索引结构，同样不需要重索引。
+
+## 26. 完成度再核对与运行读数（2026-11-14 08:47 CST）
+
+本节回应用户“看一下之前的要求实现了多少，并注意后追加的一些要求”。核对方式：源码检索、
+进程读数、监控 CSV 与既有 UAT 实测交叉验证，不采信“应该已实现”。本轮只改文档，生产代码
+0 改动，未重启、未重索引、未中断当前 staging 实例。
+
+### 26.1 结论
+
+| 类别 | 数量 | 说明 |
+|---|---:|---|
+| 已完成并验证 | 34 | 见 §24.3，本轮抽查关键项仍然成立 |
+| 完全未实现 | 6 | KI-2026-11-14-01..06，全部 GUI/配置/预览层 |
+| 延后 | 6 | 见 §24.5（用户已同意或不在 beta 承诺） |
+| 待裁决 | 3 + 1 | 见 §24.6，另有日志轮转大小 |
+
+索引结构与持久化结构本轮未变，**不需要重索引**；`data` 目录作为冻结压测基线继续保留。
+
+### 26.2 运行快照（08:47 CST）
+
+| 进程 | PID | Working Set | Private | 累计 CPU |
+|---|---:|---:|---:|---:|
+| OmniRepere | 110248 | 86.4 MB | 142.7 MB | 53.6 s |
+| personal-indexd | 17020 | 77.0 MB | 302.0 MB | 940.8 s |
+| personal-queryd | 98856 | 125.9 MB | 182.8 MB | 17.3 s |
+| personal-searchd | 82276 | 21.7 MB | 2.1 MB | 0.0 s |
+
+Private 合计约 630 MB，Working Set 合计约 311 MB；`llama-server` 不在进程表，VLM 按需装载、
+空闲已卸载，后台常驻不是 10 GB。
+
+索引读数（08:47:43）：`object_docs=141161`、`content_docs=1293363`、`pending=0`、
+`heavy=0`、`heavy_in_flight=0`、`heavy_done=20557`、`parse_failures=319`、
+`census_settled=true`、`paused=false`。模型 `models ready 6/6`：bge 已装载、ocr 按需、
+picodet 已装载、clip 按需、vlm 按需、asr 已装载。
+
+与 05:31 相比：内容文档 +96，持久解析失败计数由 318 增至 319（+1，属正常运行期新增，
+不是崩溃；`errors.csv` 无 panic）。磁盘 D: 剩余 34.30 GB（已用 565.70 GB）。
+
+### 26.3 制品新鲜度缺口（需用户确认后才处理）
+
+| 制品 | 时间 | 对应提交 |
+|---|---|---|
+| `OmniRepere.exe` | 2026-11-13 22:25:06 | 早于 GUI 提交 `0c9d774`（22:36:01） |
+| `personal-indexd.exe` | 2026-11-13 19:56:41 | 早于 `0c9d774` |
+| `personal-searchd.exe` | 2026-11-13 19:54:24 | 早于 `0c9d774` |
+
+即当前 staging 实例**不含** `0c9d774`（预览正文命中裁剪）。该提交只影响呈现层，不改变索引
+结构；重新编译与重启需要用户确认，本轮未执行。
+
+### 26.4 本轮对 6 项缺口的复核（源码证据）
+
+| 编号 | 复核结果 |
+|---|---|
+| KI-2026-11-14-01 | `idle_only` / `idle-only` / `only_when_idle` / `IdleOnly` 在 `apps`、`crates` 均为 0 命中；仅 ADR 有契约 |
+| KI-2026-11-14-02 | `多文件操作`、`删除其他重复`、`删除全部` 均 0 命中；`ShowSelectedContextMenu` 仍只有打开/显示/系统菜单/终端四项 |
+| KI-2026-11-14-03 | `删除当前文件` 0 命中 |
+| KI-2026-11-14-04 | `PinOverflowGroup`（`MainWindow.cpp:6783`）只调用 `SetRowExpanded`，不调用 `ExpandContentGroup`；后者仅存在于 `ipc/SearchClient.cpp:2420` 且只被 LogicProbe 调用 |
+| KI-2026-11-14-05 | `CancelDocumentPreview` / `cancel_preview` / `PreviewCancel` 均 0 命中；协议 minor 仍为 32 |
+| KI-2026-11-14-06 | `preview_reparse`（`crates/ps-engine/src/lib.rs:10076`）无 deadline/超时参数 |
+
+### 26.5 后追加需求的状态归并
+
+| 追加要求 | 状态 | 落点 |
+|---|---|---|
+| 精确命中红色、词相似蓝色（重叠红优先） | 已完成 | §22、`insights/SearchMatchHighlight.h` |
+| 预览正文按首个命中裁剪 | 已完成（代码） | `0c9d774`；当前 staging 制品尚未包含 |
+| 文件夹匹配类型 + 文件夹图标 + 文件夹优先排序 | 已完成 | `folder_fold.rs:161`、`lib.rs:1587` |
+| 首屏有限长度 + 总数 + 下滑延迟加载 | 已完成 | `LauncherLayout.h:148-257`、`MainWindow.cpp:4231` |
+| 长名称循环滚动（700 ms / 2000 ms） | 已完成 | `insights/Marquee.h` |
+| 诊断信息折叠且收起不改宽度 | 已完成 | `SettingsWindow.xaml:679` |
+| 提示词可配置并有保存按钮 | 已完成 | `SettingsWindow.xaml:645` |
+| 轻/重进度分离 | 已完成 | `SettingsWindow.xaml:760/774/792` |
+| 文档统计含 txt/html 等 15 类 | 已完成 | `insights/TypeFilter.h:65-66` |
+| 双词 AND（空格 AND / `\|` OR / `-` 排除 / 引号短语） | 已完成 | `crates/ps-search/tests/multiword_query.rs` |
+| 视频预览 | 未实现 | GUI 中 `VideoThumb`/`VideoPreview` 0 命中，仅 photo frame 解码 |
+| 视频分段抽取 | 延后 | 用户同意延后 |
+| 相似视频近似合并 | 延后 | 精确同一文件去重已完成 |
+| “只在空闲时索引” | 未实现 | KI-2026-11-14-01 |
+
+### 26.6 建议落地顺序
+
+02/03/04（纯 GUI，可独立验证）→ 05/06（协议 minor 33，需同步 C++ 契约与 wire 夹具）→ 01
+（配置 + 引擎门控，300 s 采样且排除本进程树）。六项均不改索引结构，落地后无需重索引。
