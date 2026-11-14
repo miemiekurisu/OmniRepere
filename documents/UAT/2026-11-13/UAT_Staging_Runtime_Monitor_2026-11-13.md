@@ -1222,3 +1222,81 @@ Private 合计约 641.7 MB，Working Set 合计约 289.8 MB；`llama-server` 不
 
 按风险与独立性排序：02/03/04（纯 GUI）→ 05/06（协议 minor 33，需同步 C++ 契约与 wire 夹具）→
 01（配置 + 300 s 采样门控）→ 07（UNC watcher 退避重建）。均不改索引结构，落地后无需重索引。
+
+## 29. 11:32 CST 需求完成度独立复核与运行读数（2026-11-14）
+
+本节回应用户再次询问“看一下之前的要求实现了多少，并注意后追加的一些要求”。与 §28 不同，
+本轮对六项缺口与若干已完成项**逐项重新检索源码**（不转发 §28 结论），同时采集新的运行读数。
+生产代码 0 改动；staging 四进程未重启、未重索引、未中断监控。
+
+### 29.1 结论
+
+| 类别 | 数量 | 说明 |
+|---|---:|---|
+| 已完成并验证 | 34 | §24.3，本轮抽查关键项仍然成立 |
+| 部分实现 | 1 | 视频预览：首帧封面 + 场景字幕，无应用内播放/分段预览（KI-2026-11-14-08） |
+| 完全未实现 | 6 | KI-2026-11-14-01..06，全部 GUI/配置/预览层 |
+| 延后 | 6 | §24.5（用户已同意或不在 beta 承诺） |
+| 待裁决 | 3–4 | §24.6，另有日志轮转大小 |
+
+索引结构与持久化格式未变，**当前不需要重索引**。
+
+### 29.2 六项缺口独立复核（git grep，11:32 CST）
+
+| 编号 | 检索式 | apps+crates 命中 | 结论 |
+|---|---|---:|---|
+| KI-2026-11-14-01 | `idle_only` / `IdleOnly` / `只在空闲` / `空闲时索引` | 0 / 0 / 0 / 0 | 未实现 |
+| KI-2026-11-14-02 | `多文件操作` / `删除其他重复` / `删除全部` | 0 / 0 / 0 | 未实现 |
+| KI-2026-11-14-03 | `删除当前文件` | 0 | 未实现 |
+| KI-2026-11-14-04 | `PinOverflowGroup` / `ExpandContentGroup` | 4 / 3 | 见 29.3，仍未接通 |
+| KI-2026-11-14-05 | `CancelDocumentPreview` | 0 | 未实现 |
+| KI-2026-11-14-06 | `PREVIEW_WALL_BUDGET` / `preview_wall` | 0 / 0 | 未实现 |
+| 视频分段预览 | `VideoThumb` / `VideoPreview` | 0 / 0 | 未实现（首帧路径见 KI-08） |
+
+### 29.3 已完成项抽查与两处“名字存在但未接通”的说明
+
+| 项 | 证据 | 结论 |
+|---|---|---|
+| 文档类型含 txt/html | `insights/TypeFilter.h` 的 `document[]` 共 15 项：pdf/docx/doc/txt/md/xlsx/pptx/csv/rtf/ofd/log/htm/html/srt/epub | 成立 |
+| 长名称循环滚动 | `insights/Marquee.h:31 startHoldMs=700`、`:33 tailHoldMs=2000` | 成立 |
+| 精确红 / 近似蓝 | `insights/SearchMatchHighlight.h:59 Exact`；`MainWindow.cpp:6227-6241` 亮色 `C42B1C`/`0078D4`、暗色 `FF6B6B`/`4CC2FF`，含底色 wash | 成立 |
+| 设置页状态灯与进度条 | `SettingsWindow.xaml:726 ServiceDot`、`:760 LightProgressBar`、`:792 HeavyProgressBar`、`:817 ServiceRestartButton` | 成立 |
+| 诊断折叠、提示词保存、分析总开关 | `SettingsWindow.xaml:679 DiagnosticsExpander`、`:645 SaveAnalysisPromptButton`、`:553 AnalysisMasterToggle` | 成立 |
+| 双词 AND | `crates/ps-search/tests/multiword_query.rs` 343 行，含 `space_separated_multiword` 三后端一致性用例 | 成立 |
+| 文件夹匹配与优先排序 | `crates/ps-engine/src/folder_fold.rs:161 fold_path_only_hits`；`:368-404` 边界用例 | 成立 |
+| 右键菜单（KI-02 前置） | `MainWindow.cpp:10123 ShowSelectedContextMenu` 只追加打开/显示/系统菜单/终端四项，无“多文件操作” | 确认缺失 |
+| “另有 X 个文件”（KI-04 前置） | `MainWindow.cpp:6783 PinOverflowGroup` 仅 `SetRowExpanded`；`ExpandContentGroup` 只出现在 `ipc/SearchClient.cpp:2420`、`ipc/SearchClient.h:562`、`tests/LogicProbe.cpp:9560`，GUI 主窗口未调用 | 确认缺失 |
+
+### 29.4 运行读数（11:32:40–11:33:51 CST）
+
+| 进程 | PID | Working Set | Private | 累计 CPU |
+|---|---:|---:|---:|---:|
+| OmniRepere | 110248 | 88.28 MB | 149.66 MB | 55.64 s |
+| personal-indexd | 17020 | 63.08 MB | 336.72 MB | 1131.56 s |
+| personal-queryd | 98856 | 129.77 MB | 191.70 MB | 17.47 s |
+| personal-searchd | 82276 | 22.42 MB | 2.25 MB | 0.02 s |
+
+Working Set 合计约 303.6 MB，Private 合计约 680.3 MB；`llama-server` 不在进程表，VLM 空闲已卸载。
+
+- 索引稳态：`object_docs=141161`、`content_docs=1293363`、`pending=0`、`heavy=0`、
+  `heavy_in_flight=0`、`heavy_done=20557`、`parse_failures=319`、`census_settled=true`、
+  `paused=false`、`extract_errors_session=0`。
+- 模型：`models ready 6/6`（bge/picodet/asr 已装载；ocr/clip/vlm 工件就绪、按需装载）。
+- 监控 CSV 仍在 30 s 节奏写入（`index-status.csv`、`samples.csv` 最后写入 11:33:51）。
+- `errors.csv` 最后一条仍是 03:58:53 的 4 条 UNC watcher `ReadDirectoryChangesW ... 64`；
+  11:32 之前 7.5 小时无新增 error/panic。indexd CPU 由 11:32 的 1131.56 s 增至 11:33 的
+  1135.61 s，属稳态巡检/维护开销，`pending` 与 `heavy` 未增长。
+- 磁盘：D: 剩余 34.21 GB；`Release/data` 合计 2,226.3 MB（冻结压测基线，保留）。
+
+### 29.5 制品新鲜度与重索引结论
+
+staging 制品仍早于 `0c9d774`（GUI 预览正文命中裁剪）：`OmniRepere.exe` 22:25:06、
+`personal-indexd.exe` 19:56:41、`personal-queryd.exe` 19:56:31、`personal-searchd.exe` 19:54:24。
+该提交只影响呈现层，不改变索引结构；重新编译与重启需用户确认，本轮未执行。
+
+六项缺口均为 GUI/配置/预览层，落地后不改索引结构，**无需重索引**。
+
+### 29.6 下一步
+
+按风险与独立性排序：02/03/04（纯 GUI）→ 05/06（协议 minor 33，需同步 C++ 契约与 wire 夹具）
+→ 01（配置 + 300 s 采样门控）→ 07（UNC watcher 退避重建）。
