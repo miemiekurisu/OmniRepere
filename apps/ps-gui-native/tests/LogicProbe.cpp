@@ -5,6 +5,7 @@
 #include "insights/Appearance.h"
 #include "insights/BoundedActionQueue.h"
 #include "insights/DuplicateFileActions.h"
+#include "insights/DuplicateExpansionCache.h"
 #include "insights/DuplicatePresentation.h"
 #include "insights/FileOperations.h"
 #include "insights/History.h"
@@ -9807,6 +9808,8 @@ namespace omni::diagnostics
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_DOCUMENT_PREVIEW_REPLY",
                 wire::DocumentPreviewReplyMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_CANCEL_DOCUMENT_PREVIEW",
+                wire::CancelDocumentPreviewRequestMessageType, consumed, messageTypes);
             CheckConstant(c, L"MSG_LIST_COLLECTIONS", wire::ListCollectionsRequestMessageType,
                 consumed, messageTypes);
             CheckConstant(c, L"MSG_LIST_ROOTS", wire::ListRootsRequestMessageType, consumed,
@@ -9927,6 +9930,8 @@ namespace omni::diagnostics
                 wire::RequestDocumentPreview, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"ReanalyzeObject",
                 wire::RequestReanalyzeObject, consumed, messageTypes);
+            PairVariant(fixture, L"REQUEST_VARIANT_", L"CancelDocumentPreview",
+                wire::RequestCancelDocumentPreview, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"HierarchyDirs",
                 wire::RequestHierarchyDirs, consumed, messageTypes);
             PairVariant(fixture, L"REQUEST_VARIANT_", L"IndexControl",
@@ -10053,6 +10058,8 @@ namespace omni::diagnostics
                 consumed, messageTypes);
             CheckConstant(fixture, L"INDEX_ACTION_SetIndexMode", wire::IndexActionSetIndexMode,
                 consumed, messageTypes);
+            CheckConstant(fixture, L"INDEX_ACTION_SetIdlePolicy",
+                wire::IndexActionSetIdlePolicy, consumed, messageTypes);
 
             CheckConstant(fixture, L"SEARCH_FILTER_Extension", wire::SearchFilterExtension,
                 consumed, messageTypes);
@@ -12224,6 +12231,115 @@ namespace omni::diagnostics
         }
     }
 
+    // KI-2026-11-14-04: the expanded answer is cached per token and generation.  Half of the
+    // requirement is the obvious hit; the other half is that a stale, missing or oversized answer
+    // can never come back and describe rows the person is no longer looking at.
+    void RunDuplicateExpansionCache()
+    {
+        namespace dup = omni::insights::duplicates;
+
+        const auto token = [](std::uint8_t seed)
+        {
+            dup::GroupToken value{};
+            value.front() = seed;
+            value.back() = static_cast<std::uint8_t>(seed + 1u);
+            return value;
+        };
+        const auto samples = [](std::size_t count)
+        {
+            std::vector<dup::CopySample> list;
+            list.reserve(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                dup::CopySample sample;
+                sample.objectId = index + 1u;
+                sample.path = L"c:/g/" + std::to_wstring(index) + L".txt";
+                sample.key = sample.path;
+                list.push_back(std::move(sample));
+            }
+            return list;
+        };
+
+        dup::ExpansionCache cache;
+        Check(cache.Size() == 0u, L"expcache/empty_size_is_zero");
+        Check(cache.Find(token(1), 7) == nullptr, L"expcache/empty_find_is_null");
+
+        // One member is the smallest non-empty answer.
+        cache.Store(token(1), 7, samples(1));
+        Check(cache.Size() == 1u, L"expcache/one_group_stored");
+        {
+            std::vector<dup::CopySample> const* found = cache.Find(token(1), 7);
+            Check(found != nullptr && found->size() == 1u, L"expcache/one_member_found");
+        }
+        // A different generation is a different question: the token alone is not identity.
+        Check(cache.Find(token(1), 8) == nullptr, L"expcache/stale_generation_is_a_miss");
+        Check(cache.Find(token(2), 7) == nullptr, L"expcache/unknown_token_is_a_miss");
+
+        // An answer that names no copies is still a legitimate answer and must be cached, so the
+        // window does not ask the same question again on every render.
+        cache.Store(token(2), 7, samples(0));
+        {
+            std::vector<dup::CopySample> const* found = cache.Find(token(2), 7);
+            Check(found != nullptr && found->empty(), L"expcache/empty_answer_is_cached");
+        }
+
+        // Re-storing one token replaces its old generation instead of accumulating generations of
+        // the same group; size stays at two.
+        cache.Store(token(1), 8, samples(2));
+        Check(cache.Size() == 2u, L"expcache/replace_does_not_grow");
+        Check(cache.Find(token(1), 7) == nullptr, L"expcache/replace_drops_old_generation");
+        {
+            std::vector<dup::CopySample> const* found = cache.Find(token(1), 8);
+            Check(found != nullptr && found->size() == 2u, L"expcache/replace_uses_new_answer");
+        }
+
+        // Four groups fit; the fifth evicts the least recent one.
+        cache.Store(token(3), 8, samples(1));
+        cache.Store(token(4), 8, samples(1));
+        Check(cache.Size() == dup::kMaxCachedGroups, L"expcache/four_groups_fit");
+        cache.Store(token(5), 8, samples(1));
+        Check(cache.Size() == dup::kMaxCachedGroups, L"expcache/five_groups_are_trimmed");
+        Check(cache.Find(token(5), 8) != nullptr, L"expcache/newest_group_survives");
+        Check(cache.Find(token(2), 7) == nullptr, L"expcache/oldest_group_is_evicted");
+
+        // 63 / 64 fit exactly; 65 is cut to the engine's member ceiling rather than stored whole.
+        cache.Store(token(9), 8, samples(63));
+        Check(cache.Find(token(9), 8)->size() == 63u, L"expcache/below_ceiling_is_kept");
+        cache.Store(token(9), 8, samples(64));
+        Check(cache.Find(token(9), 8)->size() == dup::kMaxCachedGroupMembers,
+            L"expcache/at_ceiling_is_kept");
+        cache.Store(token(9), 8, samples(65));
+        Check(cache.Find(token(9), 8)->size() == dup::kMaxCachedGroupMembers,
+            L"expcache/above_ceiling_is_cut");
+
+        // Deterministic sweep: however many answers arrive, the bounds hold and a miss is always a
+        // null rather than a dangling or stale pointer.
+        {
+            std::uint32_t state = 0x9E3779B9u;
+            for (int iteration = 0; iteration < 500; ++iteration) {
+                state = state * 1664525u + 1013904223u;
+                const std::uint8_t seed = static_cast<std::uint8_t>(state % 9u);
+                state = state * 1664525u + 1013904223u;
+                const std::size_t count = state % 71u;
+                state = state * 1664525u + 1013904223u;
+                const std::uint64_t generation = state % 4u;
+                cache.Store(token(seed), generation, samples(count));
+                Check(cache.Size() <= dup::kMaxCachedGroups,
+                    L"expcache/property_groups_stay_bounded",
+                    L"iteration=" + std::to_wstring(iteration));
+                if (std::vector<dup::CopySample> const* found =
+                        cache.Find(token(seed), generation)) {
+                    Check(found->size() <= dup::kMaxCachedGroupMembers,
+                        L"expcache/property_members_stay_bounded",
+                        L"iteration=" + std::to_wstring(iteration));
+                }
+            }
+        }
+
+        cache.Clear();
+        Check(cache.Size() == 0u, L"expcache/clear_empties");
+        Check(cache.Find(token(9), 8) == nullptr, L"expcache/clear_drops_answers");
+    }
+
     int RunLogicProbe()
     {
         const ProbeArguments arguments = ParseArguments();
@@ -12248,6 +12364,7 @@ namespace omni::diagnostics
         matched = run(L"spans", TestLauncherSpanLogic) || matched;
         matched = run(L"duplicate", TestDuplicatePresentationLogic) || matched;
         matched = run(L"duplicateactions", RunDuplicateFileActions) || matched;
+        matched = run(L"expcache", RunDuplicateExpansionCache) || matched;
         matched = run(L"dpi", TestMonitorDpiLogic) || matched;
         matched = run(L"statusline", TestServiceStatusLine) || matched;
         matched = run(L"appearance", TestAppearanceLogic) || matched;
@@ -12298,6 +12415,7 @@ namespace omni::diagnostics
             TestLauncherSpanLogic();
             TestDuplicatePresentationLogic();
             RunDuplicateFileActions();
+            RunDuplicateExpansionCache();
             TestMonitorDpiLogic();
             TestAppearanceLogic();
             TestPreferencesLogic();

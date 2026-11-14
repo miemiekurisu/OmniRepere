@@ -4,6 +4,7 @@
 #include "insights/MenuAnchor.h"
 #include "insights/PreviewDecode.h"
 #include "insights/PdfPageRender.h"
+#include "insights/DuplicateExpansionCache.h"
 #include "insights/Marquee.h"
 #include "platform/ShellIcons.h"
 #include "MainWindow.g.h"
@@ -422,6 +423,12 @@ namespace winrt::OmniRepere::implementation
         // or holding the pointer on it pins that group so the count does not close the very list
         // it is counting.  Answers whether a group was found and is now pinned.
         bool PinOverflowGroup(int slot);
+        // KI-2026-11-14-04: ask the engine for every location of one group and cache the answer
+        // under the generation that asked.  The hand-off to the worker is bounded and deduped by
+        // token, and a stale generation is never stored or applied.
+        void RequestGroupExpansion(omni::insights::duplicates::GroupToken const& token,
+            std::uint64_t generation);
+        void GroupExpansionWorker();
         bool CollapseActiveRow();
         std::int64_t RowIdFromSource(winrt::Windows::Foundation::IInspectable const& source);
         // The list position a pointer event came from, or -1.  A position in the list is no longer a

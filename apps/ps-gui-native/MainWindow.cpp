@@ -12,6 +12,7 @@
 #include "insights/Hotkey.h"
 #include "insights/Appearance.h"
 #include "insights/DuplicatePresentation.h"
+#include "insights/DuplicateExpansionCache.h"
 #include "insights/KindGlyph.h"
 #include "insights/KeyState.h"
 #include "insights/LaunchStatus.h"
@@ -1693,6 +1694,19 @@ namespace winrt::OmniRepere::implementation
         // Bounded without a policy: guide 7.2 allows one hovered group and one pinned group, and
         // pinnedObjectId/hoverObjectId are the only keys this is ever asked for.
         std::unordered_map<std::int64_t, CopyGroup> copyGroups;
+        // KI-2026-11-14-04: the full answer to a group, kept per (token, generation) so pressing
+        // "另有 N 个位置" lists every location instead of bouncing back to the main list with the
+        // same three samples.  UI-thread-only; bounded by kMaxCachedGroups x kMaxCachedGroupMembers.
+        omni::insights::duplicates::ExpansionCache expansionCache;
+        // One answer in flight per group is enough; four slots let a quick hover between groups
+        // queue without unbounded growth, and the same token is never queued twice.
+        struct GroupExpansionRequest
+        {
+            omni::insights::duplicates::GroupToken token{};
+            std::uint64_t generation{ 0 };
+        };
+        std::deque<GroupExpansionRequest> groupExpansionRequests; // guarded by mutex
+        std::optional<std::thread> groupExpansionWorker;          // guarded by mutex
         std::vector<std::wstring> offlineRootPrefixes;
         std::int64_t hoverObjectId{};
         std::int64_t pinnedObjectId{};
@@ -2170,6 +2184,9 @@ namespace winrt::OmniRepere::implementation
             }
             if (documentPreviewWorker) {
                 documentPreviewWorker->join();
+            }
+            if (groupExpansionWorker) {
+                groupExpansionWorker->join();
             }
             if (pdfPageWorker) {
                 pdfPageWorker->join();
@@ -4967,6 +4984,13 @@ namespace winrt::OmniRepere::implementation
             || implementation->typeFilter != implementation->candidateFilter) {
             implementation->candidateGeneration = generation;
             implementation->candidateFilter = implementation->typeFilter;
+            // KI-2026-11-14-04: a new question is a new answer, so every cached group answer and
+            // every queued expansion belongs to a generation the pointer can no longer open.
+            implementation->expansionCache.Clear();
+            {
+                std::lock_guard lock{ implementation->mutex };
+                implementation->groupExpansionRequests.clear();
+            }
             implementation->candidatePage = 1;
             // A new question retires the walk into the old answer: its cursor indexes a ranking
             // this query never asked for, and its epoch is what drops a page reply that is still
@@ -6666,15 +6690,28 @@ namespace winrt::OmniRepere::implementation
             // The set of child rows is the same rule in both places: duplicate groups are easy to
             // count twice because the parent already names one location.  Keep it in the tested
             // header instead of growing a second copy here.
+            // KI-2026-11-14-04: the batch carries only a handful of samples.  When the engine has
+            // already answered the full group for this (token, generation), list all of it;
+            // otherwise fall back to the samples the row itself carries until the worker replies.
             std::vector<insights::duplicates::CopySample> samples;
-            samples.reserve(hit.duplicateSamples.size());
-            for (GroupSample const& sample : hit.duplicateSamples) {
-                insights::duplicates::CopySample candidate;
-                candidate.objectId = sample.objectId;
-                candidate.path = sample.path;
-                candidate.name = sample.name;
-                candidate.key = NormalizePathKey(TrimTrailingSeparators(sample.path));
-                samples.push_back(std::move(candidate));
+            std::vector<insights::duplicates::CopySample> const* cached = nullptr;
+            if (hit.groupToken) {
+                cached = implementation->expansionCache.Find(
+                    *hit.groupToken, implementation->candidateGeneration);
+            }
+            if (cached != nullptr) {
+                samples = *cached;
+            }
+            else {
+                samples.reserve(hit.duplicateSamples.size());
+                for (GroupSample const& sample : hit.duplicateSamples) {
+                    insights::duplicates::CopySample candidate;
+                    candidate.objectId = sample.objectId;
+                    candidate.path = sample.path;
+                    candidate.name = sample.name;
+                    candidate.key = NormalizePathKey(TrimTrailingSeparators(sample.path));
+                    samples.push_back(std::move(candidate));
+                }
             }
             const std::wstring parentKey =
                 NormalizePathKey(TrimTrailingSeparators(hit.path));
@@ -6811,11 +6848,131 @@ namespace winrt::OmniRepere::implementation
         if (parent == nullptr || parent.DuplicateVisibility() == Visibility::Collapsed) {
             return false;
         }
+        // Capture the group identity before SetRowExpanded rebuilds rowSlots: the owner slot names
+        // the batch row this overflow line belongs to, and that row carries the token the engine
+        // expands.
+        std::optional<insights::duplicates::GroupToken> token;
+        const std::size_t ownerListed = static_cast<std::size_t>(
+            implementation->rowSlots[static_cast<std::size_t>(owner)].listed);
+        if (ownerListed < implementation->listedHits.size()) {
+            token = implementation->listedHits[ownerListed].groupToken;
+        }
+        const std::uint64_t generation = implementation->candidateGeneration;
         // The count line is the label of the group above it, so pressing it keeps that group open
         // rather than letting the hover that opened it expire back to the main list.
         SetRowExpanded(parent, true, true);
+        if (token) {
+            RequestGroupExpansion(*token, generation);
+        }
         return true;
     }
+
+    void MainWindow::RequestGroupExpansion(
+        insights::duplicates::GroupToken const& token, std::uint64_t generation)
+    {
+        if (!implementation) {
+            return;
+        }
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested
+                || generation != implementation->candidateGeneration) {
+                return;
+            }
+            if (implementation->expansionCache.Find(token, generation) != nullptr) {
+                return;
+            }
+            for (Implementation::GroupExpansionRequest const& queued
+                : implementation->groupExpansionRequests) {
+                if (queued.token == token) {
+                    return;
+                }
+            }
+            // Four slots are enough for a quick hover between groups; the oldest request loses so
+            // the hand-off can never grow with the answer.
+            while (implementation->groupExpansionRequests.size()
+                >= insights::duplicates::kMaxCachedGroups) {
+                implementation->groupExpansionRequests.pop_front();
+            }
+            implementation->groupExpansionRequests.push_back(
+                Implementation::GroupExpansionRequest{ token, generation });
+            if (!implementation->groupExpansionWorker) {
+                try {
+                    implementation->groupExpansionWorker =
+                        std::thread{ [this] { GroupExpansionWorker(); } };
+                }
+                catch (...) {
+                    implementation->groupExpansionRequests.clear();
+                    omni::diag::RecordBoundaryThrow("request.groupExpansion.spawn",
+                        std::current_exception());
+                    return;
+                }
+            }
+        }
+        implementation->signal.notify_all();
+    }
+
+    void MainWindow::GroupExpansionWorker()
+    // A worker thread is a thread entry point: an exception that escapes becomes std::terminate and
+    // the launcher disappears.  The loop loses the answer instead, and the log names the boundary.
+    try
+    {
+        SearchClient client;
+        std::wstring error;
+        while (true) {
+            Implementation::GroupExpansionRequest request;
+            {
+                std::unique_lock lock{ implementation->mutex };
+                implementation->signal.wait(lock, [this]
+                {
+                    return implementation->exitRequested
+                        || !implementation->groupExpansionRequests.empty();
+                });
+                if (implementation->exitRequested) {
+                    return;
+                }
+                request = implementation->groupExpansionRequests.front();
+                implementation->groupExpansionRequests.pop_front();
+            }
+            error.clear();
+            std::vector<SearchResult> hits = client.ExpandContentGroup(
+                request.token, insights::duplicates::kMaxCachedGroupMembers, error);
+            if (hits.empty() && !error.empty()) {
+                // The group keeps the samples the batch already gave it; one failed expansion is
+                // not worth a retry storm against a daemon that just refused.
+                continue;
+            }
+            std::vector<insights::duplicates::CopySample> samples;
+            samples.reserve(hits.size());
+            for (SearchResult const& hit : hits) {
+                insights::duplicates::CopySample sample;
+                sample.objectId = hit.objectId;
+                sample.path = hit.path;
+                sample.name = hit.name;
+                sample.key = NormalizePathKey(TrimTrailingSeparators(hit.path));
+                samples.push_back(std::move(sample));
+            }
+            PostToUi([this, token = request.token, generation = request.generation,
+                samples = std::move(samples)]() mutable
+            {
+                if (!implementation) {
+                    return;
+                }
+                if (generation != implementation->candidateGeneration) {
+                    return;
+                }
+                implementation->expansionCache.Store(token, generation, std::move(samples));
+                ApplyExpansionState();
+                SyncRowSlots();
+                UpdateResultGeometry(true);
+            });
+        }
+    }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.groupExpansion", std::current_exception());
+    }
+
     bool MainWindow::CollapseActiveRow()
     {
         if (!implementation) {
