@@ -1,4 +1,4 @@
-# tmp_clean.ps1 — _tmp hygiene guard (regenerable-artifact policy)
+# tmp_clean.ps1 - _tmp hygiene guard (regenerable-artifact policy)
 #
 # Why: a disk-full incident (D: 0 free, target/debug 49GB) blocked dev for a
 # session. This script keeps <repo>/_tmp within the "everything regenerateable"
