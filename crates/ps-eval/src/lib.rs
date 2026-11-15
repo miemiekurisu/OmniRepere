@@ -375,10 +375,17 @@ pub fn judgment_set_v1() -> EvalCase {
             CLASS_MULTI_PLANE,
             &[&format!("english-{slug}.txt")],
         ));
+        // AND intent must be satisfiable under the documented "space = AND"
+        // contract (doc A.5.3: every term present). The earlier shape
+        // `english-{slug} {body}` cannot be satisfied by any fixture: the
+        // slug token lives only in the name of `english-{slug}.txt`, whose
+        // body never carries `{body}`. Query the name slug plus the two
+        // content terms instead - a genuine cross-plane AND (name plane +
+        // content plane) that the corpus actually supports.
         judgments.push(judgment(
-            format!("english-{slug} {body}"),
+            format!("{slug} {cjk} {body}"),
             CLASS_AND_INTENT,
-            &[&format!("english-{slug}.txt"), &format!("body-{slug}.txt")],
+            &[&format!("body-{slug}.txt")],
         ));
     }
     EvalCase { corpus, judgments }
