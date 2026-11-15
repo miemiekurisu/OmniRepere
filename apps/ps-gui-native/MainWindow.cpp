@@ -1708,7 +1708,7 @@ namespace winrt::OmniRepere::implementation
         // pinnedObjectId/hoverObjectId are the only keys this is ever asked for.
         std::unordered_map<std::int64_t, CopyGroup> copyGroups;
         // KI-2026-11-14-04: the full answer to a group, kept per (token, generation) so pressing
-        // "另有 N 个位置" lists every location instead of bouncing back to the main list with the
+        // "另有 N 个文件" lists every location instead of bouncing back to the main list with the
         // same three samples.  UI-thread-only; bounded by kMaxCachedGroups x kMaxCachedGroupMembers.
         omni::insights::duplicates::ExpansionCache expansionCache;
         // UI-thread-only: the verb the person chose while the census was still on the wire.  One

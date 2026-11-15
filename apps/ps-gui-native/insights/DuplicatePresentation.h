@@ -62,10 +62,10 @@ namespace omni::insights::duplicates
     }
 
     // The trailing row of an expanded group: guide 7.1 asks the expansion to list every physical
-    // location, but the wire only ever carries kSaturatedAdditionalLocations samples, so a group
-    // larger than that has locations the expansion cannot name.  Rather than silently dropping them
-    // the row says how many are unnamed.  Empty when the expansion already lists them all, which is
-    // the common case and why the row is opt-in rather than always drawn.
+    // file, but the wire only ever carries kSaturatedAdditionalLocations samples, so a group larger
+    // than that has copies the expansion cannot name.  Rather than silently dropping them the row
+    // says how many are unnamed.  Empty when the expansion already lists them all, which is the
+    // common case and why the row is opt-in rather than always drawn.
     inline std::wstring SummarizeHiddenLocations(std::uint32_t locations, std::uint32_t listed)
     {
         if (listed >= locations) {
@@ -76,7 +76,7 @@ namespace omni::insights::duplicates
         // engine stopped at, not a census, so the hidden remainder inherits that hedge.
         const bool floor = locations - 1u >= kSaturatedAdditionalLocations;
         return std::wstring{ floor ? L"至少另有 " : L"另有 " }
-            + std::to_wstring(hidden) + L" 个位置";
+            + std::to_wstring(hidden) + L" 个文件";
     }
 
     // One physical location the wire named.  `key` is the caller's normalized path key, so this

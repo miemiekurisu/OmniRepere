@@ -2,7 +2,7 @@
 // KI-2026-11-14-04: the answer to "somewhere else this content lives" outlives one render pass.
 //
 // A search reply carries at most three duplicate samples, so an expanded group that only knows the
-// samples ends on a row that says "另有 N 个位置".  Pressing that row asks the engine for the group
+// samples ends on a row that says "另有 N 个文件".  Pressing that row asks the engine for the group
 // by token; the answer arrives on a worker thread and has to survive long enough for the next
 // exposure of the same group (hover, pin, re-render, or a scroll that rebuilds the row) without
 // asking the daemon again.  The cache is deliberately tiny and generation-scoped:

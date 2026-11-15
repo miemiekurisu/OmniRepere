@@ -901,13 +901,13 @@ namespace
         Check(dup::SummarizeHiddenLocations(3, 3).empty(), L"duplicate/a_full_expansion_says_nothing");
         Check(dup::SummarizeHiddenLocations(3, 4).empty(),
             L"duplicate/more_listed_than_present_says_nothing");
-        Check(dup::SummarizeHiddenLocations(1, 0) == L"另有 1 个位置",
+        Check(dup::SummarizeHiddenLocations(1, 0) == L"另有 1 个文件",
             L"duplicate/a_hidden_location_is_named");
-        Check(dup::SummarizeHiddenLocations(7, 4) == L"另有 3 个位置",
+        Check(dup::SummarizeHiddenLocations(7, 4) == L"另有 3 个文件",
             L"duplicate/the_trailing_row_counts_the_remainder");
-        Check(dup::SummarizeHiddenLocations(64, 1) == L"另有 63 个位置",
+        Check(dup::SummarizeHiddenLocations(64, 1) == L"另有 63 个文件",
             L"duplicate/one_below_the_ceiling_stays_exact");
-        Check(dup::SummarizeHiddenLocations(65, 1) == L"至少另有 64 个位置",
+        Check(dup::SummarizeHiddenLocations(65, 1) == L"至少另有 64 个文件",
             L"duplicate/the_floor_hedges_the_remainder_too");
         const std::wstring hiddenAtTheCeiling = dup::SummarizeHiddenLocations(
             (std::numeric_limits<std::uint32_t>::max)(), 1);
