@@ -10522,6 +10522,7 @@ namespace winrt::OmniRepere::implementation
 
         DuplicateMenuState state;
         state.generation = generation;
+        state.objectId = anchor.objectId;
         state.hasToken = token.has_value();
         if (token) {
             state.token = *token;
@@ -10639,8 +10640,32 @@ namespace winrt::OmniRepere::implementation
                     return;
                 }
                 implementation->pendingBatchDuplicate = PendingBatchDuplicate{ state, action };
+                // The census arrives on the UI thread as new rows beneath the parent, and
+                // ApplyExpansionState materialises a group only for the pinned or hovered hit.
+                // Pin the parent open for this verb so the answer lands in place: a collapsed
+                // parent would take the rows back to the main list and the confirmation that
+                // follows would have no location to name.  The row is refetched because
+                // SetRowExpanded rebuilds rowSlots.
+                bool pinnedHere = false;
+                if (state.objectId != 0
+                    && implementation->pinnedObjectId != state.objectId) {
+                    const winrt::OmniRepere::ResultItem parent = FindRenderedItem(state.objectId);
+                    if (parent != nullptr
+                        && parent.DuplicateVisibility() != Visibility::Collapsed) {
+                        SetRowExpanded(parent, true, true);
+                        pinnedHere = true;
+                    }
+                }
                 if (!RequestGroupExpansion(state.token, state.generation)) {
                     implementation->pendingBatchDuplicate.reset();
+                    if (pinnedHere) {
+                        // The click never runs, so it must not leave the group pinned either.
+                        const winrt::OmniRepere::ResultItem parent =
+                            FindRenderedItem(state.objectId);
+                        if (parent != nullptr) {
+                            SetRowExpanded(parent, false, true);
+                        }
+                    }
                     ShowStatus(L"搜索结果已更新，删除操作已取消；请重新选择");
                     return;
                 }

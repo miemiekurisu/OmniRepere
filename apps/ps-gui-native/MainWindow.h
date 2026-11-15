@@ -187,6 +187,9 @@ namespace winrt::OmniRepere::implementation
             omni::insights::duplicates::DuplicateActionInput input{};
             omni::insights::duplicates::GroupToken token{};
             std::uint64_t generation{ 0 };
+            // The parent row this menu was opened on.  A pending batch verb pins that row so
+            // the census it waits for materialises in place instead of behind a collapsed group.
+            std::int64_t objectId{ 0 };
             bool hasToken{ false };
         };
         // A batch verb chosen before the census arrived.  The expansion answer completes this
