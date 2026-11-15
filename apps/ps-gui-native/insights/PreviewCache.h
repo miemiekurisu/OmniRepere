@@ -82,6 +82,11 @@ namespace omni::insights
 
     struct PreviewCacheKey
     {
+        // The index object the surface belongs to.  A rebuild can hand one path a new object while
+        // its size and mtime are unchanged (a repair, a re-parse, a re-rooted volume), and pixels
+        // decoded for the old object must not survive that.  Zero is the "identity unknown" form
+        // the ledger tests build directly; production callers always pass the hit's objectId.
+        std::uint64_t objectId{};
         std::wstring path;
         std::uint64_t stamp{};
         std::uint32_t decodeWidth{};
@@ -95,8 +100,9 @@ namespace omni::insights
 
         bool operator==(PreviewCacheKey const& other) const
         {
-            return path == other.path && stamp == other.stamp && decodeWidth == other.decodeWidth
-                && page == other.page && rendererVersion == other.rendererVersion;
+            return objectId == other.objectId && path == other.path && stamp == other.stamp
+                && decodeWidth == other.decodeWidth && page == other.page
+                && rendererVersion == other.rendererVersion;
         }
     };
 

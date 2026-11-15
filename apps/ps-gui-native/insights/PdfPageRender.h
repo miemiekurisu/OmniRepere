@@ -25,7 +25,9 @@ namespace omni::insights
 
     // A page raster is a bounded, cancellable unit of work.  The worker is asked to give up after
     // this many milliseconds and the UI falls back to the text half rather than blocking a row.
-    inline constexpr std::uint32_t PdfRenderTimeoutMs = 5000;
+    // 2.5 s is the plan's interaction budget: the row keeps its text evidence, and a slow NAS or
+    // rotated scan never holds the preview column past the point the person has moved on.
+    inline constexpr std::uint32_t PdfRenderTimeoutMs = 2500;
 
     // The file is opened as a random-access stream and handed to the PDF loader directly, so a
     // 500 MiB scan is never read into memory as one buffer.  The constant documents the largest

@@ -10423,6 +10423,30 @@ namespace omni::diagnostics
             Check(cache.Contains(key(L"b", 1, 256)), L"preview_cache.contains_sees_the_other_entry");
         }
 
+        // Object identity: a rebuild can hand one path to a new object while size and mtime stay
+        // put, so the key carries the objectId and a changed one is a miss rather than a stale
+        // picture.  The page and renderer fields keep their own distinctions alongside it.
+        {
+            Ledger cache(10000, 8);
+            std::vector<Entry> evicted;
+            insights::PreviewCacheKey old{};
+            old.objectId = 7;
+            old.path = L"a";
+            old.stamp = 1;
+            old.decodeWidth = 256;
+            insights::PreviewCacheKey fresh = old;
+            fresh.objectId = 8;
+            cache.Insert(old, 100, 11, evicted);
+            Check(cache.Find(fresh) == nullptr, L"preview_cache.object_id_change_is_a_miss");
+            Check(cache.Contains(old), L"preview_cache.object_id_keeps_the_old_entry");
+            insights::PreviewCacheKey pageTwo = old;
+            pageTwo.page = 2;
+            insights::PreviewCacheKey renderer = old;
+            renderer.rendererVersion = 9;
+            Check(cache.Find(pageTwo) == nullptr, L"preview_cache.page_change_is_a_miss");
+            Check(cache.Find(renderer) == nullptr, L"preview_cache.renderer_change_is_a_miss");
+            Check(cache.Find(old) != nullptr, L"preview_cache.unchanged_identity_still_hits");
+        }
         // Eviction: over budget drops the back, and a single slot keeps the newest rather than the
         // oldest -- the row that just arrived is the row the person is looking at.
         {

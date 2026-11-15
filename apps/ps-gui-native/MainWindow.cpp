@@ -471,9 +471,11 @@ namespace winrt::OmniRepere::implementation
                 milliseconds >> 32);
         }
 
-        insights::PreviewCacheKey PreviewCacheKeyFor(std::wstring const& path, std::uint64_t stamp)
+        insights::PreviewCacheKey PreviewCacheKeyFor(std::uint64_t objectId, std::wstring const& path,
+            std::uint64_t stamp)
         {
             insights::PreviewCacheKey key;
+            key.objectId = objectId;
             key.path = insights::PreviewCachePathKey(path);
             key.stamp = stamp;
             key.decodeWidth = static_cast<std::uint32_t>(PreviewDecodePixelWidth);
@@ -483,12 +485,13 @@ namespace winrt::OmniRepere::implementation
         // The page form of the same key.  A raster of page 12 and a raster of page 13 of one file
         // share a path, a stamp and a width, so the page and the renderer version have to be part
         // of the identity or the second page would be handed the first one's pixels.  The plain
-        // form above stays exactly as it was (page 0, renderer 0) so every image decode keeps the
-        // key it always had.
-        insights::PreviewCacheKey PreviewCacheKeyFor(std::wstring const& path, std::uint64_t stamp,
-            std::uint32_t renderWidth, std::uint32_t page, std::uint32_t rendererVersion)
+        // form above keeps page 0 and renderer 0, so the only thing this overload adds is the
+        // page identity on top of the same object/path/stamp trail.
+        insights::PreviewCacheKey PreviewCacheKeyFor(std::uint64_t objectId, std::wstring const& path,
+            std::uint64_t stamp, std::uint32_t renderWidth, std::uint32_t page,
+            std::uint32_t rendererVersion)
         {
-            insights::PreviewCacheKey key = PreviewCacheKeyFor(path, stamp);
+            insights::PreviewCacheKey key = PreviewCacheKeyFor(objectId, path, stamp);
             key.decodeWidth = renderWidth;
             key.page = page;
             key.rendererVersion = rendererVersion;
@@ -7721,7 +7724,7 @@ namespace winrt::OmniRepere::implementation
             // asking for it twice would charge the budget for a second copy of the same pixels.
             const std::uint64_t stamp = PreviewStampFor(*slot);
             if (stamp != 0
-                && implementation->previewCache.Find(PreviewCacheKeyFor(slot->path, stamp))
+                && implementation->previewCache.Find(PreviewCacheKeyFor(slot->objectId, slot->path, stamp))
                     != nullptr) {
                 continue;
             }
@@ -8568,7 +8571,7 @@ namespace winrt::OmniRepere::implementation
             return false;
         }
         auto* const entry = implementation->previewCache.Find(
-            PreviewCacheKeyFor(path, stamp, omni::insights::PdfRenderMaxWidth, page,
+            PreviewCacheKeyFor(hit.objectId, path, stamp, omni::insights::PdfRenderMaxWidth, page,
                 omni::insights::PdfRendererVersion));
         // A page entry carries no `source`: it is not a preview file the daemon named but pixels this
         // window rasterised itself, so only the bitmap has to prove the entry is usable.
@@ -8614,7 +8617,7 @@ namespace winrt::OmniRepere::implementation
         if (stamp == 0) {
             return;
         }
-        const omni::insights::PreviewCacheKey key = PreviewCacheKeyFor(hit.path, stamp,
+        const omni::insights::PreviewCacheKey key = PreviewCacheKeyFor(hit.objectId, hit.path, stamp,
             omni::insights::PdfRenderMaxWidth, page, omni::insights::PdfRendererVersion);
         Implementation::PreviewCacheEntries evicted;
         implementation->previewCache.Reconcile(
@@ -8833,7 +8836,7 @@ namespace winrt::OmniRepere::implementation
         if (stamp == 0) {
             return false;
         }
-        auto* const entry = implementation->previewCache.Find(PreviewCacheKeyFor(path, stamp));
+        auto* const entry = implementation->previewCache.Find(PreviewCacheKeyFor(hit.objectId, path, stamp));
         if (entry == nullptr || entry->value.bitmap == nullptr || entry->value.source.empty()) {
             return false;
         }
@@ -8862,7 +8865,7 @@ namespace winrt::OmniRepere::implementation
         if (stamp == 0) {
             return nullptr;
         }
-        auto* const entry = implementation->previewCache.Find(PreviewCacheKeyFor(hit.path, stamp));
+        auto* const entry = implementation->previewCache.Find(PreviewCacheKeyFor(hit.objectId, hit.path, stamp));
         if (entry == nullptr || entry->value.source != source) {
             return nullptr;
         }
@@ -8889,7 +8892,7 @@ namespace winrt::OmniRepere::implementation
         // The key names the SOURCE file, not the preview file: the daemon reuses one output path per
         // source and rewrites it in place, so a key built from the preview file either never matches
         // the lookup above or matches a surface that no longer describes the picture.
-        const omni::insights::PreviewCacheKey key = PreviewCacheKeyFor(hit.path, stamp);
+        const omni::insights::PreviewCacheKey key = PreviewCacheKeyFor(hit.objectId, hit.path, stamp);
         // What is evicted is dropped, not parked: a released surface costs its owner nothing beyond
         // the pixels, and the ledger already stopped counting them.
         Implementation::PreviewCacheEntries evicted;
