@@ -839,7 +839,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             if rounds == 0 {
                 bail!("doc-preview rounds must be at least 1");
             }
-            let hit = resolve_preview_hit(&mut conn, &path)?;
+            let target = resolve_preview_hit(&mut conn, &path)?;
             if let Some(cancel_after_ms) = cancel_after_ms {
                 if rounds != 1 || warmup != 0 {
                     bail!("--cancel-after-ms is a single-shot probe: use --rounds 1 --warmup 0");
@@ -850,27 +850,27 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 return run_doc_preview_cancel_probe(
                     cli.config.as_deref(),
                     &path,
-                    &hit,
+                    &target,
                     &locator,
                     max_chars,
                     cancel_after_ms,
                 );
             }
             for _ in 0..warmup {
-                run_doc_preview_round(&mut conn, &hit, &locator, max_chars)?;
+                run_doc_preview_round(&mut conn, &target, &locator, max_chars)?;
             }
             let mut samples = Vec::with_capacity(rounds);
             let mut last = None;
             for _ in 0..rounds {
                 let (elapsed, content) =
-                    run_doc_preview_round(&mut conn, &hit, &locator, max_chars)?;
+                    run_doc_preview_round(&mut conn, &target, &locator, max_chars)?;
                 samples.push(elapsed);
                 last = Some(content);
             }
             let Some(content) = last else {
                 bail!("doc-preview produced no sample");
             };
-            Ok(format_doc_preview(&path, &hit, &samples, &content))
+            Ok(format_doc_preview(&path, &target.hit, &samples, &content))
         }
         Command::Photos {
             root_id,
@@ -1616,23 +1616,211 @@ fn preview_paths_match(hit_path: &str, wanted: &str) -> bool {
     !hit.is_empty() && !wanted.is_empty() && hit.eq_ignore_ascii_case(&wanted)
 }
 
-/// Pick the row whose display path is the file the caller named. Exact
-/// (separator-normalised) equality wins; only then does ASCII case folding get
-/// a say, so two rows that differ by case can never be silently swapped.
-fn find_preview_hit<'a>(
-    hits: &'a [ps_ipc::SearchHit],
-    path: &str,
-) -> Option<&'a ps_ipc::SearchHit> {
+/// The indexed row that owns the file the caller named, plus its display path.
+///
+/// A folded duplicate group ships one representative row plus a bounded
+/// `duplicate_sample`, and the caller may name any copy. Every copy is a
+/// separately indexed physical file with its own `object_id`, and the daemon
+/// re-derives the object id from the path before it re-parses, so
+/// `hit.object_id` must always be the id of `path` - never the
+/// representative's.
+struct PreviewTarget {
+    hit: ps_ipc::SearchHit,
+    path: String,
+}
+
+fn representative_preview_target(hit: &ps_ipc::SearchHit) -> PreviewTarget {
+    PreviewTarget {
+        hit: hit.clone(),
+        path: hit.path.clone(),
+    }
+}
+
+/// A sampled copy is its own indexed object. Confirmed twins are
+/// byte-identical, so the representative's indexed size still pins the copy's
+/// bytes, but mtime differs per file and must stay unpinned.
+fn sample_preview_target(
+    representative: &ps_ipc::SearchHit,
+    sample: &ps_ipc::GroupSample,
+) -> PreviewTarget {
+    let mut hit = representative.clone();
+    hit.object_id = sample.object_id;
+    hit.name = sample.name.clone();
+    hit.path = sample.path.clone();
+    hit.indexed_mtime_ms = None;
+    hit.duplicate_sample = Vec::new();
+    PreviewTarget {
+        hit,
+        path: sample.path.clone(),
+    }
+}
+
+/// Pick the row whose display path - or one of its sampled copies - is the
+/// file the caller named. Exact (separator-normalised) equality wins; only
+/// then does ASCII case folding get a say, so two rows that differ by case can
+/// never be silently swapped. Representative rows beat sampled copies at the
+/// same strictness level, and every exact level beats every folded level.
+fn find_preview_copy(hits: &[ps_ipc::SearchHit], path: &str) -> Option<PreviewTarget> {
     let wanted = normalize_preview_path(path);
     if wanted.is_empty() {
         return None;
     }
-    hits.iter()
+    if let Some(hit) = hits
+        .iter()
         .find(|hit| normalize_preview_path(&hit.path) == wanted)
-        .or_else(|| {
-            hits.iter()
-                .find(|hit| preview_paths_match(&hit.path, &wanted))
-        })
+    {
+        return Some(representative_preview_target(hit));
+    }
+    if let Some(target) = hits.iter().find_map(|hit| {
+        hit.duplicate_sample
+            .iter()
+            .find(|sample| sample.object_id != 0 && normalize_preview_path(&sample.path) == wanted)
+            .map(|sample| sample_preview_target(hit, sample))
+    }) {
+        return Some(target);
+    }
+    if let Some(hit) = hits
+        .iter()
+        .find(|hit| preview_paths_match(&hit.path, &wanted))
+    {
+        return Some(representative_preview_target(hit));
+    }
+    hits.iter().find_map(|hit| {
+        hit.duplicate_sample
+            .iter()
+            .find(|sample| sample.object_id != 0 && preview_paths_match(&sample.path, &wanted))
+            .map(|sample| sample_preview_target(hit, sample))
+    })
+}
+
+/// Duplicate groups expanded when the named copy is not on the lookup page and
+/// not inside its representative's bounded three-sample window.
+const MAX_PREVIEW_GROUP_LOOKUPS: usize = 8;
+
+/// Copies fetched per group. The engine clamps `top_k` to 10_000; a preview
+/// probe only needs enough rows to reach the path the caller named.
+const DOC_PREVIEW_DUPLICATES_TOP_K: usize = 256;
+
+/// Last path component. Used only to order group expansion, never to decide
+/// identity.
+fn preview_file_name(path: &str) -> &str {
+    path.trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .trim()
+}
+
+/// Rows worth expanding into their full duplicate group, most promising first:
+/// rows carrying the caller's file name, then any row that advertises a group.
+/// The cap keeps a pathological page from turning one probe into a request
+/// storm, and every id appears at most once.
+fn duplicate_lookup_candidates(hits: &[ps_ipc::SearchHit], path: &str) -> Vec<u64> {
+    let wanted_name = preview_file_name(path);
+    let advertises_group =
+        |hit: &ps_ipc::SearchHit| hit.duplicates > 0 || hit.group_token.is_some();
+    let mut candidates: Vec<u64> = Vec::new();
+    let push = |object_id: u64, candidates: &mut Vec<u64>| {
+        if object_id != 0
+            && candidates.len() < MAX_PREVIEW_GROUP_LOOKUPS
+            && !candidates.contains(&object_id)
+        {
+            candidates.push(object_id);
+        }
+    };
+    if !wanted_name.is_empty() {
+        for hit in hits {
+            if !hit.name.is_empty()
+                && hit.name.eq_ignore_ascii_case(wanted_name)
+                && advertises_group(hit)
+            {
+                push(hit.object_id, &mut candidates);
+            }
+        }
+    }
+    for hit in hits {
+        if advertises_group(hit) {
+            push(hit.object_id, &mut candidates);
+        }
+    }
+    candidates
+}
+
+/// Group tokens worth expanding, most promising first: rows carrying the
+/// caller's file name, then any row that advertises a token. A token names the
+/// group independently of which copy the page sampled, so it reaches copies
+/// outside the bounded three-sample window. Same cap and dedupe as above.
+fn group_lookup_tokens(hits: &[ps_ipc::SearchHit], path: &str) -> Vec<[u8; 32]> {
+    let wanted_name = preview_file_name(path);
+    let mut tokens: Vec<[u8; 32]> = Vec::new();
+    let push = |token: [u8; 32], tokens: &mut Vec<[u8; 32]>| {
+        if tokens.len() < MAX_PREVIEW_GROUP_LOOKUPS && !tokens.contains(&token) {
+            tokens.push(token);
+        }
+    };
+    if !wanted_name.is_empty() {
+        for hit in hits {
+            if let Some(token) = hit.group_token
+                && hit.name.eq_ignore_ascii_case(wanted_name)
+            {
+                push(token, &mut tokens);
+            }
+        }
+    }
+    for hit in hits {
+        if let Some(token) = hit.group_token {
+            push(token, &mut tokens);
+        }
+    }
+    tokens
+}
+
+/// Turn one fetched group row into a preview target. The row is the copy's own
+/// identity row, so its object id and path already agree; group rows carry no
+/// size or mtime, so a caller-supplied size pins the bytes and mtime stays
+/// unpinned.
+fn group_row_preview_target(row: &ps_ipc::SearchHit, size_fallback: Option<u64>) -> PreviewTarget {
+    let mut hit = row.clone();
+    hit.indexed_size = hit.indexed_size.or(size_fallback);
+    hit.indexed_mtime_ms = None;
+    hit.duplicate_sample = Vec::new();
+    PreviewTarget {
+        hit,
+        path: row.path.clone(),
+    }
+}
+
+/// Locate the caller's path inside one fetched group. Exact (separator-
+/// normalised) equality wins, then ASCII case folding gets a say.
+fn find_group_copy(
+    group: &[ps_ipc::SearchHit],
+    path: &str,
+    size_fallback: Option<u64>,
+) -> Option<PreviewTarget> {
+    let wanted = normalize_preview_path(path);
+    if wanted.is_empty() {
+        return None;
+    }
+    let exact = group
+        .iter()
+        .find(|hit| hit.object_id != 0 && normalize_preview_path(&hit.path) == wanted);
+    let folded = group
+        .iter()
+        .find(|hit| hit.object_id != 0 && preview_paths_match(&hit.path, &wanted));
+    exact
+        .or(folded)
+        .map(|row| group_row_preview_target(row, size_fallback))
+}
+
+/// Locate the caller's path inside a fetched duplicate group. `Request::Duplicates`
+/// never returns the representative itself, so only the other copies are
+/// searched; the match keeps that copy's own object id and unpins mtime.
+fn find_duplicate_copy(
+    group: &[ps_ipc::SearchHit],
+    representative: &ps_ipc::SearchHit,
+    path: &str,
+) -> Option<PreviewTarget> {
+    find_group_copy(group, path, representative.indexed_size)
 }
 
 /// Upper bound on lookup tokens derived from one file name: a diagnostic probe
@@ -1695,37 +1883,102 @@ fn preview_lookup_queries(path: &str) -> Vec<String> {
     queries
 }
 
-fn resolve_preview_hit(
-    conn: &mut ps_ipc::Connection,
-    path: &str,
-) -> anyhow::Result<ps_ipc::SearchHit> {
+fn resolve_preview_hit(conn: &mut ps_ipc::Connection, path: &str) -> anyhow::Result<PreviewTarget> {
     let queries = preview_lookup_queries(path);
     if queries.is_empty() {
         bail!("doc-preview could not derive a lexical lookup from {path:?}");
     }
     let mut rejected: Option<String> = None;
+    let mut group_rejected: Option<String> = None;
+    let mut page: Vec<ps_ipc::SearchHit> = Vec::new();
     for query in &queries {
         match conn.request(Request::Search {
             query: query.clone(),
             top_k: DOC_PREVIEW_LOOKUP_TOP_K,
         })? {
             Response::SearchFound { hits, .. } => {
-                if let Some(hit) = find_preview_hit(&hits, path) {
-                    return Ok(hit.clone());
+                if let Some(target) = find_preview_copy(&hits, path) {
+                    return Ok(target);
+                }
+                // Keep the widest page: a narrower fallback query may drop the
+                // folded row whose group actually holds the named copy.
+                if hits.len() > page.len() {
+                    page = hits;
                 }
             }
             Response::Error { message } => rejected = Some(message),
             _ => bail!("unexpected response to doc-preview lookup"),
         }
     }
+    // A copy outside the representative's three-sample window is only reachable
+    // through its full group. The token names that group independently of which
+    // copy the page happened to sample, so it is tried first; the object-id
+    // expansion below is the fallback for rows that advertise a duplicate count
+    // without carrying a token. Both are bounded by `MAX_PREVIEW_GROUP_LOOKUPS`
+    // and only run after every lexical query failed.
+    let mut expanded = 0usize;
+    for token in group_lookup_tokens(&page, path) {
+        expanded += 1;
+        match conn.request(Request::ContentGroup {
+            token,
+            top_k: DOC_PREVIEW_DUPLICATES_TOP_K,
+        })? {
+            Response::ContentGroupList { hits, .. } => {
+                let size_fallback = page
+                    .iter()
+                    .find(|hit| hit.group_token == Some(token))
+                    .and_then(|hit| hit.indexed_size);
+                if let Some(target) = find_group_copy(&hits, path, size_fallback) {
+                    return Ok(target);
+                }
+            }
+            Response::Error { message } => group_rejected = Some(message),
+            _ => bail!("unexpected response to doc-preview content group"),
+        }
+    }
+    let candidates = duplicate_lookup_candidates(&page, path);
+    for object_id in &candidates {
+        if expanded >= MAX_PREVIEW_GROUP_LOOKUPS {
+            break;
+        }
+        expanded += 1;
+        let Some(representative) = page.iter().find(|hit| hit.object_id == *object_id) else {
+            continue;
+        };
+        match conn.request(Request::Duplicates {
+            root_id: 0,
+            object_id: *object_id,
+            top_k: DOC_PREVIEW_DUPLICATES_TOP_K,
+        })? {
+            Response::DuplicateList { hits, .. } => {
+                if let Some(target) = find_duplicate_copy(&hits, representative, path) {
+                    return Ok(target);
+                }
+            }
+            Response::Error { message } => group_rejected = Some(message),
+            _ => bail!("unexpected response to doc-preview duplicate expansion"),
+        }
+    }
     match rejected {
         Some(message) => bail!("doc-preview lookup rejected: {message}"),
-        None => bail!("no indexed row matches {path:?} (lookup queries {queries:?})"),
+        None if expanded == 0 => {
+            bail!("no indexed row matches {path:?} (lookup queries {queries:?})")
+        }
+        None => {
+            let detail = match group_rejected {
+                Some(message) => {
+                    format!("{expanded} duplicate group(s) expanded, last rejected: {message}")
+                }
+                None => format!("{expanded} duplicate group(s) expanded without a match"),
+            };
+            bail!("no indexed row matches {path:?} (lookup queries {queries:?}; {detail})")
+        }
     }
 }
 
 fn document_preview_request(
     hit: &ps_ipc::SearchHit,
+    display_path: &str,
     locator: &ps_ipc::PreviewLocator,
     max_chars: usize,
 ) -> anyhow::Result<Request> {
@@ -1735,7 +1988,10 @@ fn document_preview_request(
         // exactly as the GUI does: the search wire carries no root id.
         root_id: 0,
         object_id: hit.object_id,
-        path: hit.path.clone(),
+        // `hit` is the indexed row of the file named by `display_path` - a copy
+        // resolved from a duplicate group carries its own object id - so the
+        // daemon's path-to-object re-derivation agrees with this pair.
+        path: display_path.to_owned(),
         expected_size: hit.indexed_size,
         expected_mtime_ms: hit.indexed_mtime_ms.and_then(|ms| i64::try_from(ms).ok()),
         segment_id: None,
@@ -1747,11 +2003,11 @@ fn document_preview_request(
 
 fn run_doc_preview_round(
     conn: &mut ps_ipc::Connection,
-    hit: &ps_ipc::SearchHit,
+    target: &PreviewTarget,
     locator: &ps_ipc::PreviewLocator,
     max_chars: usize,
 ) -> anyhow::Result<(std::time::Duration, ps_ipc::DocumentPreviewContent)> {
-    let request = document_preview_request(hit, locator, max_chars)?;
+    let request = document_preview_request(&target.hit, &target.path, locator, max_chars)?;
     let started = std::time::Instant::now();
     match conn.request(request)? {
         Response::DocumentPreviewContent { content } => Ok((started.elapsed(), content)),
@@ -1773,13 +2029,13 @@ fn run_doc_preview_round(
 fn run_doc_preview_cancel_probe(
     config_path: Option<&str>,
     path: &str,
-    hit: &ps_ipc::SearchHit,
+    target: &PreviewTarget,
     locator: &ps_ipc::PreviewLocator,
     max_chars: usize,
     cancel_after_ms: u64,
 ) -> anyhow::Result<String> {
     let endpoint = endpoint_from_cli(config_path)?;
-    let request = document_preview_request(hit, locator, max_chars)?;
+    let request = document_preview_request(&target.hit, &target.path, locator, max_chars)?;
     let request_id = ps_ipc::next_request_id();
     let cancel_endpoint = endpoint.clone();
     let cancel_handle =
@@ -1821,7 +2077,7 @@ fn run_doc_preview_cancel_probe(
     Ok(format!(
         "doc-preview-cancel path=\"{}\" object=#{:x} request_id={} cancel_after_ms={} preview_ms={:.3} status={} source={} segments={} ack=\"{}\" ack_ms={:.3}\n",
         sanitize_cli_text(path),
-        hit.object_id,
+        target.hit.object_id,
         request_id,
         cancel_after_ms,
         preview_elapsed.as_secs_f64() * 1_000.0,
@@ -3025,28 +3281,219 @@ mod tests {
     }
 
     #[test]
-    fn find_preview_hit_prefers_exact_then_case_folded() {
+    fn find_preview_copy_prefers_exact_then_case_folded() {
         let hits = vec![
             preview_hit(1, "C:\\A\\B.txt"),
             preview_hit(2, "C:\\a\\b.txt"),
         ];
         assert_eq!(
-            find_preview_hit(&hits, "C:\\a\\b.txt").map(|hit| hit.object_id),
+            find_preview_copy(&hits, "C:\\a\\b.txt").map(|target| target.hit.object_id),
             Some(2),
             "the exact row must beat its case-folded twin"
         );
         assert_eq!(
-            find_preview_hit(&hits, "C:/a/b.txt").map(|hit| hit.object_id),
+            find_preview_copy(&hits, "C:/a/b.txt").map(|target| target.hit.object_id),
             Some(2),
             "separator style is display noise only"
         );
         assert_eq!(
-            find_preview_hit(&hits, "C:\\a\\B.txt").map(|hit| hit.object_id),
+            find_preview_copy(&hits, "C:\\a\\B.txt").map(|target| target.hit.object_id),
             Some(1),
             "without an exact row the first folded row wins"
         );
-        assert!(find_preview_hit(&hits, "").is_none());
-        assert!(find_preview_hit(&[], "C:\\a\\b.txt").is_none());
+        assert!(find_preview_copy(&hits, "").is_none());
+        assert!(find_preview_copy(&[], "C:\\a\\b.txt").is_none());
+    }
+
+    #[test]
+    fn find_preview_copy_resolves_a_folded_duplicate_sample() {
+        let mut hit = preview_hit(7, "C:\\representative\\report.pdf");
+        hit.duplicate_sample = vec![
+            ps_ipc::GroupSample {
+                object_id: 8,
+                name: "report.pdf".into(),
+                path: "D:\\copy-one\\report.pdf".into(),
+            },
+            ps_ipc::GroupSample {
+                object_id: 9,
+                name: "REPORT.pdf".into(),
+                path: "E:\\copy-two\\REPORT.pdf".into(),
+            },
+        ];
+        let hits = vec![hit];
+
+        let exact = find_preview_copy(&hits, "D:\\copy-one\\report.pdf").expect("sample path");
+        assert_eq!(
+            exact.hit.object_id, 8,
+            "the copy carries its own object id, not the representative's"
+        );
+        assert_eq!(exact.path, "D:\\copy-one\\report.pdf");
+        assert_eq!(exact.hit.indexed_size, Some(42));
+        assert_eq!(exact.hit.indexed_mtime_ms, None);
+
+        let folded = find_preview_copy(&hits, "e:/copy-two/report.pdf").expect("folded sample");
+        assert_eq!(folded.hit.object_id, 9);
+        assert_eq!(
+            folded.path, "E:\\copy-two\\REPORT.pdf",
+            "the request path must be the copy the caller named, not the sample's folded form"
+        );
+
+        let representative =
+            find_preview_copy(&hits, "C:\\representative\\report.pdf").expect("representative");
+        assert_eq!(representative.path, "C:\\representative\\report.pdf");
+        assert_eq!(
+            representative.hit.object_id, 7,
+            "naming the representative keeps the representative identity"
+        );
+
+        assert!(find_preview_copy(&hits, "F:\\absent\\report.pdf").is_none());
+    }
+
+    #[test]
+    fn find_preview_copy_exact_beats_a_folded_representative() {
+        let mut representative = preview_hit(3, "C:\\Case\\Report.pdf");
+        representative.duplicate_sample = vec![ps_ipc::GroupSample {
+            object_id: 4,
+            name: "report.pdf".into(),
+            path: "D:\\copy\\report.pdf".into(),
+        }];
+        let hits = vec![representative];
+
+        let target = find_preview_copy(&hits, "D:\\copy\\report.pdf").expect("exact sample");
+        assert_eq!(target.hit.object_id, 4);
+        assert_eq!(target.path, "D:\\copy\\report.pdf");
+    }
+
+    #[test]
+    fn find_preview_copy_ignores_a_sample_without_an_object_id() {
+        let mut hit = preview_hit(5, "C:\\rep\\report.pdf");
+        hit.duplicate_sample = vec![ps_ipc::GroupSample {
+            object_id: 0,
+            name: "report.pdf".into(),
+            path: "D:\\copy\\report.pdf".into(),
+        }];
+        assert!(
+            find_preview_copy(&[hit], "D:\\copy\\report.pdf").is_none(),
+            "a sample with no identity cannot be previewed and must fall through"
+        );
+    }
+
+    #[test]
+    fn duplicate_lookup_candidates_prefers_the_named_file_and_caps_the_count() {
+        let mut named = preview_hit(10, "C:\\a\\report.pdf");
+        named.duplicates = 2;
+        let mut other = preview_hit(11, "C:\\a\\notes.txt");
+        other.duplicates = 1;
+        let plain = preview_hit(12, "C:\\a\\plain.txt");
+        let mut unnamed = preview_hit(13, "C:\\a\\report.pdf");
+        unnamed.name = String::new();
+        let hits = vec![other.clone(), named.clone(), plain, unnamed];
+
+        assert_eq!(
+            duplicate_lookup_candidates(&hits, "D:\\copy\\REPORT.pdf"),
+            vec![10, 11],
+            "the same-name row comes first and rows without a group are skipped"
+        );
+        assert_eq!(duplicate_lookup_candidates(&hits, ""), vec![11, 10]);
+        assert!(duplicate_lookup_candidates(&[], "C:\\a\\report.pdf").is_empty());
+
+        let many: Vec<ps_ipc::SearchHit> = (0..(MAX_PREVIEW_GROUP_LOOKUPS as u64 + 3))
+            .map(|index| {
+                let mut hit = preview_hit(index + 1, "C:\\a\\other.txt");
+                hit.group_token = Some([1u8; 32]);
+                hit
+            })
+            .collect();
+        let capped = duplicate_lookup_candidates(&many, "C:\\a\\report.pdf");
+        assert_eq!(capped.len(), MAX_PREVIEW_GROUP_LOOKUPS);
+        assert_eq!(capped[0], 1);
+    }
+
+    #[test]
+    fn find_duplicate_copy_keeps_the_copy_identity() {
+        let representative = preview_hit(20, "C:\\rep\\report.pdf");
+        let mut copy = preview_hit(21, "D:\\copy\\report.pdf");
+        copy.indexed_size = None;
+        copy.indexed_mtime_ms = None;
+        let group = vec![copy];
+
+        let target = find_duplicate_copy(&group, &representative, "d:/copy/REPORT.pdf")
+            .expect("folded copy");
+        assert_eq!(target.hit.object_id, 21, "the copy owns its own object id");
+        assert_eq!(target.path, "D:\\copy\\report.pdf");
+        assert_eq!(
+            target.hit.indexed_size,
+            Some(42),
+            "byte-identical twins share the representative's size"
+        );
+        assert_eq!(
+            target.hit.indexed_mtime_ms, None,
+            "a copy's mtime is not the representative's"
+        );
+        assert!(find_duplicate_copy(&group, &representative, "E:\\absent\\report.pdf").is_none());
+        assert!(find_duplicate_copy(&group, &representative, "").is_none());
+    }
+
+    #[test]
+    fn group_lookup_tokens_prefers_the_named_file_and_caps_the_count() {
+        let mut named = preview_hit(30, "C:\\a\\report.pdf");
+        named.group_token = Some([7u8; 32]);
+        let mut other = preview_hit(31, "C:\\a\\notes.txt");
+        other.group_token = Some([8u8; 32]);
+        let plain = preview_hit(32, "C:\\a\\plain.txt");
+        let mut no_name = preview_hit(33, "C:\\a\\report.pdf");
+        no_name.name = String::new();
+        no_name.group_token = Some([9u8; 32]);
+        let hits = vec![other, named, plain, no_name];
+
+        assert_eq!(
+            group_lookup_tokens(&hits, "D:\\copy\\REPORT.pdf"),
+            vec![[7u8; 32], [8u8; 32], [9u8; 32]],
+            "same-name rows come first, tokens dedupe, tokenless rows are skipped"
+        );
+        assert!(group_lookup_tokens(&[], "C:\\a\\report.pdf").is_empty());
+
+        let many: Vec<ps_ipc::SearchHit> = (0..(MAX_PREVIEW_GROUP_LOOKUPS as u8 + 3))
+            .map(|index| {
+                let mut hit = preview_hit(u64::from(index) + 1, "C:\\a\\other.txt");
+                hit.group_token = Some([index; 32]);
+                hit
+            })
+            .collect();
+        let capped = group_lookup_tokens(&many, "C:\\a\\report.pdf");
+        assert_eq!(capped.len(), MAX_PREVIEW_GROUP_LOOKUPS);
+        assert_eq!(capped[0], [0u8; 32]);
+    }
+
+    #[test]
+    fn find_group_copy_reaches_a_copy_outside_the_sample_window() {
+        let mut representative = preview_hit(40, "C:\\rep\\report.pdf");
+        representative.group_token = Some([3u8; 32]);
+        let mut copy = preview_hit(44, "D:\\copy\\report.pdf");
+        copy.indexed_size = None;
+        copy.indexed_mtime_ms = None;
+        let group = vec![representative.clone(), copy];
+
+        let target = find_group_copy(&group, "d:/copy/report.pdf", representative.indexed_size)
+            .expect("copy outside the sample window");
+        assert_eq!(target.hit.object_id, 44, "the copy owns its own object id");
+        assert_eq!(target.path, "D:\\copy\\report.pdf");
+        assert_eq!(target.hit.indexed_size, Some(42));
+        assert_eq!(target.hit.indexed_mtime_ms, None);
+
+        let own = find_group_copy(&group, "C:\\rep\\report.pdf", None).expect("representative");
+        assert_eq!(own.hit.object_id, 40);
+        assert_eq!(own.path, "C:\\rep\\report.pdf");
+
+        assert!(find_group_copy(&group, "E:\\absent\\report.pdf", None).is_none());
+        assert!(find_group_copy(&group, "", None).is_none());
+
+        let mut anonymous = preview_hit(0, "D:\\copy\\report.pdf");
+        anonymous.indexed_mtime_ms = None;
+        assert!(
+            find_group_copy(&[anonymous], "D:\\copy\\report.pdf", None).is_none(),
+            "a group row without an identity cannot be previewed"
+        );
     }
 
     #[test]
@@ -3206,8 +3653,9 @@ mod tests {
             indexed_size: Some(10),
             indexed_mtime_ms: Some(1_700_000_000_000),
         };
-        let request = document_preview_request(&hit, &ps_ipc::PreviewLocator::Page(2), 64)
-            .expect("request builds");
+        let request =
+            document_preview_request(&hit, "D:/a/b.txt", &ps_ipc::PreviewLocator::Page(2), 64)
+                .expect("request builds");
         match request {
             Request::DocumentPreview {
                 root_id,
@@ -3248,7 +3696,8 @@ mod tests {
         };
         let too_big = usize::try_from(u64::from(u32::MAX) + 1).expect("usize fits");
         assert!(
-            document_preview_request(&hit, &ps_ipc::PreviewLocator::None, too_big).is_err(),
+            document_preview_request(&hit, "D:/a/b.txt", &ps_ipc::PreviewLocator::None, too_big)
+                .is_err(),
             "a budget above u32 must fail instead of truncating"
         );
     }

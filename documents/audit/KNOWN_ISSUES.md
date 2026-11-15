@@ -44,7 +44,7 @@
 | KI-2026-11-14-06 | 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析 | P1 | 已修复（2026-11-14） |
 | KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（未修改） |
 | KI-2026-11-14-08 | 视频预览只有首帧封面与场景字幕，没有应用内播放/分段抽帧预览 | P3 | 已记录（未修改，延后） |
-| KI-2026-11-16-01 | CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本 | P3 | 已记录（未修改） |
+| KI-2026-11-16-01 | CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本 | P3 | 已修复（2026-11-16） |
 
 ---
 
@@ -2623,7 +2623,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P3（测试稳定性；不影响 production 运行时行为）
 - 发现时间：2026-11-13 15:10 CST
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-16 04:41 CST）**
 - 现象：`cargo test -p ps-engine --lib` 在全量并行执行时，`tests::duplicate_relation_filter_hard_cut` 偶发失败一次；随后整库复跑 1092 passed / 0 failed。
 - 证据：
   - 失败只出现在一次全量并行运行；该次输出的具体断言文本未保留（后续复跑均通过）。
@@ -2942,3 +2942,33 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   的 `object_id`/`indexed_size`/`indexed_mtime_ms` 构造 `DocumentPreview`，请求里的 `path` 使用调用者指定副本，保证打开的是所点文件。
   增加折叠重复组单测：代表路径、`duplicate_sample` 中副本、两者都不在 top-K 三种情形。
 - 验收要点：`doc-preview` 能预览任意已折叠副本且返回同一 `object_id`；不扩大查找 top-K 上限；不影响代表路径的既有结果。
+
+### 实际根因与落地（2026-11-16）
+
+原“复用代表 hit 的 `object_id`”方向不成立：每个副本是独立物理对象，各有自己的
+`object_id`，引擎 `preview_reparse`（`crates/ps-engine/src/lib.rs:10609`）会重新按
+`path` 推导对象并与之比对，复用代表 id 必得 `Stale`。另外
+`SEARCH_HIT_DUPLICATE_SAMPLE_MAX = 3`，一页只带 3 个样本，第 4 个及以后的副本
+根本不在页面上。
+
+已落地（`apps/ps-cli/src/main.rs`）：
+
+- 解析顺序：精确代表路径 → 精确 `duplicate_sample`（要求 `object_id != 0`）→
+  大小写折叠代表路径 → 折叠 `duplicate_sample`；样本与副本一律使用**该副本自己的**
+  `object_id` 和 `path`。
+- 词法查询穷尽后，优先用 `hit.group_token` 发 `Request::ContentGroup`
+  （`group_lookup_tokens`，上限 `MAX_PREVIEW_GROUP_LOOKUPS = 8`，同行名优先），
+  在返回的完整组内按路径取该副本自己的 `object_id`（`find_group_copy`）。
+- token 缺失时退回 `Request::Duplicates`（`duplicate_lookup_candidates`，同上限）。
+  引擎的 `duplicates` 优先走 group plane，`root_id=0` 只在旧行回退到同根扫描时才
+  可能返回 `EmptyPath`，该错误现在作为诊断细节记录而不是直接中断。
+- `indexed_size` 取自组内行或代表 `hit`（确认孪生字节相同），`indexed_mtime_ms`
+  不钉住（副本 mtime 各自不同）。
+
+验证（staging 活体，generation 45293，未重索引）：
+
+`group cb369a9d88f52d84f9175801e5c8f4df643fe39ea286e9278bf5bccf4633ea94` 的 6 个
+物理副本逐一 `doc-preview --locator page:1 --rounds 1 --warmup 0` 全部
+`status=Ok source=Reparse segments=3`，p50 431.100–529.066 ms，各自返回自己的
+`object_id`。代表路径 `page:3` 三次采样 p50 272.697 / p95 323.252 ms，未回归。
+不存在的路径仍返回 `no indexed row matches`（`expanded` 计数受 8 封顶）。

@@ -80,3 +80,39 @@ preview_ms=134.024 ack="cancelled 1 preview(s)" ack_ms=0.602
 - PR-2 文本预览、PR-3 PDF 单页渲染探针、PR-4 PPTX 幻灯片顺序在 staging 活体全部通过。
 - 四类文档预览 p99 均低于 2500 ms 预算；取消可命中 in-flight 预览并快速释放 worker。
 - 150 s 监控无重启、无新增错误；索引计数与 generation 未变化，未改索引结构，不需要重索引。
+
+## 10. KI-2026-11-16-01 修复与六副本复核（2026-11-16 04:41 CST）
+
+制品：`_tmp/staging/OmniRepere/Release/ps.exe`（重新构建后覆盖）。索引未改动：
+generation object=45293、`object_docs=141161`、`content_docs=1293363`、`pending=0`、
+`heavy=0`。后台仍是 PID 122520 / 16756 / 107468 的原实例。
+
+组 `cb369a9d88f52d84f9175801e5c8f4df643fe39ea286e9278bf5bccf4633ea94`，
+`group` 返回 6 个物理副本。逐条
+`ps.exe <config> doc-preview "<path>" --locator page:1 --rounds 1 --warmup 0`：
+
+| # | guid 后缀 | object_id | status / source | p50 ms | segments |
+| --- | --- | --- | --- | ---: | ---: |
+| 1 | `CMM\参考目录`（代表） | #1377b8b51b9ef540 | Ok / Reparse | 475.365 | 3 |
+| 2 | `CMM\CMMI3\组织级财富库\培训经验库` | #f3aac4ed2d07cbe2 | Ok / Reparse | 491.936 | 3 |
+| 3 | `CMM\CMMI3\组织级工作区\...\培训教材` | #f9886d3227999a84 | Ok / Reparse | 431.100 | 3 |
+| 4 | `SVN_NEW\CMM\参考目录` | #7073b6e6b29a0b45 | Ok / Reparse | 437.898 | 3 |
+| 5 | `SVN_NEW\CMM\CMMI3\组织级工作区\...\培训教材` | #18ce840a8e03c03d | Ok / Reparse | 529.066 | 3 |
+| 6 | `SVN_NEW\CMM\CMMI3\组织级财富库\培训经验库` | #f2a857153e6fe65f | Ok / Reparse | 454.987 | 3 |
+
+修复前第 5、6 条返回 `no indexed row matches ... 8 duplicate group(s) expanded,
+last rejected: invalid request: EmptyPath`；修复后全部 Ok，且每条返回的就是该副本
+自己的 `object_id`（引擎 `preview_reparse` 的 path→object 比对成立）。
+
+回归检查：
+
+- 代表路径 `--locator page:3 --rounds 3 --warmup 1`：p50 272.697 / p95 323.252 /
+  p99 323.252 ms，`status=Ok source=Reparse segments=1 more=0`。
+- 不存在路径：仍返回 `error: no indexed row matches`，`expanded` 受 8 封顶，
+  不产生请求风暴。
+
+静态与单元验证：`cargo test -p ps-cli -j 1` 51 passed；`cargo fmt --all -- --check`
+EXIT=0；`cargo clippy -p ps-cli --all-targets -- -D warnings` EXIT=0。
+新增单测：`group_lookup_tokens_prefers_the_named_file_and_caps_the_count`、
+`find_group_copy_reaches_a_copy_outside_the_sample_window`，以及既有
+`find_preview_copy_*` / `find_duplicate_copy_*` 全部保持通过。
