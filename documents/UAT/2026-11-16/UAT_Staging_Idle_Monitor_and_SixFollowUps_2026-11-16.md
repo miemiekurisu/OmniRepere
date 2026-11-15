@@ -43,7 +43,7 @@
 
 | # | 要求 | 代码锚点 | 探针结果 |
 | --- | --- | --- | --- |
-| 1 | 高级设置「只在空闲时索引」：开启时系统 CPU < 30 % 才索引；关闭时仍受 90 % 上限；300 s 探测一次 | `crates/ps-exec/src/governor.rs:112 IDLE_ONLY_CPU_CEILING=0.30` / `:112 CPU_BUSY_ECO_FLOOR=0.90`；`apps/ps-gui-native/SettingsWindow.cpp:1390 SetIdlePolicy(...,300)` | `preferences` **112 / 0** |
+| 1 | 高级设置「只在空闲时索引」：开启时系统 CPU < 30 % 才索引；关闭时仍受 90 % 上限；300 s 探测一次 | `crates/ps-exec/src/governor.rs:131 IDLE_ONLY_CPU_CEILING=0.30` / `:112 CPU_BUSY_ECO_FLOOR=0.90`，判定函数 `:159 idle_index_allowed`；`apps/ps-gui-native/SettingsWindow.cpp:1390 SetIdlePolicy(...,300)` | `preferences` **112 / 0** |
 | 2 | 父行右键「多文件操作」→「删除其他重复」/「删除全部（包括当前文件）」 | `apps/ps-gui-native/MainWindow.cpp:11047-11058` | `duplicateactions` **35296 / 0** |
 | 3 | 副本行右键「删除当前文件」，且不自动合拢折叠 | `apps/ps-gui-native/MainWindow.cpp:11032-11035` | `duplicateactions` 同上（属性测试覆盖 `DeleteCurrent` 恰 1 个目标） |
 | 4 | 「另有 X 个文件」原位展开，不跳回主列表 | `MainWindow.cpp:6978 RequestGroupExpansion`、`:10788` | `expcache` **1019 / 0** |

@@ -116,3 +116,84 @@ EXIT=0；`cargo clippy -p ps-cli --all-targets -- -D warnings` EXIT=0。
 新增单测：`group_lookup_tokens_prefers_the_named_file_and_caps_the_count`、
 `find_group_copy_reaches_a_copy_outside_the_sample_window`，以及既有
 `find_preview_copy_*` / `find_duplicate_copy_*` 全部保持通过。
+
+## 11. 方案 §7 验收补测（2026-11-16 05:50-06:05 CST）
+
+制品与后台未重启：`_tmp/staging/OmniRepere/Release/ps.exe`，generation 45293，
+PID 122520 / 16756 / 107468。探针不创建窗口，不影响真实鼠标键盘。
+
+### 11.1 PDF 同关键词页定位（page 1 / 17 / 80）
+
+文件：`Z:\OneDrive\Backup\tysx\Project\CMMI3\CMMI_SVN\CMM\参考目录\CMMI-DEV v1.3 ML3基础培训教程.pdf`
+（213 页，4,304,582 B，object `#5dcfca2d6becd796`）。命令
+`doc-preview --locator page:N --rounds 5 --warmup 1 --max-chars 8192`。
+
+| locator | p50 ms | p95 ms | p99 ms | status / source | segments | more | 返回片段（与 pdfplumber 真值一致） |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | --- |
+| `page:1` | 353.571 | 364.209 | 364.209 | Ok / Reparse | 3 | 2 | `- 适用于 CMMI - Dev` / `v1.3` / `V2011.07.1005` |
+| `page:17` | 348.859 | 440.344 | 440.344 | Ok / Reparse | 3 | 4 | `目标 ：进行过程改进…` / `度量 ：…W.Edwards.Deming…` / `“ In God we trust…` |
+| `page:80` | 344.722 | 376.157 | 376.157 | Ok / Reparse | 3 | 0 | `CMMI 基础培训` / `－第 5 讲` / `模型规范` |
+
+- 三页均定位到真实页码，未出现“回退到正文开头”；p99 440.344 ms，低于 2500 ms 墙钟预算。
+- 真值核对：`pdfplumber 0.11.9` 提取对应页文本，与返回片段一致（脚本 `_tmp/scripts/pdf_truth.py`）。
+
+### 11.2 单次预览的 I/O 与 CPU 核秒（page:17，5 rounds + 1 warmup）
+
+对 `personal-indexd`（PID 122520）取前后快照：`GetProcessIoCounters`（`_tmp/scripts/IoCounters.ps1`）
+与 `TotalProcessorTime`。
+
+| 指标 | 6 次调用合计 | 每次平均 | 说明 |
+| --- | ---: | ---: | --- |
+| wall | 2,900.1 ms | 483.4 ms | 含 IPC 往返与预热 |
+| CPU | 2.156 s | 0.359 s | 解析在 indexd 进程内 |
+| 读字节 | 26,363,442 B | 4,393,907 B（4.19 MiB） | 源文件 4,304,582 B |
+| 读操作 | 294 | 49 | 顺序读，无随机读风暴 |
+
+- 结论：每次 `Reparse` 完整读取该 PDF 一次（读放大 ≈ 1.02 倍），没有重复读取或整目录扫描。
+
+### 11.3 代码审计：`preview_reparse` 的读取上限
+
+- `crates/ps-engine/src/lib.rs:10690` 传入 `content::ContentLimits::default()`。
+- `crates/ps-engine/src/content.rs:42` `DEFAULT_MAX_FILE_BYTES = 25 * 1024 * 1024`；
+  `:141` 用 `take(max_file_bytes + 1)` 只读前缀，`:134` 之后所有分支共用该字节数。
+- 索引路径同口径：`crates/ps-engine/src/indexer.rs:4441-4455`。
+- `crates/ps-engine/src/lib.rs:10230-10232`：`record.seg_count == 0` 时直接 `NoText`，
+  不打开源文件。
+- 结论：单次预览读上限 = 25 MiB + 1 B，注释与实际一致，无无界读取。
+
+### 11.4 超大 PDF：25 MiB 上限的真实后果（新增 KI-2026-11-16-02）
+
+两个已索引的大文件（`--locator page:1 --rounds 1 --warmup 0`，I/O 取 indexd 前后差）：
+
+| 文件 | 大小 B | object | status | p50 ms | indexd 读增量 B |
+| --- | ---: | --- | --- | ---: | ---: |
+| `C++ Primer Plus（第6版）_中文版_带书签_超清.pdf` | 264,784,397 | `#eac31782fd3daa3f` | NoText | 3.150 | 41,288 |
+| `《自己动手实现Lua…》_张秀宏_2018-9-27.pdf` | 219,263,766 | `#725a945374b3d76f` | NoText | 7.144 | 61,895 |
+
+- 读增量只有索引库的几十 KB：预览在 `seg_count == 0` 处返回，**根本没有打开源文件**，
+  因此不会因超大文件产生巨量 I/O 或长时间占用解析线程。
+- 但正文索引为空：根因是前缀截断后 PDF 无法解析。
+- 根因实测：取 Lua 书前 25 MiB + 1 B，`pypdf 6.10.2` 解析失败
+  （`PdfReadError: Cannot find Root object in pdf`）；完整文件解析成功，424 页，首页有文本层。
+  同一套 `strict: true` 的 `Document::load_mem_with_options`（`crates/ps-engine/src/pdf.rs:74`）
+  在截断字节上必然失败 → `PdfError::Parse` → `seg_count = 0`。
+- 规模：`Z:\OneDrive\文档` 下 1,621 个 PDF 中有 100 个 > 25 MiB（6.2%）走这条路径；
+  OneDrive 根还有书籍以外的 PDF，实际占比按根统计会更高。
+- 影响与修复方向见 `documents/audit/KNOWN_ISSUES.md` 的 `KI-2026-11-16-02`。
+
+### 11.5 未能在活体复现的样本（如实记录）
+
+- 加密 PDF：索引中没有已知加密样本；新增样本会改变压测索引的 generation，按“保留压测索引”
+  约定不做。解析路径已由单测覆盖（`crates/ps-engine/src/pdf.rs:649`、`:671`、`:886`）。
+- NAS 离线：`Z:` / `Y:` 是映射网络盘，断开连接会破坏既有压测资产。代码路径已审计：
+  `canonicalize` 失败或元数据不可读时返回 `PreviewReparse::Fallback`
+  （`crates/ps-engine/src/lib.rs:10659-10679`），客户端收到索引前缀而不是 IPC 错误。
+- 500 MB 夹具：结论已由 264 MB 实测覆盖——更大的文件只会更快返回 `NoText`，
+  因为根本不会读取源文件。
+
+### 11.6 结论
+
+- 方案 §7 的可测文档样本全部跑通：PDF 页定位 1/17/80、PPTX 真实顺序 `slide:2`、
+  DOCX 长文档、XLSX `none`；取消与墙钟预算、I/O 与 CPU 均有实测读数。
+- 新发现 1 个 P2：`KI-2026-11-16-02`（> 25 MiB 容器文档正文索引为空）。
+  本轮只记录，不改代码，未改索引结构，**不需要重索引**。

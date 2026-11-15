@@ -45,6 +45,7 @@
 | KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（未修改） |
 | KI-2026-11-14-08 | 视频预览只有首帧封面与场景字幕，没有应用内播放/分段抽帧预览 | P3 | 已记录（未修改，延后） |
 | KI-2026-11-16-01 | CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本 | P3 | 已修复（2026-11-16） |
+| KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已记录（未修改） |
 
 ---
 
@@ -2972,3 +2973,71 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 `status=Ok source=Reparse segments=3`，p50 431.100–529.066 ms，各自返回自己的
 `object_id`。代表路径 `page:3` 三次采样 p50 272.697 / p95 323.252 ms，未回归。
 不存在的路径仍返回 `no indexed row matches`（`expanded` 计数受 8 封顶）。
+
+## KI-2026-11-16-02 — 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示
+
+- 严重性：P2（检索可用性缺陷 + 用户可见状态不足；不产生巨量 I/O，不崩溃）
+- 发现时间：2026-11-16 05:56 CST（文档预览 §7 验收补测，见 `documents/UAT/2026-11-16/UAT_DocPreview_E2E_2026-11-16.md` §11.4）
+- 状态：**已记录（未修改）**
+- 现象：两个已索引的超大 PDF 在搜索结果中有行、可发预览请求，但 `doc-preview` 返回
+  `status=NoText`、`segments=0`；GUI 预览只显示“无文本”，既没有说明原因，也没有
+  “用原程序打开”的降级入口。用户看到的是“文件在、却没有任何内容可查可看”。
+- 证据（staging 活体，generation 45293，PID 122520 / 16756 / 107468，未重索引）：
+  - `Z:\OneDrive\文档\C++ Primer Plus（第6版）_中文版_带书签_超清.pdf`：
+    264,784,397 B，object `#eac31782fd3daa3f`，`page:1` → `NoText`，p50 3.150 ms，
+    `personal-indexd` 读增量 41,288 B。
+  - `Z:\OneDrive\文档\《自己动手实现Lua：虚拟机调度器与垃圾回收器》_张秀宏_2018-9-27.pdf`：
+    219,263,766 B，object `#725a945374b3d76f`，`page:1` → `NoText`，p50 7.144 ms，
+    读增量 61,895 B。
+  - 两次预览的读增量只有索引库几十 KB：预览在 `seg_count == 0` 处直接返回，
+    **没有打开源文件**，因此不会产生巨量 I/O，也不会长时间占用解析线程。
+  - 根因实测：取 Lua 书前 25 MiB + 1 B，`pypdf 6.10.2` 报
+    `PdfReadError: Cannot find Root object in pdf`；完整文件解析成功（424 页，首页有文本层）。
+    脚本 `_tmp/scripts/pdf_probe.py`（未提交）。
+  - 规模：`Z:\OneDrive\文档` 下 1,621 个 PDF 中有 100 个 > 25 MiB（6.2 %）走这条路径；
+    `Z:\OneDrive` 根另有书籍类 PDF，按根统计实际占比更高。
+  - `ps.exe index-status` 累计 `parse_failures = 319`，该计数不区分文件，不能单独作为本项规模证据。
+- 根因：
+  1. `crates/ps-engine/src/content.rs:42` `DEFAULT_MAX_FILE_BYTES = 25 MiB`；`:141` 以
+     `take(max_file_bytes + 1)` 只读前缀；`:146-148` 超限时截断字节，只置
+     `Extracted.truncated = true`（`:120`、`:219`），随后仍按截断字节解析。
+  2. `crates/ps-engine/src/pdf.rs:74-82` 用 `LoadOptions { strict: true, .. }` 解析；
+     PDF 的根对象/xref 在文件尾部，前缀截断后**必然** `PdfError::Parse`（`:82`）。
+  3. `crates/ps-engine/src/indexer.rs:3928-3947`：抽取失败时累加 `extract_errors`、
+     写 `ParseFailRecord` 退避行，内容 lane 不产生任何 segment，落成 `seg_count = 0` 的
+     metadata-only 内容行。
+  4. `crates/ps-engine/src/lib.rs:10230-10232`：`record.seg_count == 0` 直接
+     `PreviewStatus::NoText`，不打开源文件，也不携带“为什么没有文本”的信息。
+  5. 截断标志 `truncated` 没有被任何用户可见路径使用：`seg_count == 0` 与“文件本来
+     就没有文本层”在协议层不可区分。
+- 影响：
+  - 内容检索（正文关键词、页定位）对这类文件不可达；文件名/路径/元数据检索仍可用。
+  - 预览无降级提示，用户无法判断是“加密/无文本”还是“超过解析上限”。
+  - 同一机制按代码推断适用于其他容器类格式（DOCX/XLSX/PPTX/EPUB 的 ZIP 中央目录在尾部，
+    截断后解析失败；扫描件 OCR lane `indexer.rs:4441-4455` 使用同一前缀读取）。
+    该推断**未在本轮实测**，仅作风险评估。
+  - 不涉及越界读取：单次读取上限仍是 25 MiB + 1 B（见 UAT §11.3 审计结论）。
+- 修复方向（可分两步，均需保留 hard bound）：
+  1. 预览侧降级（低风险，先做）：`NoText` 且 `indexed_size > max_file_bytes` 时返回
+     可区分的终态（复用/扩展现有回退字段或 `PreviewStatus` 的语义化文案），GUI 展示
+     “文件超过正文索引上限，未建立正文索引”并提供“用原程序打开”动作，与现有
+     `Fallback` 路径一致。
+  2. 索引侧容错（需评估）：对 PDF 采用“前缀 + 尾部预算”的双段读取（尾部 xref /
+     增量对象），对 ZIP 家族先读中央目录再按需读条目；两段合计仍受
+     `ContentLimits` 字节上限与墙钟预算约束，禁止无界提高 `max_file_bytes`。
+  3. 若选择按格式提高上限，必须同时纳入 `extract_budget_bytes`（`indexer.rs:64`）与
+     预览墙钟预算（2500 ms，钳制 `[1000, 5000]`）核算。
+- 验收要点：
+  - 两个实测样本预览返回明确降级终态，不再是不可解释的空白 `NoText`；GUI 有可点击的
+    原程序打开动作。
+  - 若实施尾部读取：`page:1` / `page:17` / `page:80` 片段与 `pdfplumber 0.11.9` 真值一致；
+    单次预览读取量有实测且不超过约定预算；读放大与 CPU 有读数。
+  - 单测覆盖：文件大小 = 上限 - 1 / = 上限 / = 上限 + 1；截断 PDF 返回 `Parse`；
+    `seg_count == 0` 时的降级分支；GUI 提示分支。
+  - 不改变索引结构时无需重索引；若改 segment 存储格式或 parser 语义，必须提升
+    `PARSER_VERSION`/generation 并取得用户批准后重索引。
+- 代码参考：
+  - `crates/ps-engine/src/content.rs:42`、`:120`、`:141`、`:146-148`、`:219`
+  - `crates/ps-engine/src/pdf.rs:74-82`
+  - `crates/ps-engine/src/indexer.rs:3928-3947`、`:4441-4455`
+  - `crates/ps-engine/src/lib.rs:10230-10232`、`:10690`
