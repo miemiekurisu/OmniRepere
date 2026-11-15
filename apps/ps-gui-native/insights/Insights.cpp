@@ -47,19 +47,23 @@ namespace omni::insights
         // say "PDF 正文" where the backend only sent the generic evidence kind.  An
         // unknown extension returns nullptr: a plain file is never dressed up as a
         // document.
+        // Legacy binary Office (.doc/.ppt/.xls) is OLE2, not an OOXML zip.  The daemon
+        // has no OLE2 text adapter, so those files fall through to the lossy plaintext
+        // lane; the inspector must never ask for them as document bodies.  Only the
+        // OOXML families below are actually parsed (ps-engine office.rs OFFICE_FORMATS).
         wchar_t const* DocumentBodyLabel(std::wstring const& path)
         {
             std::wstring const extension = FileExtension(path);
             if (extension == L"pdf") {
                 return L"PDF 正文";
             }
-            if (extension == L"doc" || extension == L"docx") {
+            if (extension == L"docx") {
                 return L"Word 文档正文";
             }
-            if (extension == L"ppt" || extension == L"pptx") {
+            if (extension == L"pptx") {
                 return L"演示文稿文本";
             }
-            if (extension == L"xls" || extension == L"xlsx") {
+            if (extension == L"xlsx") {
                 return L"电子表格内容";
             }
             if (extension == L"epub") {

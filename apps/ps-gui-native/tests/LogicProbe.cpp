@@ -2519,12 +2519,13 @@ namespace
 
         CheckEq(EvidenceSourceLabel(bodyHit(L"memo.docx")), L"Word 文档正文",
             L"docevidence.docx_body_is_typed");
-        CheckEq(EvidenceSourceLabel(bodyHit(L"legacy.doc")), L"Word 文档正文",
-            L"docevidence.legacy_doc_body_is_typed");
+        // Legacy OLE containers are never parsed by the daemon; the excerpt keeps the plain label.
+        CheckEq(EvidenceSourceLabel(bodyHit(L"legacy.doc")), L"正文",
+            L"docevidence.legacy_doc_keeps_plain_label");
         CheckEq(EvidenceSourceLabel(bodyHit(L"sheet.xlsx")), L"电子表格内容",
             L"docevidence.xlsx_body_is_typed");
-        CheckEq(EvidenceSourceLabel(bodyHit(L"legacy.xls")), L"电子表格内容",
-            L"docevidence.legacy_xls_body_is_typed");
+        CheckEq(EvidenceSourceLabel(bodyHit(L"legacy.xls")), L"正文",
+            L"docevidence.legacy_xls_keeps_plain_label");
         CheckEq(EvidenceSourceLabel(bodyHit(L"book.epub")), L"电子书正文",
             L"docevidence.epub_body_is_typed");
         CheckEq(EvidenceSourceLabel(bodyHit(L"page.html")), L"网页正文",
@@ -2635,9 +2636,8 @@ namespace
     // the index cannot hold.
     void RunDocumentPreview()
     {
-        for (wchar_t const* name : { L"a.pdf", L"a.doc", L"a.docx", L"a.ppt", L"a.pptx",
-                L"a.xls", L"a.xlsx", L"a.epub", L"a.htm", L"a.html", L"a.txt", L"a.md",
-                L"a.log", L"a.srt" }) {
+        for (wchar_t const* name : { L"a.pdf", L"a.docx", L"a.pptx", L"a.xlsx", L"a.epub",
+                L"a.htm", L"a.html", L"a.txt", L"a.md", L"a.log", L"a.srt" }) {
             std::wstring const label = std::wstring{ L"docpreview.wants_body:" } + name;
             Check(KindWantsDocumentPreview(L"file", std::wstring{ L"C:\\Docs\\" } + name),
                 label.c_str());
@@ -2647,6 +2647,15 @@ namespace
             L"docpreview.uppercase_extension_wants_body");
         Check(KindWantsDocumentPreview(L"document", L"C:\\Docs\\B.Docx"),
             L"docpreview.document_kind_wants_body");
+        // Legacy binary Office containers are OLE2, not OOXML: the daemon has no
+        // adapter, so the inspector must not ask for a body in either case spelling.
+        for (wchar_t const* name : { L"a.doc", L"a.ppt", L"a.xls", L"a.DOC", L"a.PPT",
+                L"a.XLS" }) {
+            std::wstring const label =
+                std::wstring{ L"docpreview.legacy_ole_wants_nothing:" } + name;
+            Check(!KindWantsDocumentPreview(L"file", std::wstring{ L"C:\\Docs\\" } + name),
+                label.c_str());
+        }
         Check(!KindWantsDocumentPreview(L"file", L"C:\\Docs\\blob.bin"),
             L"docpreview.unknown_extension_wants_nothing");
         Check(!KindWantsDocumentPreview(L"file", L"C:\\Docs\\no_extension"),
