@@ -6,6 +6,7 @@
 #include "insights/PdfPageRender.h"
 #include "insights/DuplicateExpansionCache.h"
 #include "insights/DuplicateFileActions.h"
+#include "insights/PendingBatchPolicy.h"
 #include "insights/FileOperations.h"
 #include "insights/Marquee.h"
 #include "platform/ShellIcons.h"
@@ -200,6 +201,13 @@ namespace winrt::OmniRepere::implementation
             DuplicateMenuState state{};
             omni::insights::duplicates::DuplicateAction action{
                 omni::insights::duplicates::DuplicateAction::DeleteOtherCopies };
+            // The wall-clock bound on the wait for this verb's census.  A daemon that never
+            // answers must not leave the click remembered (and the status sentence frozen) for
+            // the rest of the session: expiry cancels the verb and deletes nothing.
+            omni::insights::duplicates::PendingBatchDeadline deadline{};
+            // True when this verb is what pinned the parent group open.  Cancellation releases
+            // only a pin this verb owns, so a group the person pinned by hand stays open.
+            bool pinnedByPending{ false };
         };
         // The group census as the batch already describes it plus whatever the engine has
         // enumerated for this token.  Nothing when the row names no duplicate group.
@@ -213,6 +221,14 @@ namespace winrt::OmniRepere::implementation
         // the missing locations instead of deleting a sample set.
         void ExecuteDuplicateAction(omni::insights::duplicates::DuplicateAction action,
             DuplicateMenuState const& state);
+        // Drops the remembered verb and stops its deadline, returning the verb so a caller that
+        // already holds the census can continue with it.  Nothing is rolled back here.
+        std::optional<PendingBatchDuplicate> TakePendingBatchDuplicate();
+        // Cancels the remembered verb: stops the deadline, drops the verb and, when this verb set
+        // the pin and still owns it, collapses the group again.  An empty status stays silent.
+        void CancelPendingBatchDuplicate(winrt::hstring const& status, bool rollbackPin);
+        // Deadline handler: cancels with the timeout sentence when the census never arrived.
+        void ExpirePendingBatchDuplicate();
         // A destructive request is never dropped to make room: a full queue refuses the click.
         bool QueueDuplicateDelete(std::vector<std::wstring> targets, std::uint64_t generation);
         void DuplicateDeleteWorker();

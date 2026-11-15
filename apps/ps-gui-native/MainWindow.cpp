@@ -1717,6 +1717,9 @@ namespace winrt::OmniRepere::implementation
         // UI-thread-only: the verb the person chose while the census was still on the wire.  One
         // slot is the whole bound; a second click replaces the first before either can delete.
         std::optional<PendingBatchDuplicate> pendingBatchDuplicate;
+        // The one-shot deadline for the verb above.  Armed whenever the slot is engaged, stopped
+        // whenever it is taken or cancelled, so a session never carries a running timer.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer batchExpansionDeadlineTimer{ nullptr };
         // One answer in flight per group is enough; four slots let a quick hover between groups
         // queue without unbounded growth, and the same token is never queued twice.
         struct GroupExpansionRequest
@@ -2273,6 +2276,7 @@ namespace winrt::OmniRepere::implementation
             previewTimer = nullptr;
             documentPreviewTimer = nullptr;
             documentPreviewDeadlineTimer = nullptr;
+            batchExpansionDeadlineTimer = nullptr;
             pdfPageTimer = nullptr;
             previewMeasureTimer = nullptr;
             geometryHoldTimer = nullptr;
@@ -2432,6 +2436,12 @@ namespace winrt::OmniRepere::implementation
                 }
                 implementation->signal.notify_all();
             });
+        // KI-2026-11-14-02 pending edge: the wait for the group census a batch duplicate verb
+        // depends on.  One shot, armed per verb and never repeating, so an idle window runs no
+        // timer at all; an early fire re-arms for the remainder instead of wrapping around.
+        implementation->batchExpansionDeadlineTimer = CreateTimer(
+            insights::duplicates::kPendingBatchExpansionTimeoutMs, false,
+            [this] { ExpirePendingBatchDuplicate(); });
         // PR-3: the same settle pause in front of the page raster.  The timer reads the hit and the
         // generation at fire time, so a pointer that moved on before the pause expired never renders
         // a page for a row the person has left.
@@ -5075,7 +5085,10 @@ namespace winrt::OmniRepere::implementation
             || implementation->typeFilter != implementation->candidateFilter) {
             implementation->candidateGeneration = generation;
             implementation->candidateFilter = implementation->typeFilter;
-            implementation->pendingBatchDuplicate.reset();
+            // The rows that named this verb are about to be replaced, so the pin is reset by the
+            // render pass that follows; collapsing it here would rebuild rows that are already
+            // on their way out.
+            CancelPendingBatchDuplicate(winrt::hstring{}, false);
             // KI-2026-11-14-04: a new question is a new answer, so every cached group answer and
             // every queued expansion belongs to a generation the pointer can no longer open.
             implementation->expansionCache.Clear();
@@ -7045,8 +7058,7 @@ namespace winrt::OmniRepere::implementation
                     // The verb cannot run without the census it was waiting for.  Dropping the
                     // pending click is the honest outcome: nothing was deleted and the person can
                     // try again once the daemon answers.
-                    implementation->pendingBatchDuplicate.reset();
-                    ShowStatus(L"无法展开重复组，删除操作已取消；请稍后重试");
+                    CancelPendingBatchDuplicate(L"无法展开重复组，删除操作已取消；请稍后重试", true);
                 });
                 continue;
             }
@@ -7081,14 +7093,19 @@ namespace winrt::OmniRepere::implementation
                     && implementation->pendingBatchDuplicate->state.hasToken
                     && implementation->pendingBatchDuplicate->state.token == token
                     && implementation->pendingBatchDuplicate->state.generation == generation) {
-                    PendingBatchDuplicate pending =
-                        std::move(*implementation->pendingBatchDuplicate);
-                    implementation->pendingBatchDuplicate.reset();
-                    if (!MergeExpansionCensus(pending.state)) {
+                    // The census this verb waited for is here, so the deadline is stopped and the
+                    // verb is taken out of the slot before anything else can read it.  The pin is
+                    // deliberately left in place: the rows it materialised are the locations the
+                    // confirmation is about to name.
+                    std::optional<PendingBatchDuplicate> pending = TakePendingBatchDuplicate();
+                    if (!pending) {
+                        return;
+                    }
+                    if (!MergeExpansionCensus(pending->state)) {
                         ShowStatus(L"无法应用重复组展开结果，删除操作已取消");
                         return;
                     }
-                    ExecuteDuplicateAction(pending.action, pending.state);
+                    ExecuteDuplicateAction(pending->action, pending->state);
                 }
             });
         }
@@ -10639,6 +10656,68 @@ namespace winrt::OmniRepere::implementation
         return true;
     }
 
+    // KI-2026-11-14-02 pending edge: the one place that drops a remembered verb.  The deadline is
+    // stopped before the slot is cleared, so a tick that is already queued finds nothing to
+    // cancel; the verb is returned so a caller that already holds the census can continue with it.
+    std::optional<MainWindow::PendingBatchDuplicate> MainWindow::TakePendingBatchDuplicate()
+    {
+        if (!implementation || !implementation->pendingBatchDuplicate) {
+            return std::nullopt;
+        }
+        if (implementation->batchExpansionDeadlineTimer) {
+            implementation->batchExpansionDeadlineTimer.Stop();
+        }
+        std::optional<PendingBatchDuplicate> pending =
+            std::move(implementation->pendingBatchDuplicate);
+        implementation->pendingBatchDuplicate.reset();
+        return pending;
+    }
+
+    // KI-2026-11-14-02 pending edge: every refusal and the deadline share this exit, so the pin and
+    // the status sentence cannot drift apart from the slot.  Nothing here runs a delete.
+    void MainWindow::CancelPendingBatchDuplicate(winrt::hstring const& status, bool rollbackPin)
+    {
+        std::optional<PendingBatchDuplicate> pending = TakePendingBatchDuplicate();
+        if (!pending) {
+            return;
+        }
+        // SetRowExpanded rebuilds rowSlots, so the row is refetched and the ownership is re-read:
+        // a pin the person released while the census was on the wire is never re-closed.
+        if (rollbackPin
+            && insights::duplicates::ShouldRollbackPendingPin(pending->pinnedByPending,
+                pending->state.objectId, implementation->pinnedObjectId)) {
+            const winrt::OmniRepere::ResultItem parent =
+                FindRenderedItem(pending->state.objectId);
+            if (parent != nullptr) {
+                SetRowExpanded(parent, false, true);
+            }
+        }
+        if (!status.empty()) {
+            ShowStatus(status);
+        }
+    }
+
+    // A fire that arrives a hair early is not a timeout: it re-arms for the remainder.  Only a fire
+    // at or past the stored deadline cancels, and cancellation never runs a delete.
+    void MainWindow::ExpirePendingBatchDuplicate()
+    {
+        if (!implementation || !implementation->pendingBatchDuplicate) {
+            return;
+        }
+        const insights::duplicates::PendingBatchDeadline deadline =
+            implementation->pendingBatchDuplicate->deadline;
+        const auto now = std::chrono::steady_clock::now();
+        if (!insights::duplicates::PendingBatchExpired(now, deadline)) {
+            if (implementation->batchExpansionDeadlineTimer) {
+                implementation->batchExpansionDeadlineTimer.Interval(
+                    insights::duplicates::PendingBatchRemaining(now, deadline));
+                implementation->batchExpansionDeadlineTimer.Start();
+            }
+            return;
+        }
+        CancelPendingBatchDuplicate(L"展开重复组超时，删除操作已取消；请重试", true);
+    }
+
     // KI-2026-11-14-02/03: one menu verb, from the captured group to a confirmed Recycle call.
     // The plan is the only authority on what may be deleted; this function never builds a target
     // list of its own.
@@ -10667,7 +10746,24 @@ namespace winrt::OmniRepere::implementation
                     ExecuteDuplicateAction(action, completed);
                     return;
                 }
-                implementation->pendingBatchDuplicate = PendingBatchDuplicate{ state, action };
+                // A second click replaces the first wait.  Anything the first verb pinned is
+                // inherited rather than released here, so the group does not blink closed between
+                // two clicks on the same parent and no orphan pin survives the replacement.
+                bool inheritedPin = false;
+                if (implementation->pendingBatchDuplicate) {
+                    const std::int64_t previousId =
+                        implementation->pendingBatchDuplicate->state.objectId;
+                    inheritedPin = implementation->pendingBatchDuplicate->pinnedByPending
+                        && previousId == state.objectId;
+                    CancelPendingBatchDuplicate(winrt::hstring{}, false);
+                }
+                PendingBatchDuplicate pending{};
+                pending.state = state;
+                pending.action = action;
+                pending.deadline = insights::duplicates::ArmPendingBatchDeadline(
+                    std::chrono::steady_clock::now());
+                pending.pinnedByPending = inheritedPin;
+                implementation->pendingBatchDuplicate = std::move(pending);
                 // The census arrives on the UI thread as new rows beneath the parent, and
                 // ApplyExpansionState materialises a group only for the pinned or hovered hit.
                 // Pin the parent open for this verb so the answer lands in place: a collapsed
@@ -10675,7 +10771,7 @@ namespace winrt::OmniRepere::implementation
                 // follows would have no location to name.  The row is refetched because
                 // SetRowExpanded rebuilds rowSlots.
                 bool pinnedHere = false;
-                if (state.objectId != 0
+                if (!inheritedPin && state.objectId != 0
                     && implementation->pinnedObjectId != state.objectId) {
                     const winrt::OmniRepere::ResultItem parent = FindRenderedItem(state.objectId);
                     if (parent != nullptr
@@ -10684,18 +10780,21 @@ namespace winrt::OmniRepere::implementation
                         pinnedHere = true;
                     }
                 }
+                implementation->pendingBatchDuplicate->pinnedByPending =
+                    inheritedPin || pinnedHere;
                 if (!RequestGroupExpansion(state.token, state.generation)) {
-                    implementation->pendingBatchDuplicate.reset();
-                    if (pinnedHere) {
-                        // The click never runs, so it must not leave the group pinned either.
-                        const winrt::OmniRepere::ResultItem parent =
-                            FindRenderedItem(state.objectId);
-                        if (parent != nullptr) {
-                            SetRowExpanded(parent, false, true);
-                        }
-                    }
-                    ShowStatus(L"搜索结果已更新，删除操作已取消；请重新选择");
+                    // The click never runs, so it must not leave the group pinned either; the
+                    // shared exit releases only a pin this verb owns.
+                    CancelPendingBatchDuplicate(
+                        L"搜索结果已更新，删除操作已取消；请重新选择", true);
                     return;
+                }
+                if (implementation->batchExpansionDeadlineTimer) {
+                    implementation->batchExpansionDeadlineTimer.Interval(
+                        insights::duplicates::PendingBatchRemaining(
+                            std::chrono::steady_clock::now(),
+                            implementation->pendingBatchDuplicate->deadline));
+                    implementation->batchExpansionDeadlineTimer.Start();
                 }
                 ShowStatus(L"正在展开重复组，随后会请求确认");
                 return;
@@ -11223,7 +11322,8 @@ namespace winrt::OmniRepere::implementation
         // The rows that named this group and the generation that could still answer for it are
         // gone.  A click waiting for that census must not survive into a list it no longer
         // describes, even though the token check would also reject it later.
-        implementation->pendingBatchDuplicate.reset();
+        // The list is rebuilt immediately below, so no per-row pin is folded here.
+        CancelPendingBatchDuplicate(winrt::hstring{}, false);
         ResetRendered();
         ClearPreview();
         if (implementation->busyTimer) {

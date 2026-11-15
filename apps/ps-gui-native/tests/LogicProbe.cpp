@@ -7,6 +7,7 @@
 #include "insights/DuplicateFileActions.h"
 #include "insights/DuplicateExpansionCache.h"
 #include "insights/DuplicatePresentation.h"
+#include "insights/PendingBatchPolicy.h"
 #include "insights/FileOperations.h"
 #include "insights/History.h"
 #include "insights/IndexStats.h"
@@ -12379,6 +12380,111 @@ namespace omni::diagnostics
         Check(cache.Find(token(9), 8) == nullptr, L"expcache/clear_drops_answers");
     }
 
+    // KI-2026-11-14-02 pending edge: the wait for a duplicate-group census has a wall-clock bound
+    // and expiry deletes nothing.  These checks pin the clamped interval, the inclusive expiry
+    // boundary, the never-zero re-arm interval and the pin-ownership predicate.
+    void RunPendingBatchPolicy()
+    {
+        namespace dup = omni::insights::duplicates;
+        using std::chrono::milliseconds;
+        using std::chrono::steady_clock;
+
+        Check(dup::ClampPendingBatchTimeout(-1) == milliseconds{ 0 },
+            L"batchpending/clamp_negative_is_zero");
+        Check(dup::ClampPendingBatchTimeout(0) == milliseconds{ 0 },
+            L"batchpending/clamp_zero_is_zero");
+        Check(dup::ClampPendingBatchTimeout(1) == milliseconds{ 1 },
+            L"batchpending/clamp_one_is_one");
+        Check(dup::ClampPendingBatchTimeout(dup::kPendingBatchExpansionTimeoutMs - 1)
+                == milliseconds{ dup::kPendingBatchExpansionTimeoutMs - 1 },
+            L"batchpending/clamp_timeout_minus_one");
+        Check(dup::ClampPendingBatchTimeout(dup::kPendingBatchExpansionTimeoutMs)
+                == milliseconds{ dup::kPendingBatchExpansionTimeoutMs },
+            L"batchpending/clamp_timeout_exact");
+        Check(dup::ClampPendingBatchTimeout(dup::kPendingBatchExpansionTimeoutMs + 1)
+                == milliseconds{ dup::kPendingBatchExpansionTimeoutMs + 1 },
+            L"batchpending/clamp_timeout_plus_one");
+        Check(dup::ClampPendingBatchTimeout(dup::kPendingBatchExpansionTimeoutMaxMs)
+                == milliseconds{ dup::kPendingBatchExpansionTimeoutMaxMs },
+            L"batchpending/clamp_max_exact");
+        Check(dup::ClampPendingBatchTimeout(dup::kPendingBatchExpansionTimeoutMaxMs + 1)
+                == milliseconds{ dup::kPendingBatchExpansionTimeoutMaxMs },
+            L"batchpending/clamp_above_max");
+        Check(dup::ClampPendingBatchTimeout(std::numeric_limits<int>::max())
+                == milliseconds{ dup::kPendingBatchExpansionTimeoutMaxMs },
+            L"batchpending/clamp_int_max");
+        Check(dup::ClampPendingBatchTimeout(std::numeric_limits<int>::min())
+                == milliseconds{ 0 },
+            L"batchpending/clamp_int_min");
+
+        const steady_clock::time_point issued{};
+        const dup::PendingBatchDeadline deadline = dup::ArmPendingBatchDeadline(issued);
+        Check(deadline.timeout == milliseconds{ dup::kPendingBatchExpansionTimeoutMs },
+            L"batchpending/default_arm_uses_default_timeout");
+        const steady_clock::time_point expiry = dup::PendingBatchExpiry(deadline);
+        Check(!dup::PendingBatchExpired(expiry - milliseconds{ 1 }, deadline),
+            L"batchpending/before_deadline_waits");
+        Check(dup::PendingBatchExpired(expiry, deadline),
+            L"batchpending/at_deadline_expires");
+        Check(dup::PendingBatchExpired(expiry + milliseconds{ 1 }, deadline),
+            L"batchpending/after_deadline_expires");
+
+        // A zero duration is legal and means "already expired"; it must not be treated as unset.
+        const dup::PendingBatchDeadline immediate =
+            dup::ArmPendingBatchDeadline(issued, 0);
+        Check(dup::PendingBatchExpired(issued, immediate),
+            L"batchpending/zero_timeout_expires_immediately");
+        Check(dup::PendingBatchRemaining(issued, immediate) == milliseconds{ 1 },
+            L"batchpending/expired_remaining_is_one_ms");
+        Check(dup::PendingBatchRemaining(issued, deadline) == milliseconds{
+                dup::kPendingBatchExpansionTimeoutMs + 1 },
+            L"batchpending/fresh_remaining_rounds_up");
+        Check(dup::PendingBatchRemaining(expiry - milliseconds{ 2 }, deadline)
+                == milliseconds{ 3 },
+            L"batchpending/early_fire_rearms_for_remainder");
+
+        Check(!dup::ShouldRollbackPendingPin(false, 5, 5),
+            L"batchpending/manual_pin_is_not_rolled_back");
+        Check(dup::ShouldRollbackPendingPin(true, 5, 5),
+            L"batchpending/own_pin_is_rolled_back");
+        Check(!dup::ShouldRollbackPendingPin(true, 5, 9),
+            L"batchpending/superseded_pin_is_kept");
+        Check(!dup::ShouldRollbackPendingPin(true, 0, 0),
+            L"batchpending/zero_object_id_never_rolls_back");
+
+        // Deterministic sweep over issued instants and requested intervals: the expiry boundary is
+        // exact at every scale, and a re-arm interval is never zero.
+        std::uint32_t state = 0x51ED270Bu;
+        for (int iteration = 0; iteration < 500; ++iteration) {
+            state = state * 1664525u + 1013904223u;
+            const int requested = static_cast<int>(state % 70001u) - 100;
+            state = state * 1664525u + 1013904223u;
+            const auto base = milliseconds{ static_cast<std::int64_t>(state % 1000000u) };
+            const steady_clock::time_point at = issued + base;
+            const dup::PendingBatchDeadline armed =
+                dup::ArmPendingBatchDeadline(at, requested);
+            const steady_clock::time_point when = dup::PendingBatchExpiry(armed);
+            const int clamp = requested <= 0 ? 0
+                : (requested >= dup::kPendingBatchExpansionTimeoutMaxMs
+                        ? dup::kPendingBatchExpansionTimeoutMaxMs
+                        : requested);
+            Check(armed.timeout == milliseconds{ clamp },
+                L"batchpending/property_timeout_is_clamped",
+                L"iteration=" + std::to_wstring(iteration));
+            Check(dup::PendingBatchExpired(when, armed),
+                L"batchpending/property_expiry_is_inclusive",
+                L"iteration=" + std::to_wstring(iteration));
+            if (clamp > 0) {
+                Check(!dup::PendingBatchExpired(when - milliseconds{ 1 }, armed),
+                    L"batchpending/property_before_expiry_waits",
+                    L"iteration=" + std::to_wstring(iteration));
+            }
+            Check(dup::PendingBatchRemaining(when, armed) >= milliseconds{ 1 },
+                L"batchpending/property_rearm_is_never_zero",
+                L"iteration=" + std::to_wstring(iteration));
+        }
+    }
+
     int RunLogicProbe()
     {
         const ProbeArguments arguments = ParseArguments();
@@ -12404,6 +12510,7 @@ namespace omni::diagnostics
         matched = run(L"duplicate", TestDuplicatePresentationLogic) || matched;
         matched = run(L"duplicateactions", RunDuplicateFileActions) || matched;
         matched = run(L"expcache", RunDuplicateExpansionCache) || matched;
+        matched = run(L"batchpending", RunPendingBatchPolicy) || matched;
         matched = run(L"dpi", TestMonitorDpiLogic) || matched;
         matched = run(L"statusline", TestServiceStatusLine) || matched;
         matched = run(L"appearance", TestAppearanceLogic) || matched;
@@ -12455,6 +12562,7 @@ namespace omni::diagnostics
             TestDuplicatePresentationLogic();
             RunDuplicateFileActions();
             RunDuplicateExpansionCache();
+            RunPendingBatchPolicy();
             TestMonitorDpiLogic();
             TestAppearanceLogic();
             TestPreferencesLogic();
