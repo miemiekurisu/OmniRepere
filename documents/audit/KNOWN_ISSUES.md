@@ -2768,6 +2768,11 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   - 安全：删除前二次确认（路径列表截断 4000 字符且不切断 surrogate）；
     未展开且未 saturated 时先请求展开并中文提示；组超过 64 或 census 不完整时
     拒绝批量，避免漏删；`QueueDuplicateDelete` 有界 4，后台逐项报告失败。
+  - pending 等待（2026-11-15 补齐）：`insights/PendingBatchPolicy.h` 提供 5 s
+    墙钟截止（钳制 `[0, 60000]`）与 pin 归属判定；`MainWindow` 用单次
+    `DispatcherQueueTimer` 取消悬挂动作，超时只取消删除、不触碰文件。
+    探针 `batchpending` 2,021/0，全量 `--case all` 44,398/0。未改索引/IPC/
+    持久化，无需重索引。
 
 ## KI-2026-11-14-03 — 重复列表右键缺少“删除当前文件”
 
