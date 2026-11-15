@@ -34,7 +34,7 @@
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
 | KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改） |
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已记录（未修改） |
-| KI-2026-11-13-04 | 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词 | P3 | 已记录（未修改） |
+| KI-2026-11-13-04 | 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词 | P3 | 已修复并验证（2026-11-15，见同节「实施记录」） |
 | KI-2026-11-13-05 | 文档预览片段定位只认精确词，近似词命中会回退到正文开头 | P3 | 已修复（2026-11-13，见同节「实施记录」） |
 | KI-2026-11-14-01 | 高级选项缺少“只在空闲时索引”开关（30%/90%/300 s 契约未落地） | P2 | 已修复（2026-11-14） |
 | KI-2026-11-14-02 | 结果右键缺少“多文件操作”二级菜单（删除其他重复 / 删除全部含当前） | P1 | 已修复（2026-11-15，见同节「实施记录」） |
@@ -2655,7 +2655,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P3（高亮呈现；不影响检索召回与命中判定）
 - 发现时间：2026-11-13 18:00 CST
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-15，见本节「实施记录」）**
 - 现象：查询「报告」命中扫描件 `采购验收报告.pdf` 时，结果行的文件名/路径正常显示红色命中，但预览正文显示为「采 购 验 收 报 告」，查询词不是连续子串，正文不着色，读者无法从正文判断命中了哪一处。
 - 证据：`_tmp/e2e-run/preview-hl-red-1113b.png`；该文件 OCR 文本在索引中每个汉字之间带一个半角空格。
 - 根因：OCR 输出按识别 token 逐字拼接并加入分隔空格；正文高亮使用 `insights::FindMatchHighlights` 的字面子串匹配（`apps/ps-gui-native/insights/SearchMatchHighlight.h`），不做空白归一化。
@@ -2665,6 +2665,31 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   2. 索引侧归一化：OCR 文本按 CJK 连续字符合并后再持久化，会改变 content 文本，需要重索引与结构评估，必须先向用户报告。
 - 验收要点：扫描件命中中文词时正文可出现红色命中；不含空格的正常文本行为不变；英文单词之间的空格不得被跨过（避免 `foo bar` 与 `foobar` 混同）；归一化后 span 仍按 UTF-16 code unit 定位且不跨 surrogate pair。
 - 代码参考：`apps/ps-gui-native/insights/SearchMatchHighlight.h:506`（`FindMatchHighlights`）、`apps/ps-gui-native/MainWindow.cpp:130`（`PaintDocumentPreview`）。
+
+### 实施记录（2026-11-15）
+
+- 采用修复方向 1（渲染侧），不触碰索引结构、content 文本与持久化格式，因此不需要重索引。
+- `apps/ps-gui-native/insights/SearchMatchHighlight.h` 新增 OCR gap 匹配：
+  - `MaxOcrGapUnits = 2`：只在两个非 ASCII 单词码元之间跳过多达 2 个查询空白；
+  - `HasNonAsciiWordUnit`：gap 两端必须都是非 ASCII 单词码元，ASCII 永不跨空格
+    （`foo bar` 不会匹配 `foobar`）；
+  - `MatchAcrossOcrGaps` / `FindExactWithOcrGaps` /
+    `FindMatchHighlights(..., allowCjkSpacing)` / `CropToFirstMatch(..., allowCjkSpacing)`。
+- 默认 `allowCjkSpacing = false`，结果行、路径、文件夹行高亮行为完全不变；仅文档预览 opt-in：
+  - `apps/ps-gui-native/MainWindow.cpp` 的 `PaintDocumentPreview`；
+  - `apps/ps-gui-native/insights/Insights.cpp` 的 `LocateDocumentPreviewMatch`。
+- 边界：`报   告`（3 个空格）不匹配；`采购\n验收` 可匹配；尾部不足 needle 长度时提前退出，
+  避免最坏 O(n²) 扫描。
+- 测试：
+  - `--logic-probe --case searchhighlight` 881/881 通过
+    （`_tmp/probe/ki1304-searchhighlight-final.txt`）；
+  - `--logic-probe --case all` 44809/44809 通过（`_tmp/probe/ki1304-all-final.txt`）。
+- staging 活体验证：
+  `doc-preview "Z:\OneDrive\文档\Office Lens\采购验收报告.pdf" --locator page:1`
+  返回 `status=Ok source=Reparse segments=1`，p50 404.784 ms；正文确为
+  「采 购 验 收 报 告」单字空格形态，证明触发条件真实存在。
+- 影响面：仅扫描件/OCR 来源的预览正文着色；不改索引结构，不需要重索引。
+- 剩余 vNext：XLSX cell 坐标（KI-2026-11-13-03）、DOCX 页级定位、PDF 文本层 bbox。
 
 ---
 
