@@ -2120,6 +2120,12 @@ namespace winrt::OmniRepere::implementation
         {
             std::uint64_t generation{};
             SearchResult hit;
+            // The bytes the daemon must re-verify.  Pulled from metaCache on the UI thread at
+            // request time, because the worker cannot touch that cache: a launcher hit usually
+            // carries no indexed size/mtime, and without these two fields the daemon would skip
+            // the very check that keeps a changed file from answering with indexed text.
+            std::optional<std::uint64_t> expectedSize;
+            std::optional<std::int64_t> expectedMtimeMs;
         };
         std::deque<DocumentPreviewRequest> documentPreviewRequests;
         std::optional<std::thread> documentPreviewWorker;
@@ -8150,6 +8156,28 @@ namespace winrt::OmniRepere::implementation
             Implementation::DocumentPreviewRequest request;
             request.generation = generation;
             request.hit = hit;
+            // metaCache is UI-thread-only and this call runs on the UI thread, so the stat a
+            // rendered row already paid for is the freshest identity on hand.  The indexed fields
+            // remain the fallback: absent on the launcher path, exact whenever present.
+            omni::insights::FileMeta meta;
+            if (implementation->metaCache.Get(hit.path, meta)) {
+                request.expectedSize = meta.sizeBytes;
+                if (meta.modifiedMs
+                    && *meta.modifiedMs
+                        <= static_cast<std::uint64_t>(
+                            std::numeric_limits<std::int64_t>::max())) {
+                    request.expectedMtimeMs = static_cast<std::int64_t>(*meta.modifiedMs);
+                }
+            }
+            if (!request.expectedSize) {
+                request.expectedSize = hit.indexedSize;
+            }
+            if (!request.expectedMtimeMs && hit.indexedMtimeMs
+                && *hit.indexedMtimeMs
+                    <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                request.expectedMtimeMs =
+                    static_cast<std::int64_t>(*hit.indexedMtimeMs);
+            }
             implementation->documentPreviewRequests.assign(1u, std::move(request));
             if (!implementation->documentPreviewWorker) {
                 // A launcher that cannot create one more thread still has rows to draw.  The body
@@ -8201,12 +8229,9 @@ namespace winrt::OmniRepere::implementation
             omni::ipc::DocumentPreviewRequest wire;
             wire.objectId = request.hit.objectId;
             wire.path = request.hit.path;
-            wire.expectedSize = request.hit.indexedSize;
-            if (request.hit.indexedMtimeMs
-                && *request.hit.indexedMtimeMs
-                    <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-                wire.expectedMtimeMs = static_cast<std::int64_t>(*request.hit.indexedMtimeMs);
-            }
+            // The identity was snapshotted on the UI thread; the worker only forwards it.
+            wire.expectedSize = request.expectedSize;
+            wire.expectedMtimeMs = request.expectedMtimeMs;
             // A page number the hit actually carries is the only position worth naming.  The
             // daemon answers None when it cannot prove one, and the formatter then writes no prefix.
             if (request.hit.page && *request.hit.page > 0) {

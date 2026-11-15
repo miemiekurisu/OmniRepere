@@ -192,6 +192,36 @@ pub fn normalize_raw_path(path: &str) -> String {
     out
 }
 
+/// Boundary-aware containment test: `path` is `root` itself or lives below it.
+///
+/// Both sides go through [`normalize_raw_path`], so separator form, Windows
+/// case and verbatim prefixes cannot make a sibling that merely shares a
+/// prefix (`C:\Pictures2`) pass as a child of `C:\Pictures`.  An empty root is
+/// never a container: accepting it would turn every path into a child.
+pub fn path_within_root(path: &str, root: &str) -> bool {
+    let normalized_path = normalize_raw_path(path);
+    let normalized_root = normalize_raw_path(root);
+    if normalized_root.is_empty() {
+        // The canonical form trims trailing separators, so a separator-only
+        // root (the Unix filesystem root) collapses to an empty string.
+        // Such a root contains every absolute path; a truly empty root
+        // contains nothing.
+        #[cfg(not(windows))]
+        {
+            let separator_only = !root.is_empty() && root.chars().all(|c| c == '/');
+            return separator_only && normalized_path.starts_with(std::path::MAIN_SEPARATOR);
+        }
+        #[cfg(windows)]
+        {
+            return false;
+        }
+    }
+    normalized_path == normalized_root
+        || (normalized_path.starts_with(&normalized_root)
+            && normalized_path.as_bytes().get(normalized_root.len())
+                == Some(&(std::path::MAIN_SEPARATOR as u8)))
+}
+
 #[derive(Debug, Clone)]
 pub struct LexicalRequest {
     pub query: String,
@@ -568,6 +598,58 @@ mod tests {
             normalize_raw_path(&format!("D:/Pictures{sep}sub{sep}..")),
             format!("d:{sep}pictures")
         );
+    }
+
+    #[test]
+    fn path_within_root_requires_a_separator_boundary() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = format!("D:{sep}Pictures");
+        let child = format!("D:{sep}Pictures{sep}sub{sep}file.txt");
+        let sibling = format!("D:{sep}Pictures2{sep}file.txt");
+        assert!(path_within_root(&child, &root));
+        assert!(path_within_root(&root, &root));
+        assert!(path_within_root(&format!("{root}{sep}"), &root));
+        assert!(!path_within_root(&sibling, &root));
+        assert!(!path_within_root("", &root));
+        // An empty or separator-only root would otherwise accept everything.
+        assert!(!path_within_root(&child, ""));
+        assert!(!path_within_root(&child, &sep.to_string()));
+    }
+
+    #[test]
+    fn path_within_root_accepts_verbatim_and_mixed_separators() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let root = format!("D:{sep}Pictures");
+        assert!(path_within_root("\\\\?\\D:/Pictures/sub/file.txt", &root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_within_root_accepts_a_drive_root() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert!(path_within_root(
+            &format!("D:{sep}Pictures{sep}file.txt"),
+            &format!("D:{sep}")
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn path_within_root_treats_the_filesystem_root_as_a_container() {
+        let root = std::path::MAIN_SEPARATOR.to_string();
+        assert!(path_within_root("/home/user/file.txt", &root));
+        assert!(!path_within_root("relative/file.txt", &root));
+        assert!(!path_within_root("", &root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_within_root_is_case_insensitive_on_windows() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert!(path_within_root(
+            &format!("D:{sep}PICTURES{sep}Sub{sep}file.txt"),
+            &format!("d:{sep}pictures")
+        ));
     }
 
     struct DefaultFuzzyBackend;

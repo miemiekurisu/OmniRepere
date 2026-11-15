@@ -27,7 +27,7 @@ use ps_ipc::{
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{
     CompactBudget, FieldFilter, FilterExpr, MAX_BATCH_OPS, MAX_FILTER_EXPR_NODES,
-    normalize_raw_path,
+    normalize_raw_path, path_within_root,
 };
 use ps_search::{
     ContentId, FileTextStore, IndexOp, LexicalField, LexicalRequest, LexicalTopK, ObjectId,
@@ -1782,6 +1782,11 @@ pub struct Engine {
     /// KI-2026-11-14-06: wall-clock budget for one document preview,
     /// already clamped to `[MIN_PREVIEW_DEADLINE_MS, MAX_PREVIEW_DEADLINE_MS]`.
     preview_deadline_ms: AtomicU64,
+    /// P1-c: hard cap on concurrent Tier-1 preview re-parses. Re-parsing
+    /// opens the file, which is the only unbounded-cost lane of a preview;
+    /// without a cap a preview storm becomes a parse storm on the same CPU
+    /// that also serves search and typing.
+    preview_parse_slots: AtomicUsize,
     /// Bounded LRU query-result cache (doc 附录 A.3.1), invalidated by the
     /// plane signature so a hit can never be stale.
     query_cache: query_cache::QueryCache,
@@ -1799,6 +1804,23 @@ pub(crate) const MAX_ACTIVE_SEARCHES: usize = 256;
 /// Separate from [`MAX_ACTIVE_SEARCHES`], so preview traffic can never starve
 /// search cancellation; the registry itself is a bounded map.
 pub(crate) const MAX_ACTIVE_PREVIEWS: usize = 64;
+
+/// P1-c: concurrent Tier-1 document re-parses allowed at once. One slot keeps
+/// document parsing (the only lane that opens a file) off the search critical
+/// path even when the GUI asks for dozens of previews: every further request
+/// answers from the sidecar or the indexed body prefix instead of queueing a
+/// parse behind the active one.
+pub(crate) const MAX_CONCURRENT_PREVIEW_PARSES: usize = 1;
+
+/// P1-c: RAII slot for one Tier-1 preview parse. Dropping it, on hit, stale,
+/// fallback, error or unwind, returns the slot to the pool.
+struct PreviewParseSlot<'a>(&'a AtomicUsize);
+
+impl Drop for PreviewParseSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Default wall-clock budget for one preview before it degrades to the
 /// terminal Tier-0/prefix answer (KI-2026-11-14-06).
@@ -3652,6 +3674,7 @@ impl Engine {
             content_groups,
             cancel_tokens: Mutex::new(HashMap::new()),
             preview_cancel_tokens: Mutex::new(HashMap::new()),
+            preview_parse_slots: AtomicUsize::new(0),
             preview_deadline_ms: AtomicU64::new(DEFAULT_PREVIEW_DEADLINE_MS),
             query_cache: query_cache::QueryCache::new(),
             embed_cache: Arc::new(embed_cache::EmbedCache::new()),
@@ -4027,6 +4050,7 @@ impl Engine {
             content_groups: Arc::new(ContentGroupCoordinator::new()),
             cancel_tokens: Mutex::new(HashMap::new()),
             preview_cancel_tokens: Mutex::new(HashMap::new()),
+            preview_parse_slots: AtomicUsize::new(0),
             preview_deadline_ms: AtomicU64::new(DEFAULT_PREVIEW_DEADLINE_MS),
             // Query mirror: no cache — its generation cannot observe
             // cross-process commits, so a hit could be stale (doc 附录 A.3.1).
@@ -9817,12 +9841,7 @@ impl Engine {
         let Some(root_path) = self.preview_root_path(root_id) else {
             return ReanalyzeTarget::Rejected(state::REANALYZE_ERR_OUTSIDE_ROOT);
         };
-        let normalized = normalize_raw_path(&path);
-        let normalized_root = normalize_raw_path(&root_path);
-        if !normalized.starts_with(&normalized_root)
-            || normalized.as_bytes().get(normalized_root.len())
-                != Some(&(std::path::MAIN_SEPARATOR as u8))
-        {
+        if !path_within_root(&path, &root_path) {
             return ReanalyzeTarget::Rejected(state::REANALYZE_ERR_OUTSIDE_ROOT);
         }
         ReanalyzeTarget::Ready(path)
@@ -10168,6 +10187,18 @@ impl Engine {
         }
         // Tier 1: a verified position turns the preview into one bounded
         // re-parse of this single file. Everything else stays on the prefix.
+        // P1-c: re-parsing opens the file, so it runs under a hard
+        // concurrency cap; a busy slot answers Tier 0 or the indexed prefix
+        // instead of blocking this connection thread behind the active parse.
+        let Some(_parse_slot) = self.try_begin_preview_parse() else {
+            return Ok(self.preview_terminal_content(
+                object_id,
+                path,
+                segment_id,
+                &requested_locator,
+                max_chars,
+            ));
+        };
         match self.preview_reparse(
             owner_root,
             object_id,
@@ -10557,12 +10588,24 @@ impl Engine {
         // Windows paths are case-insensitive and the registry may carry either
         // separator form, so compare the same normalized projection the query
         // backend uses, at a path-separator boundary.
-        let normalized = normalize_raw_path(path);
-        let normalized_root = normalize_raw_path(&root_path);
-        if !normalized.starts_with(&normalized_root)
-            || normalized.as_bytes().get(normalized_root.len())
-                != Some(&(std::path::MAIN_SEPARATOR as u8))
-        {
+        if !path_within_root(path, &root_path) {
+            return Ok(PreviewReparse::Stale);
+        }
+        // Lexical containment is necessary but not sufficient: a directory
+        // replaced by a junction or symlink still carries a path that starts
+        // with the root string while resolving somewhere else.  Resolve both
+        // ends and repeat the test on what the filesystem actually names
+        // before one byte of the file is read.
+        let Ok((canonical_file, canonical_root)) = std::fs::canonicalize(file_path)
+            .and_then(|file| std::fs::canonicalize(&root_path).map(|root| (file, root)))
+        else {
+            // Gone, unreadable or offline: the indexed prefix is the honest answer.
+            return Ok(PreviewReparse::Fallback);
+        };
+        if !path_within_root(
+            &canonical_file.to_string_lossy(),
+            &canonical_root.to_string_lossy(),
+        ) {
             return Ok(PreviewReparse::Stale);
         }
         let Ok(meta) = std::fs::metadata(file_path) else {
@@ -11000,6 +11043,25 @@ impl Engine {
             token.store(true, Ordering::SeqCst);
         }
         flipped
+    }
+
+    /// P1-c: takes the single Tier-1 parse slot, or `None` when another
+    /// preview is already parsing. Callers must answer from Tier 0 or the
+    /// indexed prefix on `None` instead of waiting, so a preview can never
+    /// add latency to the connection thread that also serves search.
+    fn try_begin_preview_parse(&self) -> Option<PreviewParseSlot<'_>> {
+        self.preview_parse_slots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < MAX_CONCURRENT_PREVIEW_PARSES).then_some(live + 1)
+            })
+            .ok()
+            .map(|_| PreviewParseSlot(&self.preview_parse_slots))
+    }
+
+    /// P1-c: live Tier-1 parses (test-only diagnostic seam).
+    #[cfg(test)]
+    fn preview_parse_slots_live(&self) -> usize {
+        self.preview_parse_slots.load(Ordering::SeqCst)
     }
 
     /// KI-2026-11-14-06: current preview wall-clock budget (already clamped).
@@ -24038,6 +24100,27 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return true;
+        }
+        // Junctions need no elevation, unlike symbolic links; the test only
+        // needs some reparse point that redirects a directory.
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(windows))]
+    fn make_dir_link(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
     fn preview_locator(
         engine: &Engine,
         root: u64,
@@ -24164,6 +24247,77 @@ mod tests {
             "only PDF extraction can prove a page"
         );
         assert_eq!(content.segments[0].text, "plain text body");
+    }
+
+    #[test]
+    fn document_preview_reparse_falls_back_when_the_file_disappeared() {
+        let engine = make_engine("document-preview-reparse-gone");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-gone-fixture");
+        let file = write_pdf_fixture(&dir, "gone.pdf", &["gone page"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 1);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "gone page".as_bytes())
+            .expect("textstore put");
+        let (size, mtime) = preview_expectations(&file);
+        std::fs::remove_file(&file).expect("fixture removed");
+
+        let content = engine
+            .document_preview(
+                root,
+                object_id,
+                &path,
+                size,
+                mtime,
+                None,
+                PreviewLocator::Page(1),
+                ps_ipc::PreviewMode::TextContext,
+                MAX_PREVIEW_CHARS as u32,
+            )
+            .expect("preview answers");
+
+        assert_eq!(content.status, PreviewStatus::Ok);
+        assert_eq!(content.source, Some(PreviewSource::BodyPrefix));
+        assert_eq!(content.segments[0].text, "gone page");
+    }
+
+    #[test]
+    fn document_preview_reparse_refuses_a_link_that_escapes_the_root() {
+        let engine = make_engine("document-preview-reparse-link");
+        let dir = tmp_dir("ps-engine", "document-preview-reparse-link-fixture");
+        let root_dir = dir.join("root");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&root_dir).expect("root dir");
+        std::fs::create_dir_all(&outside_dir).expect("outside dir");
+        write_pdf_fixture(&outside_dir, "secret.pdf", &["secret page"]);
+        let link = root_dir.join("link");
+        if !make_dir_link(&outside_dir, &link) {
+            // Some hosts refuse reparse-point creation; the lexical gate is
+            // still exercised by the prefix tests above.
+            eprintln!("skip: cannot create a directory link on this host");
+            return;
+        }
+        let via_link = link.join("secret.pdf");
+        let root = register_source_root(&engine, &root_dir.to_string_lossy(), "root");
+        let (path, object_id) = forge_real_row(&engine, root, &via_link, 2);
+        engine
+            .textstore
+            .put(ps_search::ContentId(object_id), "secret page".as_bytes())
+            .expect("textstore put");
+
+        let content = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &via_link,
+            PreviewLocator::Page(1),
+            MAX_PREVIEW_CHARS as u32,
+        );
+
+        assert_eq!(content.status, PreviewStatus::Stale);
+        assert!(content.segments.is_empty());
     }
 
     #[test]
@@ -25630,6 +25784,86 @@ mod tests {
             "capacity recovers"
         );
         assert_eq!(preview_registry_live(&engine), 1);
+    }
+
+    #[test]
+    fn preview_parse_slot_is_exclusive_and_releases_on_drop() {
+        let engine = make_engine("preview-parse-slot");
+        assert_eq!(engine.preview_parse_slots_live(), 0);
+        let first = engine
+            .try_begin_preview_parse()
+            .expect("first parse admits");
+        assert_eq!(engine.preview_parse_slots_live(), 1);
+        assert!(
+            engine.try_begin_preview_parse().is_none(),
+            "the cap is one concurrent parse"
+        );
+        assert_eq!(engine.preview_parse_slots_live(), 1);
+        drop(first);
+        assert_eq!(engine.preview_parse_slots_live(), 0);
+        let second = engine.try_begin_preview_parse().expect("slot recovers");
+        drop(second);
+        assert_eq!(engine.preview_parse_slots_live(), 0);
+    }
+
+    #[test]
+    fn preview_parse_slot_contention_falls_back_without_parsing() {
+        let engine = make_engine("preview-parse-slot-contention");
+        let dir = tmp_dir("ps-engine", "preview-parse-slot-contention-fixture");
+        let file = write_pdf_fixture(&dir, "two-pages.pdf", &["alpha page", "beta page"]);
+        let root = register_source_root(&engine, &dir.to_string_lossy(), "fixture");
+        let (path, object_id) = forge_real_row(&engine, root, &file, 2);
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(object_id),
+                "indexed prefix body".as_bytes(),
+            )
+            .expect("textstore put");
+
+        let slot = engine
+            .try_begin_preview_parse()
+            .expect("hold the only parse slot");
+        let contended = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Page(2),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(contended.status, PreviewStatus::Ok);
+        assert_eq!(
+            contended.source,
+            Some(PreviewSource::BodyPrefix),
+            "a contended slot must answer the bounded prefix"
+        );
+        assert!(contended.segments[0].text.contains("indexed prefix body"));
+        assert!(
+            !contended.segments[0].text.contains("beta page"),
+            "a contended slot must not open the file"
+        );
+        assert_eq!(
+            engine.preview_parse_slots_live(),
+            1,
+            "the fallback lane must not take a slot"
+        );
+        drop(slot);
+
+        let parsed = preview_locator(
+            &engine,
+            root,
+            object_id,
+            &path,
+            &file,
+            PreviewLocator::Page(2),
+            MAX_PREVIEW_CHARS as u32,
+        );
+        assert_eq!(parsed.status, PreviewStatus::Ok);
+        assert_eq!(parsed.source, Some(PreviewSource::Reparse));
+        assert!(parsed.segments[0].text.contains("beta page"));
+        assert_eq!(engine.preview_parse_slots_live(), 0, "the slot is released");
     }
 
     #[test]
