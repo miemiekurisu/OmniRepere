@@ -11707,6 +11707,40 @@ namespace omni::diagnostics
                 L"hl.cjk_exact_is_red");
         }
         {
+            // KI-2026-11-13-04: the OCR lane separates every recognised glyph, so a scanned
+            // page's preview body reads "cai gou yan shou bao gao" with one space between each
+            // CJK unit.  The opt-in pass must still locate the query and paint the separators as
+            // part of the same run; the default (result-row) pass must not change.
+            const std::wstring body =
+                L"\u91c7 \u8d2d \u9a8c \u6536 \u62a5 \u544a";
+            const auto out = FindMatchHighlights(body, L"\u62a5\u544a", true);
+            CheckCount(out.size(), 1u, L"hl.ocr_gap_is_one_span");
+            Check(out.size() == 1u && out[0].start == 8 && out[0].length == 3,
+                L"hl.ocr_gap_range_covers_separator");
+            Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.ocr_gap_is_red");
+            Check(FindMatchHighlights(body, L"\u62a5\u544a").empty(),
+                L"hl.ocr_gap_requires_opt_in");
+            const auto lineBreak =
+                FindMatchHighlights(L"\u91c7\u8d2d\n\u9a8c\u6536", L"\u91c7\u8d2d\u9a8c\u6536", true);
+            Check(lineBreak.size() == 1u && lineBreak[0].start == 0 && lineBreak[0].length == 5,
+                L"hl.ocr_gap_spans_a_single_line_break");
+            Check(FindMatchHighlights(L"\u62a5   \u544a", L"\u62a5\u544a", true).empty(),
+                L"hl.ocr_gap_is_bounded");
+            const std::wstring shortTail = L"x" + std::wstring(63u, L'\u62a5');
+            Check(FindMatchHighlights(shortTail, std::wstring(64u, L'\u62a5'), true).empty(),
+                L"hl.ocr_gap_short_tail_is_rejected");
+            Check(FindMatchHighlights(L"foo bar", L"foobar", true).empty(),
+                L"hl.ocr_gap_never_bridges_ascii");
+            Check(FindMatchHighlights(L"\u4e2d\u5174 report", L"\u4e2d\u5174", true).size() == 1u,
+                L"hl.ocr_gap_keeps_literal_match");
+            const std::wstring cropBody = L"head \u62a5 \u544a tail";
+            Check(CropToFirstMatch(cropBody, L"\u62a5\u544a", true).matched,
+                L"hl.ocr_gap_crop_matches");
+            Check(!CropToFirstMatch(cropBody, L"\u62a5\u544a").matched,
+                L"hl.ocr_gap_crop_requires_opt_in");
+        }
+        {
             const auto out = spans(L"AnnualReport.PDF", L"report");
             CheckCount(out.size(), 1u, L"hl.ascii_case_fold_is_one_span");
             Check(out.size() == 1u && out[0].start == 6 && out[0].length == 6,
@@ -11939,6 +11973,34 @@ namespace omni::diagnostics
                 FindMatchHighlights(L"2024 report.txt", L"report 2024").size(),
                 L"hl.plan_and_query_overloads_agree");
         }
+        // Shared bound check for the sweep below: whatever the units, every span stays inside
+        // the text and no range starts or ends between the two halves of a surrogate pair.
+        const auto spansStayInsideText = [](std::wstring_view text,
+                                            std::vector<MatchHighlightSpan> const& out) {
+            if (out.size() > MaxHighlightSpans) {
+                return false;
+            }
+            for (auto const& span : out) {
+                if (span.start < 0 || span.length <= 0) {
+                    return false;
+                }
+                const std::size_t start = static_cast<std::size_t>(span.start);
+                const std::size_t end = start + static_cast<std::size_t>(span.length);
+                if (end > text.size()) {
+                    return false;
+                }
+                if (start > 0 && text[start] >= 0xDC00 && text[start] <= 0xDFFF
+                    && text[start - 1] >= 0xD800 && text[start - 1] <= 0xDBFF) {
+                    return false;
+                }
+                if (end > 0 && end < text.size() && text[end - 1] >= 0xD800
+                    && text[end - 1] <= 0xDBFF && text[end] >= 0xDC00 && text[end] <= 0xDFFF) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         {
             // Deterministic property sweep: whatever the units, every span stays inside the text
             // and no range starts or ends between the two halves of a surrogate pair.
@@ -11985,6 +12047,9 @@ namespace omni::diagnostics
                     }
                 }
                 Check(valid, L"hl.property_spans_stay_inside_text",
+                    L"iteration=" + std::to_wstring(iteration));
+                Check(spansStayInsideText(text, FindMatchHighlights(text, query, true)),
+                    L"hl.property_ocr_spans_stay_inside_text",
                     L"iteration=" + std::to_wstring(iteration));
             }
         }

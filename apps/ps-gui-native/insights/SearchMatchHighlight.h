@@ -200,6 +200,85 @@ namespace omni::insights
         return std::wstring_view::npos;
     }
 
+    // KI-2026-11-13-04: the OCR lane joins every recognised glyph with a separator, so the body
+    // of a scanned page reads as one CJK unit, one space, one CJK unit.  A two-character query
+    // is then not a literal substring, the excerpt arrives with no mark, and a row that did
+    // match looks unrelated to the query.  A gap is allowed only between two non-ASCII word
+    // units, which is exactly the shape OCR produces; an ASCII pair may never bridge one, so
+    // "foo bar" still cannot satisfy "foobar".
+    inline constexpr std::size_t MaxOcrGapUnits = 2;
+
+    inline bool HasNonAsciiWordUnit(std::wstring_view text) noexcept
+    {
+        for (wchar_t const unit : text) {
+            if (IsNonAsciiWordUnit(unit)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Matches `needle` at `start`, permitting up to `MaxOcrGapUnits` query-space units between
+    // two CJK needles only.  `end` receives the haystack position just past the match, so the
+    // caller can paint the whole run (separators included) without cutting it in two.
+    inline bool MatchAcrossOcrGaps(std::wstring_view haystack, std::size_t start,
+        std::wstring_view needle, std::size_t& end) noexcept
+    {
+        std::size_t cursor = start;
+        std::size_t offset = 0;
+        while (offset < needle.size()) {
+            if (cursor < haystack.size()
+                && FoldAscii(haystack[cursor]) == FoldAscii(needle[offset])) {
+                ++cursor;
+                ++offset;
+                continue;
+            }
+            if (offset == 0 || !IsNonAsciiWordUnit(needle[offset - 1])
+                || !IsNonAsciiWordUnit(needle[offset])) {
+                return false;
+            }
+            std::size_t gap = 0;
+            while (gap < MaxOcrGapUnits && cursor < haystack.size()
+                && IsQuerySpace(haystack[cursor])) {
+                ++cursor;
+                ++gap;
+            }
+            // A single boundary must not be paid for in several short gaps: without this
+            // check three separators are consumed as two gaps on one pass and one on the next.
+            if (gap == 0 || (cursor < haystack.size() && IsQuerySpace(haystack[cursor]))) {
+                return false;
+            }
+        }
+        end = cursor;
+        return true;
+    }
+
+    // Left-to-right scan, so a literal occurrence always wins when it sits at the earliest
+    // position.  Callers use this only for a needle that spells CJK; every other needle keeps
+    // the cheaper FoldFind path.
+    inline std::size_t FindExactWithOcrGaps(std::wstring_view haystack, std::wstring_view needle,
+        std::size_t from, std::size_t& matchedLength) noexcept
+    {
+        matchedLength = 0u;
+        if (needle.empty() || from >= haystack.size()) {
+            return std::wstring_view::npos;
+        }
+        for (std::size_t start = from; start < haystack.size(); ++start) {
+            // Gaps only add units, so a match can never be shorter than the needle.  Stopping
+            // once the tail is shorter turns the failed scan from quadratic into linear; without
+            // it every trailing start retries the same too-short tail.
+            if (haystack.size() - start < needle.size()) {
+                break;
+            }
+            std::size_t end = 0u;
+            if (MatchAcrossOcrGaps(haystack, start, needle, end)) {
+                matchedLength = end - start;
+                return start;
+            }
+        }
+        return std::wstring_view::npos;
+    }
+
     inline bool WholeWordAt(std::wstring_view text, std::size_t start, std::size_t length) noexcept
     {
         if (start > 0 && IsAsciiAlnum(text[start - 1])) {
@@ -531,7 +610,7 @@ namespace omni::insights
     };
 
     inline std::vector<MatchHighlightSpan> FindMatchHighlights(std::wstring_view text,
-        MatchHighlightPlan const& plan)
+        MatchHighlightPlan const& plan, bool allowCjkSpacing = false)
     {
         std::vector<MatchHighlightSpan> spans;
         if (text.empty() || plan.Empty()) {
@@ -557,16 +636,20 @@ namespace omni::insights
             }
             std::size_t from = 0;
             std::size_t occurrences = 0;
+            const bool gapped = allowCjkSpacing && HasNonAsciiWordUnit(needle.text);
             while (occurrences < MaxHighlightOccurrencesPerNeedle) {
-                const std::size_t found = FoldFind(view, needle.text, from);
+                std::size_t matchedLength = needle.text.size();
+                const std::size_t found = gapped
+                    ? FindExactWithOcrGaps(view, needle.text, from, matchedLength)
+                    : FoldFind(view, needle.text, from);
                 if (found == std::wstring_view::npos) {
                     break;
                 }
-                if (!needle.wholeWord || WholeWordAt(view, found, needle.text.size())) {
-                    raw.push_back(HighlightRawSpan{ found, needle.text.size() });
+                if (!needle.wholeWord || WholeWordAt(view, found, matchedLength)) {
+                    raw.push_back(HighlightRawSpan{ found, matchedLength });
                     ++occurrences;
                 }
-                from = found + needle.text.size();
+                from = found + matchedLength;
             }
             if (raw.size() >= MaxHighlightSpans) {
                 break;
@@ -641,9 +724,9 @@ namespace omni::insights
     }
 
     inline std::vector<MatchHighlightSpan> FindMatchHighlights(std::wstring_view text,
-        std::wstring_view query)
+        std::wstring_view query, bool allowCjkSpacing = false)
     {
-        return FindMatchHighlights(text, BuildMatchHighlightPlan(query));
+        return FindMatchHighlights(text, BuildMatchHighlightPlan(query), allowCjkSpacing);
     }
 
     // KI-2026-11-13-05: the inspector's BodyPrefix answer is the opening of the file, not a
@@ -652,14 +735,16 @@ namespace omni::insights
     // surfaced.  This keeps a bounded excerpt around the first visible hit instead.  Exact
     // outranks an earlier near-miss, mirroring the painter's red-over-blue rule, and a miss
     // returns the input untouched so the caller keeps its honest "nothing located" notice.
-    inline MatchCropResult CropToFirstMatch(std::wstring_view text, std::wstring_view query)
+    inline MatchCropResult CropToFirstMatch(std::wstring_view text, std::wstring_view query,
+        bool allowCjkSpacing = false)
     {
         MatchCropResult result;
         result.text.assign(text.begin(), text.end());
         if (text.empty() || query.empty()) {
             return result;
         }
-        const std::vector<MatchHighlightSpan> spans = FindMatchHighlights(text, query);
+        const std::vector<MatchHighlightSpan> spans =
+            FindMatchHighlights(text, query, allowCjkSpacing);
         if (spans.empty()) {
             return result;
         }

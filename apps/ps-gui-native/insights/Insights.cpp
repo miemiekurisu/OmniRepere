@@ -967,7 +967,7 @@ namespace omni::insights
             if (piece.text.empty()) {
                 continue;
             }
-            MatchCropResult crop = CropToFirstMatch(piece.text, query);
+            MatchCropResult crop = CropToFirstMatch(piece.text, query, true);
             if (!crop.matched) {
                 continue;
             }

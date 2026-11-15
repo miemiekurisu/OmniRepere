@@ -166,7 +166,10 @@ namespace winrt::OmniRepere::implementation
                                      &similarBrush](std::wstring const& text) {
                 std::vector<omni::insights::MatchHighlightSpan> spans;
                 if (!query.empty() && !text.empty()) {
-                    spans = omni::insights::FindMatchHighlights(std::wstring_view{ text }, query);
+                    // A scanned page's OCR body separates every glyph, so the preview pass is
+                    // the one place a CJK needle may skip the separators (KI-2026-11-13-04).
+                    spans = omni::insights::FindMatchHighlights(std::wstring_view{ text }, query,
+                        true);
                     std::sort(spans.begin(), spans.end(),
                         [](omni::insights::MatchHighlightSpan const& left,
                             omni::insights::MatchHighlightSpan const& right) {
