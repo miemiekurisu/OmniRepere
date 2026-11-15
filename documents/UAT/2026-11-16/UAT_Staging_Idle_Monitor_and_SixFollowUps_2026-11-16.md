@@ -45,7 +45,7 @@
 | --- | --- | --- | --- |
 | 1 | 高级设置「只在空闲时索引」：开启时系统 CPU < 30 % 才索引；关闭时仍受 90 % 上限；300 s 探测一次 | `crates/ps-exec/src/governor.rs:131 IDLE_ONLY_CPU_CEILING=0.30` / `:112 CPU_BUSY_ECO_FLOOR=0.90`，判定函数 `:159 idle_index_allowed`；`apps/ps-gui-native/SettingsWindow.cpp:1390 SetIdlePolicy(...,300)` | `preferences` **112 / 0** |
 | 2 | 父行右键「多文件操作」→「删除其他重复」/「删除全部（包括当前文件）」 | `apps/ps-gui-native/MainWindow.cpp:11047-11058` | `duplicateactions` **35296 / 0** |
-| 3 | 副本行右键「删除当前文件」，且不自动合拢折叠 | `apps/ps-gui-native/MainWindow.cpp:11032-11035` | `duplicateactions` 同上（属性测试覆盖 `DeleteCurrent` 恰 1 个目标） |
+| 3 | 副本行右键「删除当前文件」，且不自动合拢折叠 | `apps/ps-gui-native/MainWindow.cpp:11032-11035`（菜单项）、`:3702` + `:10466-10490` `PinCopyRowForMenu`（右键把 hover 展开转为 pin）、`:5385-5388`（刷新后父行仍在则保留 pin） | `duplicateactions` 同上（属性测试覆盖 `DeleteCurrent` 恰 1 个目标）；保持链见 §5.1 |
 | 4 | 「另有 X 个文件」原位展开，不跳回主列表 | `MainWindow.cpp:6978 RequestGroupExpansion`、`:10788` | `expcache` **1019 / 0** |
 | 5 | 预览取消：选择变化/关闭时取消旧请求，活跃上限 64 | `MainWindow.cpp:10212 CancelDocumentPreview`；`crates/ps-engine/src/lib.rs:1815 MAX_ACTIVE_PREVIEWS=64` | `docpreview` **81 / 0**；跨进程取消 ack 0.602 ms（见 `_tmp/probe/six-05-cancel-e2e-20261116.txt`） |
 | 6 | 预览墙钟超时 2500 ms，钳制 [1000, 5000] | `MainWindow.cpp:339 DefaultPreviewDeadlineMs=2500`、`:2404`、`:8308` | `docpreview` 同上（超时/取消均返回终态，不产生 IPC 错误） |
@@ -53,7 +53,7 @@
 | 参照 | 重复折叠/树形呈现与顺序 | `insights/duplicates` | `duplicate` **256 / 0** |
 | 参照 | 服务状态行（已连接/未连接） | `MainWindow.cpp` statusline | `statusline` **1316 / 0** |
 
-原始输出：`_tmp/probe/six3-<case>-20261116.txt`（七个 case 全部 `failed=0`）。
+原始输出：`_tmp/probe/recheck-<case>-20261116.txt`（七个 case 全部 `failed=0`）。
 
 ## 5. 预览正确性保护（代码审计结论）
 
@@ -71,14 +71,26 @@
 | 云占位文件拒绝水合 | `refuse_cloud_path` | → 回退索引前缀 |
 | 取消/超时检查点 | `crates/ps-engine/src/lib.rs:10190` 起多处 | 返回终态内容，不抛 IPC 错误 |
 
-结论：方案 §3「正确性保护」所要求的 `object_id / canonical path / size / mtime / parser_version / index_generation` 均已落地；`request_generation` 由 GUI 侧缓存键（`MainWindow.cpp:493-500`）与请求取消令牌承担。
+结论：`object_id`、canonical path、size、mtime、`parser_ver`（解析器版本）与状态布局 `content_ver`（对 `STATE_VERSION`）均已在引擎侧逐级核验（锚点见上表）；**`index_generation` 不在 `DocumentPreview` IPC 帧中**（`crates/ps-ipc/src/messages.rs:1221-1240` 无该字段），引擎按请求时刻的活索引行校验，差异登记为 KI-2026-11-16-03；`request_generation` 由 GUI 侧候选代次（`MainWindow.cpp:493-500`、`:8193-8195`）与请求取消令牌承担。另：引擎侧没有「文档解析最多 1 个 worker」的闸门，并发仅受 `MAX_ACTIVE_PREVIEWS = 64` 约束，登记为 KI-2026-11-16-04。
+
+### 5.1 副本右键删除后的展开保持（追加要求：不自动合拢）
+
+代码路径审计（未做真实鼠标回归；探针为纯逻辑，不含窗口状态）：
+
+1. `OnResultRightTapped`（`MainWindow.cpp:3702`）先调 `PinCopyRowForMenu`：若该组只是 hover 展开，会转成显式 pin（`pinnedObjectId = 父行 objectId`），并把 Active Result 放回鼠标所指的物理副本身。
+2. 副本行菜单只出现「删除当前文件」（`:11032-11035`）；`PlanDuplicateAction` 对 `DeleteCurrent` 恰好产出该副本一个目标（`insights/DuplicateFileActions.cpp:101-121`），不要求 census，因此不进入等待展开的挂起分支。
+3. 删除成功后 UI 线程清空该代次展开缓存并 `SubmitPendingSearch()`（`:10959-10976`），生成新代次；`RenderResults` 只在「父行不再被渲染」时清 pin（`:5385-5388`），父行仍在则保留，`ApplyExpansionState` 随即重新展开。
+4. 副本行按设计只列「父行自身以外的位置」，所以 `DeleteCurrent` 不会删掉代表行；组内仍有至少 2 个成员时父行 objectId 不变，pin 有效。只有组降到单成员（不再是重复组）时父行消失并合拢，这是正确终态。
 
 ## 6. 结论与遗留
 
 - 空闲态资源已从 1.50 GB Private 降到 **527.69 MB** 合计，满足「后台长期运行几乎无感」的目标区间；索引主进程 CPU 折合 1.46 % 单核，属样本内正常。
-- 6 项后补要求 + 右键锚点修复全部复验通过（7 个 case，合计 38161 条断言，0 失败）。
+- 6 项后补要求中，第 1、2、4、5、6 项由逻辑探针复验通过；第 3 项的菜单项与删除目标集合由探针覆盖，「删除后展开组不自动合拢」由代码路径审计确认（§5.1），**未做真实鼠标/窗口回归**。
+- 附加的右键锚点修复（KI-2026-11-01-14）由 `rownavigation` 探针覆盖；7 个 case 合计 38147 条断言（`preferences` 112、`duplicateactions` 35296、`expcache` 1019、`docpreview` 81、`rownavigation` 67、`duplicate` 256、`statusline` 1316），0 失败。
 - 遗留（非本窗口回归）：
   - KI-2026-11-14-07：UNC 根断网后 watcher 不重建（窗口内 12 条 ERROR 记录，error 64）。
   - KI-2026-11-14-08：视频预览仅首帧 + 场景字幕。
   - KI-2026-11-13-03：XLSX 单元格坐标 `Sheet2!B42`（vNext）。
   - 设置页「进度 100 %」口径混用问题（已记入 KNOWN_ISSUES，待统一改造）。
+  - KI-2026-11-16-03：`DocumentPreview` 请求帧缺 `index_generation`，旧代次仅靠 GUI 侧丢弃（P2，已记录未修改）。
+  - KI-2026-11-16-04：文档解析无「最多 1 个 worker」闸门，并发仅受 `MAX_ACTIVE_PREVIEWS = 64` 约束（P3，已记录未修改）。
