@@ -189,10 +189,22 @@ namespace winrt::OmniRepere::implementation
             std::uint64_t generation{ 0 };
             bool hasToken{ false };
         };
+        // A batch verb chosen before the census arrived.  The expansion answer completes this
+        // snapshot, and the destructive confirmation then names every physical location.  The
+        // click is never silently dropped, and the verb never runs against a different group.
+        struct PendingBatchDuplicate
+        {
+            DuplicateMenuState state{};
+            omni::insights::duplicates::DuplicateAction action{
+                omni::insights::duplicates::DuplicateAction::DeleteOtherCopies };
+        };
         // The group census as the batch already describes it plus whatever the engine has
         // enumerated for this token.  Nothing when the row names no duplicate group.
         std::optional<DuplicateMenuState> CaptureDuplicateMenuState(
             omni::insights::MenuAnchor const& anchor);
+        // Merge the cached census for this exact token and generation into the snapshot.  The
+        // operation is idempotent and leaves expansionComplete false when no answer exists.
+        bool MergeExpansionCensus(DuplicateMenuState& state);
         // Turns one menu verb into bounded physical targets and, after the confirmation, queues
         // the Recycle call.  A batch verb that has no census is refused and asks the engine for
         // the missing locations instead of deleting a sample set.
@@ -450,7 +462,7 @@ namespace winrt::OmniRepere::implementation
         // KI-2026-11-14-04: ask the engine for every location of one group and cache the answer
         // under the generation that asked.  The hand-off to the worker is bounded and deduped by
         // token, and a stale generation is never stored or applied.
-        void RequestGroupExpansion(omni::insights::duplicates::GroupToken const& token,
+        bool RequestGroupExpansion(omni::insights::duplicates::GroupToken const& token,
             std::uint64_t generation);
         void GroupExpansionWorker();
         bool CollapseActiveRow();

@@ -102,9 +102,13 @@ namespace omni::insights::duplicates
         if (batch && !plan.knownComplete) {
             // At the engine's ceiling the count is "at least", so no batch verb can honestly name
             // every member; the single-file command remains as the honest option.
-            plan.refusal = input.groupSaturated
+            const bool saturated = input.groupSaturated;
+            plan.refusal = saturated
                 ? L"重复组超出可枚举上限，批量删除会漏删未列出的位置；请逐项删除"
                 : L"重复组位置尚未全部列出，无法批量删除；请先展开全部重复";
+            // Only the sample-only case is recoverable by asking the engine.  A saturated group or
+            // a list that disagrees with the census stays refused even after an expansion answer.
+            plan.needsCensus = !saturated && !input.expansionComplete;
             return plan;
         }
 

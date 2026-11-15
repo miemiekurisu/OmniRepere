@@ -88,6 +88,10 @@ namespace omni::insights::duplicates
         bool truncated{ false };
         // Distinct known locations, after dedupe and after the input bound.
         std::size_t knownLocations{ 0 };
+        // The verb is refused only because the group census has not arrived yet.  The caller may
+        // ask the engine for it and run the same verb against the completed snapshot; any other
+        // refusal (foreign group, saturated group, corrupt input) must not be retried this way.
+        bool needsCensus{ false };
         // The known list provably covers the whole group, so a batch verb may name every member.
         // False for a sample-only list, a saturated group, or a list that disagrees with the
         // engine's census.

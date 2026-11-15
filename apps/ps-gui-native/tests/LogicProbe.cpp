@@ -12080,6 +12080,8 @@ namespace omni::diagnostics
             input.action = dup::DuplicateAction::DeleteAllCopies;
             const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
             Check(!plan.allowed && !plan.knownComplete, L"dupactions/saturated_group_refuses_batch");
+            Check(!plan.needsCensus,
+                L"dupactions/saturated_group_is_not_recoverable_by_expansion");
 
             input.action = dup::DuplicateAction::DeleteCurrent;
             const dup::DuplicateActionPlan one = dup::PlanDuplicateAction(input);
@@ -12098,12 +12100,16 @@ namespace omni::diagnostics
             const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
             Check(!plan.allowed && !plan.knownComplete,
                 L"dupactions/sample_list_cannot_prove_a_census");
+            Check(plan.needsCensus,
+                L"dupactions/sample_list_asks_the_caller_for_a_census");
             CheckCount(plan.knownLocations, 4u, L"dupactions/samples_are_still_counted");
 
             input.expansionComplete = true;
             const dup::DuplicateActionPlan short_list = dup::PlanDuplicateAction(input);
             Check(!short_list.allowed,
                 L"dupactions/enumeration_shorter_than_the_census_is_refused");
+            Check(!short_list.needsCensus,
+                L"dupactions/a_completed_but_short_census_is_not_retried");
 
             input.locations.push_back(location(L"g:/e.txt"));
             const dup::DuplicateActionPlan census = dup::PlanDuplicateAction(input);
