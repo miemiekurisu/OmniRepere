@@ -5674,6 +5674,7 @@ namespace omni::diagnostics
         {
             std::wstring caseName{ L"all" };
             std::wstring outPath;
+            std::wstring path;
         };
 
         ProbeArguments ParseArguments()
@@ -5691,6 +5692,7 @@ namespace omni::diagnostics
                 const std::wstring argument{ raw[index] };
                 if (argument == L"--case") { arguments.caseName = raw[++index]; }
                 else if (argument == L"--out") { arguments.outPath = raw[++index]; }
+                else if (argument == L"--path") { arguments.path = raw[++index]; }
             }
             LocalFree(raw);
             return arguments;
@@ -10743,6 +10745,61 @@ namespace omni::diagnostics
             Check(PdfRenderTimedOut(started, started, 0), L"pdfpage.zero_timeout_is_immediately_due");
         }
     }
+
+    // Manual performance probe: render one real PDF page repeatedly and print p50/p95. This is not
+    // a CI check; it exists so the acceptance report can name a measured `pdf_page_ready_p95`
+    // instead of inferring it from a fixture render.
+    void RunPdfPageTiming(std::wstring const& path)
+    {
+        if (path.empty()) {
+            Check(false, L"pdfpagepath.path_is_required");
+            return;
+        }
+        std::atomic<bool> cancel{ false };
+        constexpr int Warmup = 2;
+        constexpr int Rounds = 10;
+        for (int index = 0; index < Warmup; ++index) {
+            PdfPageOutcome warm = RenderPdfPage(path, 1, PdfRenderMaxWidth, &cancel);
+            Check(warm.ok, L"pdfpagepath.warmup_renders",
+                L"round=" + std::to_wstring(index));
+        }
+        std::vector<double> samples;
+        samples.reserve(Rounds);
+        int failures = 0;
+        for (int index = 0; index < Rounds; ++index) {
+            auto const started = std::chrono::steady_clock::now();
+            PdfPageOutcome rendered = RenderPdfPage(path, 1, PdfRenderMaxWidth, &cancel);
+            auto const elapsed = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - started).count();
+            if (rendered.ok) {
+                samples.push_back(elapsed);
+            }
+            else {
+                ++failures;
+            }
+        }
+        Check(!samples.empty(), L"pdfpagepath.at_least_one_round_renders");
+        if (samples.empty()) {
+            return;
+        }
+        std::sort(samples.begin(), samples.end());
+        auto const percentile = [&samples](double fraction)
+        {
+            std::size_t index = static_cast<std::size_t>(
+                std::ceil(fraction * static_cast<double>(samples.size())));
+            if (index == 0) {
+                index = 1;
+            }
+            if (index > samples.size()) {
+                index = samples.size();
+            }
+            return samples[index - 1];
+        };
+        Line(L"PDFPAGE_TIMING path=\"" + path + L"\" rounds="
+            + std::to_wstring(samples.size()) + L" failures=" + std::to_wstring(failures)
+            + L" p50_ms=" + std::to_wstring(percentile(0.50))
+            + L" p95_ms=" + std::to_wstring(percentile(0.95)));
+    }
     // The display boundary must never paint one physical file twice. The daemon folds content
     // groups, but a nested configured root records the same object once per root; this probe pins
     // the fold that keeps such an answer from showing a file as its own duplicate.
@@ -12612,6 +12669,10 @@ namespace omni::diagnostics
         matched = run(L"previewsurface", RunPreviewSurface) || matched;
         matched = run(L"previewcache", RunPreviewCache) || matched;
         matched = run(L"pdfpage", RunPdfPageRender) || matched;
+        if (arguments.caseName == L"pdfpagepath") {
+            RunPdfPageTiming(arguments.path);
+            matched = true;
+        }
         matched = run(L"resultdedupe", RunResultDedupe) || matched;
         matched = run(L"searchhighlight", RunSearchMatchHighlight) || matched;
         matched = run(L"marquee", RunMarquee) || matched;
