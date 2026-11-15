@@ -44,6 +44,7 @@
 | KI-2026-11-14-06 | 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析 | P1 | 已修复（2026-11-14） |
 | KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（未修改） |
 | KI-2026-11-14-08 | 视频预览只有首帧封面与场景字幕，没有应用内播放/分段抽帧预览 | P3 | 已记录（未修改，延后） |
+| KI-2026-11-16-01 | CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本 | P3 | 已记录（未修改） |
 
 ---
 
@@ -2919,3 +2920,25 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 修复方向：可选引入基于 Media Foundation 的受限解码（按需、单实例、墙钟上限、低优先级），或先做 3–5 个时间点抽帧缩略图并缓存到 preview 目录；GUI 进程不得长期持有解码器。
 - 验收要点：抽帧/播放不阻塞搜索输入；单次预览有墙钟上限并可取消；关闭预览立即释放解码资源；不改索引结构与持久化格式，无需重索引。
 - 关联：本项是对 §26.5“视频预览未实现”表述的收窄更正，见 `documents/UAT/2026-11-13/UAT_Staging_Runtime_Monitor_2026-11-13.md` §28.4。
+
+## KI-2026-11-16-01 — CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本
+
+- 严重性：P3（只影响诊断 CLI；GUI 用自己那一行的 `object_id`/`path`，不受影响）
+- 发现时间：2026-11-16 03:41 CST
+- 状态：**已记录（未修改）**
+- 现象：对 `CMMI-DEV-v1.3-Simplified-Chinese.pdf`（`duplicates=5`）执行
+  `ps.exe <config> doc-preview "Z:\OneDrive\Backup\tysx\Project\CMMI3\CMMI_SVN\CMM\CMMI3\组织级财富库\培训经验库\CMMI-DEV-v1.3-Simplified-Chinese.pdf" --locator page:1`，
+  返回 `error: no indexed row matches ...`，尽管该路径正是 `ps.exe search CMMI` 打印的展示路径。
+- 证据：
+  - `ps.exe search "CMMI"` 把该行展示为 `培训经验库\...`；
+  - `ps.exe search "CMMI-DEV v1.3 Simplified Chinese"` 把同一行展示为 `workspace\SVN_NEW\CMM\参考目录\...`；
+  - 折叠组的代表路径随查询/排序变化。
+- 根因：`apps/ps-cli/src/main.rs:find_preview_hit` 只比较 `SearchHit.path`，不检查 `SearchHit.duplicate_sample`
+  （`crates/ps-ipc/src/messages.rs:586-619`、`:460-464`）。`doc-preview` 的查找查询返回的折叠行代表路径与调用者给的副本路径不同，
+  因此所有候选都被 `find_preview_hit` 拒绝。
+- 影响：CLI 诊断探针无法对非代表副本取预览；GUI 从结果行直接携带 `object_id`、展示路径、`indexed_size`、`indexed_mtime_ms`，
+  不经过这段路径反查，未观察到同类失败。检索、索引、去重均不受影响。
+- 修复方向：`find_preview_hit` 在精确/大小写折叠比较失败后，继续匹配 `duplicate_sample[].path`；命中后仍以该 `SearchHit`
+  的 `object_id`/`indexed_size`/`indexed_mtime_ms` 构造 `DocumentPreview`，请求里的 `path` 使用调用者指定副本，保证打开的是所点文件。
+  增加折叠重复组单测：代表路径、`duplicate_sample` 中副本、两者都不在 top-K 三种情形。
+- 验收要点：`doc-preview` 能预览任意已折叠副本且返回同一 `object_id`；不扩大查找 top-K 上限；不影响代表路径的既有结果。
