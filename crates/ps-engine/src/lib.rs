@@ -1778,7 +1778,16 @@ pub struct Engine {
     /// KI-2026-11-14-05: frame-request-id → live document-preview cancel
     /// tokens. Kept separate from `cancel_tokens` so a preview storm can
     /// never consume the search quota; this registry has its own hard cap.
-    preview_cancel_tokens: Mutex<HashMap<u64, Vec<Arc<AtomicBool>>>>,
+    preview_cancel_tokens: Mutex<HashMap<u64, Vec<Arc<PreviewCancelToken>>>>,
+    /// KI-2026-11-14-05 diagnostic: previews whose cancel token was flipped.
+    /// Counted once per preview even if the GUI repeats the request.
+    preview_cancel_requested_total: AtomicU64,
+    /// Diagnostic: cancelled previews that then released their worker token.
+    preview_cancel_finished_total: AtomicU64,
+    /// Diagnostic: last observed cancel -> worker-release latency in ms.
+    preview_cancel_latency_ms_last: AtomicU64,
+    /// Diagnostic: monotonic maximum of the same latency; never decreases.
+    preview_cancel_latency_ms_max: AtomicU64,
     /// KI-2026-11-14-06: wall-clock budget for one document preview,
     /// already clamped to `[MIN_PREVIEW_DEADLINE_MS, MAX_PREVIEW_DEADLINE_MS]`.
     preview_deadline_ms: AtomicU64,
@@ -3441,10 +3450,53 @@ fn load_caption_prompt(business_path: &Path) -> Arc<RwLock<Arc<String>>> {
     Arc::new(RwLock::new(Arc::new(prompt)))
 }
 
+/// KI-2026-11-14-05: one preview's cancel flag plus the monotonic timestamp
+/// (micros since `Engine::started`) of its first cancel request. The
+/// timestamp doubles as the flag, so a reader can never observe "cancelled"
+/// without a cancel time; `u64::MAX` is the never-cancelled sentinel.
+struct PreviewCancelToken {
+    cancel_at_micros: AtomicU64,
+}
+
+impl PreviewCancelToken {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancel_at_micros: AtomicU64::new(u64::MAX),
+        })
+    }
+
+    /// Flips the token. Returns `true` only for the first cancel request so
+    /// the caller can count requests exactly once and the timestamp stays
+    /// stable when the GUI repeats the cancel. The instant is clamped below
+    /// the sentinel so the flag can never silently stay unset.
+    fn cancel(&self, now_micros: u64) -> bool {
+        let at = now_micros.min(u64::MAX - 1);
+        self.cancel_at_micros
+            .compare_exchange(u64::MAX, at, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_at_micros.load(Ordering::SeqCst) != u64::MAX
+    }
+
+    fn cancel_at_micros(&self) -> Option<u64> {
+        let at = self.cancel_at_micros.load(Ordering::SeqCst);
+        (at != u64::MAX).then_some(at)
+    }
+}
+
+/// Clamps a monotonic microsecond reading below the `u64::MAX` sentinel used
+/// by [`PreviewCancelToken`]. Extracted so the saturation arm is reachable by
+/// a unit test instead of being dead production code.
+fn clamp_mono_micros(micros: u128) -> u64 {
+    u64::try_from(micros).map_or(u64::MAX - 1, |value| value.min(u64::MAX - 1))
+}
+
 /// True when a document preview must stop: the caller flipped its cancel
 /// token or the wall-clock budget elapsed. Cheap, non-blocking, no I/O.
-fn preview_aborted(cancel: Option<&Arc<AtomicBool>>, deadline: Instant) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline
+fn preview_aborted(cancel: Option<&Arc<PreviewCancelToken>>, deadline: Instant) -> bool {
+    cancel.is_some_and(|token| token.is_cancelled()) || Instant::now() >= deadline
 }
 
 impl Engine {
@@ -3674,6 +3726,10 @@ impl Engine {
             content_groups,
             cancel_tokens: Mutex::new(HashMap::new()),
             preview_cancel_tokens: Mutex::new(HashMap::new()),
+            preview_cancel_requested_total: AtomicU64::new(0),
+            preview_cancel_finished_total: AtomicU64::new(0),
+            preview_cancel_latency_ms_last: AtomicU64::new(0),
+            preview_cancel_latency_ms_max: AtomicU64::new(0),
             preview_parse_slots: AtomicUsize::new(0),
             preview_deadline_ms: AtomicU64::new(DEFAULT_PREVIEW_DEADLINE_MS),
             query_cache: query_cache::QueryCache::new(),
@@ -4050,6 +4106,10 @@ impl Engine {
             content_groups: Arc::new(ContentGroupCoordinator::new()),
             cancel_tokens: Mutex::new(HashMap::new()),
             preview_cancel_tokens: Mutex::new(HashMap::new()),
+            preview_cancel_requested_total: AtomicU64::new(0),
+            preview_cancel_finished_total: AtomicU64::new(0),
+            preview_cancel_latency_ms_last: AtomicU64::new(0),
+            preview_cancel_latency_ms_max: AtomicU64::new(0),
             preview_parse_slots: AtomicUsize::new(0),
             preview_deadline_ms: AtomicU64::new(DEFAULT_PREVIEW_DEADLINE_MS),
             // Query mirror: no cache — its generation cannot observe
@@ -10124,7 +10184,7 @@ impl Engine {
         // `ps_ipc::PreviewMode` shadows the ingest `crate::preview::PreviewMode`.
         mode: ps_ipc::PreviewMode,
         max_chars: u32,
-        cancel: Option<&Arc<AtomicBool>>,
+        cancel: Option<&Arc<PreviewCancelToken>>,
         deadline: Instant,
     ) -> Result<DocumentPreviewContent, String> {
         let terminal = |status: PreviewStatus| DocumentPreviewContent {
@@ -10509,7 +10569,7 @@ impl Engine {
         record: &crate::state::FileRecord,
         requested_locator: &PreviewLocator,
         max_chars: u32,
-        cancel: Option<&Arc<AtomicBool>>,
+        cancel: Option<&Arc<PreviewCancelToken>>,
         deadline: Instant,
     ) -> Result<PreviewReparse, String> {
         // Checkpoint before any file I/O: a request cancelled or expired
@@ -10996,7 +11056,7 @@ impl Engine {
     /// preview. `None` means the dedicated preview quota is exhausted; the
     /// caller then answers a normal (still deadline-bounded) terminal preview
     /// instead of panicking or failing the frame.
-    fn begin_preview_token(&self, request_id: u64) -> Option<Arc<AtomicBool>> {
+    fn begin_preview_token(&self, request_id: u64) -> Option<Arc<PreviewCancelToken>> {
         let mut map = self
             .preview_cancel_tokens
             .lock()
@@ -11005,25 +11065,60 @@ impl Engine {
         if live >= MAX_ACTIVE_PREVIEWS {
             return None;
         }
-        let token = Arc::new(AtomicBool::new(false));
+        let token = PreviewCancelToken::new();
         map.entry(request_id).or_default().push(Arc::clone(&token));
         Some(token)
     }
 
     /// Removes exactly this call's preview token (idempotent; another preview
-    /// that happens to share the frame id stays cancelable).
-    fn end_preview_token(&self, request_id: u64, token: &Arc<AtomicBool>) {
-        let mut map = self
-            .preview_cancel_tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut remove_entry = false;
-        if let Some(tokens) = map.get_mut(&request_id) {
-            tokens.retain(|t| !Arc::ptr_eq(t, token));
-            remove_entry = tokens.is_empty();
+    /// that happens to share the frame id stays cancelable). When the token
+    /// was cancelled, this is also the end-to-end observation point: the
+    /// worker has stopped touching the preview and released its slot, so the
+    /// latency recorded here is the real cancel -> release bound.
+    fn end_preview_token(&self, request_id: u64, token: &Arc<PreviewCancelToken>) {
+        {
+            let mut map = self
+                .preview_cancel_tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut remove_entry = false;
+            let mut removed = false;
+            if let Some(tokens) = map.get_mut(&request_id) {
+                let before = tokens.len();
+                tokens.retain(|t| !Arc::ptr_eq(t, token));
+                removed = tokens.len() != before;
+                remove_entry = tokens.is_empty();
+            }
+            if remove_entry {
+                map.remove(&request_id);
+            }
+            if !removed {
+                // A duplicate release must not invent a second sample: only
+                // the call that actually deregistered the token observes the
+                // cancel -> release latency.
+                return;
+            }
         }
-        if remove_entry {
-            map.remove(&request_id);
+        // Read the cancel instant after deregistering: a cancel that lands
+        // once this preview is gone can no longer find the token, so the
+        // request counter and the release counter stay consistent.
+        if let Some(cancel_at) = token.cancel_at_micros() {
+            let released_at = self.mono_micros();
+            let latency_ms = released_at.saturating_sub(cancel_at) / 1_000;
+            // Diagnostic counters only; SeqCst keeps the four samples
+            // self-consistent for a reader on any thread. The cancel path
+            // runs at most once per preview frame, so the fence is free.
+            self.preview_cancel_finished_total
+                .fetch_add(1, Ordering::SeqCst);
+            self.preview_cancel_latency_ms_last
+                .store(latency_ms, Ordering::SeqCst);
+            self.preview_cancel_latency_ms_max
+                .fetch_max(latency_ms, Ordering::SeqCst);
+            tracing::info!(
+                request_id,
+                latency_ms,
+                "document preview cancel released its worker token"
+            );
         }
     }
 
@@ -11031,6 +11126,7 @@ impl Engine {
     /// Returns the number of affected previews; a stale id is harmless and
     /// answers 0.
     pub fn cancel_document_preview(&self, request_id: u64) -> usize {
+        let now_micros = self.mono_micros();
         let mut map = self
             .preview_cancel_tokens
             .lock()
@@ -11039,8 +11135,15 @@ impl Engine {
             return 0;
         };
         let flipped = tokens.len();
+        let mut newly_cancelled = 0u64;
         for token in tokens.iter() {
-            token.store(true, Ordering::SeqCst);
+            if token.cancel(now_micros) {
+                newly_cancelled += 1;
+            }
+        }
+        if newly_cancelled > 0 {
+            self.preview_cancel_requested_total
+                .fetch_add(newly_cancelled, Ordering::SeqCst);
         }
         flipped
     }
@@ -11068,6 +11171,24 @@ impl Engine {
     #[must_use]
     pub fn preview_deadline_ms(&self) -> u64 {
         self.preview_deadline_ms.load(Ordering::SeqCst)
+    }
+
+    /// Monotonic micros since engine open, clamped below the `u64::MAX`
+    /// sentinel that [`PreviewCancelToken`] uses for "not cancelled".
+    fn mono_micros(&self) -> u64 {
+        clamp_mono_micros(self.started.elapsed().as_micros())
+    }
+
+    /// KI-2026-11-14-05 diagnostic seam: `(requested, finished, last_ms,
+    /// max_ms)` for cancelled document previews.
+    #[cfg(test)]
+    fn preview_cancel_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.preview_cancel_requested_total.load(Ordering::SeqCst),
+            self.preview_cancel_finished_total.load(Ordering::SeqCst),
+            self.preview_cancel_latency_ms_last.load(Ordering::SeqCst),
+            self.preview_cancel_latency_ms_max.load(Ordering::SeqCst),
+        )
     }
 
     /// KI-2026-11-14-06: sets the preview wall-clock budget, clamped to
@@ -25546,7 +25667,8 @@ mod tests {
             "cancel body",
             &[(700, 0, 0, 11, "page-1")],
         );
-        let token = Arc::new(AtomicBool::new(true));
+        let token = PreviewCancelToken::new();
+        token.cancel(0);
         let content = engine
             .document_preview_controlled(
                 41,
@@ -25642,7 +25764,8 @@ mod tests {
         // Tier 0 has no sidecar here, so only the re-parse lane could open the
         // file.  A token that is already set must skip that lane entirely and
         // answer from the indexed prefix.
-        let token = Arc::new(AtomicBool::new(true));
+        let token = PreviewCancelToken::new();
+        token.cancel(0);
         let content = engine
             .document_preview_controlled(
                 root,
@@ -25884,14 +26007,125 @@ mod tests {
             Response::Ack { message } => assert_eq!(message, "no active preview 999"),
             other => panic!("unexpected cancel reply: {other:?}"),
         }
-        assert!(
-            !live.load(Ordering::SeqCst),
-            "a stale id must not cancel live work"
-        );
+        assert!(!live.is_cancelled(), "a stale id must not cancel live work");
         assert_eq!(engine.cancel_document_preview(5), 1);
-        assert!(live.load(Ordering::SeqCst));
+        assert!(live.is_cancelled());
         engine.end_preview_token(5, &live);
         assert_eq!(preview_registry_live(&engine), 0);
+    }
+
+    #[test]
+    fn preview_cancel_token_flips_once_and_keeps_the_first_timestamp() {
+        let token = PreviewCancelToken::new();
+        assert!(!token.is_cancelled());
+        assert_eq!(token.cancel_at_micros(), None);
+        assert!(token.cancel(11), "the first cancel flips the token");
+        assert!(!token.cancel(99), "a repeated cancel is a no-op");
+        assert!(token.is_cancelled());
+        assert_eq!(
+            token.cancel_at_micros(),
+            Some(11),
+            "the first timestamp is stable"
+        );
+
+        // `u64::MAX` is the sentinel, so a real instant of that value must
+        // still cancel and be clamped below it instead of silently failing.
+        let edge = PreviewCancelToken::new();
+        assert!(edge.cancel(u64::MAX));
+        assert_eq!(edge.cancel_at_micros(), Some(u64::MAX - 1));
+    }
+
+    #[test]
+    fn preview_cancel_stats_count_each_preview_once_until_release() {
+        let engine = make_engine("preview-cancel-stats");
+        assert_eq!(engine.preview_cancel_stats(), (0, 0, 0, 0));
+        let live = engine.begin_preview_token(7).expect("live token");
+        assert_eq!(engine.cancel_document_preview(7), 1);
+        // A repeated cancel still reports the live preview (the ACK
+        // contract) but must not move the counter or the timestamp.
+        let first = live.cancel_at_micros().expect("cancelled");
+        assert_eq!(engine.cancel_document_preview(7), 1);
+        assert_eq!(live.cancel_at_micros(), Some(first));
+        let (requested, finished, _, _) = engine.preview_cancel_stats();
+        assert_eq!(requested, 1, "repeated cancels count once");
+        assert_eq!(finished, 0, "no release observed yet");
+
+        engine.end_preview_token(7, &live);
+        let (requested, finished, last, max) = engine.preview_cancel_stats();
+        assert_eq!(requested, 1);
+        assert_eq!(finished, 1);
+        assert_eq!(last, max, "the only sample sets the maximum");
+        assert_eq!(preview_registry_live(&engine), 0);
+    }
+
+    #[test]
+    fn preview_release_without_cancel_records_no_latency() {
+        let engine = make_engine("preview-cancel-not-cancelled");
+        let live = engine.begin_preview_token(8).expect("live token");
+        engine.end_preview_token(8, &live);
+        assert_eq!(
+            engine.preview_cancel_stats(),
+            (0, 0, 0, 0),
+            "a preview that finished normally is not a cancel sample"
+        );
+    }
+
+    #[test]
+    fn clamp_mono_micros_stays_below_the_cancel_sentinel() {
+        assert_eq!(clamp_mono_micros(0), 0);
+        assert_eq!(clamp_mono_micros(1_234_567), 1_234_567);
+        assert_eq!(clamp_mono_micros(u128::from(u64::MAX - 1)), u64::MAX - 1);
+        assert_eq!(
+            clamp_mono_micros(u128::from(u64::MAX)),
+            u64::MAX - 1,
+            "the sentinel itself must never be produced"
+        );
+        assert_eq!(clamp_mono_micros(u128::MAX), u64::MAX - 1);
+    }
+
+    #[test]
+    fn duplicate_preview_release_does_not_double_count_the_cancel_sample() {
+        let engine = make_engine("preview-end-idempotent");
+        let orphan = PreviewCancelToken::new();
+        engine.end_preview_token(99, &orphan);
+        assert_eq!(
+            engine.preview_cancel_stats(),
+            (0, 0, 0, 0),
+            "releasing a token that was never registered records nothing"
+        );
+
+        let live = engine.begin_preview_token(100).expect("live token");
+        assert_eq!(engine.cancel_document_preview(100), 1);
+        engine.end_preview_token(100, &live);
+        engine.end_preview_token(100, &live);
+        let (requested, finished, _, _) = engine.preview_cancel_stats();
+        assert_eq!(requested, 1);
+        assert_eq!(finished, 1, "a duplicate release must not add a sample");
+        assert_eq!(preview_registry_live(&engine), 0);
+    }
+
+    #[test]
+    fn preview_cancel_max_latency_is_monotonic() {
+        let engine = make_engine("preview-cancel-max");
+        let first = engine.begin_preview_token(1).expect("token 1");
+        assert_eq!(engine.cancel_document_preview(1), 1);
+        engine.end_preview_token(1, &first);
+        let (requested_a, finished_a, last_a, max_a) = engine.preview_cancel_stats();
+        assert_eq!(requested_a, 1);
+        assert_eq!(finished_a, 1);
+        assert_eq!(last_a, max_a);
+
+        let second = engine.begin_preview_token(2).expect("token 2");
+        assert_eq!(engine.cancel_document_preview(2), 1);
+        engine.end_preview_token(2, &second);
+        let (requested, finished_b, last_b, max_b) = engine.preview_cancel_stats();
+        assert_eq!(requested, 2);
+        assert_eq!(finished_b, 2);
+        assert!(
+            max_b >= last_b,
+            "the latest sample cannot exceed the maximum"
+        );
+        assert!(max_b >= max_a, "the maximum can only grow");
     }
 
     fn preview_request(root_id: u64, object_id: u64, path: &str) -> Request {

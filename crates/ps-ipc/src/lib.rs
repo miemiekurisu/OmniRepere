@@ -5,7 +5,7 @@ pub mod server;
 #[cfg(windows)]
 pub mod win_sec;
 
-pub use client::Connection;
+pub use client::{Connection, next_request_id};
 pub use codec::{IpcError, MAX_PAYLOAD_LEN, PROTOCOL_MAJOR, PROTOCOL_MINOR};
 pub use messages::{
     CollectionRefView, CollectionView, DocumentPreviewContent, DocumentPreviewSegment,

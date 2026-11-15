@@ -83,7 +83,23 @@ impl Connection {
         })
     }
     pub fn request(&mut self, request: Request) -> Result<Response, IpcError> {
-        let request_id = next_request_id();
+        self.request_with_id(request, next_request_id())
+    }
+
+    /// Sends `request` under a caller-chosen wire id and returns its reply.
+    ///
+    /// A forwarding plane MUST use this: minting a fresh id would register
+    /// daemon-side cancel tokens under an id the original client can never
+    /// name, so `CancelDocumentPreview` would silently stop resolving after
+    /// the hop. Id 0 is reserved on the wire and rejected.
+    pub fn request_with_id(
+        &mut self,
+        request: Request,
+        request_id: u64,
+    ) -> Result<Response, IpcError> {
+        if request_id == 0 {
+            return Err(IpcError::InvalidRequestId);
+        }
         let payload = encode_message(&request)?;
         let expected_reply_type = expected_response_type(&request);
         write_frame(
@@ -220,8 +236,39 @@ pub fn is_stream_terminal(response: &Response) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{HEADER_LEN, MAX_PAYLOAD_LEN};
+    use crate::codec::{HEADER_LEN, MAX_PAYLOAD_LEN, PROTOCOL_MAJOR, PROTOCOL_MINOR};
     use crate::messages::{MSG_PING, MSG_PONG, MSG_STATUS, MSG_STATUS_REPLY};
+
+    fn unique_endpoint(tag: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        format!("ps-ipc-client-{tag}-{}-{nanos}", std::process::id())
+    }
+
+    fn connect_retried(endpoint: &str) -> Connection {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match Connection::connect(endpoint) {
+                Ok(conn) => return conn,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    let _ = &e;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("connect {endpoint}: {e}"),
+            }
+        }
+    }
+
+    fn pong_payload() -> Vec<u8> {
+        encode_message(&Response::Pong {
+            server_version: "test".into(),
+            protocol_major: PROTOCOL_MAJOR,
+            protocol_minor: PROTOCOL_MINOR,
+        })
+        .expect("encode pong")
+    }
 
     fn stream_batch(seq: u8, phase: StreamPhase) -> Response {
         Response::StreamBatch {
@@ -311,5 +358,117 @@ mod tests {
     #[test]
     fn request_message_type() {
         assert_eq!(message_type_of_request(&Request::Status), MSG_STATUS);
+    }
+
+    #[test]
+    fn request_with_id_keeps_the_caller_id_on_the_wire_and_matches_the_reply() {
+        use crate::server::{accept_one, bind_checked};
+        let endpoint = unique_endpoint("keeps-id");
+        let listener = bind_checked(&endpoint).expect("bind test listener");
+        let peer = std::thread::spawn(move || {
+            let mut stream = accept_one(&listener).expect("accept");
+            let frame = read_frame(&mut stream)
+                .expect("read request frame")
+                .expect("request frame present");
+            let payload = pong_payload();
+            write_frame(&mut stream, MSG_PONG, frame.request_id, &payload).expect("write reply");
+            frame
+        });
+        let mut conn = connect_retried(&endpoint);
+        let response = conn
+            .request_with_id(
+                Request::Ping {
+                    client_version: "test".into(),
+                },
+                4242,
+            )
+            .expect("ping reply");
+        assert!(
+            matches!(response, Response::Pong { .. }),
+            "matching reply decodes: {response:?}"
+        );
+        let frame = peer.join().expect("peer thread");
+        assert_eq!(
+            frame.request_id, 4242,
+            "the caller-chosen id must survive the wire"
+        );
+        assert_eq!(frame.message_type, MSG_PING);
+        assert_eq!(
+            decode_message::<Request>(&frame.payload).expect("decode request"),
+            Request::Ping {
+                client_version: "test".into()
+            }
+        );
+    }
+
+    #[test]
+    fn request_with_id_zero_is_rejected_locally() {
+        use crate::server::{accept_one, bind_checked};
+        // Windows named pipes complete the client connect before the server
+        // accepts the instance, so dropping the connection early would leave
+        // the peer blocked in accept forever. Gate the request on an explicit
+        // "server accepted" signal instead of relying on connect ordering.
+        let endpoint = unique_endpoint("zero-id");
+        let listener = bind_checked(&endpoint).expect("bind test listener");
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut stream = accept_one(&listener).expect("accept");
+            accepted_tx.send(()).expect("signal accept");
+            read_frame(&mut stream).map(|frame| frame.map(|f| f.request_id))
+        });
+        let mut conn = connect_retried(&endpoint);
+        accepted_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("peer accepted the connection");
+        let err = conn
+            .request_with_id(
+                Request::Ping {
+                    client_version: "test".into(),
+                },
+                0,
+            )
+            .expect_err("id 0 is reserved on the wire");
+        assert!(matches!(err, IpcError::InvalidRequestId), "{err:?}");
+        // Dropping without a write proves the rejection happened before the
+        // frame: the peer sees a clean EOF, not a zero-id request.
+        drop(conn);
+        let observed = peer.join().expect("peer thread").expect("clean read");
+        assert!(
+            observed.is_none(),
+            "no request bytes were written: {observed:?}"
+        );
+    }
+
+    #[test]
+    fn request_with_id_still_drops_foreign_frames_before_its_reply() {
+        use crate::server::{accept_one, bind_checked};
+        let endpoint = unique_endpoint("stale-drain");
+        let listener = bind_checked(&endpoint).expect("bind test listener");
+        let peer = std::thread::spawn(move || {
+            let mut stream = accept_one(&listener).expect("accept");
+            // A leftover frame from an older request family on this session.
+            let stale = pong_payload();
+            write_frame(&mut stream, MSG_PONG, 4243, &stale).expect("write stale frame");
+            let frame = read_frame(&mut stream)
+                .expect("read request frame")
+                .expect("request frame present");
+            let payload = pong_payload();
+            write_frame(&mut stream, MSG_PONG, frame.request_id, &payload).expect("write reply");
+            frame.request_id
+        });
+        let mut conn = connect_retried(&endpoint);
+        let response = conn
+            .request_with_id(
+                Request::Ping {
+                    client_version: "test".into(),
+                },
+                4242,
+            )
+            .expect("reply after the stale frame is dropped");
+        assert!(
+            matches!(response, Response::Pong { .. }),
+            "stale drain still resolves the matching id: {response:?}"
+        );
+        assert_eq!(peer.join().expect("peer thread"), 4242);
     }
 }

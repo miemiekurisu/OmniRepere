@@ -212,6 +212,12 @@ enum Command {
         /// Untimed warmup rounds (0..=10000); defaults to 0.
         #[arg(long, default_value_t = 0)]
         warmup: usize,
+        /// Cross-process cancel probe: send `CancelDocumentPreview` for this
+        /// exact preview id after N ms (1..=5000). Requires `--rounds 1` and
+        /// no warmup. The daemon logs the real cancel -> worker-release
+        /// latency, which is the number the UAT record must quote.
+        #[arg(long)]
+        cancel_after_ms: Option<u64>,
     },
     /// Search photo identity metadata by capture time and/or GPS radius.
     Photos {
@@ -819,6 +825,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             locator,
             rounds,
             warmup,
+            cancel_after_ms,
         } => {
             let locator = parse_preview_locator(&locator)?;
             if max_chars == 0 || max_chars > ps_ipc::MAX_PREVIEW_CHARS {
@@ -833,6 +840,22 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 bail!("doc-preview rounds must be at least 1");
             }
             let hit = resolve_preview_hit(&mut conn, &path)?;
+            if let Some(cancel_after_ms) = cancel_after_ms {
+                if rounds != 1 || warmup != 0 {
+                    bail!("--cancel-after-ms is a single-shot probe: use --rounds 1 --warmup 0");
+                }
+                if !(1..=5_000).contains(&cancel_after_ms) {
+                    bail!("--cancel-after-ms must be 1..=5000");
+                }
+                return run_doc_preview_cancel_probe(
+                    cli.config.as_deref(),
+                    &path,
+                    &hit,
+                    &locator,
+                    max_chars,
+                    cancel_after_ms,
+                );
+            }
             for _ in 0..warmup {
                 run_doc_preview_round(&mut conn, &hit, &locator, max_chars)?;
             }
@@ -1701,14 +1724,13 @@ fn resolve_preview_hit(
     }
 }
 
-fn run_doc_preview_round(
-    conn: &mut ps_ipc::Connection,
+fn document_preview_request(
     hit: &ps_ipc::SearchHit,
     locator: &ps_ipc::PreviewLocator,
     max_chars: usize,
-) -> anyhow::Result<(std::time::Duration, ps_ipc::DocumentPreviewContent)> {
+) -> anyhow::Result<Request> {
     let max_chars = u32::try_from(max_chars).context("doc-preview max_chars exceeds u32")?;
-    let request = Request::DocumentPreview {
+    Ok(Request::DocumentPreview {
         // Zero asks the daemon to resolve the owning root from the object,
         // exactly as the GUI does: the search wire carries no root id.
         root_id: 0,
@@ -1720,13 +1742,95 @@ fn run_doc_preview_round(
         locator: locator.clone(),
         mode: ps_ipc::PreviewMode::TextContext,
         max_chars,
-    };
+    })
+}
+
+fn run_doc_preview_round(
+    conn: &mut ps_ipc::Connection,
+    hit: &ps_ipc::SearchHit,
+    locator: &ps_ipc::PreviewLocator,
+    max_chars: usize,
+) -> anyhow::Result<(std::time::Duration, ps_ipc::DocumentPreviewContent)> {
+    let request = document_preview_request(hit, locator, max_chars)?;
     let started = std::time::Instant::now();
     match conn.request(request)? {
         Response::DocumentPreviewContent { content } => Ok((started.elapsed(), content)),
         Response::Error { message } => bail!("doc-preview rejected: {message}"),
         _ => bail!("unexpected response to doc-preview"),
     }
+}
+
+/// Cross-process cancel probe (KI-2026-11-14-05).
+///
+/// Sends the preview on the caller connection under an id we choose, then a
+/// *second* connection issues `CancelDocumentPreview { request_id }` for that
+/// same id after `cancel_after_ms`. This exercises the real GUI shape
+/// (queryd forwards the frame id to indexd; indexd keys the cancel token by
+/// it). The daemon log line
+/// `document preview cancel released its worker token` carries the only
+/// trustworthy cancel -> worker-release latency; this probe reports the ack
+/// and the preview's own wall time so both can be cross-checked.
+fn run_doc_preview_cancel_probe(
+    config_path: Option<&str>,
+    path: &str,
+    hit: &ps_ipc::SearchHit,
+    locator: &ps_ipc::PreviewLocator,
+    max_chars: usize,
+    cancel_after_ms: u64,
+) -> anyhow::Result<String> {
+    let endpoint = endpoint_from_cli(config_path)?;
+    let request = document_preview_request(hit, locator, max_chars)?;
+    let request_id = ps_ipc::next_request_id();
+    let cancel_endpoint = endpoint.clone();
+    let cancel_handle =
+        std::thread::spawn(move || -> anyhow::Result<(Response, std::time::Duration)> {
+            std::thread::sleep(std::time::Duration::from_millis(cancel_after_ms));
+            let mut cancel_conn = ps_ipc::Connection::connect(&cancel_endpoint)
+                .with_context(|| format!("connect cancel connection to '{cancel_endpoint}'"))?;
+            let started = std::time::Instant::now();
+            let response = cancel_conn.request(Request::CancelDocumentPreview { request_id })?;
+            Ok((response, started.elapsed()))
+        });
+
+    let mut conn = ps_ipc::Connection::connect(&endpoint)
+        .with_context(|| format!("connect to daemon at '{endpoint}'"))?;
+    let started = std::time::Instant::now();
+    let preview = conn.request_with_id(request, request_id);
+    let preview_elapsed = started.elapsed();
+    let (cancel_response, cancel_elapsed) = cancel_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("cancel thread panicked"))??;
+    let preview = preview?;
+
+    let (status, source, segments) = match preview {
+        Response::DocumentPreviewContent { content } => (
+            format!("{:?}", content.status),
+            content
+                .source
+                .map_or_else(|| "-".to_owned(), |s| format!("{s:?}")),
+            content.segments.len(),
+        ),
+        Response::Error { message } => (format!("error:{message}"), "-".to_owned(), 0),
+        other => bail!("unexpected response to cancelled preview: {other:?}"),
+    };
+    let ack = match cancel_response {
+        Response::Ack { message } => message,
+        Response::Error { message } => format!("error:{message}"),
+        other => bail!("unexpected response to CancelDocumentPreview: {other:?}"),
+    };
+    Ok(format!(
+        "doc-preview-cancel path=\"{}\" object=#{:x} request_id={} cancel_after_ms={} preview_ms={:.3} status={} source={} segments={} ack=\"{}\" ack_ms={:.3}\n",
+        sanitize_cli_text(path),
+        hit.object_id,
+        request_id,
+        cancel_after_ms,
+        preview_elapsed.as_secs_f64() * 1_000.0,
+        status,
+        source,
+        segments,
+        sanitize_cli_text(&ack),
+        cancel_elapsed.as_secs_f64() * 1_000.0,
+    ))
 }
 
 fn format_preview_locator(locator: &ps_ipc::PreviewLocator) -> String {
@@ -3046,12 +3150,14 @@ mod tests {
                 locator,
                 rounds,
                 warmup,
+                cancel_after_ms,
             } => {
                 assert_eq!(path, "D:/a/b.pdf");
                 assert_eq!(max_chars, ps_ipc::MAX_PREVIEW_CHARS);
                 assert_eq!(locator, "none");
                 assert_eq!(rounds, 1);
                 assert_eq!(warmup, 0);
+                assert_eq!(cancel_after_ms, None);
             }
             _ => panic!("doc-preview must parse into its own command"),
         }
@@ -3068,6 +3174,8 @@ mod tests {
             "2",
             "--warmup",
             "1",
+            "--cancel-after-ms",
+            "250",
         ])
         .expect("overrides");
         assert!(matches!(
@@ -3077,8 +3185,71 @@ mod tests {
                 ref locator,
                 rounds: 2,
                 warmup: 1,
+                cancel_after_ms: Some(250),
                 ..
             } if locator == "page:3"
         ));
+    }
+
+    #[test]
+    fn document_preview_request_carries_the_hit_identity_and_budget() {
+        let hit = ps_ipc::SearchHit {
+            object_id: 0x12,
+            score: 1.0,
+            kind: "file".into(),
+            name: "b.txt".into(),
+            path: "D:/a/b.txt".into(),
+            duplicates: 0,
+            group_token: None,
+            duplicate_sample: Vec::new(),
+            evidence: None,
+            indexed_size: Some(10),
+            indexed_mtime_ms: Some(1_700_000_000_000),
+        };
+        let request = document_preview_request(&hit, &ps_ipc::PreviewLocator::Page(2), 64)
+            .expect("request builds");
+        match request {
+            Request::DocumentPreview {
+                root_id,
+                object_id,
+                expected_size,
+                expected_mtime_ms,
+                locator,
+                mode,
+                max_chars,
+                ..
+            } => {
+                assert_eq!(root_id, 0, "the daemon resolves the owning root");
+                assert_eq!(object_id, 0x12);
+                assert_eq!(expected_size, Some(10));
+                assert_eq!(expected_mtime_ms, Some(1_700_000_000_000));
+                assert_eq!(locator, ps_ipc::PreviewLocator::Page(2));
+                assert_eq!(mode, ps_ipc::PreviewMode::TextContext);
+                assert_eq!(max_chars, 64);
+            }
+            other => panic!("expected DocumentPreview: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn document_preview_request_rejects_an_unrepresentable_budget() {
+        let hit = ps_ipc::SearchHit {
+            object_id: 1,
+            score: 1.0,
+            kind: "file".into(),
+            name: "b.txt".into(),
+            path: "D:/a/b.txt".into(),
+            duplicates: 0,
+            group_token: None,
+            duplicate_sample: Vec::new(),
+            evidence: None,
+            indexed_size: None,
+            indexed_mtime_ms: None,
+        };
+        let too_big = usize::try_from(u64::from(u32::MAX) + 1).expect("usize fits");
+        assert!(
+            document_preview_request(&hit, &ps_ipc::PreviewLocator::None, too_big).is_err(),
+            "a budget above u32 must fail instead of truncating"
+        );
     }
 }

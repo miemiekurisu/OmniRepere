@@ -199,6 +199,16 @@ impl Handler for QueryPlaneHandler {
                 Some(e) => Err(e),
             };
         }
+        // A document preview registers its cancel token in the ingest process
+        // under the frame id, and the GUI names that same id in
+        // `CancelDocumentPreview`. Preserve it across the hop.
+        if matches!(request, Request::DocumentPreview { .. }) {
+            return emit(forward_to_with_id(
+                &self.ingest_endpoint,
+                request,
+                Some(request_id),
+            ));
+        }
         if matches!(request, Request::Shutdown) {
             // forward then stop: the ingest process tears down too
             trust_forward_then_stop_to(&self.ingest_endpoint, &request);
@@ -398,6 +408,16 @@ fn trust_forward_then_stop_to(endpoint: &str, request: &Request) {
 }
 
 fn forward_to(endpoint: &str, request: Request) -> Response {
+    forward_to_with_id(endpoint, request, None)
+}
+
+/// Forward hop with an optional caller-chosen wire id.
+///
+/// `DocumentPreview` registers its cancel token in the ingest process under
+/// the FRAME id, so the hop must preserve the id the GUI will later name in
+/// `CancelDocumentPreview`. A fresh id here made every cross-process cancel
+/// resolve to "no active preview".
+fn forward_to_with_id(endpoint: &str, request: Request, request_id: Option<u64>) -> Response {
     use ps_ipc::messages::{MSG_STREAM_BATCH, expected_response_type, message_type_of_request};
     // A forward hop reads exactly one reply frame, so it structurally cannot
     // relay a Start-Lexical-Fused burst: the client would get the lone Start
@@ -414,12 +434,18 @@ fn forward_to(endpoint: &str, request: Request) -> Response {
         };
     }
     match ps_ipc::Connection::connect(endpoint) {
-        Ok(mut conn) => match conn.request(request) {
-            Ok(response) => response,
-            Err(e) => Response::Error {
-                message: format!("ingest process unavailable: {e}"),
-            },
-        },
+        Ok(mut conn) => {
+            let reply = match request_id {
+                Some(id) => conn.request_with_id(request, id),
+                None => conn.request(request),
+            };
+            match reply {
+                Ok(response) => response,
+                Err(e) => Response::Error {
+                    message: format!("ingest process unavailable: {e}"),
+                },
+            }
+        }
         Err(e) => Response::Error {
             message: format!("ingest process not running: {e}"),
         },
@@ -1007,6 +1033,82 @@ mod tests {
             ),
             other => panic!("forwarded failure must be typed as Error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn document_preview_forward_preserves_the_caller_request_id() {
+        // The ingest process registers the preview cancel token under the
+        // FRAME id, and the GUI later names that exact id in
+        // `CancelDocumentPreview`. A fresh id on the queryd->indexd hop made
+        // every cross-process cancel resolve to "no active preview"; this
+        // probe pins the id end to end through the real handler and a real
+        // socket.
+        let endpoint = missing_endpoint("preview-id-forward");
+        let listener = ps_ipc::server::bind_checked(&endpoint).expect("bind test listener");
+        let peer = std::thread::spawn(move || {
+            let mut stream = ps_ipc::server::accept_one(&listener).expect("accept");
+            let frame = ps_ipc::codec::read_frame(&mut stream)
+                .expect("read preview frame")
+                .expect("preview frame present");
+            let reply = ps_ipc::codec::encode_message(&Response::Error {
+                message: "mock ingest reply".into(),
+            })
+            .expect("encode reply");
+            ps_ipc::codec::write_frame(
+                &mut stream,
+                ps_ipc::messages::MSG_ERROR,
+                frame.request_id,
+                &reply,
+            )
+            .expect("write reply");
+            (frame.message_type, frame.request_id)
+        });
+        let handler = QueryPlaneHandler {
+            engine: Arc::new(
+                ps_engine::Engine::open_query_plane_with_wait(
+                    &tmp_dir("preview-id-forward"),
+                    std::time::Duration::ZERO,
+                )
+                .expect("open cold query plane"),
+            ),
+            shutdown: Arc::new(ServerShutdown::for_endpoint(&missing_endpoint(
+                "preview-id-forward-shutdown",
+            ))),
+            ingest_endpoint: endpoint,
+            lane_epoch: Arc::new(std::sync::Mutex::new(0)),
+        };
+        let request = Request::DocumentPreview {
+            root_id: 1,
+            object_id: 2,
+            path: r"D:\docs\probe.txt".into(),
+            expected_size: Some(10),
+            expected_mtime_ms: Some(0),
+            segment_id: None,
+            locator: ps_ipc::PreviewLocator::None,
+            mode: ps_ipc::PreviewMode::TextContext,
+            max_chars: 256,
+        };
+        let mut frames = Vec::new();
+        handler
+            .handle(request, 4242, &mut |response| {
+                frames.push(response);
+                Ok(())
+            })
+            .expect("a forwarded preview replies with one frame");
+        let (message_type, request_id) = peer.join().expect("peer thread");
+        assert_eq!(
+            message_type,
+            ps_ipc::messages::MSG_DOCUMENT_PREVIEW,
+            "the hop must carry the preview request type"
+        );
+        assert_eq!(
+            request_id, 4242,
+            "the GUI cancels by this exact id, so the hop must not mint a new one"
+        );
+        assert!(
+            matches!(frames.as_slice(), [Response::Error { .. }]),
+            "the mock ingest reply is relayed verbatim: {frames:?}"
+        );
     }
 
     #[test]

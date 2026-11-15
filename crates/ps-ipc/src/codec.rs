@@ -122,6 +122,8 @@ pub enum IpcError {
     ConnectionLimit,
     #[error("stale response id: expected {expected}, got {actual}")]
     StaleResponse { expected: u64, actual: u64 },
+    #[error("request id 0 is reserved on the wire")]
+    InvalidRequestId,
     #[error("stream never terminated: {0} frames without a Fused batch")]
     StreamTooLong(usize),
     #[error("security descriptor error: {0}")]
