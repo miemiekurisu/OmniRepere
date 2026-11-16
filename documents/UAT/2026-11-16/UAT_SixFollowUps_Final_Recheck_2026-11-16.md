@@ -178,3 +178,20 @@ mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求
 
 全部 6 项在**当前 staging 制品**上通过；除第 3 项"删除后展开组保持展开"的视觉结果需真实鼠标外，
 其余均由探针直接断言。
+
+
+## 12. 15:24–15:25 CST 空闲复采样（验证 §10 不是瞬时现象）
+
+窗口 47.3 s、8 点、5 s 间隔；原始数据 `_tmp/staging-logs/postverify6-20261116/`。
+
+| 进程 | CPU 增量 | 读增量 | WS 峰值 | Private 峰值 | 线程 | 句柄 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| personal-indexd | 0.48 s（约 1.0% 单核） | 4.87 MB（约 103 KB/s） | 370.16 MB | 348.20 MB | 48 | 630 |
+| personal-queryd | 0 s | 0 | 205.01 MB | 170.83 MB | 13 | 564 |
+| personal-searchd | 0 s | 0 | 7.75 MB | 2.16 MB | 3 | 83 |
+| OmniRepere | 0.02 s | 0 | 78.65 MB | 79.32 MB | 39 | 842 |
+
+- 重启 0；`pending=0 / heavy=0 / heavy_in_flight=0`；`object_docs=141161`、`content_docs=1293363`、`generations object=45296`。
+- `parse_failures=319` 未增长；`extract_errors_session=0`；模型 `ready 6/6` 保持不变。
+- 日志仍只有 4 条 UNC `notify error 64`（KI-2026-11-14-07）与 570 条 `lopdf` WARN；无 panic/OOM。
+- 与 §10（0.9% / 100 KB/s）相比读数一致，说明该读盘是稳态行为而非采样噪声；KI-2026-11-16-06 继续挂账。
