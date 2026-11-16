@@ -46,8 +46,8 @@
 | KI-2026-11-14-08 | 视频预览只有首帧封面与场景字幕，没有应用内播放/分段抽帧预览 | P3 | 已记录（未修改，延后） |
 | KI-2026-11-16-01 | CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本 | P3 | 已修复（2026-11-16） |
 | KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已记录（未修改） |
-| KI-2026-11-16-03 | `DocumentPreview` 请求缺 `index_generation`，旧代次只能靠 GUI 侧丢弃 | P2 | 已记录（未修改） |
-| KI-2026-11-16-04 | 文档解析无“最多 1 个 worker”闸门，并发仅受 `MAX_ACTIVE_PREVIEWS = 64` 约束 | P3 | 已记录（未修改） |
+| KI-2026-11-16-03 | DocumentPreview 请求帧不含 index_generation；引擎按请求时刻活索引行逐级核验身份（设计确认，非缺陷） | P3 | 设计确认（2026-11-16） |
+| KI-2026-11-16-04 | 文档解析并发闸门 MAX_CONCURRENT_PREVIEW_PARSES = 1 已存在，先前审计遗漏 | P3 | 已实现（提交 60e1bb3） |
 
 ---
 
@@ -3044,44 +3044,48 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   - `crates/ps-engine/src/indexer.rs:3928-3947`、`:4441-4455`
   - `crates/ps-engine/src/lib.rs:10230-10232`、`:10690`
 
-## KI-2026-11-16-03 — DocumentPreview 请求缺 `index_generation`
+## KI-2026-11-16-03 — DocumentPreview 请求帧不含 `index_generation`（设计确认）
 
-- 严重性：P2
+- 严重性：P3
 - 发现时间：2026-11-16（UAT §5 预览正确性保护审计）
-- 状态：已记录（未修改）
+- 状态：设计确认（2026-11-16）；不修改 IPC wire
 
-**现象**：`Request::DocumentPreview` 的 IPC 帧只有 `root_id / object_id / path / expected_size / expected_mtime_ms / segment_id / locator / mode / max_chars`，没有 `index_generation`。引擎无法知道请求来自哪一代索引，只能按请求处理时刻的活索引行校验；旧代次请求只能由 GUI 侧的候选代次与取消令牌丢弃。
+**现象**：`Request::DocumentPreview` 的 IPC 帧只有 `root_id / object_id / path / expected_size / expected_mtime_ms / segment_id / locator / mode / max_chars`，没有 `index_generation`。引擎并非“只能靠 GUI 丢弃”：它按请求处理时刻的活索引行逐级核验身份，任一不符返回 `Stale` 或降级到 Tier 0 / 索引正文前缀。
 
-**证据**：
-- `crates/ps-ipc/src/messages.rs:1221-1240`：字段列表无 `index_generation`。
-- `crates/ps-engine/src/lib.rs:10146-10154`、`:10175-10189`：处理函数签名与受控版本均无代次参数。
-- `crates/ps-engine/src/lib.rs:10225-10228`：只比较 `content_ver` 与 `STATE_VERSION`、`parser_ver` 与 `PARSER_VERSION`。
-- `crates/ps-engine/src/lib.rs:10215-10220`：`expected_size` / `expected_mtime_ms` 为 `Option`，省略即跳过该项校验。
-- `apps/ps-gui-native/MainWindow.cpp:8182-8194`：请求优先用 `metaCache` 的实时 stat 填 size，缺失时回退 `hit.indexedSize`；`:8195-8200` 同法处理 mtime。
-- GUI 旧代次丢弃：`MainWindow.cpp:8171-8175` 代次不匹配直接返回；`:8321-8335` 应答到达时再次核对代次。
+**证据（为什么这是设计选择）**：
+- `crates/ps-ipc/src/messages.rs:1221-1240`：字段列表确无 `index_generation`。
+- `crates/ps-ipc/src/messages.rs:687-696`：`object_generation` / `content_generation` 只出现在 `Response::IndexStatus`，是状态播报字段，不是预览身份字段。
+- 引擎逐级核验：
+  - `(root_id, object_id)` 命中活索引行：`crates/ps-engine/src/lib.rs:10212`，未命中返回 `NotIndexed`。
+  - size：`:10215`；mtime（在 u64 域比较，负数/越界永不匹配）：`:10219-10220`；`content_ver` / `parser_ver`：`:10225-10226`；任一不符返回 `Stale`（`:10227-10228`）。
+  - path→object 身份：`path_object_id(file_path) != object_id` 返回 `Stale`（`:10609-10610`；identity 定义见 `:1525`）。
+  - 词法根包含：`:10651`；解析 junction / symlink 后的真实根包含：`:10666`。
+  - 重解析前重新 stat（`is_file` + `len` + `mtime`）：`:10676-10680`。
+- GUI 侧另有代次保护：请求发出前 `apps/ps-gui-native/MainWindow.cpp:8178-8180` 校验 `previewGeneration`；应答落地时 `:8375-8381` 再次核对代次、objectId 与 path；`:8383-8386` 丢弃被新请求取代的 body。
 
-**影响**：后台重启、索引代次切换或并发刷新时，若旧请求仍通过 size/mtime/parser 校验，引擎会按新索引行回答。答案本身受 identity 校验保护（不会返回别的文件），但“该答案属于哪一代索引”在引擎侧不可判定，正确性依赖 GUI 单方丢弃。
+**影响**：引擎在每次预览处理时都按“当前活索引行”核验真实文件身份与内容版本，因此答案不会属于另一个文件，也不会使用旧 parser 产出的正文。唯一不能从引擎侧回答的问题是“这个答案属于哪一代索引快照”，而预览语义本来就是“以当前索引为准”，GUI 代次检查负责避免旧应答覆盖新界面。
 
-**修复方向**：扩展 IPC wire（postcard 版本 + C++ decoder + golden fixtures）加入 `index_generation`；引擎在 `preview_state_row` 命中后立即比较，不匹配返回 `Stale`。需评估后台重启兼容与滚动升级窗口。
+**为什么不把 generation 塞进请求帧**：连续索引时 generation 单调推进，几乎每个在途请求都会立刻变成“旧代次”，导致大量假 `Stale`，预览在索引期间持续失败；要正确处理还必须定义“可接受代次窗口”与滚动升级兼容，收益远小于现有逐级 identity 校验。当前方案把“文件是否仍是同一份、是否仍由同一 parser 版本产出”作为真正的正确性条件，比“快照代次相等”更贴近预览语义。
 
-**验收要点**：旧代次请求在引擎侧明确返回 `Stale`，不依赖 GUI；跨代次/并发刷新测试；wire golden fixture 覆盖缺失、等于、越界 generation。
+**残留风险**：若未来出现“预览必须严格对应某一代索引快照”的审计或回放场景，应另设显式快照令牌，而不是复用 `index_generation`。
 
-**代码参考**：见上。
+**验收要点**：现有单测覆盖 size / mtime / parser / identity / 根包含 / 重解析前 stat 的拒绝路径；真实并发刷新与后台重启场景仍需 GUI 侧人工回归。
 
-## KI-2026-11-16-04 — 文档解析无“最多 1 个 worker”闸门
+## KI-2026-11-16-04 — 文档预览解析并发闸门（已实现，先前审计遗漏）
 
 - 严重性：P3
 - 发现时间：2026-11-16（UAT §5 审计）
-- 状态：已记录（未修改）
+- 状态：已实现（提交 60e1bb3）；本条为审计遗漏修正
+- 结论：引擎侧已有“最多 1 个 Tier-1 预览重解析”的闸门；此前“无闸门”的结论不成立。
 
-**现象**：引擎侧没有“文档解析最多 1 个 worker”的闸门。IPC 每连接一线程，`MAX_CONNECTIONS = 32`（`crates/ps-ipc/src/server.rs:20`、`:245`）；`Request::DocumentPreview` 在连接线程内同步执行（`crates/ps-engine/src/lib.rs:10946-10998`）；并发只受 `MAX_ACTIVE_PREVIEWS = 64`（`:1815`、`:11065`，超限返回有界终态帧）限制。
+**实现**：
+- `crates/ps-engine/src/lib.rs:1822`：`MAX_CONCURRENT_PREVIEW_PARSES: usize = 1`。
+- `:1798`：`preview_parse_slots: AtomicUsize`；`:1826-1831`：RAII `PreviewParseSlot`，Drop 归还槽位（命中、Stale、降级、错误、unwind 都会归还）。
+- 初始化：`:3733`、`:4113`。
+- `try_begin_preview_parse()`：`:11155-11162`，CAS 取槽；槽位忙返回 `None`。
+- 调用点：`:10253`；`None` 时立即返回 `preview_terminal_content`（Tier 0 / 索引正文前缀），不排队、不阻塞连接线程。
+- 单测：`:25912-25929`（互斥与 Drop 归还）、`:25932-25990`（争用时降级到 `BodyPrefix`、不打开文件、槽位释放后恢复 `Reparse`）。
 
-**现状缓解**：GUI 侧实际单 worker：`MainWindow.cpp:2137` 只有一个 `documentPreviewWorker`，`:8202-8208` 仅在缺失时创建一个线程；PDF 页栅格另有单 worker `pdfPageWorker`（`:8457`）。但 CLI 或其他客户端可以并发发送多个预览，引擎仍会并行解析。
+**残留风险**：`content::extract` 是同步解析（`crates/ps-engine/src/lib.rs:10690`），在途解析不能被 deadline / cancel 中途打断；取消只在解析返回后检查（`:10687`、`:10696`）。单槽位把“并发解析风暴”降为“最多一个在途解析”，但单个超大文档仍可能占住该槽位直到解析结束。
 
-**残留风险**：blocking parser 不能被 deadline/cancel 中断——`content::extract` 同步执行（`crates/ps-engine/src/lib.rs:10690`），只在解析返回后检查取消（`:10687`、`:10696`）。极端情况下多个连接线程同时解析大文档，会造成 CPU/I/O 峰值，且等待中的取消无法打断已开始的解析。
-
-**修复方向**：引擎侧用带超时、可取消的 `Semaphore(1)` 包住 `document_preview_controlled`；等待本身必须响应取消令牌与 deadline，禁止死等占住连接线程。
-
-**验收要点**：两个并发预览时第二个等待但可取消；deadline 到期返回终态；等待不导致 IPC 连接饥饿；`MAX_ACTIVE_PREVIEWS` 语义保持不变。
-
-**代码参考**：见上。
+**验收要点**：并发预览时第二个请求降级而不排队；槽位在任何退出路径都归还；`MAX_ACTIVE_PREVIEWS = 64` 语义不变（`:1815`）。
