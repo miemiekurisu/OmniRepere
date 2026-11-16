@@ -24,6 +24,7 @@
 #include "insights/PreviewCache.h"
 #include "insights/PreviewDecode.h"
 #include "insights/PdfPageRender.h"
+#include "insights/ResultContextMenu.h"
 #include "insights/ResultDedupe.h"
 #include "insights/SearchMatchHighlight.h"
 #include "insights/ResultRowNavigation.h"
@@ -48,6 +49,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <random>
 #include <atomic>
 #include <thread>
 #include <limits>
@@ -12607,6 +12609,307 @@ namespace omni::diagnostics
         }
     }
 
+    void RunResultContextMenu()
+    {
+        namespace resultmenu = insights::resultmenu;
+        using resultmenu::EntryKind;
+
+        // The ids cross the Win32 popup boundary as plain integers, so the enum is checked as a
+        // whole: unique, never the 0 sentinel, and pinned to the values the dispatcher expects.
+        Check(static_cast<int>(resultmenu::Open) == 1001, L"resultmenu.id.open");
+        Check(static_cast<int>(resultmenu::Reveal) == 1002, L"resultmenu.id.reveal");
+        Check(static_cast<int>(resultmenu::Terminal) == 1003, L"resultmenu.id.terminal");
+        Check(static_cast<int>(resultmenu::SystemMenu) == 1004, L"resultmenu.id.system_menu");
+        Check(static_cast<int>(resultmenu::DeleteOtherCopies) == 1005,
+            L"resultmenu.id.delete_other_copies");
+        Check(static_cast<int>(resultmenu::DeleteAllCopies) == 1006,
+            L"resultmenu.id.delete_all_copies");
+        Check(static_cast<int>(resultmenu::DeleteCurrent) == 1007,
+            L"resultmenu.id.delete_current");
+        std::vector<int> const declared = {
+            static_cast<int>(resultmenu::Open),
+            static_cast<int>(resultmenu::Reveal),
+            static_cast<int>(resultmenu::Terminal),
+            static_cast<int>(resultmenu::SystemMenu),
+            static_cast<int>(resultmenu::DeleteOtherCopies),
+            static_cast<int>(resultmenu::DeleteAllCopies),
+            static_cast<int>(resultmenu::DeleteCurrent),
+        };
+        std::set<int> const uniqueCommands(declared.begin(), declared.end());
+        CheckCount(uniqueCommands.size(), declared.size(), L"resultmenu.command_ids_are_unique");
+        Check(uniqueCommands.count(0) == 0,
+            L"resultmenu.no_command_reuses_the_none_sentinel");
+
+        auto const build = [](bool open, bool reveal, bool group, bool copy, bool system,
+                              bool terminal)
+        {
+            resultmenu::Input input;
+            input.openPath = open;
+            input.revealAndSelect = reveal;
+            input.hasDuplicateGroup = group;
+            input.copyRow = copy;
+            input.systemContextMenu = system;
+            input.openTerminalHere = terminal;
+            return resultmenu::BuildResultContextMenu(input);
+        };
+        auto const countKind = [](std::vector<resultmenu::Entry> const& plan, EntryKind kind)
+        {
+            std::size_t total = 0;
+            for (resultmenu::Entry const& entry : plan) {
+                if (entry.kind == kind) {
+                    ++total;
+                }
+            }
+            return total;
+        };
+        auto const findCommand = [](std::vector<resultmenu::Entry> const& plan,
+                                    resultmenu::Command command)
+        {
+            for (std::size_t index = 0; index < plan.size(); ++index) {
+                if (plan[index].command == command) {
+                    return static_cast<int>(index);
+                }
+            }
+            return -1;
+        };
+        auto const ordered = [](int first, int second)
+        {
+            if (first < 0 || second < 0) {
+                return true;
+            }
+            return first < second;
+        };
+        auto const labelIs = [](std::vector<resultmenu::Entry> const& plan, std::size_t index,
+                                wchar_t const* expected)
+        {
+            return index < plan.size() && plan[index].label != nullptr
+                && std::wstring{ plan[index].label } == expected;
+        };
+
+        // Every invariant below is checked for all 64 capability combinations and then again for
+        // random inputs: the plan is pure, so it must never depend on anything but these flags.
+        auto const verify = [&](std::vector<resultmenu::Entry> const& plan,
+                                resultmenu::Input const& in, std::wstring const& tag)
+        {
+            const bool appended = in.openPath || in.revealAndSelect || in.hasDuplicateGroup;
+            const bool trailing = in.systemContextMenu || in.openTerminalHere;
+            std::size_t const expected =
+                (in.openPath ? 1u : 0u) + (in.revealAndSelect ? 1u : 0u)
+                + (in.hasDuplicateGroup ? (in.copyRow ? 1u : 4u) : 0u)
+                + ((in.hasDuplicateGroup && (in.openPath || in.revealAndSelect)) ? 1u : 0u)
+                + ((appended && trailing) ? 1u : 0u)
+                + (in.systemContextMenu ? 1u : 0u) + (in.openTerminalHere ? 1u : 0u);
+            CheckCount(plan.size(), expected, (tag + L".size").c_str());
+            Check(plan.size() <= 10u, (tag + L".bounded_size").c_str());
+
+            bool structureOk = true;
+            bool labelOk = true;
+            bool depthOk = true;
+            std::set<int> itemIds;
+            int openSubmenus = 0;
+            bool previousSeparator = false;
+            for (std::size_t index = 0; index < plan.size(); ++index) {
+                resultmenu::Entry const& entry = plan[index];
+                if (entry.depth < 0 || entry.depth > 1) {
+                    depthOk = false;
+                }
+                switch (entry.kind) {
+                case EntryKind::Item:
+                    structureOk = structureOk && openSubmenus == entry.depth;
+                    labelOk = labelOk && entry.label != nullptr
+                        && entry.command != resultmenu::Command::None;
+                    itemIds.insert(static_cast<int>(entry.command));
+                    previousSeparator = false;
+                    break;
+                case EntryKind::Separator:
+                    // A divider is a block boundary: never first, never last, never doubled.
+                    structureOk = structureOk && index != 0 && index + 1 != plan.size()
+                        && !previousSeparator;
+                    labelOk = labelOk && entry.label == nullptr
+                        && entry.command == resultmenu::Command::None;
+                    previousSeparator = true;
+                    break;
+                case EntryKind::Submenu:
+                    structureOk = structureOk && openSubmenus == entry.depth;
+                    labelOk = labelOk && entry.label != nullptr
+                        && entry.command == resultmenu::Command::None;
+                    ++openSubmenus;
+                    previousSeparator = false;
+                    break;
+                case EntryKind::SubmenuClose:
+                    // The close names the level it closes: a submenu opened at depth 0 is closed
+                    // at depth 1.
+                    structureOk = structureOk && openSubmenus > 0
+                        && entry.depth == openSubmenus;
+                    labelOk = labelOk && entry.label == nullptr
+                        && entry.command == resultmenu::Command::None;
+                    if (openSubmenus > 0) {
+                        --openSubmenus;
+                    }
+                    previousSeparator = false;
+                    break;
+                default:
+                    structureOk = false;
+                    break;
+                }
+            }
+            Check(structureOk && openSubmenus == 0, (tag + L".structure").c_str());
+            Check(labelOk, (tag + L".labels").c_str());
+            Check(depthOk, (tag + L".depth_range").c_str());
+            CheckCount(itemIds.size(), countKind(plan, EntryKind::Item),
+                (tag + L".item_ids_unique").c_str());
+
+            const int openAt = findCommand(plan, resultmenu::Command::Open);
+            const int revealAt = findCommand(plan, resultmenu::Command::Reveal);
+            const int systemAt = findCommand(plan, resultmenu::Command::SystemMenu);
+            const int terminalAt = findCommand(plan, resultmenu::Command::Terminal);
+            const int deleteCurrentAt = findCommand(plan, resultmenu::Command::DeleteCurrent);
+            const int deleteOtherAt = findCommand(plan, resultmenu::Command::DeleteOtherCopies);
+            const int deleteAllAt = findCommand(plan, resultmenu::Command::DeleteAllCopies);
+            const int submenuAt = [&]
+            {
+                for (std::size_t index = 0; index < plan.size(); ++index) {
+                    if (plan[index].kind == EntryKind::Submenu) {
+                        return static_cast<int>(index);
+                    }
+                }
+                return -1;
+            }();
+            Check((openAt >= 0) == in.openPath, (tag + L".open_matches_capability").c_str());
+            Check((revealAt >= 0) == in.revealAndSelect,
+                (tag + L".reveal_matches_capability").c_str());
+            Check((systemAt >= 0) == in.systemContextMenu,
+                (tag + L".system_matches_capability").c_str());
+            Check((terminalAt >= 0) == in.openTerminalHere,
+                (tag + L".terminal_matches_capability").c_str());
+            Check((deleteCurrentAt >= 0) == (in.hasDuplicateGroup && in.copyRow),
+                (tag + L".delete_current_only_on_a_copy_row").c_str());
+            Check((deleteOtherAt >= 0) == (in.hasDuplicateGroup && !in.copyRow),
+                (tag + L".delete_other_copies_only_on_a_parent").c_str());
+            Check((deleteAllAt >= 0) == (in.hasDuplicateGroup && !in.copyRow),
+                (tag + L".delete_all_copies_only_on_a_parent").c_str());
+            Check((submenuAt >= 0) == (in.hasDuplicateGroup && !in.copyRow),
+                (tag + L".group_submenu_only_on_a_parent").c_str());
+            CheckCount(countKind(plan, EntryKind::Submenu),
+                (in.hasDuplicateGroup && !in.copyRow) ? 1u : 0u,
+                (tag + L".one_submenu").c_str());
+            CheckCount(countKind(plan, EntryKind::SubmenuClose),
+                (in.hasDuplicateGroup && !in.copyRow) ? 1u : 0u,
+                (tag + L".one_close_per_submenu").c_str());
+            CheckCount(countKind(plan, EntryKind::Separator),
+                ((in.hasDuplicateGroup && (in.openPath || in.revealAndSelect)) ? 1u : 0u)
+                + ((appended && trailing) ? 1u : 0u),
+                (tag + L".separator_count").c_str());
+
+            int groupStart = -1;
+            for (int candidate : { submenuAt, deleteCurrentAt, deleteOtherAt, deleteAllAt }) {
+                if (candidate >= 0 && (groupStart < 0 || candidate < groupStart)) {
+                    groupStart = candidate;
+                }
+            }
+            const bool orderOk = ordered(openAt, revealAt) && ordered(openAt, groupStart)
+                && ordered(revealAt, groupStart) && ordered(groupStart, systemAt)
+                && ordered(groupStart, terminalAt) && ordered(systemAt, terminalAt);
+            Check(orderOk, (tag + L".order").c_str());
+        };
+
+        for (int mask = 0; mask < 64; ++mask) {
+            resultmenu::Input in;
+            in.openPath = (mask & 1) != 0;
+            in.revealAndSelect = (mask & 2) != 0;
+            in.hasDuplicateGroup = (mask & 4) != 0;
+            in.copyRow = (mask & 8) != 0;
+            in.systemContextMenu = (mask & 16) != 0;
+            in.openTerminalHere = (mask & 32) != 0;
+            verify(resultmenu::BuildResultContextMenu(in), in,
+                L"resultmenu.combo" + std::to_wstring(mask));
+        }
+
+        {
+            const std::vector<resultmenu::Entry> plan = build(true, true, true, false, true, true);
+            CheckCount(plan.size(), 10u, L"resultmenu.parent_full.size");
+            Check(plan[0].kind == EntryKind::Item
+                && plan[0].command == resultmenu::Command::Open && plan[0].depth == 0
+                && labelIs(plan, 0, L"打开文件"), L"resultmenu.parent_full.open_first");
+            Check(plan[1].kind == EntryKind::Item
+                && plan[1].command == resultmenu::Command::Reveal && plan[1].depth == 0
+                && labelIs(plan, 1, L"在文件管理器中显示"),
+                L"resultmenu.parent_full.reveal_second");
+            Check(plan[2].kind == EntryKind::Separator, L"resultmenu.parent_full.separator_after_reveal");
+            Check(plan[3].kind == EntryKind::Submenu && plan[3].depth == 0
+                && labelIs(plan, 3, L"多文件操作"), L"resultmenu.parent_full.group_submenu");
+            Check(plan[4].kind == EntryKind::Item
+                && plan[4].command == resultmenu::Command::DeleteOtherCopies && plan[4].depth == 1
+                && labelIs(plan, 4, L"删除其他重复"),
+                L"resultmenu.parent_full.delete_other_copies");
+            Check(plan[5].kind == EntryKind::Item
+                && plan[5].command == resultmenu::Command::DeleteAllCopies && plan[5].depth == 1
+                && labelIs(plan, 5, L"删除全部（包括当前文件）"),
+                L"resultmenu.parent_full.delete_all_copies");
+            Check(plan[6].kind == EntryKind::SubmenuClose && plan[6].depth == 1,
+                L"resultmenu.parent_full.submenu_close");
+            Check(plan[7].kind == EntryKind::Separator, L"resultmenu.parent_full.separator_before_shell");
+            Check(plan[8].command == resultmenu::Command::SystemMenu
+                && labelIs(plan, 8, L"系统右键菜单…"),
+                L"resultmenu.parent_full.system_menu");
+            Check(plan[9].command == resultmenu::Command::Terminal
+                && labelIs(plan, 9, L"在此处打开终端"),
+                L"resultmenu.parent_full.terminal_last");
+        }
+        {
+            const std::vector<resultmenu::Entry> plan = build(true, true, true, true, true, true);
+            CheckCount(plan.size(), 7u, L"resultmenu.copy_full.size");
+            Check(plan[3].command == resultmenu::Command::DeleteCurrent && plan[3].depth == 0
+                && labelIs(plan, 3, L"删除当前文件"),
+                L"resultmenu.copy_full.delete_current");
+            Check(plan[2].kind == EntryKind::Separator && plan[4].kind == EntryKind::Separator,
+                L"resultmenu.copy_full.separators");
+        }
+        {
+            const std::vector<resultmenu::Entry> plan = build(false, false, true, false, false, false);
+            CheckCount(plan.size(), 4u, L"resultmenu.group_only_parent.size");
+            Check(plan[0].kind == EntryKind::Submenu,
+                L"resultmenu.group_only_parent.no_leading_separator");
+            Check(plan[3].kind == EntryKind::SubmenuClose,
+                L"resultmenu.group_only_parent.close_last");
+        }
+        {
+            const std::vector<resultmenu::Entry> plan = build(false, false, true, true, false, false);
+            CheckCount(plan.size(), 1u, L"resultmenu.group_only_copy.size");
+            Check(plan[0].command == resultmenu::Command::DeleteCurrent,
+                L"resultmenu.group_only_copy.single_verb");
+        }
+        {
+            const std::vector<resultmenu::Entry> plan = build(true, false, false, false, true, false);
+            CheckCount(plan.size(), 3u, L"resultmenu.open_and_system.size");
+            Check(plan[1].kind == EntryKind::Separator,
+                L"resultmenu.open_and_system.separator_between");
+        }
+        {
+            const std::vector<resultmenu::Entry> plan = build(false, false, false, false, false, true);
+            CheckCount(plan.size(), 1u, L"resultmenu.terminal_only.size");
+            Check(plan[0].command == resultmenu::Command::Terminal,
+                L"resultmenu.terminal_only.no_leading_separator");
+        }
+        CheckCount(build(false, false, false, false, false, false).size(), 0u,
+            L"resultmenu.empty_input_is_empty");
+
+        // Property run: fixed seed so a failure is reproducible, and every input must satisfy the
+        // same invariants as the exhaustive sweep.
+        std::mt19937 engine{ 0x5A17A11u };
+        std::uniform_int_distribution<int> bit{ 0, 1 };
+        for (int iteration = 0; iteration < 512; ++iteration) {
+            resultmenu::Input in;
+            in.openPath = bit(engine) != 0;
+            in.revealAndSelect = bit(engine) != 0;
+            in.hasDuplicateGroup = bit(engine) != 0;
+            in.copyRow = bit(engine) != 0;
+            in.systemContextMenu = bit(engine) != 0;
+            in.openTerminalHere = bit(engine) != 0;
+            verify(resultmenu::BuildResultContextMenu(in), in,
+                L"resultmenu.prop" + std::to_wstring(iteration));
+        }
+    }
     int RunLogicProbe()
     {
         const ProbeArguments arguments = ParseArguments();
@@ -12678,6 +12981,7 @@ namespace omni::diagnostics
         matched = run(L"marquee", RunMarquee) || matched;
         matched = run(L"prompt", RunAnalysisPrompt) || matched;
         matched = run(L"rownavigation", RunResultRowNavigation) || matched;
+        matched = run(L"resultmenu", RunResultContextMenu) || matched;
         if (arguments.caseName == L"all") {
             RunBreadcrumb();
             TestSearchCancellationLogic();
@@ -12730,6 +13034,7 @@ namespace omni::diagnostics
             RunMarquee();
             RunAnalysisPrompt();
             RunResultRowNavigation();
+            RunResultContextMenu();
             matched = true;
         }
         if (!matched) {

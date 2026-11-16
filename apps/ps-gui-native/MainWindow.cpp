@@ -22,6 +22,7 @@
 #include "insights/Preferences.h"
 #include "insights/PreviewCache.h"
 #include "insights/PdfPageRender.h"
+#include "insights/ResultContextMenu.h"
 #include "insights/ResultDedupe.h"
 #include "insights/SearchMatchHighlight.h"
 #include "insights/ResultRowNavigation.h"
@@ -31,6 +32,7 @@
 #include "insights/Marquee.h"
 #include "SettingsWindow.h"
 #include "platform/ShellCapabilities.h"
+#include "platform/NativeResultMenu.h"
 #include "platform/MonitorDpi.h"
 #include "platform/ShellIcons.h"
 #include "resource.h"
@@ -245,15 +247,19 @@ namespace winrt::OmniRepere::implementation
             }
         }
 
-        constexpr int CommandOpen = 1001;
-        constexpr int CommandReveal = 1002;
-        constexpr int CommandSystemMenu = 1004;
-        constexpr int CommandTerminal = 1003;
+        // The plan builder and the popup dispatcher must agree on these integers, so the
+        // aliases are bound to the enum rather than duplicating the literals.
         // KI-2026-11-14-02/03: the duplicate-group verbs.  1005 and 1006 arrive through the
         // 多文件操作 submenu of a parent row; 1007 is the single-location verb of a copy row.
-        constexpr int CommandDeleteOtherCopies = 1005;
-        constexpr int CommandDeleteAllCopies = 1006;
-        constexpr int CommandDeleteCurrent = 1007;
+        constexpr int CommandOpen = static_cast<int>(insights::resultmenu::Open);
+        constexpr int CommandReveal = static_cast<int>(insights::resultmenu::Reveal);
+        constexpr int CommandSystemMenu = static_cast<int>(insights::resultmenu::SystemMenu);
+        constexpr int CommandTerminal = static_cast<int>(insights::resultmenu::Terminal);
+        constexpr int CommandDeleteOtherCopies =
+            static_cast<int>(insights::resultmenu::DeleteOtherCopies);
+        constexpr int CommandDeleteAllCopies =
+            static_cast<int>(insights::resultmenu::DeleteAllCopies);
+        constexpr int CommandDeleteCurrent = static_cast<int>(insights::resultmenu::DeleteCurrent);
         constexpr int TrayShow = 0x9001;
         constexpr int TrayHide = 0x9002;
         constexpr int TraySettings = 0x9004;
@@ -11004,11 +11010,6 @@ namespace winrt::OmniRepere::implementation
             || !omni::insights::ValidateMenuAnchor(anchor)) {
             return;
         }
-        HMENU menu = CreatePopupMenu();
-        if (menu == nullptr) {
-            ShowStatus(L"无法显示上下文菜单");
-            return;
-        }
         // 50 #12: the entry set is fixed to Open, Reveal and Select, the system context menu
         // and Open Terminal Here. 50 #13/#24: an entry only appears when the capability layer
         // reports the platform really provides it, so nothing is ever faked.
@@ -11019,61 +11020,21 @@ namespace winrt::OmniRepere::implementation
         // menu only offers the verbs the platform can actually honour (50 #13).
         const std::optional<DuplicateMenuState> duplicateState =
             capabilities.canRecycle ? CaptureDuplicateMenuState(anchor) : std::nullopt;
-        bool appended = false;
-        if (capabilities.openPath) {
-            AppendMenuW(menu, MF_STRING, CommandOpen, L"打开文件");
-            appended = true;
-        }
-        if (capabilities.revealAndSelect) {
-            AppendMenuW(menu, MF_STRING, CommandReveal, L"在文件管理器中显示");
-            appended = true;
-        }
-        if (duplicateState.has_value()) {
-            if (anchor.copyRow) {
-                // One location of an open group: the honest verb names exactly this physical file.
-                const int position = GetMenuItemCount(menu);
-                if (AppendMenuW(menu, MF_STRING, CommandDeleteCurrent, L"删除当前文件") != FALSE) {
-                    if (position > 0) {
-                        InsertMenuW(menu, static_cast<UINT>(position),
-                            MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
-                    }
-                    appended = true;
-                }
-            }
-            else {
-                // The parent row: the group verbs live in a submenu so the primary menu keeps the
-                // fixed Open / Reveal / shell / terminal shape.  A batch that has no census is
-                // refused at execution time and asks the engine to enumerate the group.
-                HMENU submenu = CreatePopupMenu();
-                if (submenu != nullptr) {
-                    AppendMenuW(submenu, MF_STRING, CommandDeleteOtherCopies, L"删除其他重复");
-                    AppendMenuW(submenu, MF_STRING, CommandDeleteAllCopies, L"删除全部（包括当前文件）");
-                    const int position = GetMenuItemCount(menu);
-                    if (AppendMenuW(menu, MF_POPUP,
-                            reinterpret_cast<UINT_PTR>(submenu), L"多文件操作") != FALSE) {
-                        if (position > 0) {
-                            InsertMenuW(menu, static_cast<UINT>(position),
-                                MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
-                        }
-                        appended = true;
-                    }
-                    else {
-                        // The parent menu owns its items, but a popup that never became one is
-                        // ours to destroy; leaking it would leak a menu handle per click.
-                        DestroyMenu(submenu);
-                    }
-                }
-            }
-        }
-        const bool trailing = capabilities.systemContextMenu || capabilities.openTerminalHere;
-        if (appended && trailing) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        }
-        if (capabilities.systemContextMenu) {
-            AppendMenuW(menu, MF_STRING, CommandSystemMenu, L"系统右键菜单…");
-        }
-        if (capabilities.openTerminalHere) {
-            AppendMenuW(menu, MF_STRING, CommandTerminal, L"在此处打开终端");
+        insights::resultmenu::Input input;
+        input.openPath = capabilities.openPath;
+        input.revealAndSelect = capabilities.revealAndSelect;
+        input.hasDuplicateGroup = duplicateState.has_value();
+        input.copyRow = anchor.copyRow;
+        input.systemContextMenu = capabilities.systemContextMenu;
+        input.openTerminalHere = capabilities.openTerminalHere;
+        // The plan is pure and pinned by LogicProbe; the native builder is pinned by
+        // ShellProbe.  This function only supplies the capability input and dispatches the
+        // command the popup hands back.
+        HMENU menu = platform::BuildNativeResultMenu(
+            insights::resultmenu::BuildResultContextMenu(input));
+        if (menu == nullptr) {
+            ShowStatus(L"无法显示上下文菜单");
+            return;
         }
         SetForegroundWindow(implementation->windowHandle);
         // Guide 12: the result menu owns the foreground for the duration of the pump, so the focus

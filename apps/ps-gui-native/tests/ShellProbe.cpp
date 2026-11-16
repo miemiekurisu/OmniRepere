@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "tests/ShellProbe.h"
 #include "platform/ShellCapabilities.h"
+#include "platform/NativeResultMenu.h"
 #include "platform/ShellIcons.h"
 #include "ipc/CrashGuard.h"
 #include <shellapi.h>
@@ -962,6 +963,167 @@ namespace
                 L"reporter_probe_restores_the_environment", std::to_wstring(checkLength));
         }
     }
+    std::wstring MenuItemText(HMENU menu, int position)
+    {
+        wchar_t buffer[128]{};
+        const int length = GetMenuStringW(menu, static_cast<UINT>(position), buffer, 128,
+            MF_BYPOSITION);
+        return length > 0 ? std::wstring(buffer, static_cast<size_t>(length)) : std::wstring{};
+    }
+
+    UINT MenuItemCommand(HMENU menu, int position)
+    {
+        return GetMenuItemID(menu, position);
+    }
+
+    bool MenuItemIsSeparator(HMENU menu, int position)
+    {
+        MENUITEMINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_FTYPE;
+        return GetMenuItemInfoW(menu, static_cast<UINT>(position), TRUE, &info) != FALSE
+            && (info.fType & MFT_SEPARATOR) != 0;
+    }
+
+    // Real Win32 menus: the plan is pure, but the popup the user clicks is built from it, so the
+    // probe reads back counts, ids, labels and the nested popup instead of trusting the plan.
+    void RunResultMenuNativeCase(ProbeArguments const&)
+    {
+        namespace resultmenu = omni::insights::resultmenu;
+        using resultmenu::EntryKind;
+
+        resultmenu::Input parent;
+        parent.openPath = true;
+        parent.revealAndSelect = true;
+        parent.hasDuplicateGroup = true;
+        parent.systemContextMenu = true;
+        parent.openTerminalHere = true;
+        HMENU menu = omni::platform::BuildNativeResultMenu(
+            resultmenu::BuildResultContextMenu(parent));
+        Check(menu != nullptr, L"resultmenu_native.parent_builds", std::wstring{});
+        if (menu != nullptr) {
+            Check(GetMenuItemCount(menu) == 7, L"resultmenu_native.parent_count",
+                std::to_wstring(GetMenuItemCount(menu)));
+            Check(MenuItemCommand(menu, 0) == 1001, L"resultmenu_native.parent_open_id",
+                std::to_wstring(MenuItemCommand(menu, 0)));
+            Check(MenuItemCommand(menu, 1) == 1002, L"resultmenu_native.parent_reveal_id",
+                std::to_wstring(MenuItemCommand(menu, 1)));
+            Check(MenuItemIsSeparator(menu, 2), L"resultmenu_native.parent_divider_after_reveal",
+                std::wstring{});
+            Check(MenuItemText(menu, 3) == L"多文件操作",
+                L"resultmenu_native.parent_group_label", MenuItemText(menu, 3));
+            Check(MenuItemIsSeparator(menu, 4), L"resultmenu_native.parent_divider_before_shell",
+                std::wstring{});
+            Check(MenuItemCommand(menu, 5) == 1004, L"resultmenu_native.parent_system_id",
+                std::to_wstring(MenuItemCommand(menu, 5)));
+            Check(MenuItemCommand(menu, 6) == 1003, L"resultmenu_native.parent_terminal_id",
+                std::to_wstring(MenuItemCommand(menu, 6)));
+            HMENU submenu = GetSubMenu(menu, 3);
+            Check(submenu != nullptr && GetMenuItemCount(submenu) == 2,
+                L"resultmenu_native.group_has_two_verbs",
+                std::to_wstring(submenu == nullptr ? -1 : GetMenuItemCount(submenu)));
+            if (submenu != nullptr) {
+                Check(MenuItemCommand(submenu, 0) == 1005,
+                    L"resultmenu_native.group_delete_other_id",
+                    std::to_wstring(MenuItemCommand(submenu, 0)));
+                Check(MenuItemCommand(submenu, 1) == 1006,
+                    L"resultmenu_native.group_delete_all_id",
+                    std::to_wstring(MenuItemCommand(submenu, 1)));
+                Check(MenuItemText(submenu, 0) == L"删除其他重复",
+                    L"resultmenu_native.group_delete_other_label", MenuItemText(submenu, 0));
+            }
+            Check(DestroyMenu(menu) != FALSE, L"resultmenu_native.parent_destroys",
+                std::wstring{});
+        }
+
+        resultmenu::Input copy = parent;
+        copy.copyRow = true;
+        menu = omni::platform::BuildNativeResultMenu(
+            resultmenu::BuildResultContextMenu(copy));
+        Check(menu != nullptr && GetMenuItemCount(menu) == 7,
+            L"resultmenu_native.copy_count", std::to_wstring(menu == nullptr ? -1
+                : GetMenuItemCount(menu)));
+        if (menu != nullptr) {
+            Check(MenuItemCommand(menu, 3) == 1007,
+                L"resultmenu_native.copy_delete_current_id",
+                std::to_wstring(MenuItemCommand(menu, 3)));
+            Check(MenuItemText(menu, 3) == L"删除当前文件",
+                L"resultmenu_native.copy_delete_current_label", MenuItemText(menu, 3));
+            Check(MenuItemIsSeparator(menu, 2) && MenuItemIsSeparator(menu, 4),
+                L"resultmenu_native.copy_has_both_dividers", std::wstring{});
+            Check(DestroyMenu(menu) != FALSE, L"resultmenu_native.copy_destroys",
+                std::wstring{});
+        }
+
+        resultmenu::Input groupOnly;
+        groupOnly.hasDuplicateGroup = true;
+        menu = omni::platform::BuildNativeResultMenu(
+            resultmenu::BuildResultContextMenu(groupOnly));
+        Check(menu != nullptr && GetMenuItemCount(menu) == 1,
+            L"resultmenu_native.group_only_has_no_leading_divider",
+            std::to_wstring(menu == nullptr ? -1 : GetMenuItemCount(menu)));
+        if (menu != nullptr) {
+            HMENU submenu = GetSubMenu(menu, 0);
+            Check(submenu != nullptr && GetMenuItemCount(submenu) == 2,
+                L"resultmenu_native.group_only_submenu_count",
+                std::to_wstring(submenu == nullptr ? -1 : GetMenuItemCount(submenu)));
+            Check(DestroyMenu(menu) != FALSE, L"resultmenu_native.group_only_destroys",
+                std::wstring{});
+        }
+
+        resultmenu::Input terminalOnly;
+        terminalOnly.openTerminalHere = true;
+        menu = omni::platform::BuildNativeResultMenu(
+            resultmenu::BuildResultContextMenu(terminalOnly));
+        Check(menu != nullptr && GetMenuItemCount(menu) == 1
+            && MenuItemCommand(menu, 0) == 1003,
+            L"resultmenu_native.terminal_only_has_no_leading_divider", std::wstring{});
+        if (menu != nullptr) {
+            DestroyMenu(menu);
+        }
+
+        menu = omni::platform::BuildNativeResultMenu({});
+        Check(menu != nullptr && GetMenuItemCount(menu) == 0,
+            L"resultmenu_native.empty_plan_is_empty", std::wstring{});
+        if (menu != nullptr) {
+            DestroyMenu(menu);
+        }
+
+        // A malformed plan must not promote a nested verb: an unmatched close is ignored, a
+        // depth-mismatched item is dropped, and only the legal top-level terminal survives.
+        std::vector<resultmenu::Entry> malformed = {
+            { EntryKind::SubmenuClose, resultmenu::Command::None, nullptr, 1 },
+            { EntryKind::Item, resultmenu::Command::Open, L"打开文件", 1 },
+            { EntryKind::Separator, resultmenu::Command::None, nullptr, 1 },
+            { EntryKind::Item, resultmenu::Command::Terminal, L"在此处打开终端", 0 },
+        };
+        menu = omni::platform::BuildNativeResultMenu(malformed);
+        Check(menu != nullptr && GetMenuItemCount(menu) == 1
+            && MenuItemCommand(menu, 0) == 1003,
+            L"resultmenu_native.malformed_plan_keeps_only_the_legal_item", std::wstring{});
+        if (menu != nullptr) {
+            DestroyMenu(menu);
+        }
+
+        // Repeated build/destroy must not accumulate USER objects: the menu is created per click.
+        const DWORD baseline = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        unsigned int buildFailures = 0;
+        for (int iteration = 0; iteration < 256; ++iteration) {
+            HMENU repeated = omni::platform::BuildNativeResultMenu(
+                resultmenu::BuildResultContextMenu(parent));
+            if (repeated == nullptr) {
+                ++buildFailures;
+                continue;
+            }
+            DestroyMenu(repeated);
+        }
+        const DWORD after = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        Check(buildFailures == 0, L"resultmenu_native.repeated_builds_succeed",
+            std::to_wstring(buildFailures));
+        Check(baseline == 0 || after <= baseline + 32,
+            L"resultmenu_native.repeated_builds_do_not_leak_user_objects",
+            L"before=" + std::to_wstring(baseline) + L" after=" + std::to_wstring(after));
+    }
 }
 
 namespace omni::diagnostics
@@ -1020,6 +1182,9 @@ namespace omni::diagnostics
         }
         else if (arguments.caseName == L"shellicon") {
             RunShellIconCase();
+        }
+        else if (arguments.caseName == L"resultmenu-native") {
+            RunResultMenuNativeCase(arguments);
         }
         else {
             Check(false, L"case.unknown", L"case=" + arguments.caseName);
