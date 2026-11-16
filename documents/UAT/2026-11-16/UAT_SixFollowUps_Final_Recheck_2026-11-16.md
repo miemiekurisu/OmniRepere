@@ -407,3 +407,89 @@ mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求
 - staging 目录仍是 11:45 构建；要换成 18:30 制品必须覆盖 `_tmp/staging/OmniRepere/Release/*.exe`，而该目录下 4 个进程正在运行并锁住文件 → 必须先停掉这 4 个进程。
 - 这 4 个进程是当前压测基线（PID 91208 / 17596 / 124660 / 85144），按约定**不擅自 kill**，等批准后再 stage + 重启。
 - 本次改动未触及索引结构、IPC 协议或持久化格式 → **不需要重索引**，现有 index 可继续沿用。
+
+## 18. 18:51 重启后的 6 项后补要求复验与 KI-06 空闲验收（19:00–19:10 CST）
+
+### 18.1 运行实例与制品一致性
+
+| 进程 | PID | 路径 | SHA-256 |
+| --- | ---: | --- | --- |
+| OmniRepere | 97888 | `_tmp\staging\OmniRepere\Release\OmniRepere.exe` | `FE0012B8…C81D4F`（=18:30 构建） |
+| personal-indexd | 111612 | `…\personal-indexd.exe` | `937A41F2…802431` |
+| personal-queryd | 124176 | `…\personal-queryd.exe` | `58B5EC1F…0A00CA` |
+| personal-searchd | 129132 | `…\personal-searchd.exe` | `90880F7E…575268` |
+
+探针与采样均针对**上表正在运行的同一份 staging 二进制**，不是另一份构建产物。
+
+### 18.2 探针复验（本轮新执行）
+
+命令：`OmniRepere.exe --logic-probe --case <case> --out <file>` 与 `--shell-probe --case resultmenu-native --out <file>`。
+
+| case | passed | failed | exit |
+| --- | ---: | ---: | ---: |
+| preferences | 112 | 0 | 0 |
+| resultmenu | 10401 | 0 | 0 |
+| duplicate | 256 | 0 | 0 |
+| duplicateactions | 35296 | 0 | 0 |
+| expcache | 1019 | 0 | 0 |
+| docpreview | 84 | 0 | 0 |
+| rownavigation | 67 | 0 | 0 |
+| statusline | 1316 | 0 | 0 |
+| resultmenu-native（shell-probe） | 27 | 0 | 0 |
+| all（logic-probe，聚合） | 55213 | 0 | 0 |
+
+合计 9 个分项 **48,578 条断言 / 0 失败**；聚合 `all` 为 55,213 / 0。
+
+**本轮踩坑记录（工具用法，不是产品缺陷）**：`--logic-probe`/`--shell-probe` 必须带 `--out <path>`，缺省时 `RunLogicProbe`/`RunShellProbe` 直接 `return 2` 且不写任何输出（`LogicProbe.cpp:12926`、`ShellProbe.cpp:1152`）。此前一次 exit=2 + 0 字节输出即由漏传 `--out` 导致。探针在 `wWinMain` 单实例检查之前返回（`App.cpp:186-191`），因此可与运行中的 GUI 并存，无需关闭前端。
+
+### 18.3 6 项要求 → 本轮证据映射
+
+| # | 要求 | 本轮证据 |
+| --- | --- | --- |
+| 1 | 高级「只在空闲时索引」：开=系统 CPU<30% 才索引，关=<90% 持续索引，5 min 探测一次 | `preferences` 112/0 |
+| 2 | 父行右键「多文件操作」→「删除其他重复」「删除全部（包括当前文件）」 | `resultmenu` 10401/0 + `resultmenu-native` 27/0（真实 `CreatePopupMenu`：父菜单 7 项、分组标签「多文件操作」、两个动词 ID） |
+| 3 | 副本行右键「删除当前文件」，删除后不自动合拢 | 菜单项由 `resultmenu`/`resultmenu-native` 覆盖；展开保持规则由 `duplicateactions` 35296/0 覆盖 |
+| 4 | 「另有 X 个文件」原位展开，不跳回主列表 | `expcache` 1019/0 |
+| 5 | 预览可取消 + 活跃预览上限 64 | `docpreview` 84/0 |
+| 6 | 预览墙钟 2500 ms，钳制 [1000, 5000] | `docpreview` 84/0（含 999→1000、5001→5000） |
+
+附加回归：`rownavigation` 67/0（KI-2026-11-01-14 右键锚点=鼠标所指物理行）、`duplicate` 256/0、`statusline` 1316/0。
+
+**唯一仍需人工验收的仍是第 3 项**：真实鼠标在重复组内右键某副本 → 删除当前文件 → 组保持展开。探针覆盖菜单结构与动作语义，但不替代真实鼠标路径。
+
+### 18.4 KI-06 空闲验收（提交 3333d80 的修复实测）
+
+采样窗口：2026-11-16 18:57–19:07 CST，562 s，66 点，`_tmp/staging-logs/ki06-acceptance-20261116/idle-samples.csv`。
+
+| 指标 | 实测 | 验收目标 | 结论 |
+| --- | ---: | ---: | --- |
+| CPU 均值（单核） | 0.003% | < 0.5% | 通过 |
+| CPU 峰值（单核） | 0.05%（66 点中 8 点非零） | — | 通过 |
+| 读盘均值 | 9.3 KB/s | < 0.2 MB/s | 通过 |
+| 读盘峰值 | 82.8 KB/s（9/66 点非零；窗口累计约 2.94 MB，等效 5.4 KB/s） | — | 通过 |
+| Working Set | 304 MB 恒定 | 无持续增长 | 通过 |
+| 进程重启 | 0 | 0 | 通过 |
+
+采样期间索引状态保持 `pending=0 heavy=0 heavy_in_flight=0 census_settled=true object_docs=141161 content_docs=1293363`，generation `object=45297 content=44768`；6 个根 files/expected 与重启前逐项一致：
+
+| 根 | files / expected |
+| --- | --- |
+| #6 `Z:\Library\电影\Other\zhcn` | 15522 / 15658 |
+| #9 `z:\OneDrive\` | 124906 / 124906 |
+| #10 `_tmp\uat\scanprobe` | 11 / 11 |
+| #11 `E:\Pictures` | 687 / 695 |
+| #12 `…Paranormal Activity (2007)` | 5 / 5 |
+| #13 `Y:\data1\complete\music` | 25 / 25 |
+
+结论：KI-2026-11-16-06 从「已修复」升级为**已验收并关闭**。残余 82.8 KB/s 峰值来自 5 s heavy refill 门控与 60 s registry TTL 刷新，属预期节拍。
+
+### 18.5 磁盘清理（只删过期编译缓存与中间测试产物）
+
+| 动作 | 释放 |
+| --- | ---: |
+| 删除 `_tmp\target\debug`（debug profile 过期编译缓存，release 保留） | 16.8 GB |
+| 删除 `_tmp\tests`（5237 个测试 run 残留目录，可重新生成） | 9.1 GB |
+| 删除 `_tmp\build\gui\{ki02,ki04,ki05,ki05r,ki06-gui,ki1304,olefix,pr52b}`（保留 `current`） | 约 9.3 GB |
+
+D: 可用空间 11.7 GB → **47.6 GB**。未触碰 `_tmp\staging`（索引/模型/数据库）、`_tmp\models`、`_tmp\probe`、`_tmp\staging-logs`、`_tmp\target\release`。
+`_tmp\build\gui\pr52` 因内部有文件被其他进程占用未能删除（保留了该目录），无功能影响。
