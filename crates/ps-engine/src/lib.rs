@@ -1666,6 +1666,16 @@ enum ReanalyzeTarget {
     Deferred(String),
 }
 
+/// KI-2026-11-16-06: bounded cache for the maintenance registry's view of
+/// business roots. IPC ListRoots stays uncached; only the 200 ms service
+/// tick reads this copy, and every business mutation invalidates it.
+struct RootRegistryCache {
+    roots: Vec<RootInfo>,
+    loaded_at_ms: Option<u64>,
+}
+
+const ROOT_REGISTRY_TTL_MS: u64 = 60_000;
+
 pub struct Engine {
     started: Instant,
     data_dir: PathBuf,
@@ -1687,6 +1697,8 @@ pub struct Engine {
     /// Serializes lifecycle changes that unregister/purge/re-register a root
     /// with the maintenance loop's registry reconciliation.
     root_maintenance: Mutex<()>,
+    /// KI-2026-11-16-06: cached registry view; never used by IPC list.
+    root_registry_cache: Mutex<RootRegistryCache>,
     paused: AtomicBool,
     /// Backend-owned hidden-file indexing policy shared by all roots.
     include_hidden: AtomicBool,
@@ -3696,6 +3708,10 @@ impl Engine {
             segments,
             indexers: Mutex::new(HashMap::new()),
             root_maintenance: Mutex::new(()),
+            root_registry_cache: Mutex::new(RootRegistryCache {
+                roots: Vec::new(),
+                loaded_at_ms: None,
+            }),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(include_hidden),
             l2: l2_gate,
@@ -4065,6 +4081,10 @@ impl Engine {
             },
             indexers: Mutex::new(HashMap::new()),
             root_maintenance: Mutex::new(()),
+            root_registry_cache: Mutex::new(RootRegistryCache {
+                roots: Vec::new(),
+                loaded_at_ms: None,
+            }),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
             l2: l2_gate,
@@ -8495,6 +8515,8 @@ impl Engine {
             let _ = std::fs::remove_file(PathBuf::from(side));
         }
         std::fs::rename(&tmp, &self.business_path).map_err(|e| e.to_string())?;
+        // The live business file is now the snapshot: any cached root view is stale.
+        self.invalidate_root_registry();
         apply_chunked(
             self.object.backend(),
             &object_delete_ops,
@@ -8539,6 +8561,7 @@ impl Engine {
             },
         )
         .map_err(|e| e.to_string())?;
+        self.invalidate_root_registry();
         Ok(root_id)
     }
 
@@ -8550,6 +8573,7 @@ impl Engine {
             .remove_source_root(root_id)
             .map_err(|e| e.to_string())?;
         if removed {
+            self.invalidate_root_registry();
             let root_id_u = u64::try_from(root_id).unwrap_or(u64::MAX);
             self.unregister_root(root_id_u)?;
             let purged = self.purge_root_docs(root_id_u)?;
@@ -8568,9 +8592,13 @@ impl Engine {
         let _guard = self.business_guard();
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
-        store
+        let changed = store
             .set_source_root_enabled(root_id, enabled)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if changed {
+            self.invalidate_root_registry();
+        }
+        Ok(changed)
     }
 
     /// Publishes the duplicate plane so the query mirror can fold duplicates.
@@ -9628,6 +9656,36 @@ impl Engine {
             })
             .collect();
         Ok((generation, hits))
+    }
+
+    /// Registry-side view of the business roots. The service tick used to
+    /// open SQLite and read the root table every 200 ms; a 60 s snapshot is
+    /// sufficient because every in-process mutation invalidates it and the
+    /// IPC list path still reads the live table.
+    fn roots_for_registry(&self, now_ms: u64) -> Result<Vec<RootInfo>, String> {
+        let mut cache = self
+            .root_registry_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expired = match cache.loaded_at_ms {
+            Some(loaded) => now_ms.saturating_sub(loaded) >= ROOT_REGISTRY_TTL_MS,
+            None => true,
+        };
+        if !expired {
+            return Ok(cache.roots.clone());
+        }
+        let roots = self.list_roots()?;
+        cache.roots = roots.clone();
+        cache.loaded_at_ms = Some(now_ms);
+        Ok(roots)
+    }
+
+    fn invalidate_root_registry(&self) {
+        let mut cache = self
+            .root_registry_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.loaded_at_ms = None;
     }
 
     fn list_roots(&self) -> Result<Vec<RootInfo>, String> {
@@ -23381,6 +23439,149 @@ mod tests {
             .add_root(&local.to_string_lossy(), "local")
             .expect("a normal folder must still register");
         assert!(allowed > 0);
+    }
+
+    // ---- KI-2026-11-16-06: the maintenance registry reads a TTL snapshot.
+    // The 200 ms service tick used to reopen business.db on every pass; the
+    // cache must stay fresh across in-process mutations, honour the boundary
+    // exactly, and surface a broken store instead of a stale answer. --------
+
+    #[test]
+    fn roots_for_registry_serves_a_snapshot_inside_the_ttl() {
+        let engine = make_engine("registry-cache-ttl");
+        let corpus = tmp_dir("ps-engine", "registry-cache-ttl-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        engine
+            .add_root(&corpus.to_string_lossy(), "first")
+            .expect("root added");
+
+        let cold = engine.roots_for_registry(1_000).expect("cold read");
+        assert_eq!(cold.len(), 1, "cold read sees the live table: {cold:?}");
+
+        // Out-of-process mutation (another daemon, the CLI, a restore): the
+        // in-process invalidation cannot see it, so the TTL is the freshness
+        // bound and both sides of the boundary must behave.
+        let store =
+            ps_business::BusinessStore::open(&engine.business_path).expect("business store");
+        let extra = tmp_dir("ps-engine", "registry-cache-ttl-extra");
+        std::fs::create_dir_all(&extra).expect("extra dir");
+        store
+            .add_source_root(&extra.to_string_lossy(), "second")
+            .expect("external root added");
+
+        let cached = engine
+            .roots_for_registry(1_000 + ROOT_REGISTRY_TTL_MS - 1)
+            .expect("cached read");
+        assert_eq!(cached, cold, "TTL-1 must reuse the snapshot verbatim");
+
+        let refreshed = engine
+            .roots_for_registry(1_000 + ROOT_REGISTRY_TTL_MS)
+            .expect("boundary read");
+        assert_eq!(
+            refreshed.len(),
+            2,
+            "TTL itself expires the snapshot: {refreshed:?}"
+        );
+    }
+
+    #[test]
+    fn root_mutations_invalidate_the_registry_snapshot() {
+        let engine = make_engine("registry-cache-invalidate");
+        let corpus = tmp_dir("ps-engine", "registry-cache-invalidate-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let root_id = engine
+            .add_root(&corpus.to_string_lossy(), "mutable")
+            .expect("root added");
+        assert_eq!(engine.roots_for_registry(0).expect("cold read").len(), 1);
+
+        // A real policy change invalidates: the toggle is visible at once.
+        assert!(engine.set_root(root_id, false).expect("disable root"));
+        let disabled = engine.roots_for_registry(0).expect("after disable");
+        assert_eq!(disabled.len(), 1);
+        assert!(
+            !disabled[0].enabled,
+            "the toggle must be visible at once: {disabled:?}"
+        );
+
+        // A toggle that matches no row changes nothing, so it must not throw
+        // the snapshot away: an out-of-process mutation stays invisible until
+        // the TTL runs out.
+        let store = ps_business::BusinessStore::open(&engine.business_path).expect("store");
+        let extra = tmp_dir("ps-engine", "registry-cache-invalidate-extra");
+        std::fs::create_dir_all(&extra).expect("extra dir");
+        store
+            .add_source_root(&extra.to_string_lossy(), "outside")
+            .expect("external root added");
+        assert!(!engine.set_root(i64::MAX, false).expect("unknown root id"));
+        let still_cached = engine.roots_for_registry(0).expect("cached after no-op");
+        assert_eq!(
+            still_cached.len(),
+            1,
+            "a no-op toggle must keep the snapshot: {still_cached:?}"
+        );
+
+        // Removal invalidates, and the fresh read reflects the live table.
+        assert!(engine.remove_root(root_id).expect("remove root"));
+        let after_remove = engine.roots_for_registry(0).expect("after remove");
+        assert_eq!(
+            after_remove.len(),
+            1,
+            "only the external root remains: {after_remove:?}"
+        );
+        assert_eq!(after_remove[0].label, "outside");
+    }
+
+    #[test]
+    fn restore_business_invalidates_the_registry_snapshot() {
+        let engine = make_engine("registry-cache-restore");
+        let corpus = tmp_dir("ps-engine", "registry-cache-restore-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        engine
+            .add_root(&corpus.to_string_lossy(), "live")
+            .expect("root added");
+        assert_eq!(engine.roots_for_registry(0).expect("cold read").len(), 1);
+
+        // A backup that predates the live root: restoring it must drop the
+        // cached view immediately, not after the TTL runs out.
+        let backup_dir = tmp_dir("ps-engine", "registry-cache-restore-backup");
+        std::fs::create_dir_all(&backup_dir).expect("backup dir");
+        let backup = backup_dir.join("business.db");
+        {
+            let store = ps_business::BusinessStore::open(&backup).expect("backup store");
+            assert!(
+                store.list_source_roots().expect("backup roots").is_empty(),
+                "the backup fixture must start without roots"
+            );
+        }
+        engine
+            .restore_business(&backup)
+            .expect("restore from an empty backup");
+        let after = engine.roots_for_registry(0).expect("after restore");
+        assert!(
+            after.is_empty(),
+            "restore must invalidate the snapshot: {after:?}"
+        );
+    }
+
+    #[test]
+    fn roots_for_registry_propagates_a_store_failure() {
+        let engine = make_engine("registry-cache-error");
+        let corpus = tmp_dir("ps-engine", "registry-cache-error-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        engine
+            .add_root(&corpus.to_string_lossy(), "error")
+            .expect("root added");
+        assert_eq!(engine.roots_for_registry(0).expect("cold read").len(), 1);
+
+        // Force a reload, then make the store unopenable: the tick must see
+        // the failure (and retry next pass), never a silently stale answer.
+        engine.invalidate_root_registry();
+        std::fs::remove_file(&engine.business_path).expect("remove business db");
+        std::fs::create_dir(&engine.business_path).expect("poison the business path");
+        let error = engine
+            .roots_for_registry(0)
+            .expect_err("a poisoned store must surface as an error");
+        assert!(!error.is_empty(), "the error must carry store context");
     }
 
     #[test]

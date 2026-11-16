@@ -565,6 +565,16 @@ const DUP_PUBLISH_INTERVAL: Duration = Duration::from_secs(10);
 /// competes with a rewrite storm.
 const COMPACT_INTERVAL: Duration = Duration::from_secs(10);
 
+/// KI-2026-11-16-06: heavy-backlog arming cadence. `refill_heavy_backlog`
+/// walks the durable object table (bounded pages) whenever the in-memory
+/// queue is idle, and the queue is idle almost all of the time on a settled
+/// index. Running that walk on every 200 ms tick produced the measured
+/// ~100 KB/s idle read plus 1-2.5% single core. The heavy lane applies one
+/// batch for far longer than this interval, so 5 s loses no throughput and
+/// cannot duplicate work: arming still requires an empty queue AND zero
+/// in-flight jobs.
+const HEAVY_REFILL_INTERVAL: Duration = Duration::from_secs(5);
+
 fn maintenance_loop(
     engine: Arc<crate::Engine>,
     config: IndexServiceConfig,
@@ -574,6 +584,7 @@ fn maintenance_loop(
     let mut dup_clock: Option<std::time::Instant> = None;
     let mut compact_clock: Option<std::time::Instant> = None;
     let mut parse_gc_clock: Option<std::time::Instant> = None;
+    let mut heavy_clock: Option<std::time::Instant> = None;
     // Watcher-attach retries are clocked relative to the loop start so the
     // gate is a plain integer comparison (deterministic, unit-testable).
     let loop_started = std::time::Instant::now();
@@ -587,7 +598,7 @@ fn maintenance_loop(
             if let Err(e) = registry_step(&engine, &config, &mut attach_clock, now_ms) {
                 tracing::warn!(error = %e, "registry reconciliation failed; retrying next tick");
             }
-            tick_step(&engine, &queue);
+            tick_step(&engine, &queue, &mut heavy_clock);
             dup_plane_step(&engine, &mut dup_clock);
             compact_step(&engine, &mut compact_clock);
             parse_fail_gc_step(&engine, &mut parse_gc_clock);
@@ -738,7 +749,7 @@ fn registry_step(
     // Single-root rebuilds hold the same gate while they stop, purge, and
     // arm a root, so this step can never re-register it mid-purge.
     let _maintenance = engine.root_maintenance_guard()?;
-    let roots = match engine.list_roots() {
+    let roots = match engine.roots_for_registry(now_ms) {
         Ok(roots) => roots,
         Err(e) => {
             // transient (store lock/IO): skip this tick, retry with backoff
@@ -789,14 +800,24 @@ fn registry_step(
 /// loop never executes a pass itself: a cold reconcile can run for minutes,
 /// and doing it inline would stall registry reconciliation, duplicate-plane
 /// publication and every other root behind it.
-fn tick_step(engine: &Arc<crate::Engine>, queue: &RootTaskQueue) {
+fn tick_step(
+    engine: &Arc<crate::Engine>,
+    queue: &RootTaskQueue,
+    heavy_clock: &mut Option<std::time::Instant>,
+) {
     // §49: refresh the governor's signal snapshot (cheap cached reads) at
     // the tick cadence; decisions below come from this snapshot.
     engine.policy.refresh();
     // ADR-HEAVY-001: refill only when the bounded in-memory queue has drained.
     // A longer durable backlog is armed for reconcile by the capped scan.
-    if let Err(e) = engine.refill_heavy_backlog() {
-        tracing::warn!(error = %e, "heavy backlog refill failed");
+    // KI-2026-11-16-06: gated like `compact_step` so a settled index does not
+    // scan the durable object table every tick.
+    if !heavy_clock.is_some_and(|at| at.elapsed() < HEAVY_REFILL_INTERVAL) {
+        if let Err(e) = engine.refill_heavy_backlog() {
+            tracing::warn!(error = %e, "heavy backlog refill failed");
+        }
+        // Re-arm on both outcomes so a persistent failure cannot retry per tick.
+        *heavy_clock = Some(std::time::Instant::now());
     }
     // Paused parks the parse/index tick entirely (work stays pending in
     // the bounded queues; Eco still ticks — metadata incremental).
@@ -907,6 +928,25 @@ mod tests {
             "the interval gate must not re-arm mid-window"
         );
         assert!(armed.elapsed() < COMPACT_INTERVAL);
+    }
+
+    #[test]
+    fn tick_step_rearms_the_heavy_refill_clock_only_after_the_interval() {
+        let engine = make_engine("service-heavy-clock");
+        let queue = RootTaskQueue::new(4);
+        let mut clock: Option<Instant> = None;
+        tick_step(&engine, &queue, &mut clock);
+        let armed = clock.expect("first tick arms the heavy clock");
+        // KI-2026-11-16-06: inside the window the durable backlog scan must
+        // not run again, otherwise a settled index turns the 200 ms tick into
+        // a state-table walk.
+        tick_step(&engine, &queue, &mut clock);
+        assert_eq!(
+            clock.expect("clock stays armed"),
+            armed,
+            "the interval gate must not re-arm mid-window"
+        );
+        assert!(armed.elapsed() < HEAVY_REFILL_INTERVAL);
     }
 
     // KI-DOC-OBS-3: both success shapes and the failure path re-arm the
@@ -1681,7 +1721,8 @@ mod tests {
 
         let queue = RootTaskQueue::new(4);
         assert_eq!(queue.try_enqueue(root_a), EnqueueOutcome::Enqueued);
-        tick_step(&engine, &queue);
+        let mut heavy_clock = None;
+        tick_step(&engine, &queue, &mut heavy_clock);
 
         let state = queue
             .state
