@@ -45,7 +45,7 @@
 | KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（根因已定位到 notify 依赖边界，修复待实施） |
 | KI-2026-11-14-08 | 视频预览只有首帧封面与场景字幕，没有应用内播放/分段抽帧预览 | P3 | 已记录（未修改，延后） |
 | KI-2026-11-16-01 | CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本 | P3 | 已修复（2026-11-16） |
-| KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已记录（未修改） |
+| KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已修复（2026-11-16，wire v34） |
 | KI-2026-11-16-03 | DocumentPreview 请求帧不含 index_generation；引擎按请求时刻活索引行逐级核验身份（设计确认，非缺陷） | P3 | 设计确认（2026-11-16） |
 | KI-2026-11-16-04 | 文档解析并发闸门 MAX_CONCURRENT_PREVIEW_PARSES = 1 已存在，先前审计遗漏 | P3 | 已实现（提交 60e1bb3） |
 
@@ -2644,7 +2644,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P3（vNext 能力缺失；不影响 RC 的 sheet 级证据）
 - 发现时间：2026-11-13 16:40 CST
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-16，wire v34）**，见本节末「落地记录」
 - 现象：`scan_sheet_cells` 只把 `<c>` 内的文本追加到输出，`r="B42"` 的坐标被丢弃；预览与证据栏只能给出 `sheet-N`，不能给出 `Sheet2!B42`。
 - 证据：`crates/ps-engine/src/office.rs:1327` 起的扫描器不读取 `r` 属性；表征测试 `xlsx_sheet_cells_use_shared_and_inline_text_and_skip_numbers`（`office.rs:2576`）只断言文本内容。
 - 根因：PR-5.1 的最小实现只承诺 sheet 级定位；cell 级定位需要同时保存坐标并扩展证据字段。
@@ -2940,7 +2940,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P3（只影响诊断 CLI；GUI 用自己那一行的 `object_id`/`path`，不受影响）
 - 发现时间：2026-11-16 03:41 CST
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-16，wire v34）**，见本节末「落地记录」
 - 现象：对 `CMMI-DEV-v1.3-Simplified-Chinese.pdf`（`duplicates=5`）执行
   `ps.exe <config> doc-preview "Z:\OneDrive\Backup\tysx\Project\CMMI3\CMMI_SVN\CMM\CMMI3\组织级财富库\培训经验库\CMMI-DEV-v1.3-Simplified-Chinese.pdf" --locator page:1`，
   返回 `error: no indexed row matches ...`，尽管该路径正是 `ps.exe search CMMI` 打印的展示路径。
@@ -2992,15 +2992,15 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P2（检索可用性缺陷 + 用户可见状态不足；不产生巨量 I/O，不崩溃）
 - 发现时间：2026-11-16 05:56 CST（文档预览 §7 验收补测，见 `documents/UAT/2026-11-16/UAT_DocPreview_E2E_2026-11-16.md` §11.4）
-- 状态：**已记录（未修改）**
+- 状态：**已修复（2026-11-16，wire v34）**，见本节末「落地记录」
 - 现象：两个已索引的超大 PDF 在搜索结果中有行、可发预览请求，但 `doc-preview` 返回
   `status=NoText`、`segments=0`；GUI 预览只显示“无文本”，既没有说明原因，也没有
   “用原程序打开”的降级入口。用户看到的是“文件在、却没有任何内容可查可看”。
 - 证据（staging 活体，generation 45293，PID 122520 / 16756 / 107468，未重索引）：
-  - `Z:\OneDrive\文档\C++ Primer Plus（第6版）_中文版_带书签_超清.pdf`：
+  - `Z:\OneDrive\文档\书籍\C++ Primer Plus（第6版）_中文版_带书签_超清.pdf`：
     264,784,397 B，object `#eac31782fd3daa3f`，`page:1` → `NoText`，p50 3.150 ms，
     `personal-indexd` 读增量 41,288 B。
-  - `Z:\OneDrive\文档\《自己动手实现Lua：虚拟机调度器与垃圾回收器》_张秀宏_2018-9-27.pdf`：
+  - `Z:\OneDrive\文档\书籍\《自己动手实现Lua：虚拟机、编译器和标准库》_张秀宏_2018-9-27.pdf`：
     219,263,766 B，object `#725a945374b3d76f`，`page:1` → `NoText`，p50 7.144 ms，
     读增量 61,895 B。
   - 两次预览的读增量只有索引库几十 KB：预览在 `seg_count == 0` 处直接返回，
@@ -3055,6 +3055,36 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   - `crates/ps-engine/src/pdf.rs:74-82`
   - `crates/ps-engine/src/indexer.rs:3928-3947`、`:4441-4455`
   - `crates/ps-engine/src/lib.rs:10230-10232`、`:10690`
+
+- 落地记录（2026-11-16）：
+  - 方案选择：本轮只做「预览侧降级」（上面修复方向第 1 条），索引侧双段读取仍列为后续项，
+    未改动 `content.rs` 的 25 MiB hard bound，也未改索引结构。
+  - IPC：`crates/ps-ipc/src/messages.rs` 在 `PreviewStatus` 尾部追加
+    `ExtractSkipped`（ordinal 5）；`crates/ps-ipc/src/codec.rs` 把 `PROTOCOL_MINOR`
+    33 → 34，golden 帧向量同步再生（`tests/fixtures/wire/{constants,requests}.txt`）。
+    追加在尾部是为了让旧解码不会把既有终态映射错位。
+  - daemon：`crates/ps-engine/src/lib.rs` 的 `document_preview_controlled` 在
+    `record.seg_count == 0` 分支改为读取持久化的 `state::parse_fail_get(owner_root, object_id)`
+    （§59 `ParseFailRecord`）：存在解析失败行 → `PreviewStatus::ExtractSkipped`；
+    读取错误按预览错误上抛，不再静默回答 `NoText`。`NoText` 的文档注释同步收窄为
+    “解析器确实运行过、但没有文本”。
+  - GUI：`apps/ps-gui-native/ipc/SearchClient.{h,cpp}` 增加
+    `DocumentPreviewStatus::ExtractSkipped`，解码上界放宽到 5；
+    `insights/Insights.cpp` 的 `FormatDocumentPreview` 与 `BuildDocumentPreviewView` 统一输出
+    “该文件因索引限制或解析失败未能提取正文；可用原程序打开。”，与既有 `Fallback` 的
+    原程序打开动作衔接。
+  - 测试：`ps-engine` 新增单测
+    `document_preview_reports_extract_skipped_when_the_index_recorded_a_parse_failure`
+    （`forge_doc_row` + `parse_fail_put(ParseErrorClass::Config)`）；
+    `apps/ps-gui-native/tests/LogicProbe.cpp` 的 `docpreview` 用例新增 4 条断言
+    （formatter 文案 1 条；view 文案与“无正文”各 1 条，合计 81 → 85）。
+  - 验证口径：staging 活体需 rebuild 后才能看到新终态；重编译时保留现有索引，两个样本应返回
+    `status=ExtractSkipped`，且 `ps.exe doc-preview` 的索引库读增量仍保持在几十 KB 级别
+    （仍不打开源文件，不产生巨量 I/O）。
+  - 数据兼容：仅 wire minor + 预览终态语义变化，**无需重索引**。
+  - 遗留风险：`doc-preview` 失败文本曾出现
+    `4 duplicate group(s) expanded, last rejected: invalid request: EmptyPath`，
+    与本项修复无关，尚未定位，需单独建项跟踪。
 
 ## KI-2026-11-16-03 — DocumentPreview 请求帧不含 `index_generation`（设计确认）
 
