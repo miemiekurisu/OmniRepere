@@ -69,6 +69,13 @@ pub(crate) const HEAVY_STATUS_MAX_PAGES: usize = 256;
 /// durable backlog on every poll would compete with the heavy worker it is
 /// describing, so a snapshot younger than this is reused.
 const HEAVY_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// KI-2026-11-01-10: low-water mark for durable-backlog refill. While the
+/// in-memory queue holds at least this many jobs the worker already has
+/// hours of work queued, so the refill tick stays off the state store.
+pub(crate) const HEAVY_QUEUE_LOW_WATER: usize = HEAVY_QUEUE_CAP / 2;
+/// Rows pulled per low-water refill: one read transaction per tick instead
+/// of a full durable walk, sized like the status census page.
+const HEAVY_REFILL_PAGE: usize = 1024;
 /// The completion census walks the whole `b'D'` range, which grows with the
 /// library. Its answer changes slowly (one row per finished job), so it is
 /// refreshed far less often than the backlog: a 1 Hz GUI poll must not turn
@@ -1744,6 +1751,11 @@ pub struct Engine {
     heavy_router: Arc<HeavyRouter>,
     /// KI-2026-11-01-02: cached durable backlog census (TTL bounded).
     heavy_pending_cache: Mutex<Option<HeavyPendingSnapshot>>,
+    /// KI-2026-11-01-10: forward cursor into the durable `b'h'` range so a
+    /// low-water refill resumes where the previous page ended instead of
+    /// re-scanning (and re-coalescing) the rows already in the queue. Reset
+    /// only when the queue is fully idle and the capped cold load runs.
+    heavy_refill_cursor: Mutex<Option<Vec<u8>>>,
     /// KI-2026-11-08: cached durable completion census. A separate TTL so
     /// the growing `b'D'` range is not walked on every backlog poll.
     heavy_done_cache: Mutex<Option<DurableCountSnapshot>>,
@@ -3734,6 +3746,7 @@ impl Engine {
             heavy_join: Mutex::new(heavy_join),
             heavy_router,
             heavy_pending_cache: Mutex::new(None),
+            heavy_refill_cursor: Mutex::new(None),
             heavy_done_cache: Mutex::new(None),
             parse_fail_cache: Mutex::new(None),
             heavy_enabled: heavy_available,
@@ -4118,6 +4131,7 @@ impl Engine {
             heavy_join: Mutex::new(None),
             heavy_router: Arc::new(HeavyRouter::new()),
             heavy_pending_cache: Mutex::new(None),
+            heavy_refill_cursor: Mutex::new(None),
             heavy_done_cache: Mutex::new(None),
             parse_fail_cache: Mutex::new(None),
             heavy_enabled: true,
@@ -9871,6 +9885,10 @@ impl Engine {
             idle_wait: self.policy.idle_wait(),
             cpu_busy_percent: self.policy.cpu_busy_percent(),
             idle_probe_interval_secs: self.policy.idle_probe_interval_secs(),
+            heavy_dropped_oldest: self
+                .heavy_queue
+                .as_ref()
+                .map_or(0, |queue| queue.dropped_oldest()),
         })
     }
 
@@ -13198,27 +13216,134 @@ impl Engine {
             .map_err(|e| format!("{label} scan failed: {e}"))?;
         Ok((count, !probe.is_empty()))
     }
-    /// Re-arm the durable heavy backlog, but only when the queue is idle in
-    /// the strong sense: nothing pending AND nothing handed to the worker.
-    /// `is_empty()` alone was not enough - `pop_batch` empties the queue for
-    /// the whole duration of a drain while the durable rows stay alive until
-    /// each job completes, so every tick during a drain re-queued the batch
-    /// that was being applied (duplicate heavy rounds, duplicated segments).
-    /// The extra test also removes a full durable state scan from every tick
-    /// while the worker is grinding through a backlog.
+    /// Re-arm the durable heavy backlog once the bounded queue drops below
+    /// [`HEAVY_QUEUE_LOW_WATER`].
+    ///
+    /// KI-2026-11-01-10: the old gate required the queue to be *empty* with
+    /// zero in-flight jobs. A durable backlog larger than `HEAVY_QUEUE_CAP`
+    /// could then never be refilled while the worker was busy: live scans kept
+    /// pushing into a full queue, `push` evicted the oldest entry, and the
+    /// evicted rows only came back through a full reconcile. Refilling at a
+    /// low-water mark keeps the worker fed without touching the state store
+    /// while the queue is comfortably full, and a forward cursor makes each
+    /// page a resume instead of a re-scan of the already-queued prefix.
     pub(crate) fn refill_heavy_backlog(&self) -> Result<(), String> {
         // KI-2026-11-14-01: while the idle gate is parked, no new heavy
         // work is armed. The check reads the latched CPU sample only.
         if self.policy.idle_wait() {
             return Ok(());
         }
-        if let Some(queue) = self.heavy_queue.as_ref()
-            && queue.is_empty()
-            && queue.in_flight_len() == 0
-        {
+        let Some(queue) = self.heavy_queue.as_ref() else {
+            return Ok(());
+        };
+        // Fully idle (fresh start, or every durable row finished) keeps the
+        // original capped scan including its overflow-reconcile arm: a
+        // backlog that does not fit the queue has no other way back in after
+        // a crash. This is also the only place the scan cursor is reset.
+        if queue.is_empty() && queue.in_flight_len() == 0 {
+            self.reset_heavy_refill_cursor();
             return Self::load_heavy_pending(self.state.as_ref(), queue);
         }
+        if queue.len() >= HEAVY_QUEUE_LOW_WATER {
+            return Ok(());
+        }
+        self.refill_heavy_backlog_page(queue)
+    }
+
+    /// One bounded refill page starting after the last scanned durable key.
+    /// Rows already queued are coalesced by `push_backlog` and rows the
+    /// worker is applying are skipped under the queue lock, so a page is
+    /// idempotent even while the worker drains it. No reconcile is armed:
+    /// this path runs every few seconds during a drain and
+    /// `state_mark_needs_reconcile` would degrade into a full root re-walk
+    /// on every tick.
+    fn refill_heavy_backlog_page(&self, queue: &heavy::HeavyQueue) -> Result<(), String> {
+        let headroom = HEAVY_QUEUE_CAP.saturating_sub(queue.len());
+        if headroom == 0 {
+            return Ok(());
+        }
+        let page = headroom.min(HEAVY_REFILL_PAGE);
+        let end = state::heavy_pending_scan_end();
+        let mut cursor = self
+            .heavy_refill_cursor
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // `scan_range` is `[start, end)` over fixed 17-byte keys. Appending a
+        // zero byte yields the immediate successor of `last`, so the page
+        // never re-reads the row it just consumed and stays below `b"i"`.
+        let start = match cursor.as_ref() {
+            Some(last) => {
+                let mut next = Vec::with_capacity(last.len().saturating_add(1));
+                next.extend_from_slice(last);
+                next.push(0);
+                next
+            }
+            None => state::heavy_pending_scan_start().to_vec(),
+        };
+        if start.as_slice() >= end {
+            return Ok(());
+        }
+        let rows = self
+            .state
+            .as_ref()
+            .scan_range(&start, end, page)
+            .map_err(|e| format!("heavy backlog refill scan failed: {e}"))?;
+        if rows.is_empty() {
+            // Every durable row is behind the cursor: it is queued or being
+            // applied right now. Keep the cursor; clearing it would page
+            // through the queued prefix again on the next tick.
+            return Ok(());
+        }
+        let mut corrupt = Vec::new();
+        // Advance past a row only once it is safely accounted for. A row the
+        // worker is applying right now makes `push_backlog` return false, and
+        // its durable `b'h'` row survives until the job completes: jumping
+        // the cursor over it would strand that work for as long as the queue
+        // never reaches the cold-start gate. Corrupt rows are deleted below,
+        // so crossing them is honest.
+        let mut advance: Option<Vec<u8>> = None;
+        for (key, value) in &rows {
+            let parsed = state::heavy_pending_parse_key(key);
+            let path = state::heavy_pending_decode_path(value);
+            match (parsed, path) {
+                (Some((root_id, object_id)), Some(path)) => {
+                    // Same extension routing as the cold load: the durable
+                    // key only carries ids, and `.MP4` / `.MKV` must still
+                    // reach the keyframe lane.
+                    let ext = crate::indexer::path_extension(&path);
+                    let kind = if ps_media::video::is_video_ext(&ext) {
+                        heavy::HeavyKind::VideoAnalyze
+                    } else {
+                        heavy::HeavyKind::PhotoAnalyze
+                    };
+                    if !queue.push_backlog(root_id, object_id, kind, path) {
+                        break;
+                    }
+                    advance = Some(key.clone());
+                }
+                (Some(_), None) | (None, _) => {
+                    corrupt.push(key.clone());
+                    advance = Some(key.clone());
+                }
+            }
+        }
+        if !corrupt.is_empty() {
+            self.state
+                .as_ref()
+                .remove_batch(&corrupt)
+                .map_err(|e| format!("heavy pending corrupt-row clear failed: {e}"))?;
+        }
+        if let Some(next) = advance {
+            *cursor = Some(next);
+        }
         Ok(())
+    }
+
+    fn reset_heavy_refill_cursor(&self) {
+        *self
+            .heavy_refill_cursor
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
     }
 
     /// Drops every indexed artifact of a root: docs, bodies, state rows.
@@ -22296,6 +22421,191 @@ mod tests {
             .refill_heavy_backlog()
             .expect("disabled refill no-op");
     });
+
+    // KI-2026-11-01-10: a queue at or above the low-water mark is already
+    // hours of work, so the refill tick must not read the state store. Once
+    // the worker drains below it, one durable row replaces the popped job.
+    timed_test!(
+        refill_heavy_backlog_low_water_gate_skips_the_state_store,
+        60,
+        {
+            let mut engine = make_engine("heavy-refill-low-water");
+            let queue = Arc::new(heavy::HeavyQueue::new(HEAVY_QUEUE_CAP));
+            engine.heavy_queue = Some(Arc::clone(&queue));
+            state::heavy_pending_put(engine.state.as_ref(), 1, 10, Path::new("a.jpg")).unwrap();
+            for offset in 0..HEAVY_QUEUE_LOW_WATER {
+                queue.push(
+                    1,
+                    1000 + u64::try_from(offset).unwrap(),
+                    heavy::HeavyKind::PhotoAnalyze,
+                    PathBuf::from("live.jpg"),
+                );
+            }
+            assert_eq!(queue.len(), HEAVY_QUEUE_LOW_WATER);
+            engine
+                .refill_heavy_backlog()
+                .expect("low-water gate is a no-op");
+            assert_eq!(
+                queue.len(),
+                HEAVY_QUEUE_LOW_WATER,
+                "a queue above low water must not take a refill page"
+            );
+            assert_eq!(queue.dropped_oldest(), 0, "the gate does not evict");
+
+            let applied = queue.pop_batch(1);
+            assert_eq!(applied.len(), 1);
+            engine
+                .refill_heavy_backlog()
+                .expect("draining below low water refills");
+            assert_eq!(
+                queue.len(),
+                HEAVY_QUEUE_LOW_WATER,
+                "one durable row replaces the popped job"
+            );
+            queue.release_in_flight(&applied);
+        }
+    );
+
+    // The cursor turns each refill page into a resume: rows already pushed are
+    // neither re-read nor re-coalesced, and only work after the last scanned
+    // key is loaded.
+    timed_test!(
+        refill_heavy_backlog_page_resumes_after_the_last_scanned_key,
+        60,
+        {
+            let mut engine = make_engine("heavy-refill-cursor");
+            let queue = Arc::new(heavy::HeavyQueue::new(16));
+            engine.heavy_queue = Some(Arc::clone(&queue));
+            // A live job keeps the queue non-empty, so the cold-start scan
+            // cannot run and the page path is the one under test.
+            queue.push(
+                1,
+                99,
+                heavy::HeavyKind::PhotoAnalyze,
+                PathBuf::from("live.jpg"),
+            );
+            for (object_id, name) in [(10u64, "a.jpg"), (20, "b.jpg"), (30, "c.jpg")] {
+                state::heavy_pending_put(engine.state.as_ref(), 1, object_id, Path::new(name))
+                    .unwrap();
+            }
+            engine.refill_heavy_backlog().expect("first page");
+            assert_eq!(queue.len(), 4, "the live job plus three durable rows");
+
+            state::heavy_pending_put(engine.state.as_ref(), 1, 40, Path::new("d.jpg")).unwrap();
+            engine.refill_heavy_backlog().expect("resume page");
+            assert_eq!(queue.len(), 5, "only the row after the cursor is loaded");
+            engine.refill_heavy_backlog().expect("exhausted page");
+            assert_eq!(queue.len(), 5, "a page behind the cursor loads nothing");
+
+            let ids: Vec<u64> = queue
+                .pop_batch(16)
+                .iter()
+                .map(|job| job.object_id)
+                .collect();
+            assert_eq!(ids, vec![99, 10, 20, 30, 40]);
+        }
+    );
+
+    // A durable row whose job is being applied right now must stop the page:
+    // its row survives precisely because the job has not finished, and jumping
+    // the cursor over it would strand the work until a cold start.
+    timed_test!(
+        refill_heavy_backlog_page_never_crosses_an_in_flight_row,
+        60,
+        {
+            let mut engine = make_engine("heavy-refill-cursor-inflight");
+            let queue = Arc::new(heavy::HeavyQueue::new(16));
+            engine.heavy_queue = Some(Arc::clone(&queue));
+            state::heavy_pending_put(engine.state.as_ref(), 1, 10, Path::new("a.jpg")).unwrap();
+            state::heavy_pending_put(engine.state.as_ref(), 1, 20, Path::new("b.jpg")).unwrap();
+            engine.refill_heavy_backlog().expect("cold load");
+            assert_eq!(queue.len(), 2);
+
+            let applied = queue.pop_batch(1);
+            assert_eq!(applied[0].object_id, 10);
+            assert_eq!(queue.len(), 1);
+            engine.refill_heavy_backlog().expect("in-flight page");
+            assert_eq!(queue.len(), 1, "the row being applied blocks the cursor");
+
+            queue.release_in_flight(&applied);
+            engine.refill_heavy_backlog().expect("released page");
+            let ids: Vec<u64> = queue
+                .pop_batch(16)
+                .iter()
+                .map(|job| job.object_id)
+                .collect();
+            assert_eq!(
+                ids,
+                vec![20, 10],
+                "the released row is queued before the untouched one"
+            );
+        }
+    );
+
+    // Corrupt durable rows are deleted by both the cold load and the page
+    // path. The page must cross them without panicking and leave the valid
+    // row live until its job completes.
+    timed_test!(refill_heavy_backlog_page_prunes_corrupt_rows, 60, {
+        let mut engine = make_engine("heavy-refill-corrupt");
+        let queue = Arc::new(heavy::HeavyQueue::new(16));
+        engine.heavy_queue = Some(Arc::clone(&queue));
+        queue.push(
+            1,
+            99,
+            heavy::HeavyKind::PhotoAnalyze,
+            PathBuf::from("live.jpg"),
+        );
+        state::heavy_pending_put(engine.state.as_ref(), 1, 10, Path::new("a.jpg")).unwrap();
+        engine
+            .state
+            .put_batch(&[(b"h123".to_vec(), b"corrupt-key".to_vec())])
+            .unwrap();
+        engine
+            .refill_heavy_backlog()
+            .expect("page with a corrupt row");
+        assert_eq!(queue.len(), 2, "the valid row still loads");
+        assert!(
+            engine.state.get(b"h123").unwrap().is_none(),
+            "the malformed key is pruned"
+        );
+        assert!(
+            engine
+                .state
+                .get(&state::heavy_pending_key(1, 10))
+                .unwrap()
+                .is_some(),
+            "a valid row stays durable until the job lands"
+        );
+    });
+
+    // KI-2026-11-01-10 observability: the status must expose the live queue's
+    // eviction counter, so a growing number is visible instead of inferred.
+    timed_test!(
+        index_status_reports_dropped_oldest_from_the_live_queue,
+        60,
+        {
+            let mut engine = make_engine("index-status-dropped");
+            let queue = Arc::new(heavy::HeavyQueue::new(2));
+            engine.heavy_queue = Some(Arc::clone(&queue));
+            let mut evicted = 0;
+            for offset in 0..3u64 {
+                let (_, dropped) = queue.push(
+                    1,
+                    100 + offset,
+                    heavy::HeavyKind::PhotoAnalyze,
+                    PathBuf::from("live.jpg"),
+                );
+                if dropped.is_some() {
+                    evicted += 1;
+                }
+            }
+            assert_eq!(evicted, 1, "the third push evicts the oldest job");
+            assert_eq!(queue.dropped_oldest(), 1);
+            let status = engine.index_status().expect("index status");
+            assert_eq!(status.heavy_dropped_oldest, 1);
+            assert_eq!(status.heavy_in_flight, 0);
+        }
+    );
 
     timed_test!(restart_reloads_business_projection, 60, {
         let dir = tmp_dir("ps-engine", "restart");

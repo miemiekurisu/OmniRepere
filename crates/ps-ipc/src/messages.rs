@@ -837,6 +837,12 @@ pub struct IndexStatus {
     /// Trailing additive field.
     #[serde(default)]
     pub idle_probe_interval_secs: u64,
+    /// KI-2026-11-01-10: jobs evicted from the bounded heavy queue under cap
+    /// pressure in this process. A growing value means the live scan outran
+    /// the worker; affected roots were armed for reconcile. Trailing
+    /// additive field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub heavy_dropped_oldest: u64,
 }
 
 /// `heavy_enabled` defaults to `true`: an all-zero status must never read as
@@ -875,6 +881,7 @@ impl Default for IndexStatus {
             idle_wait: false,
             cpu_busy_percent: None,
             idle_probe_interval_secs: 300,
+            heavy_dropped_oldest: 0,
         }
     }
 }
@@ -4415,6 +4422,7 @@ mod tests {
                 idle_wait: false,
                 cpu_busy_percent: Some(12),
                 idle_probe_interval_secs: 300,
+                heavy_dropped_oldest: 41,
             },
         };
         let resp_back: Response =
@@ -4470,6 +4478,7 @@ mod tests {
             idle_wait: true,
             cpu_busy_percent: Some(255),
             idle_probe_interval_secs: 3_600,
+            heavy_dropped_oldest: u64::MAX,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);

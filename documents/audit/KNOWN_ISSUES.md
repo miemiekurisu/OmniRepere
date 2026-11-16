@@ -25,7 +25,7 @@
 | KI-2026-11-01-07 | `indexd.log` 每 1 MB 轮转，索引累计进度无法回溯 | P2 | 已记录（未修改） |
 | KI-2026-11-01-08 | heavy 队列无按对象状态查询，且深度被截断，"该文件是否已分析"不可判定 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-09 | `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出 | P3 | 已记录（未修改） |
-| KI-2026-11-01-10 | heavy 队列饱和期间 `refill_heavy_backlog` 永不触发，且丢弃计数不可观测 | P1 | 已记录（未修改） |
+| KI-2026-11-01-10 | heavy 队列饱和期间 `refill_heavy_backlog` 永不触发，且丢弃计数不可观测 | P1 | 已修复（2026-11-16，见同节「修复记录」） |
 | KI-2026-11-01-11 | `search` 的尺寸/时间过滤无条件返回空结果 | P1 | 已修复（2026-11-16，见同节「实施记录」） |
 | KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已修复并验证（2026-11-09，采样精确去重通道；UAT 215 MiB 副本折叠 n=1。近似折叠仍见 KI-13 剩余项） |
 | KI-2026-11-01-13 | 大体积媒体去重修复方案（a 层三要素筛查 + b 层头/尾 64 KiB XXH3-128 判定） | P1 | 已实施并验证（2026-11-09：a/b 双层精确去重落地、新增 production 行覆盖 100%；视频近似折叠按用户指示延后） |
@@ -686,7 +686,7 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
 
 - 严重性：P1（用户可见"深度分析永不完成"，且无法观测）
 - 发现时间：2026-11-01 16:58 CST
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-16）**
 
 ### 现象
 
@@ -735,6 +735,17 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
 
 `crates/ps-engine/src/lib.rs:10586`、`crates/ps-engine/src/heavy.rs:109-203,318`、
 `crates/ps-engine/src/service.rs:713-716`。
+
+### 修复记录（2026-11-16）
+
+- 回填改为低水位触发：`refill_heavy_backlog()` 在队列长度低于 `HEAVY_QUEUE_LOW_WATER`（`HEAVY_QUEUE_CAP / 2`）时执行一页回填；队列完全空闲（`is_empty() && in_flight_len() == 0`）仍走原有冷启动 `load_heavy_pending`，保留超容量 reconcile 兜底。
+- 新增 `refill_heavy_backlog_page()`：以固定 17 字节 `b'h'` 键为游标，每页最多 `HEAVY_REFILL_PAGE = 1024` 行且不超过队列余量；只在确有进展时推进游标。in-flight 行会阻断推进（其 durable 记录尚未删除，跳过会把工作搁置到下一次冷启动）；损坏行删除后可越过。
+- 大写扩展名（`.MP4` / `.MKV`）仍路由到 `VideoAnalyze`，与冷启动路径一致。
+- `IndexStatus` 增加 `heavy_dropped_oldest: u64`（wire v34 → v35，additive，`#[serde(default)]`）；`index-status` 与 GUI 协议常量同步，golden wire fixtures 重新生成。
+- 游标仅在冷却启动路径 `reset_heavy_refill_cursor()` 重置，避免每 tick 重扫已入队前缀。
+- 新增测试：`refill_heavy_backlog_low_water_gate_skips_the_state_store`、`refill_heavy_backlog_page_resumes_after_the_last_scanned_key`、`refill_heavy_backlog_page_never_crosses_an_in_flight_row`、`refill_heavy_backlog_page_prunes_corrupt_rows`、`index_status_reports_dropped_oldest_from_the_live_queue`；连同既有 heavy backlog 8 项，定向运行 13/13 通过。
+- 回归：`cargo test -p ps-engine -p ps-ipc -p ps-cli` 全通过（ps-engine 1133 单元 + 3 集成；ps-ipc 110 + 4 golden；ps-cli 51）；`cargo clippy --workspace --all-targets --all-features -D warnings` 无警告；`--logic-probe --case protocol` 901/901、`--case launchersession` 7/7。
+- 索引/持久化结构未改变，不需要重索引。
 
 ---
 

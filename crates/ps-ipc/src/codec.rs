@@ -81,7 +81,10 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// the index could not extract stops answering `NoText` (KI-2026-11-16-02).
 /// Additive: the variant is appended after `Unsupported`, so every pre-v34
 /// ordinal is unchanged, and a v33 daemon never emits it.
-pub const PROTOCOL_MINOR: u16 = 34;
+/// v35: adds the trailing `IndexStatus.heavy_dropped_oldest` counter so
+/// the heavy-lane cap evictions behind KI-2026-11-01-10 are observable.
+/// Additive: a v34 peer ignores the tail.
+pub const PROTOCOL_MINOR: u16 = 35;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -346,7 +349,8 @@ mod tests {
     // v32 adds `DocumentPreviewSegment.geometry` (PR-5.2); v33 adds the
     // preview-cancel request (MSG 106) and the trailing idle-gate status
     // fields (KI-2026-11-14-01/05); v34 adds the trailing
-    // `PreviewStatus::ExtractSkipped` variant (KI-2026-11-16-02).
+    // `PreviewStatus::ExtractSkipped` variant (KI-2026-11-16-02); v35
+    // adds the trailing `IndexStatus.heavy_dropped_oldest` counter.
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -358,7 +362,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x22, 0x00, // protocol_minor = 34 (v34: ExtractSkipped preview status), LE
+                0x23, 0x00, // protocol_minor = 35 (v35: heavy_dropped_oldest tail), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

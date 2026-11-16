@@ -502,7 +502,9 @@ namespace omni::ipc::wire
     // idle-policy tail on `IndexStatus`; decoders gate that tail on this floor.
     // v34 appends `DocumentPreviewStatus::ExtractSkipped` after `Unsupported`,
     // so every pre-v34 ordinal is unchanged and a v33 daemon never sends it.
-    inline constexpr std::uint16_t ProtocolMinor = 34;
+    // v35 appends the trailing `IndexStatus.heavy_dropped_oldest` counter
+    // (KI-2026-11-01-10); the decoder ignores the tail on older daemons.
+    inline constexpr std::uint16_t ProtocolMinor = 35;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not
