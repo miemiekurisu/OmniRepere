@@ -8988,14 +8988,32 @@ impl Engine {
             return Ok((generation, hits));
         }
 
-        let chunks = identity::duplicates_of(
-            self.state.as_ref(),
-            root_id,
-            object_id,
-            top_k,
-            indexer::DIFF_CHUNK_ROWS,
-        )
-        .map_err(|e| e.to_string())?;
+        // Object-only form (ADR-IPC-WIRE-003 / PR-2 family): the search wire
+        // carries no root id, so a caller that only saw a hit row knows just
+        // the object. `ObjectId` is derived from the physical path, so exactly
+        // one live root can own the row; the scan below is bounded by the
+        // registered root count and ordered by root id, mirroring
+        // `preview_state_row`. A root that does not own the object answers
+        // from an immediate key lookup, so only the owning root scans.
+        let roots = if root_id == 0 {
+            self.live_root_ids()
+        } else {
+            vec![root_id]
+        };
+        let mut chunks = Vec::new();
+        for root in roots {
+            chunks = identity::duplicates_of(
+                self.state.as_ref(),
+                root,
+                object_id,
+                top_k,
+                indexer::DIFF_CHUNK_ROWS,
+            )
+            .map_err(|e| e.to_string())?;
+            if !chunks.is_empty() {
+                break;
+            }
+        }
         let hits = chunks
             .into_iter()
             .map(|(candidate, _ino, path)| {
@@ -10081,7 +10099,7 @@ impl Engine {
                 .map(|row| row.map(|record| (root_id, record)))
                 .map_err(|e| format!("document state read: {e}"));
         }
-        for root in self.preview_root_ids() {
+        for root in self.live_root_ids() {
             match state::state_get(self.state.as_ref(), root, object_id) {
                 Ok(Some(record)) => return Ok(Some((root, record))),
                 Ok(None) => {}
@@ -10092,8 +10110,8 @@ impl Engine {
     }
 
     /// Live root ids in deterministic order, for the bounded `root_id == 0`
-    /// resolution above.
-    fn preview_root_ids(&self) -> Vec<u64> {
+    /// resolutions: preview state rows and duplicate lookups.
+    fn live_root_ids(&self) -> Vec<u64> {
         let Ok(store) = ps_business::BusinessStore::open(&self.business_path) else {
             return Vec::new();
         };
@@ -15300,7 +15318,29 @@ mod tests {
     fn duplicate_endpoint_falls_back_to_identity_plane_without_group_row() {
         let engine = make_engine("duplicate-endpoint-fallback");
         let content_hash = [18u8; 32];
-        let rows = [(1u64, 20u64, b"/r/a.txt".as_slice()), (1, 21, b"/r/b.txt")];
+        put_identity_rows(
+            &engine,
+            content_hash,
+            &[(1, 20, b"/r/a.txt"), (1, 21, b"/r/b.txt")],
+        );
+
+        let (_, hits) = engine
+            .duplicates(1, 20, 10)
+            .expect("identity-plane fallback");
+        assert_eq!(
+            hits.iter().map(|hit| hit.object_id).collect::<Vec<_>>(),
+            vec![21],
+            "the identity plane still answers when no content group exists"
+        );
+        assert_eq!(hits[0].kind, "duplicate");
+        assert_eq!(hits[0].name, "b.txt");
+        assert_eq!(hits[0].path, "/r/b.txt");
+    }
+
+    /// Identity rows for one root, all carrying the same confirmed content
+    /// hash. Shared by the duplicate-endpoint tests so every case walks the
+    /// same encode path as ingest.
+    fn put_identity_rows(engine: &Engine, content_hash: [u8; 32], rows: &[(u64, u64, &[u8])]) {
         let batch: Vec<(Vec<u8>, Vec<u8>)> = rows
             .iter()
             .map(|(root_id, object_id, path)| {
@@ -15318,18 +15358,60 @@ mod tests {
             })
             .collect();
         engine.state.put_batch(&batch).expect("identity rows");
+    }
+
+    /// PR-2 family: `root_id == 0` means "the caller only knows the object".
+    /// The engine must resolve the owning live root instead of failing the
+    /// whole lookup, and an object no live root owns must answer empty rather
+    /// than error (a concurrent removal is not a protocol violation).
+    #[test]
+    fn duplicate_endpoint_resolves_owning_root_from_object_only_form() {
+        let engine = make_engine("duplicate-endpoint-root-zero");
+        let content_hash = [19u8; 32];
+        let root = register_source_root(&engine, "D:\\dup-root", "dup-root");
+        put_identity_rows(
+            &engine,
+            content_hash,
+            &[
+                (root, 30, b"/r/a.txt"),
+                (root, 31, b"/r/b.txt"),
+                (root, 32, b"/r/c.txt"),
+            ],
+        );
 
         let (_, hits) = engine
-            .duplicates(1, 20, 10)
-            .expect("identity-plane fallback");
+            .duplicates(0, 30, 10)
+            .expect("object-only form resolves the owning root");
         assert_eq!(
             hits.iter().map(|hit| hit.object_id).collect::<Vec<_>>(),
-            vec![21],
-            "the identity plane still answers when no content group exists"
+            vec![31, 32],
+            "both copies of the same content must come back"
         );
-        assert_eq!(hits[0].kind, "duplicate");
-        assert_eq!(hits[0].name, "b.txt");
-        assert_eq!(hits[0].path, "/r/b.txt");
+
+        // top_k bounds the answer even in the resolved-root path.
+        let (_, one) = engine
+            .duplicates(0, 30, 1)
+            .expect("object-only form honours top_k");
+        assert_eq!(one.len(), 1);
+
+        // An object none of the live roots owns is an empty answer, not an
+        // error: the row may simply have been removed since the caller saw it.
+        let (_, none) = engine
+            .duplicates(0, 9_999, 10)
+            .expect("unknown object answers empty");
+        assert!(none.is_empty());
+
+        // With no registered root at all the lookup degrades to empty too.
+        let bare = make_engine("duplicate-endpoint-root-zero-no-roots");
+        put_identity_rows(
+            &bare,
+            content_hash,
+            &[(1, 30, b"/r/a.txt"), (1, 31, b"/r/b.txt")],
+        );
+        let (_, orphan) = bare
+            .duplicates(0, 30, 10)
+            .expect("unregistered root set answers empty");
+        assert!(orphan.is_empty());
     }
 
     #[test]

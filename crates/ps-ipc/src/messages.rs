@@ -2013,8 +2013,23 @@ impl Request {
                 action: IndexAction::RescanRoot(id),
             } => validate_positive_id(*id),
             Request::IndexControl { .. } => Ok(()),
-            Request::Duplicates { root_id, top_k, .. }
-            | Request::SimilarTo { root_id, top_k, .. }
+            // Object-only form (ADR-IPC-WIRE-003 / PR-2): the search wire
+            // carries no root id, so a preview fallback may only know the
+            // object. The engine resolves the owning live root; a zero object
+            // id is still a caller bug. Every root-plane family below keeps
+            // requiring a real root id.
+            Request::Duplicates {
+                object_id, top_k, ..
+            } => {
+                if *object_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                Ok(())
+            }
+            Request::SimilarTo { root_id, top_k, .. }
             | Request::PhotoSimilar { root_id, top_k, .. }
             | Request::PhotoDupes { root_id, top_k }
             | Request::VideoSimilar { root_id, top_k, .. } => {
@@ -3328,6 +3343,90 @@ mod tests {
         );
     }
 
+    /// ADR-IPC-WIRE-003 / PR-2 family: the search wire carries no root id, so
+    /// `Duplicates` must accept an object-only request, while a zero object id
+    /// is still a caller bug. The four root-plane siblings keep requiring a
+    /// real root id, and every `top_k` edge stays bounded.
+    #[test]
+    fn duplicates_validates_object_only_form_and_bounds_top_k() {
+        let req = Request::Duplicates {
+            root_id: 0,
+            object_id: 42,
+            top_k: 10,
+        };
+        assert_eq!(message_type_of_request(&req), MSG_DUPLICATES);
+        assert_eq!(expected_response_type(&req), MSG_DUPLICATE_LIST);
+        let bytes = postcard::to_allocvec(&req).unwrap();
+        assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), req);
+        assert_eq!(
+            req.validate().map_err(|_| ()),
+            Ok(()),
+            "object-only duplicate lookups are the preview fallback"
+        );
+
+        // Boundary ladder: 1 / MAX_TOP_K accepted, 0 and MAX_TOP_K + 1 rejected.
+        for top_k in [1, MAX_TOP_K] {
+            assert!(
+                Request::Duplicates {
+                    root_id: 0,
+                    object_id: 42,
+                    top_k,
+                }
+                .validate()
+                .is_ok(),
+                "top_k {top_k} is inside the bound"
+            );
+        }
+        for top_k in [0, MAX_TOP_K + 1] {
+            assert!(matches!(
+                Request::Duplicates {
+                    root_id: 0,
+                    object_id: 42,
+                    top_k,
+                }
+                .validate(),
+                Err(RequestValidationError::TopKTooLarge(_))
+            ));
+        }
+        assert!(matches!(
+            Request::Duplicates {
+                root_id: 0,
+                object_id: 0,
+                top_k: 1,
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        ));
+        // A real root id keeps working unchanged.
+        assert!(
+            Request::Duplicates {
+                root_id: 7,
+                object_id: 42,
+                top_k: 10,
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // The root-plane siblings still refuse the object-only form.
+        for bad in [
+            Request::SimilarTo {
+                root_id: 0,
+                object_id: 42,
+                top_k: 10,
+            },
+            Request::PhotoSimilar {
+                root_id: 0,
+                object_id: 42,
+                top_k: 10,
+            },
+        ] {
+            assert!(matches!(
+                bad.validate(),
+                Err(RequestValidationError::EmptyPath)
+            ));
+        }
+    }
     #[test]
     fn root_status_hash_stats_roundtrip() {
         let status = RootStatus {

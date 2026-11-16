@@ -139,6 +139,9 @@ enum Command {
     Reindex,
     /// List confirmed duplicate files of one indexed object (full BLAKE3
     /// under the hash cap, else the oversized head/tail sample identity).
+    ///
+    /// root_id: 0 is the object-only form: the daemon resolves the owning
+    /// live root, because the search wire carries no root id.
     Duplicates {
         root_id: u64,
         object_id: ObjectKey,
@@ -1945,6 +1948,8 @@ fn resolve_preview_hit(conn: &mut ps_ipc::Connection, path: &str) -> anyhow::Res
         let Some(representative) = page.iter().find(|hit| hit.object_id == *object_id) else {
             continue;
         };
+        // Object-only form: the search wire carries no root id, so the
+        // daemon resolves the owning live root for this object (PR-2 family).
         match conn.request(Request::Duplicates {
             root_id: 0,
             object_id: *object_id,

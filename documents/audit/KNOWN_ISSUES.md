@@ -3084,7 +3084,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   - 数据兼容：仅 wire minor + 预览终态语义变化，**无需重索引**。
   - 遗留风险：`doc-preview` 失败文本曾出现
     `4 duplicate group(s) expanded, last rejected: invalid request: EmptyPath`，
-    与本项修复无关，尚未定位，需单独建项跟踪。
+    已定位到根因并按 KI-2026-11-16-05 修复（Request::Duplicates 的 object-only 形式曾被 IPC 校验拒绝）。
 
 ## KI-2026-11-16-03 — DocumentPreview 请求帧不含 `index_generation`（设计确认）
 
@@ -3131,3 +3131,39 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 **残留风险**：`content::extract` 是同步解析（`crates/ps-engine/src/lib.rs:10690`），在途解析不能被 deadline / cancel 中途打断；取消只在解析返回后检查（`:10687`、`:10696`）。单槽位把“并发解析风暴”降为“最多一个在途解析”，但单个超大文档仍可能占住该槽位直到解析结束。
 
 **验收要点**：并发预览时第二个请求降级而不排队；槽位在任何退出路径都归还；`MAX_ACTIVE_PREVIEWS = 64` 语义不变（`:1815`）。
+
+## KI-2026-11-16-05 — `Duplicates` 的 object-only 形式被 IPC 校验一律拒绝（doc-preview 复制组回退永久失败）
+
+- 严重性：P2（预览回退路径对任何“只拿到 object_id 的调用者”永久失败；不影响主索引与搜索）
+- 发现时间：2026-11-16（KI-2026-11-16-02 落地复验时，`doc-preview` 失败文本 `4 duplicate group(s) expanded, last rejected: invalid request: EmptyPath`）
+- 状态：**已修复（2026-11-16）**；不改 IPC wire，复用既有 `root_id = 0` 语义
+
+**现象**：`ps.exe doc-preview <PATH>` 在词法查询（exact / prefix / hash 等）全部失败后，会用命中的候选 `object_id` 发 `Request::Duplicates { root_id: 0, object_id, top_k }` 做“自有副本”回退。该请求被 daemon 校验层拒绝为 `invalid request: EmptyPath`，回退因此永远无效，最终报 `no indexed row matches`——文件确实在索引里，但预览解析不到它。
+
+**根因**：
+1. `crates/ps-ipc/src/messages.rs`（修复前 `:2016-2028`）：`Duplicates | SimilarTo | PhotoSimilar | PhotoDupes | VideoSimilar` 被同一 match 分支覆盖，`root_id == 0` 一律 `Err(EmptyPath)`。
+2. `SearchHit`（`messages.rs:586-619`）不携带 `root_id`，搜索 wire 也没有根字段；CLI 从命中行只能拿到 `object_id`，因此只能发 `root_id = 0`。
+3. 引擎 `fn duplicates`（`crates/ps-engine/src/lib.rs:8955`）在 dup plane 命中 `view.pointer(object_id)` 时本就不用 `root_id`；只有落到 identity 回退（`identity::duplicates_of`）才需要真实根。即校验层比实现更难用。
+
+**方案对比**：
+| 方案 | 做法 | 评价 |
+| --- | --- | --- |
+| A. CLI 侧先 `ListRoots` 再按路径前缀匹配 | 每次回退多一次 IPC + 一次前缀匹配 | 需处理 UNC / 长路径 / 大小写 / 并列根的歧义，且把根解析权威留在客户端 |
+| B. 给 `SearchHit` 加 `root_id` | 改 wire | 扩大协议面；`ObjectId` 已由物理路径派生，天然唯一，收益不足 |
+| C. **daemon 侧按对象反查活根（选定）** | 校验放行 `Duplicates` 的 object-only 形式；引擎按注册根顺序逐根查 identity | 与 PR-2 预览 `preview_state_row(root_id == 0)` 同构；非拥有根只做一次 key 查询，代价 O(根数) |
+
+**收口实现**：
+- `crates/ps-ipc/src/messages.rs`：`Duplicates` 单独成一支——`object_id == 0` → `InvalidId(0)`；`top_k` 仍按 `0` / `> MAX_TOP_K` 拒绝；其余四族保持 `EmptyPath`。
+- `crates/ps-engine/src/lib.rs`：`duplicates()` 的 identity 回退改为 `root_id == 0 → self.live_root_ids()` 逐根调用 `identity::duplicates_of`，取第一个非空结果；所有根都为空则返回空列表（并发删除不是协议违规）。helper `preview_root_ids` 更名 `live_root_ids`（预览状态行与复制组共用），doc 注释同步。
+- `apps/ps-cli/src/main.rs`：`Command::Duplicates` 的文档与预览回退点补注“`root_id: 0` 为 object-only 形式，daemon 反查活根”。
+
+**测试**：
+- `ps-ipc`：新增 `duplicates_validates_object_only_form_and_bounds_top_k`（wire id / roundtrip；`root_id=0, object>0` 通过；`object=0` → `InvalidId(0)`；`top_k` = 1 与 `MAX_TOP_K` 通过，0 与 `MAX_TOP_K+1` → `TopKTooLarge`；`SimilarTo` / `PhotoSimilar` 的 `root_id=0` 仍 `EmptyPath`）。`cargo test -p ps-ipc` → 109 + 4 passed。
+- `ps-engine`：新增 `duplicate_endpoint_resolves_owning_root_from_object_only_form`（注册根 + 三条同内容 identity 行 → `duplicates(0, 30, 10)` 返回 `[31, 32]`；`top_k=1` 返回 1 条；未知 object 返回空而非错误；零根 registry 返回空）。identity 行构造收敛为 `put_identity_rows` helper，旧 fallback 用例改用同一路径。
+- 回归：`cargo test -p ps-engine --lib duplicate_endpoint` → 3 passed；`--lib document_preview` → 49 passed；`cargo test -p ps-cli` → 全通过；`cargo fmt --all -- --check` 与 `cargo clippy -p ps-ipc -p ps-engine -p ps-cli --all-targets --all-features -- -D warnings` 通过。
+
+**数据兼容**：不改 wire、不改索引结构，**无需重索引**。
+
+**残留风险**：`root_id == 0` 时按根数量线性尝试；根数受配置上限约束（当前实例 6 个），非拥有根只做一次 identity key 查询，不扫描。若未来根数量级增长，应建立 “object → root” 直接映射。
+
+**验收要点**：staging 重新编译后，对 KI-2026-11-16-02 的两个超大 PDF 以及 `cb369a9d88f52d84…` 组的副本执行 `doc-preview`，失败文本里不应再出现 `last rejected: invalid request: EmptyPath`；`content_group` 命中同一副本时仍返回 `status=Ok source=Reparse`。
