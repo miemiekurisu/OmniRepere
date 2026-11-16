@@ -86,12 +86,12 @@ function Invoke-PsCli {
     $startInfo.RedirectStandardError = $true
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
-    $startInfo.ArgumentList.Add($config)
-    foreach ($arg in $Arguments) { $startInfo.ArgumentList.Add($arg) }
+    $startInfo.Arguments = '"' + $config.Replace('"', '\"') + '"'
+    foreach ($arg in $Arguments) { $startInfo.Arguments += ' "' + $arg.Replace('"', '\"') + '"' }
     $proc = [System.Diagnostics.Process]::Start($startInfo)
     try {
         if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
-            try { $proc.Kill($true) } catch { }
+            try { $proc.Kill() } catch { }
             return @()
         }
         $stdout = $proc.StandardOutput.ReadToEnd()
@@ -118,6 +118,14 @@ function Get-IndexStatus {
     } catch { return $null }
 }
 
+function Get-StatusInt {
+    param($Fields, [string]$Name)
+    if ($null -eq $Fields -or -not $Fields.ContainsKey($Name)) { return [int64]0 }
+    $parsed = [int64]0
+    if ([int64]::TryParse([string]$Fields[$Name], [ref]$parsed)) { return $parsed }
+    return [int64]0
+}
+
 function Get-Models {
     try {
         $out = @(Invoke-PsCli @('models'))
@@ -132,7 +140,10 @@ if ($IncludeRotatedLogs) { $logNames += 'indexd.log.1' }
 
 $offsets = @{}
 if (-not $FullLogScan -and (Test-Path $stateFile)) {
-    try { $offsets = Get-Content $stateFile -Raw | ConvertFrom-Json -AsHashtable } catch { $offsets = @{} }
+    try {
+        $parsed = Get-Content $stateFile -Raw | ConvertFrom-Json
+        foreach ($property in $parsed.PSObject.Properties) { $offsets[$property.Name] = $property.Value }
+    } catch { $offsets = @{} }
 }
 if ($offsets.Count -eq 0) {
     foreach ($log in $logNames) {
@@ -224,9 +235,9 @@ while ($true) {
         if ($null -ne $status) {
             "$now,$($status['object_docs']),$($status['content_docs']),$($status['pending']),$($status['heavy']),$($status['heavy_in_flight']),$($status['heavy_done']),$($status['parse_failures']),$($status['census_settled']),$($status['paused']),$($status['extract_errors_session'])" |
                 Add-Content $indexCsv -Encoding utf8
-            $pending = [int64]($status['pending'] ?? 0)
-            $heavy = [int64]($status['heavy'] ?? 0)
-            $inflight = [int64]($status['heavy_in_flight'] ?? 0)
+            $pending = Get-StatusInt $status 'pending'
+            $heavy = Get-StatusInt $status 'heavy'
+            $inflight = Get-StatusInt $status 'heavy_in_flight'
             if ($pending -eq 0 -and $heavy -eq 0 -and $inflight -eq 0 -and $status['census_settled'] -eq 'true' -and $status['paused'] -eq 'false') {
                 $idleStreak++
             } else {
