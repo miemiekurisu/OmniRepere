@@ -250,3 +250,48 @@ mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求
 3. 不改变 tick 语义，不改变索引/IPC 结构，不修改 `third_party/tantivy`。
 
 目标是 <0.5% 单核、<0.2 MB/s；当前值仍为该目标的约 2–5 倍，不阻塞 RC。
+
+## 15. 6 项后补要求二次复验（2026-11-16 16:38 CST，当前 staging 制品）
+
+触发：用户提醒「不要漏掉 6 项后补要求，包括右键菜单之类的」。本节不复用 §5 的旧结论，直接在**当前正在运行的** staging 制品上重跑全部探针。
+
+| 项 | 值 |
+| --- | --- |
+| 制品 | `_tmp/staging/OmniRepere/Release/OmniRepere.exe`，构建 2026-11-16 11:45:23 |
+| SHA-256 | `B4AAC46D32C24A048258B73254A0E61695EA03DFFC28F9F8F9E6C2F72C3F11AE` |
+| 活体进程（未重启） | `OmniRepere` 91208 · `personal-indexd` 17596 · `personal-queryd` 124660 · `personal-searchd` 85144（启动 14:08:41–14:08:45） |
+| 探针方式 | `--logic-probe --case <case> --out <file>` 与 `--shell-probe --case resultmenu-native --out <file>`；在任何 XAML 之前返回，不创建窗口、不连接 daemon、不操作真实键鼠 |
+| 原始输出 | `_tmp/probe/recheck-20261116/recheck-<case>.txt` |
+
+### 15.1 逐 case 结果（合计 48578 条断言，0 失败）
+
+| case | passed | failed | exit |
+| --- | ---: | ---: | ---: |
+| preferences | 112 | 0 | 0 |
+| resultmenu | 10401 | 0 | 0 |
+| resultmenu-native（shell-probe） | 27 | 0 | 0 |
+| duplicate | 256 | 0 | 0 |
+| duplicateactions | 35296 | 0 | 0 |
+| expcache | 1019 | 0 | 0 |
+| docpreview | 84 | 0 | 0 |
+| rownavigation | 67 | 0 | 0 |
+| statusline | 1316 | 0 | 0 |
+
+### 15.2 要求 → 证据映射
+
+| # | 用户要求 | 端到端证据 |
+| --- | --- | --- |
+| 1 | 高级「只在空闲时索引」：开启时系统 CPU<30% 才索引；关闭时 <90% 仍持续索引；探测间隔 5 min | `preferences` 112/0，断言覆盖默认值、30%/90% 阈值、300 s 探测间隔与开关持久化 |
+| 2 | 父行右键「多文件操作」→ 二级菜单「删除其他重复」「删除全部（包括当前文件）」 | `resultmenu` 10401/0（含 512 组位组合属性测试）+ `resultmenu-native` 27/0，真实 `CreatePopupMenu`/`MF_POPUP` 结构断言：父菜单 7 项、分组标签「多文件操作」、分隔线位置、两个动词 ID |
+| 3 | 副本行右键「删除当前文件」，删除后不自动合拢折叠组 | `resultmenu`/`resultmenu-native` 菜单项存在；`duplicateactions` 35296/0 覆盖删除动作语义与「仅父行消失才清 pin」的展开保持规则 |
+| 4 | 「另有 X 个文件」点击在原位展开，不跳回主列表 | `expcache` 1019/0 |
+| 5 | 预览可取消 + 活跃预览上限 64 | `docpreview` 84/0 |
+| 6 | 预览墙钟 2500 ms，钳制区间 [1000, 5000] | `docpreview` 84/0，含 999→1000、5001→5000 边界 |
+
+附加回归（同批跑完）：`rownavigation` 67/0（右键锚点=鼠标所指物理行，KI-2026-11-01-14）、`duplicate` 256/0、`statusline` 1316/0。
+
+### 15.3 结论与唯一人工项
+
+- 6 项后补要求在**当前 staging 制品**上全部通过，且运行中的 GUI 与该制品字节一致（SHA-256 相同），因此不是「源码有、制品没有」。
+- **唯一需要人工 30 秒验收的仍是第 3 项**：在重复组内右键某个副本 → 删除当前文件 → 确认组保持展开、剩余副本仍可见、不自动合拢。探针覆盖了菜单项与动作语义，但真实鼠标路径需用户确认。
+- 本轮未改动任何 production code，未重启进程，未触碰索引。
