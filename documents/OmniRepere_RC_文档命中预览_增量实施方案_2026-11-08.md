@@ -112,7 +112,7 @@ XLSX：旧索引显示 `电子表格内容 · “……”`；未来能证明 sh
 - **PR-1（RC 低风险）**：`Insights.cpp::BuildQuickLook/BuildMatches` 文档类型化说明、片段多条展示、证据同步、保留现有固定预览栏；无渲染器、无索引变更。
 - **PR-2（RC 有界请求）**：追加 `DocumentPreview(TextContext)` IPC + 查询端低优先级文档预览 worker；索引有真实 locator 优先，否则保守回退。`ps-ipc` postcard 版本、C++ 解码器、golden fixtures 一起修改。
 - **PR-3（RC 或稳定后）**：Windows 单页 PDF 原版面渲染 PoC；使用 `Windows.Data.Pdf` 异步 API，独立于搜索/UI 线程，精确 page-N；通过内存、异常、跨文件兼容性测试后开启。
-- **PR-4（vNext）**：PPTX 真实幻灯片顺序、`slide-N` index locator、段级文本 offset sidecar；可选本地 Shell Preview Handler 原版面预览。
+- **PR-4（vNext）**：PPTX 真实幻灯片顺序、`slide-N` index locator、段级文本 offset sidecar；可选本地 Shell Preview Handler 原版面预览。状态（2026-11-16 核实）：`slide-N` 顺序与 locator **已交付**（`crates/ps-engine/src/office.rs:723` `extract_pptx_sections`，顺序取自 `ppt/presentation.xml` 的 `p:sldIdLst`，上限 `MAX_SLIDES=4096`，测试 `office.rs:3467-3681`）；仅 Shell Preview Handler 原版面预览仍为可选项。
 - **PR-5（vNext）**：DOCX 页级排版、XLSX sheet/cell、PDF 文本 bbox 与扫描 OCR bbox 的独立评测。若系统 Preview Handler 可用只作为增强，不能作为跨平台一致性的唯一依赖。
 
 验收样本：同一关键词在 PDF 第 1/17/80 页；PPTX 实际顺序不同于 ZIP 中顺序、含隐藏/重复及不按 `slideN.xml` 编号排序；DOCX 长文档；XLSX 数字/inline-string；PDF 扫描图、加密/破损；500MB 大文件、NAS 离线、快速 ↑↓/query 变更；文件改名/更新后缓存与证据失效。测 `first_result_ms`、`preview_text_p95`、`pdf_page_ready_p95`、峰值 RSS、后台 CPU core-seconds、I/O 字节、取消到实际负载结束时间，不能只看 UI 丢弃结果。

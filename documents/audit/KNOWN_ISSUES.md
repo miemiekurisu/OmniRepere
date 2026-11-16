@@ -2874,6 +2874,9 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
     objectId + 物理路径把 Active Result 放回所点物理行；不自动合拢重复组。
   - 语义：只删除 `anchor.path` 指向的物理文件；其他副本与组展开状态保持不变；
     失败提示含路径与原因，逐项报告。
+  - 复核记录（2026-11-16 19:46）：`PinCopyRowForMenu`（`apps/ps-gui-native/MainWindow.cpp:10472-10517`）先 `ShouldPinForContextMenu`，父行已折叠则拒绝；随后 `SetRowExpanded(parent, true, true)` 把 hover 展开升级为 pin，并按 objectId + 物理路径（先精确、后 normalize）把 Active Result 放回所点物理行；`SetRowExpanded`（`:6890-6923`）的 pin 展开只写 `pinnedObjectId`，折叠仅在 pin 匹配时清除。删除 worker（`:10937-10999`）对只读卷整批拒绝，Recycle 在 UI 线程外执行，成功后 `expansionCache.Clear()` 并在 generation 未变时重发搜索。
+  - 探针：`--logic-probe --case duplicateactions` 35,296 断言 / 0 失败（`_tmp/probe/six-followups-20261116d/duplicateactions.txt`）。
+  - 仍缺：真实鼠标一次人工验收（探针无法模拟指针命中物理行）。
 
 ## KI-2026-11-14-04 — “另有 X 个文件”点击不能展开全部重复
 

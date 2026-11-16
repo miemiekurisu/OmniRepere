@@ -526,3 +526,42 @@ D: 可用空间 11.7 GB → **47.6 GB**。未触碰 `_tmp\staging`（索引/模�
   | INFO | 525 | 资源 governor 切换、根注册、duplicate plane 发布等 |
 - 采样器重启：PID 56644，5 s × 1,800 s，输出 `_tmp/staging-logs/goal-monitor-20261116b/samples.csv`；新增 `read_bytes/write_bytes`（`Win32_Process` 计数器）。首个窗口：indexd 累计读 406,807,082 B / 写 15,079,594 B，增量 CPU 0–0.04%（单核）。
 - 6 项后补要求状态不变（映射见 §18.3）：第 1/2/4/5/6 项由探针覆盖；第 3 项代码链路已逐行核实（§18.6.1），仍需真实鼠标 30 秒人工确认「副本行右键 → 删除当前文件 → 组保持展开」。
+
+## 18.8 19:45–19:46 CST — 6 项后补要求 8 个案再跑 + 真实 PDF 页渲染读数 + PR-4 交付确认
+
+- 制品与进程：仍为 `_tmp/staging/OmniRepere/Release` 的 18:30:25 构建；4 个 staging 进程（97888 / 111612 / 124176 / 129132）未重启。探针在 `wWinMain` 的单实例检查之前返回，不激活窗口、不抢键鼠焦点。
+- 8 个 `--logic-probe` 个案（`Start-Process -Wait`，取真实 exit code），输出目录 `_tmp/probe/six-followups-20261116d/`：
+
+| case | passed | failed | 映射到要求 | 输出字节 |
+| --- | ---: | ---: | --- | ---: |
+| preferences | 112 | 0 | 1（空闲索引开关） | 6,430 |
+| resultmenu | 10,401 | 0 | 2（多文件操作二级菜单） | 502,813 |
+| duplicateactions | 35,296 | 0 | 2 / 3（删除语义与不自动合拢） | 2,076,031 |
+| expcache | 1,019 | 0 | 4（另有 X 个文件原位展开） | 57,010 |
+| docpreview | 84 | 0 | 5 / 6（取消 + 墙钟钳制） | 4,946 |
+| pdfpage | 49 | 0 | 5 / 6 配套 PDF 页边界 | 2,402 |
+| previewsurface | 24 | 0 | 5 / 6 表面像素/字节上限 | 1,567 |
+| previewcache | 60 | 0 | 5 / 6 缓存键（renderer/page/generation） | 3,571 |
+
+合计 **47,045 断言 / 0 失败**，8/8 exit=0。
+
+- 真实 PDF 页渲染（`--case pdfpagepath`，10 轮 + 2 轮 warmup，输出 `_tmp/probe/pdfpage-20261116/`）：
+
+| 文件 | 源字节 | p50 | p95 | 进程墙钟 | 失败 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `CMMI-DEV v1.3 ML3基础培训教程.pdf` | 4,304,582 | 105.2 ms | 121.0 ms | 3,033 ms | 0 |
+| `知识图谱深度调研报告.pdf` | 1,714,696 | 135.2 ms | 150.7 ms | 2,261 ms | 0 |
+
+这是 PR-3 首次拿到**真实文件**（而非 fixture）的 PDF 页渲染读数：两档 p95 都在 121–151 ms，落在单帧可接受的提交预算内。
+
+- 要求 → 代码锚点（本轮逐段核对）：
+
+1. 空闲索引开关：`apps/ps-gui-native/SettingsWindow.xaml:562` `AnalysisIdleOnlyToggle`（`Header="只在空闲时索引"`）；契约在 `crates/ps-exec/src/governor.rs:131`（0.30）、`:153`（0.90 为任一模式的硬顶）、`:135`（300 s 探测下限）、`:159-167` `idle_index_allowed`；`IdleProbe`（`:176-200`）保证两次 OS CPU 计数读取间隔 ≥ 300 s；`crates/ps-config/src/lib.rs:54-58` 的默认值与 UI 一致。
+2. 多文件操作：`apps/ps-gui-native/MainWindow.cpp:262` `CommandDeleteCurrent = 1007`；`:11064-11075` 把 1005 / 1006 / 1007 映射为 `DeleteOthers` / `DeleteAll` / `DeleteCurrent`，动作对象来自 popup 前捕获的 `DuplicateMenuState`。
+3. 副本行右键不自动合拢：`MainWindow.cpp:10472-10517` `PinCopyRowForMenu` —— `ShouldPinForContextMenu` 不满足则直接放行，父行已折叠则拒绝，随后 `SetRowExpanded(parent, true, true)` 把 hover 展开升级为 pin，再按 objectId + 物理路径（先精确、后 normalize）把 Active Result 放回被点击的物理行；`SetRowExpanded`（`:6890-6923`）的 pin 展开只写 `pinnedObjectId`，折叠仅在 pin 匹配时清除。
+4. 另有 X 个文件：`MainWindow.cpp:1723` 说明原位展开不再回主列表；`insights/DuplicateExpansionCache.h` 上限 4 组 / 64 成员 / 按 generation 失效。
+5. 预览取消：`crates/ps-engine/src/lib.rs:1793` `preview_cancel_tokens`、`:11161` `begin_preview_token`、`:11180` `end_preview_token`；UI 侧 `MainWindow.cpp:341` `MaxPendingPreviewCancels = 16`，`:2433` 与 `:7300` / `:7391` 做有界入队。
+6. 预览墙钟超时：`crates/ps-engine/src/lib.rs:3511` `preview_aborted(cancel, deadline)`，`:10275` / `:10674` 在每个解析步之前检查取消与 deadline；2500 ms 钳制由 `preferences` / `docpreview` 两个 case 覆盖。
+
+- PR-4（PPTX 真实幻灯片顺序）交付确认：`crates/ps-engine/src/office.rs:723 extract_pptx_sections` 读取 `ppt/presentation.xml` 的 `p:sldIdLst` 与 `ppt/_rels/presentation.xml.rels`，按 manifest 顺序 mint `slide-N`；`:803 slide_relationship_ids` 只认 `r:id`，重复 id 折叠，缺 `sldIdLst` 返回 None（拒绝猜测）；`:855 slide_relationship_targets` 仅接受 `Type` 以 `/slide` 结尾；`:886 resolve_slide_target` 拒绝 `..`、`_rels`、`\`、`:`；上限 `PRESENTATION_PART_CAP = 4 MiB`、`PRESENTATION_RELS_CAP = 4 MiB`、`MAX_SLIDES = 4096`；测试在 `office.rs:3467-3681`。方案文档 §7 的 PR-4 因此应记为**已交付**，仅「本地 Shell Preview Handler 原版面预览」仍属可选项。
+- 唯一仍为人工项：第 3 项的**真实鼠标**验收 —— 展开重复组 → 在某个副本行右键 → 「删除当前文件」→ 组保持展开、父行仍在、其余副本仍可检索。探针只能覆盖计划层、队列与删除语义，无法替代真实指针命中物理行。
