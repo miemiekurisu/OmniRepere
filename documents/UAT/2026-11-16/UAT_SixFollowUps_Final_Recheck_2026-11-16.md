@@ -508,3 +508,21 @@ D: 可用空间 11.7 GB → **47.6 GB**。未触碰 `_tmp\staging`（索引/模�
 - `apps/ps-gui-native/MainWindow.cpp:10972-10980`：成功后在 generation 未变时 `expansionCache.Clear()` 并重发搜索；只删副本时父行仍在，组保持展开（对应第 3 项）
 
 结论：6 项在 19:19 复跑后仍为 **55,213 + 27 断言 / 0 失败**；第 3 项的真实鼠标路径仍待人工确认。
+## 18.7 19:32 CST — 用户再次提醒后的第三次复跑 + `indexd.log` 按级别分级
+
+- 制品：仍是同一份 `OmniRepere.exe`（18:30:25，2,953,216 B）；4 个 staging 进程未重启（97888 / 111612 / 124176 / 129132）。
+- 探针（用 `Start-Process -Wait` 拿到真实 exit code）：
+  | case | passed | failed | exit | 输出 |
+  | --- | ---: | ---: | ---: | ---: |
+  | logic-probe all | 55,213 | 0 | 0 | 3,108,640 B |
+  | shell-probe resultmenu-native | 27 | 0 | 0 | 1,426 B |
+  输出目录 `_tmp/probe/goal-recheck-20261116c/`。
+- 工具坑（不是产品缺陷）：PowerShell 用 `& exe` 调用 GUI 子系统程序不会等待，`$LASTEXITCODE` 为空，会读到只写了 686 B 的半成品并误判；必须 `Start-Process -Wait` / `WaitForExit` 后再读文件。
+- `indexd.log` 分级：5597 行原始行合并多行消息后为 1,802 条记录（脚本 `_tmp/staging-logs/logscan-20261116/classify3.ps1`，原始输出同目录 `indexd-classification.txt`、`indexd-error-detail.txt`）：
+  | level | 条数 | 归类 |
+  | --- | ---: | --- |
+  | ERROR | 12 | 全部为 `notify::windows ReadDirectoryChangesW ...: 64`，即 KI-2026-11-14-07；时间 UTC 11-13/14/15 19:58:27/30/32（= CST 11-14/15/16 03:58），呈每日固定时点断连；本次 18:51 启动后的运行窗口 **0 条 ERROR** |
+  | WARN | 1,265 | 全部为 `lopdf::object` 字体编码回退（`InvalidEncodingDifferenceGlyph`、`DictKey("ToUnicode")`），PDF 解析良性降级 |
+  | INFO | 525 | 资源 governor 切换、根注册、duplicate plane 发布等 |
+- 采样器重启：PID 56644，5 s × 1,800 s，输出 `_tmp/staging-logs/goal-monitor-20261116b/samples.csv`；新增 `read_bytes/write_bytes`（`Win32_Process` 计数器）。首个窗口：indexd 累计读 406,807,082 B / 写 15,079,594 B，增量 CPU 0–0.04%（单核）。
+- 6 项后补要求状态不变（映射见 §18.3）：第 1/2/4/5/6 项由探针覆盖；第 3 项代码链路已逐行核实（§18.6.1），仍需真实鼠标 30 秒人工确认「副本行右键 → 删除当前文件 → 组保持展开」。

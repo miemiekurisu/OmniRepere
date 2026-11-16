@@ -2973,6 +2973,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   两条路径都必须保证：不形成忙循环、重建不重复入队、失败状态可在状态行观测为 `degraded`。
 - 验收要点：断开 SMB 后状态行可见 degraded；恢复网络后 watcher 重建且 `watch_degraded_roots` 归零；
   重建退避有上限，不形成忙循环；watcher 重建不触发重复入队。
+- **2026-11-16 19:32 CST 复核（按行首 level 正确分级）**：staging `indexd.log` 全量 1802 条记录中 `ERROR` 仅 12 条，全部是本条同一错误（4 个 UNC 根 × 3 天，日志时间 UTC 19:58:27 / 19:58:30 / 19:58:32，即 CST 11-14、11-15、11-16 的 03:58，呈每日固定时点断连特征）；18:51 启动后的本次运行窗口 **0 条 ERROR**。`WARN` 1265 条全部来自 `lopdf::object` 字体编码回退（`InvalidEncodingDifferenceGlyph` 与 `DictKey("ToUnicode")`），属 PDF 解析良性降级，不影响索引。结论：除本条已记录的 UNC watcher 缺陷外，日志中没有未归类的真实索引错误。分类脚本与原始输出：`_tmp/staging-logs/logscan-20261116/`。
 
 ## KI-2026-11-14-08 — 视频预览只有首帧封面与场景字幕，没有应用内播放/分段预览
 
