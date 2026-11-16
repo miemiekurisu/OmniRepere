@@ -50,6 +50,7 @@
 | KI-2026-11-16-04 | 文档解析并发闸门 MAX_CONCURRENT_PREVIEW_PARSES = 1 已存在，先前审计遗漏 | P3 | 已实现（提交 60e1bb3） |
 | KI-2026-11-16-06 | 空闲时 `personal-indexd` 持续读盘约 1.1 MB/s、约 1.3% 单核 | P3 | 已验收（2026-11-16，提交 3333d80；18:51 重启后 562 s 空闲实测 CPU 0.003% 单核、读 9.3 KB/s） |
 | KI-2026-11-16-07 | queryd 首次查询一次性装载约 +164 MB 且空闲后不回落 | P2 | 已记录（未修改） |
+| KI-2026-11-16-08 | 隐藏/关闭启动器后再次唤起仍保留上次查询词与结果列表 | P2 | 已修复（2026-11-16，见同节「实施记录」） |
 
 ---
 
@@ -3327,3 +3328,34 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 2. 视结果引入与 VLM 同类的空闲卸载策略（TTL + 内存压力）或显式释放映射；
 3. 验收目标：空闲 10 分钟后 Private 回落到启动值 ±32 MB，且下一次查询 P95 劣化不超过 10%；
 4. 不影响正确性、不改索引结构，**无需重索引**。
+
+---
+
+## KI-2026-11-16-08 — 隐藏/关闭启动器后再次唤起仍保留上次查询词与结果列表
+
+- 严重性：P2（用户可见状态误导；唤起的是一次新提问，却看起来像在回答旧问题）
+- 发现时间：2026-11-16 20:20 CST（用户验收反馈：查询后关闭，第二次唤起应清空搜索记录）
+- 状态：**已修复（2026-11-16）**
+
+**现象**：在启动器输入查询并拿到结果后，按 Esc/热键再次收起；下一次唤起时搜索框仍带着上次的词，结果列表也仍是上次的回答。用户要把旧词删光才相当于“新会话”，并且残留结果会被误读为本次输入的结果。
+
+**根因**：`HideLauncher()` 只做 `ShowWindow(SW_HIDE)` 与几何复位，没有把“会话”结束掉。搜索框文本是会话状态，隐藏没有清理它；`TextChanged` 也没有被触发，于是旧查询与旧结果在两个会话之间存活。
+
+**修复**：隐藏（无论 Esc、失焦还是热键收起，最终都走 `HideLauncher()`）在窗口隐藏之后清空搜索框；清空触发现有 blank-query 路径（`RequestCancel` + 清 pendingQuery/hits + `PostToUi ClearResults`），因此不会新发查询，也不会在不可见窗口上重绘空框。谓词提取为 `insights/LauncherSession.h::ClearQueryOnHide`，只回答“这次隐藏是否需要清空”，便于单测覆盖。
+
+**代码参考**：
+- `apps/ps-gui-native/MainWindow.cpp` `HideLauncher()`：`ShowWindow(...SW_HIDE)` 之后清空 `SearchBox().Text(L"")`。
+- `apps/ps-gui-native/insights/LauncherSession.h`：`ClearQueryOnHide(std::wstring const&)`。
+- `apps/ps-gui-native/MainWindow.cpp` `StartSessionSelfTest()` / `AdvanceSessionSelfTest()`：诊断用“写入→唤起→隐藏→再唤起”四步走查。
+
+**验收要点**：
+
+1. 输入任意查询、等结果出现，收起启动器；再次唤起，搜索框必须为空、结果列表必须为空。
+2. 空框唤起时不得自动发查询（后端日志无新 query），也不得闪现上一次结果。
+3. 隐藏时窗口不可见，清空动作不得产生可见重绘。
+
+**验证证据（2026-11-16 20:52 CST，staging Release）**：
+
+- 单元/逻辑探针：`--logic-probe --case launchersession` → `passed=7 failed=0`（空串 false；`" "`、`"   "`、`"e"`、`"report final"`、CJK、4096 长串均 true）。全量 `--case all` → `passed=55220 failed=0`。
+- 集成走查：`OMNIREPERE_GUI_SESSIONSELF=2 OMNIREPERE_GUI_SESSIONSELFMS=700`，日志 `session.selftest` 两轮各四步，`detail` 低 32 位为相位、高 32 位为检查位：`1`（写入有文本）、`3`（可见+有文本）、`7`（隐藏前有文本+可见+隐藏后为空）、`3`（再次唤起可见+为空）。
+- 会话边界：关闭 GUI 后 `personal-searchd`/`personal-indexd`/`personal-queryd` 全部跟随退出；重新启动时三者随前端拉起。

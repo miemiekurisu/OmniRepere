@@ -565,3 +565,21 @@ D: 可用空间 11.7 GB → **47.6 GB**。未触碰 `_tmp\staging`（索引/模�
 
 - PR-4（PPTX 真实幻灯片顺序）交付确认：`crates/ps-engine/src/office.rs:723 extract_pptx_sections` 读取 `ppt/presentation.xml` 的 `p:sldIdLst` 与 `ppt/_rels/presentation.xml.rels`，按 manifest 顺序 mint `slide-N`；`:803 slide_relationship_ids` 只认 `r:id`，重复 id 折叠，缺 `sldIdLst` 返回 None（拒绝猜测）；`:855 slide_relationship_targets` 仅接受 `Type` 以 `/slide` 结尾；`:886 resolve_slide_target` 拒绝 `..`、`_rels`、`\`、`:`；上限 `PRESENTATION_PART_CAP = 4 MiB`、`PRESENTATION_RELS_CAP = 4 MiB`、`MAX_SLIDES = 4096`；测试在 `office.rs:3467-3681`。方案文档 §7 的 PR-4 因此应记为**已交付**，仅「本地 Shell Preview Handler 原版面预览」仍属可选项。
 - 唯一仍为人工项：第 3 项的**真实鼠标**验收 —— 展开重复组 → 在某个副本行右键 → 「删除当前文件」→ 组保持展开、父行仍在、其余副本仍可检索。探针只能覆盖计划层、队列与删除语义，无法替代真实指针命中物理行。
+## 18.9 20:36–20:56 CST — 会话修正：隐藏/关闭后再次唤起清空查询与结果
+
+- 需求：查询后关闭启动器，第二次唤起时不应保留上一次的搜索词与结果。
+- 修复：`HideLauncher()` 在 `ShowWindow(SW_HIDE)` 之后清空搜索框，走既有 blank-query 路径（`RequestCancel` + 清 pendingQuery/hits + `PostToUi ClearResults`），因此隐藏期间不会新发查询；谓词 `insights/LauncherSession.h::ClearQueryOnHide` 单独可测。
+- 逐行审计与构建：初版 20:39:00 构建后，审计发现 `HideLauncher()` 直接解引用 `SearchBox()` 投影，在控件未就绪的构造期隐藏路径上不安全；改为 `if (auto box = SearchBox())` 单次读取后再断言并清空。`tools/gui-verify/Build.ps1 -Configuration Release -Jobs 6` 末次构建 20:52:53，staging `OmniRepere.exe` 与其 sha256 一致。
+- 逻辑探针（加固后二进制复跑，输出 `_tmp/probe/session-20261116b/`）：`--case launchersession` → `passed=7 failed=0`，覆盖空串（false）与 `" "`、`"   "`、`"e"`、`"report final"`、CJK、4096 字符（true）；`--case all` → `passed=55220 failed=0`，两次均 exit=0。
+- 集成走查（加固后 staging Release，PID 试探实例已关闭），`OMNIREPERE_GUI_SESSIONSELF=2`、`OMNIREPERE_GUI_SESSIONSELFMS=700`、`OMNIREPERE_GUI_DIAG=_tmp/staging-logs/session-selftest-20261116.log`）：两轮四步全部符合预期，`session.selftest` 的 `detail` 低 32 位为相位、高 32 位为检查位：
+
+| 相位 | 步骤 | checks | 含义 |
+| ---: | --- | ---: | --- |
+| 0 | 写入查询 | 1 | 框内确有文本 |
+| 1 | 唤起 | 3 | 窗口可见 + 有文本 |
+| 2 | 隐藏 | 7 | 隐藏前有文本 + 可见 + 隐藏后为空 |
+| 3 | 再次唤起 | 3 | 窗口可见 + 框为空 |
+
+- 会话边界复核：关闭 staging GUI（PID 93820）后 `personal-searchd` / `personal-indexd` / `personal-queryd` 均随之退出；重新启动 GUI（PID 55324）时三者由前端拉起（indexd 330 MB、queryd 92 MB、searchd 8.1 MB Working Set），索引沿用 staging `data` 既有压测产物，未重建。
+- 加固后二进制复跑自测（`OMNIREPERE_GUI_SESSIONSELF=1`，`_tmp/staging-logs/session-selftest-20261116b.log`）：四相位 `1 / 3 / 7 / 3` 与上表一致，随后关闭该试探实例（后端全部跟随退出）并启动干净 staging 实例（GUI 87020 + indexd 122100 / queryd 80016 / searchd 75152，索引沿用既有 `data`）。
+- 残余人工项：以真实热键验证“查询→关闭→唤起为空”一次即可，自动走查已覆盖同一入口链。

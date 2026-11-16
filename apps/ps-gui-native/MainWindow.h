@@ -378,6 +378,10 @@ namespace winrt::OmniRepere::implementation
         // same entry point a click uses, so a tab-switch regression can be measured without moving
         // the real cursor, sending a real key, or activating a window.
         void StartTabSelfTest();
+        // The same shape for a summon/hide session: a hide has to end the query it was holding, and
+        // the walk proves it on a desktop nobody is typing on.
+        void StartSessionSelfTest();
+        void AdvanceSessionSelfTest();
         void AdvanceTabSelfTest();
         void RefitLauncherHeight();
         void FlushParkedLauncherHeight();

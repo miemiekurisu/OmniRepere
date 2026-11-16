@@ -19,6 +19,7 @@
 #include "insights/Marquee.h"
 #include "insights/LauncherGeometry.h"
 #include "insights/LauncherLayout.h"
+#include "insights/LauncherSession.h"
 #include "insights/Preferences.h"
 #include "insights/ServiceStatusLine.h"
 #include "insights/PreviewCache.h"
@@ -11221,6 +11222,28 @@ namespace omni::diagnostics
     // wrong without a running UI: what counts as an overflow, how long each phase lasts, and what a
     // delayed or backwards clock does.  The bounds matter because the same number arrives from a
     // layout measurement and from a steady_clock read.
+    // A launcher is a summon, not a document: the text in the box names the question this summon
+    // asked, so a hide ends it.  The predicate is the whole contract -- "was there anything to
+    // withdraw" -- so it is tested at both ends: the empty box has nothing to clear, and every
+    // non-empty shape, including the whitespace-only box the blank-query path treats as zero, does.
+    void RunLauncherSession()
+    {
+        Check(!omni::insights::ClearQueryOnHide(std::wstring{}),
+            L"launchersession.empty_box_has_nothing_to_clear");
+        Check(omni::insights::ClearQueryOnHide(std::wstring{ L" " }),
+            L"launchersession.single_space_is_cleared");
+        Check(omni::insights::ClearQueryOnHide(std::wstring{ L"   " }),
+            L"launchersession.all_space_box_is_cleared");
+        Check(omni::insights::ClearQueryOnHide(std::wstring{ L"e" }),
+            L"launchersession.one_character_is_cleared");
+        Check(omni::insights::ClearQueryOnHide(std::wstring{ L"report final" }),
+            L"launchersession.ascii_query_is_cleared");
+        Check(omni::insights::ClearQueryOnHide(std::wstring{ L"\u62d2\u7edd" }),
+            L"launchersession.cjk_query_is_cleared");
+        Check(omni::insights::ClearQueryOnHide(std::wstring(4096, L'x')),
+            L"launchersession.long_query_is_cleared");
+    }
+
     void RunMarquee()
     {
         auto const almost = [](double actual, double expected)
@@ -12989,6 +13012,7 @@ namespace omni::diagnostics
         matched = run(L"resultdedupe", RunResultDedupe) || matched;
         matched = run(L"searchhighlight", RunSearchMatchHighlight) || matched;
         matched = run(L"marquee", RunMarquee) || matched;
+        matched = run(L"launchersession", RunLauncherSession) || matched;
         matched = run(L"prompt", RunAnalysisPrompt) || matched;
         matched = run(L"rownavigation", RunResultRowNavigation) || matched;
         matched = run(L"resultmenu", RunResultContextMenu) || matched;
@@ -13042,6 +13066,7 @@ namespace omni::diagnostics
             RunResultDedupe();
             RunSearchMatchHighlight();
             RunMarquee();
+            RunLauncherSession();
             RunAnalysisPrompt();
             RunResultRowNavigation();
             RunResultContextMenu();

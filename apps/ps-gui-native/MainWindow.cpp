@@ -18,6 +18,7 @@
 #include "insights/LaunchStatus.h"
 #include "insights/LauncherGeometry.h"
 #include "insights/LauncherLayout.h"
+#include "insights/LauncherSession.h"
 #include "insights/FileMeta.h"
 #include "insights/Preferences.h"
 #include "insights/PreviewCache.h"
@@ -1991,6 +1992,16 @@ namespace winrt::OmniRepere::implementation
         int tabSelfTestSteps{};
         std::uint32_t tabSelfTestStep{};
         std::wstring tabSelfTestTerm;
+        // Diagnostics only: the summon/hide walk that proves a hide ends the session.  Same shape as
+        // the tab walk above -- counter, step and a repeating timer -- so a launch without the
+        // variable pays for a few bytes and no timer.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer sessionSelfTestTimer{ nullptr };
+        int sessionSelfTestSteps{};
+        std::uint32_t sessionSelfTestStep{};
+        std::wstring sessionSelfTestTerm;
+        // True only while the walk's own step is inside HideLauncher.  That hide is the walk asking
+        // for it, not a person closing the card, so it must not disarm a tab walk still running.
+        bool sessionSelfTestHiding{};
         // Diagnostics: the walk survives a hide when this is set.  On an unattended desktop the
         // launcher cannot always take the foreground, the card folds back within a second of
         // coming up, and the walk disarmed itself before it had a single tab switch to measure.
@@ -2492,8 +2503,9 @@ namespace winrt::OmniRepere::implementation
         if (omni::diag::LatencyLog::Instance().Enabled() && implementation->beatTimer != nullptr) {
             implementation->beatTimer.Start();
         }
-        // Diagnostics only, and it returns without creating a timer unless the round count is set.
+        // Diagnostics only, and they return without creating a timer unless the round count is set.
         StartTabSelfTest();
+        StartSessionSelfTest();
         // The preview box band belongs to the launcher design table, because the height arithmetic
         // that decides how tall the card has to be reads the same two numbers.
         if (auto box = PreviewBox()) {
@@ -11612,6 +11624,94 @@ namespace winrt::OmniRepere::implementation
         }
     }
 
+    // Diagnostics: arm the summon/hide walk.  A hide is supposed to end the session that typed the
+    // query, so the next summon opens on an empty box rather than on an answer nobody asked for.
+    // The walk runs that chain through the same entry points the hotkey and the close use -- plant,
+    // show, hide, show again -- without a keystroke, a click or the foreground.
+    void MainWindow::StartSessionSelfTest()
+    {
+        if (!implementation) {
+            return;
+        }
+        const std::uint32_t rounds = EnvironmentU32(L"OMNIREPERE_GUI_SESSIONSELF", 0, 64);
+        if (rounds == 0) {
+            return;
+        }
+        implementation->sessionSelfTestTerm = EnvironmentText(L"OMNIREPERE_GUI_SESSIONSELFTERM", L"e");
+        implementation->sessionSelfTestStep = 0;
+        // Four steps per round: plant the query, summon, hide, summon again.
+        implementation->sessionSelfTestSteps = static_cast<int>(rounds) * 4;
+        const std::uint32_t intervalMs = EnvironmentU32(L"OMNIREPERE_GUI_SESSIONSELFMS", 700, 60000);
+        implementation->sessionSelfTestTimer = CreateTimer(static_cast<int>(intervalMs), true,
+            [this] { AdvanceSessionSelfTest(); });
+        if (implementation->sessionSelfTestTimer != nullptr) {
+            implementation->sessionSelfTestTimer.Start();
+        }
+    }
+
+    // One step of the walk.  The payload carries the step's phase in the low half and that phase's
+    // checks in the high half, so a reader gets "did the box empty" from the same line that says
+    // which step produced it.
+    void MainWindow::AdvanceSessionSelfTest()
+    {
+        if (!implementation || implementation->sessionSelfTestSteps <= 0) {
+            return;
+        }
+        const std::uint32_t step = implementation->sessionSelfTestStep++;
+        const std::uint32_t phase = step % 4u;
+        std::uint64_t checks = 0;
+        if (auto box = SearchBox()) {
+            if (phase == 0) {
+                box.Text(winrt::hstring{ implementation->sessionSelfTestTerm });
+                checks = box.Text().empty() ? 0ULL : 1ULL;
+            }
+            else if (phase == 1) {
+                if (implementation->windowHandle == nullptr
+                    || !IsWindowVisible(implementation->windowHandle)) {
+                    implementation->passivePresent = true;
+                    ShowLauncher();
+                    implementation->passivePresent = false;
+                }
+                checks = (implementation->windowHandle != nullptr
+                        && IsWindowVisible(implementation->windowHandle) ? 1ULL : 0ULL)
+                    | (box.Text().empty() ? 0ULL : 2ULL);
+            }
+            else if (phase == 2) {
+                // The claim under test: the hide withdraws the text it was holding.  hadText and
+                // visible are read first, because they say whether this hide ended a session that
+                // was still on screen or a card that had already folded itself away.
+                const bool hadText = !box.Text().empty();
+                const bool visible = implementation->windowHandle != nullptr
+                    && IsWindowVisible(implementation->windowHandle);
+                implementation->sessionSelfTestHiding = true;
+                HideLauncher();
+                implementation->sessionSelfTestHiding = false;
+                checks = (hadText ? 1ULL : 0ULL) | (visible ? 2ULL : 0ULL)
+                    | (box.Text().empty() ? 4ULL : 0ULL);
+            }
+            else {
+                // The second summon: the box must come up empty.  The walk puts the surface back
+                // the way it found it -- hidden -- so a diagnostic run on somebody's desktop does
+                // not leave a card sitting there after it is done.
+                implementation->passivePresent = true;
+                ShowLauncher();
+                implementation->passivePresent = false;
+                checks = (implementation->windowHandle != nullptr
+                        && IsWindowVisible(implementation->windowHandle) ? 1ULL : 0ULL)
+                    | (box.Text().empty() ? 2ULL : 0ULL);
+                implementation->sessionSelfTestHiding = true;
+                HideLauncher();
+                implementation->sessionSelfTestHiding = false;
+            }
+        }
+        const int remaining = --implementation->sessionSelfTestSteps;
+        omni::diag::LatencyLog::Instance().Phase("session.selftest", std::chrono::microseconds{ 0 },
+            static_cast<std::uint64_t>(phase) | (checks << 32));
+        if (remaining <= 0 && implementation->sessionSelfTestTimer != nullptr) {
+            implementation->sessionSelfTestTimer.Stop();
+        }
+    }
+
     // Records how long the UI thread actually went between two beats.  Absent beats mean the thread
     // was inside something; beats with a queued callback outstanding mean the dispatcher had work and
     // did not take it.  Only a gap is written, so an idle launcher logs nothing.
@@ -11868,7 +11968,7 @@ namespace winrt::OmniRepere::implementation
         // on it measures nothing.  The guard is what lets the launcher's own startup hide pass
         // through -- the surface begins hidden, and both the constructor and the app hide it before
         // anybody has asked for it -- without disarming a walk that owes its first step.
-        if (implementation->tabSelfTestStep > 0) {
+        if (implementation->tabSelfTestStep > 0 && !implementation->sessionSelfTestHiding) {
             implementation->tabSelfTestSteps = 0;
             if (implementation->tabSelfTestTimer) {
                 implementation->tabSelfTestTimer.Stop();
@@ -11886,6 +11986,17 @@ namespace winrt::OmniRepere::implementation
         if (implementation->windowHandle != nullptr) {
             // Hiding an owner does not hide the windows it owns, so the halo goes with the launcher.
                 ShowWindow(implementation->windowHandle, SW_HIDE);
+        }
+        // A hide ends the session that typed the query, so the next invoke is a new question: the
+        // text would otherwise come back as a list nobody asked for and a box that looks mid-query.
+        // The clear runs after the window is hidden, so the empty box is never painted; the
+        // TextChanged handler then withdraws the old search instead of dispatching a new one.
+        if (auto box = SearchBox()) {
+            // Read the box once: the predicate needs the text, and clearing it must go back to
+            // the same control rather than re-resolving a projection that could be gone.
+            if (omni::insights::ClearQueryOnHide(std::wstring{ box.Text() })) {
+                box.Text(L"");
+            }
         }
         omni::diag::LatencyLog::Instance().MarkShown(hideTrace);
         {
