@@ -2690,6 +2690,9 @@ namespace
             L"该格式没有可提取的正文。", L"docpreview.no_text_sentence");
         CheckEq(FormatDocumentPreview(content(DocumentPreviewStatus::Unsupported)),
             L"暂不支持该预览模式。", L"docpreview.unsupported_sentence");
+        CheckEq(FormatDocumentPreview(content(DocumentPreviewStatus::ExtractSkipped)),
+            L"该文件因索引限制或解析失败未能提取正文；可用原程序打开。",
+            L"docpreview.extract_skipped_sentence");
 
         // Ok with every locator shape: each prefix is the verified position and nothing else.
         omni::ipc::DocumentPreviewContent body = content(DocumentPreviewStatus::Ok);
@@ -2772,6 +2775,13 @@ namespace
         // PR-5.4: the same answer split into the pieces the inspector paints.  The view must carry
         // the same status vocabulary, a label only where the engine proved one, and no more than
         // the segment cap the wire decoder enforces.
+        auto const skippedView =
+            BuildDocumentPreviewView(content(DocumentPreviewStatus::ExtractSkipped));
+        CheckEq(skippedView.status, L"该文件因索引限制或解析失败未能提取正文；可用原程序打开。",
+            L"docpreview.extract_skipped_view_sentence");
+        Check(skippedView.pieces.empty() && skippedView.notice.empty()
+            && skippedView.footer.empty() && !skippedView.HasContent(),
+            L"docpreview.extract_skipped_view_carries_no_body");
         auto const statusOnly = BuildDocumentPreviewView(content(DocumentPreviewStatus::NotIndexed));
         CheckEq(statusOnly.status, L"该文件不在当前索引中。",
             L"docpreview.view_status_sentence");

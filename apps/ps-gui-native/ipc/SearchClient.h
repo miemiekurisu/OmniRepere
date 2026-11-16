@@ -353,6 +353,10 @@ namespace omni::ipc
         Stale,
         NoText,
         Unsupported,
+        // v34: extraction was skipped or failed, so this generation holds no
+        // body text.  Not the claim NoText makes, which is that the parser ran
+        // and the format carried none (KI-2026-11-16-02).
+        ExtractSkipped,
     };
 
     // messages.rs PreviewSource: which authority produced the text.

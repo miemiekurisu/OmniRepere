@@ -1481,7 +1481,9 @@ namespace omni::ipc
             content.objectId = reader.Varint();
             content.path = reader.String(MaxRequestPathBytes);
             const std::uint64_t status = reader.Varint();
-            if (status > 4) {
+            // v34 appends ExtractSkipped after Unsupported; every pre-v34
+            // ordinal is unchanged, and a v33 daemon never sends it.
+            if (status > 5) {
                 throw std::invalid_argument{ "invalid IPC document preview status" };
             }
             content.status = static_cast<DocumentPreviewStatus>(status);

@@ -799,6 +799,9 @@ namespace omni::insights
             return L"文件已变化，索引内容已过期；请稍后重试或重新索引。";
         case DocumentPreviewStatus::NoText:
             return L"该格式没有可提取的正文。";
+        case DocumentPreviewStatus::ExtractSkipped:
+            // Never blame the file: the index skipped or failed extraction.
+            return L"该文件因索引限制或解析失败未能提取正文；可用原程序打开。";
         case DocumentPreviewStatus::Unsupported:
             return L"暂不支持该预览模式。";
         case DocumentPreviewStatus::Ok:
@@ -883,6 +886,11 @@ namespace omni::insights
             return view;
         case DocumentPreviewStatus::NoText:
             view.status = L"该格式没有可提取的正文。";
+            return view;
+        case DocumentPreviewStatus::ExtractSkipped:
+            // Identical wording to FormatDocumentPreview so the two renderings
+            // can never disagree about this state.
+            view.status = L"该文件因索引限制或解析失败未能提取正文；可用原程序打开。";
             return view;
         case DocumentPreviewStatus::Unsupported:
             view.status = L"暂不支持该预览模式。";
