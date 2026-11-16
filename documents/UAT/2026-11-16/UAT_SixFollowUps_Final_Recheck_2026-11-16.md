@@ -295,3 +295,33 @@ mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求
 - 6 项后补要求在**当前 staging 制品**上全部通过，且运行中的 GUI 与该制品字节一致（SHA-256 相同），因此不是「源码有、制品没有」。
 - **唯一需要人工 30 秒验收的仍是第 3 项**：在重复组内右键某个副本 → 删除当前文件 → 确认组保持展开、剩余副本仍可见、不自动合拢。探针覆盖了菜单项与动作语义，但真实鼠标路径需用户确认。
 - 本轮未改动任何 production code，未重启进程，未触碰索引。
+
+## 14. 17:0x CST — 用户再次提醒后，在当前 staging 制品上重跑全量探针（不引用旧结论）
+
+用户 2026-11-16 再次提醒"还有 6 项后补的要求，包括右键菜单之类的"。本轮直接用正在运行的 staging 二进制重跑全部逻辑探针，并把源码锚点按当前 HEAD 重新定位，避免沿用可能已漂移的旧行号。
+
+| 项 | 值 |
+| --- | --- |
+| staging GUI | `_tmp\staging\OmniRepere\Release\OmniRepere.exe`，mtime 2026-11-16 11:45:23 |
+| SHA-256 | `B4AAC46D32C24A048258B73254A0E61695EA03DFFC28F9F8F9E6C2F72C3F11AE` |
+| 运行进程（未重启） | OmniRepere 91208 · personal-indexd 17596 · personal-queryd 124660 · personal-searchd 85144（启动于 14:08:41–14:08:45） |
+| 命令 | `--logic-probe --case all --out ...` + `--shell-probe --case resultmenu-native --out ...` |
+| 结果 | `LOGICPROBE_RESULT case=all passed=55213 failed=0`；`SHELLPROBE_RESULT case=resultmenu-native passed=27 failed=0` |
+| 原始输出 | `_tmp/probe/recheck3-20261116/recheck3-all.txt`（3,108,640 B）、`recheck3-resultmenu-native.txt`（1,426 B） |
+
+合计 **55,240 条断言 / 0 失败**。比 §9 的 48,578 多 6,662 条，因为 `--case all` 覆盖了全部 case，而不是只挑 9 个。
+
+| # | 要求 | 代码锚点（本轮按 HEAD 核对） | 探针证据 |
+| --- | --- | --- | --- |
+| 1 | 「只在空闲时索引」：开 <30%，关仍 <90%，CPU 探测 300 s | `crates/ps-exec/src/governor.rs:131`(0.30) `:112`(0.90) `:135`(300 s) `:141` clamp `:159` gate；接线 `crates/ps-engine/src/lib.rs:2205` IdleGate `:2336` set_idle_policy `:2383` idle_wait；UI `apps/ps-gui-native/SettingsWindow.xaml:564` 开关 `:569` 说明文字、`SettingsWindow.cpp:1661/1937/1950/3082` | `preferences`（0.89/0.90/0.91、0.29/0.30/0.31、299/300/301 s 边界全覆盖） |
+| 2 | 父行「多文件操作」→「删除其他重复」「删除全部（包括当前文件）」 | `apps/ps-gui-native/insights/ResultContextMenu.h:89` Submenu `:90-93` 两动词 `:18-19` id 1005/1006；`platform/NativeResultMenu.cpp:94` MF_POPUP；`MainWindow.cpp:11064-11074` 分发 | `resultmenu` 10,401；`resultmenu-native` 27（真实 Win32 菜单读回：父 7 项、子菜单 2 动词、id 1005/1006、无前导分隔线、无 GDI 泄漏） |
+| 3 | 副本行「删除当前文件」，删除后不自动合拢 | `ResultContextMenu.h:20` id 1007 `:82-85`；`MainWindow.cpp:10472` PinCopyRowForMenu（`:10488` 置 pin 并把 Active Result 指回被点物理行）、`:10522` 菜单前调用、`:5391-5393` 仅父行消失才清 pin | `resultmenu` + `resultmenu-native` + `duplicateactions` 35,296（三动作的物理目标集合、幂等、拒绝路径） |
+| 4 | 「另有 X 个文件」原位展开，不跳回主列表 | `MainWindow.cpp:6934` PinOverflowGroup（`:6977` pin 父行、`:6979` RequestGroupExpansion）、`:6984`、`:10794` 挂起批次同路径 | `expcache` 1,019 |
+| 5 | 预览可取消 + 活跃上限 64 | `MainWindow.cpp:10216-10224` 取消派发、`:10218` CancelDocumentPreview；`crates/ps-engine/src/lib.rs:1815` MAX_ACTIVE_PREVIEWS=64、`:11103-11111` 第 65 个返回 None（降级为普通终态预览，不 panic） | `docpreview` 84（含 64/65 边界） |
+| 6 | 预览墙钟 2,500 ms，钳制 [1,000, 5,000] | `MainWindow.cpp:345` DefaultPreviewDeadlineMs、`:2410` 一次性定时器、`:2424-2444` 按剩余时间重排、`:8312-8317` 记录绝对 deadline；`lib.rs:1836-1850` 常量与 clamp_preview_deadline_ms、`:11240` set_preview_deadline_ms | `docpreview` 84（999→1000、5000、5001→5000） |
+
+校正与边界：
+
+- §11 表格中的 `SettingsWindow.cpp:1390`、`SettingsWindow.xaml:562-564` 为旧定位，本轮校正为 `SettingsWindow.xaml:564/569` 与 `SettingsWindow.cpp:1661/1937/1950/3082`；XAML 说明文字完整覆盖"打开时 30%／关闭时 90% 自动暂停／每 5 分钟探测一次"。
+- 第 3 项"删除后展开组不自动合拢"的**视觉**结果仍只能由真实鼠标确认（仓库规则禁止代理操作真实键鼠）。30 秒验收：展开重复组 → 右键其中一个副本 → 「删除当前文件」→ 组保持展开、其余副本仍在原位。
+- 本轮未改任何 production code；索引结构、IPC 与持久化格式均未变化，不需要重索引。探针在 XAML 初始化前退出，不创建窗口、不连接 daemon，四个 staging 进程 PID 与启动时间均未变化。
