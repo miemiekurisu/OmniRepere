@@ -211,3 +211,42 @@ mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求
 - 逐区间看 `indexd`：读盘稳定在 98–117 KB/s（每 5 s 约 600–840 KB），CPU 呈脉冲式，区间值 0.25%–6.85% 单核，30 s 以上均值落在 1.0%–2.5% 单核。
 - 该窗口内 `indexd.log` 在 UTC 07:32–07:33 没有任何 INFO 记录，说明空闲期读盘来自低于日志级别的周期性维护路径（`journal-fallback-native` 监听/普查），而非用户可见任务。
 - 结论：三次采样（14:47 2.31 s、15:08 0.41 s、15:24 0.48 s、15:32 1.50 s）读盘恒定为约 100 KB/s，CPU 在 0.9%–2.5% 单核之间波动；KI-2026-11-16-06（目标 <0.5% 单核、<0.2 MB/s）仍成立，继续挂账，不影响 RC。
+## 14. 16:00–16:13 CST — 空闲读盘定点结论（6 次读 / 20580 B / 200 ms）
+
+数据文件：`_tmp/staging-logs/io-cadence/io-17596-20261116-160018.csv`（50 ms 单计数）、
+`_tmp/staging-logs/io-cadence/io-ops-17596-20261116-161235.csv`（40 ms 双计数）。
+
+| 采样 | 窗口 | 突发 | 单突发字节 | 间隔 | 折算 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 50 ms 单计数 | 6317 ms / 99 行 | 30 | 20580 B 恒定 | min 179 / max 318 / avg 205.4 ms | 617400 B → 95.45 KB/s |
+| 40 ms 双计数 | 171 行 | 43 | 6 次读 / 20580 B | 约 200 ms | 887434 B / 262 次读 |
+
+单 tick 的字节不是 `6 × 3430`，而是 `2 × 4196 + 4 × 16384`（见 CSV t=951 与 t=998 两行）：
+`4196 = 4096 + 100`，其中 100 B 正是 SQLite 数据库文件头的长度。也就是说，每 200 ms 一次 tick 固定读取
+**1 个 SQLite 100 B 文件头 + 5 个 4 KiB 页**，合计 20580 B、6 次读操作。
+
+两条维护路径（`IndexServiceConfig::default().tick = 200 ms`，staging `config.toml` 未覆盖）：
+
+| 路径 | 代码 | 每 tick 行为 |
+| --- | --- | --- |
+| 根注册表 | `service.rs:568 maintenance_loop` → `:732 registry_step` → `lib.rs:9633 list_roots` | `ps_business::BusinessStore::open` 每次新建 SQLite 连接，并执行 `migrate()`（`PRAGMA user_version`），随后查询 source roots |
+| heavy backlog 补充 | `service.rs:794 tick_step` → `lib.rs:13151 refill_heavy_backlog` → `:4206 load_heavy_pending` | heavy 队列为空且 `in_flight=0` 时，每 tick 对 durable heavy pending 前缀执行 `scan_range`（`:4219-4224`） |
+
+已排除的候选：
+
+- tantivy `meta.json` 轮询：500 ms、约 16,958 B ≈ 34 KB/s，节拍与字节都不匹配（`third_party/tantivy-0.26.1/src/directory/mmap_directory/file_watcher.rs:12`）。
+- USN journal：6 个根均为 `journal-fallback-native`，journal 路径不在生效链上。
+- `dup_plane_step` / `compact_step` 均 10 s、`parse_fail_gc_step` 3600 s，节拍不匹配。
+- `process_pending` 在 pending 为空时早退；`backfill_samples` 在 `cursor.done` 时早退，二者不产生稳态读。
+
+结论：KI-2026-11-16-06 的 100–107 KB/s 空闲读盘和 1.0%–2.5% 单核 CPU，来自「每 tick 打开 business.db
+查 roots」与「每 tick 全量扫描 heavy pending」两条维护路径，与索引内容、模型加载、tantivy 轮询均无关。
+`3430 B/次` 只是 `20580 / 6` 的平均值，真实组成是 100 B + 5 页 4 KiB。
+
+修法（未实施，待批准）：
+
+1. 根注册表改内存缓存 + dirty 标记（新增/删除/禁用根时置位），空闲 tick 只比较代次，不再打开 SQLite。
+2. heavy 补充改用原子 pending 计数或「有新入队」标志，队列为空且无新行时零 IO，替代每 tick 全量 `scan_range`。
+3. 不改变 tick 语义，不改变索引/IPC 结构，不修改 `third_party/tantivy`。
+
+目标是 <0.5% 单核、<0.2 MB/s；当前值仍为该目标的约 2–5 倍，不阻塞 RC。
