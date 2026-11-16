@@ -48,7 +48,8 @@
 | KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已修复（2026-11-16，wire v34） |
 | KI-2026-11-16-03 | DocumentPreview 请求帧不含 index_generation；引擎按请求时刻活索引行逐级核验身份（设计确认，非缺陷） | P3 | 设计确认（2026-11-16） |
 | KI-2026-11-16-04 | 文档解析并发闸门 MAX_CONCURRENT_PREVIEW_PARSES = 1 已存在，先前审计遗漏 | P3 | 已实现（提交 60e1bb3） |
-| KI-2026-11-16-06 | 空闲时 `personal-indexd` 持续读盘约 1.1 MB/s、约 1.3% 单核 | P3 | 已记录（未修改） |
+| KI-2026-11-16-06 | 空闲时 `personal-indexd` 持续读盘约 1.1 MB/s、约 1.3% 单核 | P3 | 已修复（2026-11-16，提交 3333d80，见同节「实施记录」；空闲验收待重启复测） |
+| KI-2026-11-16-07 | queryd 首次查询一次性装载约 +164 MB 且空闲后不回落 | P2 | 已记录（未修改） |
 
 ---
 
@@ -3265,3 +3266,53 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 线程 48、句柄 630、重启 0。`pending=0 / heavy=0 / heavy_in_flight=0`、`census_settled=true`、
 `object_docs=141161`、`content_docs=1293363`。CPU 份额较 14:47 窗口回落，读速率维持约 100 KB/s；
 5 分钟验收目标仍未达成，本项继续挂账。
+
+**实施记录（2026-11-16 18:11 CST，提交 3333d80）**：
+
+根因定位为 200 ms 常驻维护循环中的两处重复持久化读：
+
+1. registry_step 每个 tick 都调用 list_roots()（打开并扫描 business.db），只为取得根清单；
+2. heavy backlog 检查每个 tick 都扫描 heavy 状态表，即使队列已空、无 in-flight。
+
+修复（crates/ps-engine/src/lib.rs、crates/ps-engine/src/service.rs）：
+
+- 新增 RootRegistryCache + ROOT_REGISTRY_TTL_MS = 60_000：roots_for_registry(now_ms) 在 TTL 内返回快照，未装载或过期才读 store；invalidate_root_registry() 挂在 add_root / 实际删除的 remove_root / 变更生效的 set_root（no-op 分支不失效）/ restore_business。IPC ListRoots 仍走实时 list_roots()，不读缓存，根清单展示不受 TTL 影响。
+- heavy refill 增加 HEAVY_REFILL_INTERVAL = 5 s 与 heavy_clock 门控：触发条件仍是「队列空且 in-flight=0」，只把扫描频率从 5 Hz 降到 0.2 Hz；队列暖热时不受门控影响。
+
+测试：新增 5 个测试（冷读、TTL 59_999/60_000 ms 边界、add/remove/set(no-op)/set(changed)/restore 失效、store 错误传播、refill 门控）。cargo test -p ps-engine --lib → 1128 passed；cargo fmt --all -- --check EXIT 0。
+逐行审计：_tmp/audit/ps-engine/ki-16-06-20261116-1811.md（锁序 root_maintenance → root_registry_cache 与变更路径 business_guard → root_registry_cache → root_maintenance 无环；saturating_sub 处理时钟回拨；问号早返回保留上次快照）。
+
+**数据兼容**：不改 wire、不改索引结构，**无需重索引**。
+
+**验收（待执行）**：重启 staging 后空闲 5 分钟，personal-indexd 平均 CPU < 0.5% 单核、读 < 0.2 MB/s；同时核对 pending/heavy/census_settled 与 6 个根的展示与重启前一致。
+
+---
+
+## KI-2026-11-16-07 — queryd 首次查询一次性装载约 +164 MB，且空闲后不回落
+
+- 严重性：P2（常驻内存；影响 8～16 GB 普通机器）
+- 发现时间：2026-11-16 18:30 CST（新构建基准前后采样，同一 queryd 进程未重启）
+- 状态：**已记录（未修改）**
+
+**现象**（personal-queryd）：
+
+| 阶段 | Working Set | Private |
+| --- | ---: | ---: |
+| 查询前（空闲） | 204.9 MB | 170.8 MB |
+| 20 轮基准后 | 373.2 MB | 335.3 MB |
+| 再 20 轮同查询 | 373.3 MB | 335.3 MB |
+| 再 20 轮异查询 | 369.3 MB | 333.5 MB |
+
+增量约 **+164 MB**；后两轮持平甚至略降，判定为**一次性按需装载，不是逐轮泄漏**。
+但装载后常驻不回落，是实打实的常驻成本，并解释了 UAT §13（74.86 MB）→ §16（170.8 MB）→ §17（335.3 MB）的漂移。
+
+**初步判断**：首轮查询把倒排/向量段映射或页缓存长期持有在进程地址空间中。
+需先区分「mmap 映射（可被系统修剪）」与「真实 Private 提交」，再决定卸载方式；
+仅看 Working Set 会把可回收页误判为泄漏。
+
+**后续**：
+
+1. 采样改用 PrivateUsage 与 WorkingSetSize 双指标，并在空闲 1/5/10 分钟各取一点；
+2. 视结果引入与 VLM 同类的空闲卸载策略（TTL + 内存压力）或显式释放映射；
+3. 验收目标：空闲 10 分钟后 Private 回落到启动值 ±32 MB，且下一次查询 P95 劣化不超过 10%；
+4. 不影响正确性、不改索引结构，**无需重索引**。

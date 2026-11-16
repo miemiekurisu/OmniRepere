@@ -325,3 +325,85 @@ mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求
 - §11 表格中的 `SettingsWindow.cpp:1390`、`SettingsWindow.xaml:562-564` 为旧定位，本轮校正为 `SettingsWindow.xaml:564/569` 与 `SettingsWindow.cpp:1661/1937/1950/3082`；XAML 说明文字完整覆盖"打开时 30%／关闭时 90% 自动暂停／每 5 分钟探测一次"。
 - 第 3 项"删除后展开组不自动合拢"的**视觉**结果仍只能由真实鼠标确认（仓库规则禁止代理操作真实键鼠）。30 秒验收：展开重复组 → 右键其中一个副本 → 「删除当前文件」→ 组保持展开、其余副本仍在原位。
 - 本轮未改任何 production code；索引结构、IPC 与持久化格式均未变化，不需要重索引。探针在 XAML 初始化前退出，不创建窗口、不连接 daemon，四个 staging 进程 PID 与启动时间均未变化。
+
+## 17. 18:30 CST — KI-06 提交事故修复、新构建全量复验、queryd 首次查询内存
+
+### 17.1 提交事故与修复（先记录，避免误判为功能改动）
+
+- 初次提交 `0a4895a` 把 `crates/ps-engine/src/{lib,service}.rs` 整文件写成 CRLF：`git show --stat` 显示 **28,478 insertions / 28,236 deletions**，而忽略行尾后真实改动只有 **250 / 8**。
+- 根因：`git reset --soft` 保留了旧索引项的 stat 缓存，`git add` 判定"文件未变化"直接跳过 clean filter，于是 CRLF 原样入库；`git add --renormalize` 也被同一 stat 缓存挡住。
+- 修复：在字节层把两个文件从 CRLF 转为纯 LF 再入库，并把两层脏提交合并为一条干净提交。
+
+| 项 | 值 |
+| --- | --- |
+| 最终 HEAD | `3333d80` |
+| 提交统计 | `2 files changed, 250 insertions(+), 8 deletions(-)` |
+| blob 行尾 | `lib.rs` CRLF=0（1,090,330 B）· `service.rs` CRLF=0（72,008 B） |
+| 推送 | `55f1044..3333d80  master -> master` |
+| 工作区 | `git status` 干净 |
+
+结论：KI-06 的语义改动与 `_tmp/audit/ps-engine/ki-16-06-20261116-1811.md` 记录的一致，未被行尾事故污染。
+
+### 17.2 新构建制品（18:30:25）
+
+| 制品 | 新构建 SHA-256 | staging 现存 SHA-256 |
+| --- | --- | --- |
+| `OmniRepere.exe` | `FE0012B83EA44C451DEC9B0913C8C3372CB89538EE02D9B3DB356846F7C81D4F` | `B4AAC46D32C24A048258B73254A0E61695EA03DFFC28F9F8F9E6C2F72C3F11AE`（11:45:23） |
+| `personal-indexd.exe` | `937A41F25129C4111AD7EE05CED7B90494ACC2A75D1730A19CF19D7108802431` | `FFAD7D3649F7ED9ACC16FCCAE0AD24B74BE9ADA8EDCA14FF9B0A013110593E9E` |
+| `personal-queryd.exe` | `58B5EC1FF54E559DEC084D1B2EA3DB7D4A3322E2F8D71D1B9E395CE9DE0A00CA` | `797229D63997745EBE632A1A3022E136DE28BD325AA44155FFFA980EF4E9E98C` |
+
+编译命令：`cargo build --release -p ps-daemon -p ps-queryd -p ps-indexd -p ps-cli`（EXIT 0，2m17s）+ `tools/gui-verify/Build.ps1 -Configuration Release -Jobs 6`（EXIT 0）。
+本轮只编译 `_tmp/target/release` 与 `_tmp/build/gui/current`，**没有覆盖 staging 目录**，四个运行进程未受影响。
+
+### 17.3 6 项后补要求在新构建上的全量复验
+
+| 项 | 值 |
+| --- | --- |
+| 探针二进制 | `_tmp/build/gui/current/Release/bin/OmniRepere.exe`，mtime 18:30:25 |
+| 命令 | `--logic-probe --case all` + `--shell-probe --case resultmenu-native`，均 `-WindowStyle Hidden` |
+| 结果 | `LOGICPROBE_RESULT case=all passed=55213 failed=0`；`SHELLPROBE_RESULT case=resultmenu-native passed=27 failed=0` |
+| 合计 | **55,240 条断言 / 0 失败**，与 §16 在旧制品上的读数逐条一致（无回归） |
+| 原始输出 | `_tmp/probe/recheck4-20261116/recheck4-all.txt`（3,108,640 B）、`recheck4-resultmenu-native.txt`（1,426 B） |
+
+6 项要求的代码锚点已在 HEAD `3333d80` 逐项重读，与 §16 表格所列行号一致：
+`governor.rs:112/131/135`、`ResultContextMenu.h:18/19/20/84/89-94`、`MainWindow.cpp:345/3708/3819/3897/6934/10218/10472/10522`、`lib.rs:1827/1848/1850/1852/1856-1860`。
+
+### 17.4 新发现：queryd 首轮查询的一次性内存装载（170.8 MB → 335.3 MB）
+
+§13 记录 queryd 空闲 Private 为 74.86 MB，§16 时已升到 170.8 MB。本轮给出判定：
+
+| 阶段 | queryd Working Set | queryd Private |
+| --- | ---: | ---: |
+| 查询前（空闲） | 204.9 MB | 170.8 MB |
+| 20 轮基准（中兴人物）后 | 373.2 MB | 335.3 MB |
+| 再 20 轮同查询后 | 373.3 MB | 335.3 MB |
+| 再 20 轮异查询（报告）后 | 369.3 MB | 333.5 MB |
+
+- 增量约 **+164 MB**，且三次测量持平、甚至略降 → 属于**一次性按需装载**，不是泄漏。
+- 但它是常驻成本：装载后不会回落，空闲时仍占约 335 MB。这解释了 §13→§16 的 74.86→170.8 MB 漂移。
+- 挂账建议：queryd 侧增加与 VLM 同类的空闲卸载/按需装载策略（不计入本轮修复范围，未改代码）。
+
+### 17.5 查询延迟（staging 现有索引，generation 45296，top-20，23 轮含 3 轮预热）
+
+| 查询 | p50 | p95 | p99 | 命中 |
+| --- | ---: | ---: | ---: | ---: |
+| `中兴人物`（首轮，冷） | 21.046 ms | 23.975 ms | 24.158 ms | 0 |
+| `中兴人物`（二轮，热） | 19.615 ms | 24.788 ms | 27.390 ms | 0 |
+| `报告` | 21.046 ms | 26.313 ms | 28.014 ms | 20 |
+
+### 17.6 多词查询的 AND 语义复核
+
+| 查询 | 命中数 | 说明 |
+| --- | ---: | --- |
+| `中兴` | 5 | 单词可命中 |
+| `人物` | 5 | 单词可命中 |
+| `中兴人物` | 0 | 无文档同时含两词 → 为空集，符合 AND |
+| `人物 画面` | 3 | 命中项正文同时含"人物"与"画面" → AND 正例 |
+
+结论：多词默认按 AND 共显检索，与 Everything/Listary 的默认行为一致。
+
+### 17.7 仍待用户批准的动作
+
+- staging 目录仍是 11:45 构建；要换成 18:30 制品必须覆盖 `_tmp/staging/OmniRepere/Release/*.exe`，而该目录下 4 个进程正在运行并锁住文件 → 必须先停掉这 4 个进程。
+- 这 4 个进程是当前压测基线（PID 91208 / 17596 / 124660 / 85144），按约定**不擅自 kill**，等批准后再 stage + 重启。
+- 本次改动未触及索引结构、IPC 协议或持久化格式 → **不需要重索引**，现有 index 可继续沿用。
