@@ -195,3 +195,19 @@ mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求
 - `parse_failures=319` 未增长；`extract_errors_session=0`；模型 `ready 6/6` 保持不变。
 - 日志仍只有 4 条 UNC `notify error 64`（KI-2026-11-14-07）与 570 条 `lopdf` WARN；无 panic/OOM。
 - 与 §10（0.9% / 100 KB/s）相比读数一致，说明该读盘是稳态行为而非采样噪声；KI-2026-11-16-06 继续挂账。
+## 13. 15:32–15:33 CST 第三次空闲采样（60.7 s / 10 点 / 5 s）
+
+原始数据：`_tmp/staging-logs/idle3-20261116/`（`summary.json`、`monitor.csv`、`index-status.csv`、`models.csv`、`errors.csv`）。
+
+| 进程 | CPU 增量 | 读增量 | WS 峰值 | Private 峰值 | 线程 | 句柄 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| personal-indexd | 1.50 s（约 2.47% 单核） | 6.34 MB（约 107 KB/s） | 370.15 MB | 348.42 MB | 48 | 630 |
+| personal-queryd | 0 s | 0 | 205.01 MB | 170.83 MB | 13 | 564 |
+| personal-searchd | 0 s | 0 | 7.75 MB | 2.16 MB | 3 | 83 |
+| OmniRepere | 0 s | 0 | 78.65 MB | 79.32 MB | 39 | 842 |
+
+- 后台重启 **0**；`object_docs=141161`、`content_docs=1293363`、`pending=0 / heavy=0 / heavy_in_flight=0`、`heavy_done=20557`、`parse_failures=319`、`census_settled=true`；模型 `ready 6/6`。
+- 日志计数未变化：570 条 `lopdf` WARN、4 条 UNC `notify error 64`；无 panic/OOM。
+- 逐区间看 `indexd`：读盘稳定在 98–117 KB/s（每 5 s 约 600–840 KB），CPU 呈脉冲式，区间值 0.25%–6.85% 单核，30 s 以上均值落在 1.0%–2.5% 单核。
+- 该窗口内 `indexd.log` 在 UTC 07:32–07:33 没有任何 INFO 记录，说明空闲期读盘来自低于日志级别的周期性维护路径（`journal-fallback-native` 监听/普查），而非用户可见任务。
+- 结论：三次采样（14:47 2.31 s、15:08 0.41 s、15:24 0.48 s、15:32 1.50 s）读盘恒定为约 100 KB/s，CPU 在 0.9%–2.5% 单核之间波动；KI-2026-11-16-06（目标 <0.5% 单核、<0.2 MB/s）仍成立，继续挂账，不影响 RC。
