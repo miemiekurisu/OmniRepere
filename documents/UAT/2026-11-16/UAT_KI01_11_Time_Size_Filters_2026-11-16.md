@@ -170,9 +170,43 @@ scan expected_total=141300  skipped_total=144
 - **无需重索引；staging `data` 目录为压测基线，继续沿用，不得删除。**
 - 下一步：继续 `Monitor-Staging.ps1` 采样，确认 `pending/heavy` 保持 0、CPU/RAM/error 正常。
 
-## 7. 证据路径
+## 7. 空闲采样（2026-11-16 14:21:59–14:24:03 CST）
+
+命令：
+
+```
+pwsh -NoProfile -File tools\gui-verify\Monitor-Staging.ps1 `
+  -Configuration Release -DurationSeconds 120 -IntervalSeconds 10 `
+  -IndexEvery 1 -SystemCpuEvery 1 -Label six-followups-confirm `
+  -OutDir _tmp\staging-logs\six-followups-confirm -CopyLogTails
+```
+
+结果（11 个采样点，126.4 s，**0 次重启**）：
+
+| 进程 | 峰值 Working Set | 峰值 Private |
+| --- | ---: | ---: |
+| `OmniRepere` | 78.74 MB | 79.34 MB |
+| `personal-queryd` | 88.12 MB | 75.05 MB |
+| `personal-indexd` | 367.61 MB | 346.25 MB |
+| `personal-searchd` | 7.75 MB | 2.16 MB |
+
+- 模型：`models ready 6/6`（bge/picodet/asr 已装载；ocr/clip/vlm 工件就绪、按需装载）。
+- 索引：11 个采样点均为 `pending=0`、`heavy=0`、`census_settled=true`、`object_docs=141161`、
+  `content_docs=1293363`、`heavy_done=20557`、`parse_failures=319`。
+- 系统 CPU：15–25%（含其它桌面进程）。
+- 日志：`indexd.log` 采样期间无新增行（677 KB，最后写入 14:08:51 本地时间）。
+  既有 `notify` ERROR ×4（4 个 UNC 根的 `ReadDirectoryChangesW ... 64`，KI-2026-11-14-07）
+  与 `lopdf` WARN 570 条（对应 `parse_failures=319`），均非本轮新增。
+- 发现并登记：`personal-indexd` 空闲时 CPU +1.56 s / 124 s（约 1.3% 单核）、
+  `ReadTransferCount` +13.9 MB（约 1.1 MB/s），见 KI-2026-11-16-06。
+
+采样数据：`_tmp/staging-logs/six-followups-confirm/`（`monitor.csv`、`index-status.csv`、
+`models.csv`、`errors.csv`、`summary.json`）。
+
+## 8. 证据路径
 
 - 探针：`_tmp/probe/sixcheck-*-recheck4-20261116.txt`
 - 停机前读数：`_tmp/staging-logs/ki0111-rebuild-20261116/index-status-before-rebuild.txt`、`procs-before-rebuild.txt`
 - 构建清单：`_tmp/build/staging-manifest-release.json`
 - 优雅关闭脚本：`_tmp/scripts/graceful-close-gui.ps1`
+- 空闲采样：`_tmp/staging-logs/six-followups-confirm/`

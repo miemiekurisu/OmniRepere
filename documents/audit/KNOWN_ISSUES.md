@@ -48,6 +48,7 @@
 | KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已修复（2026-11-16，wire v34） |
 | KI-2026-11-16-03 | DocumentPreview 请求帧不含 index_generation；引擎按请求时刻活索引行逐级核验身份（设计确认，非缺陷） | P3 | 设计确认（2026-11-16） |
 | KI-2026-11-16-04 | 文档解析并发闸门 MAX_CONCURRENT_PREVIEW_PARSES = 1 已存在，先前审计遗漏 | P3 | 已实现（提交 60e1bb3） |
+| KI-2026-11-16-06 | 空闲时 `personal-indexd` 持续读盘约 1.1 MB/s、约 1.3% 单核 | P3 | 已记录（未修改） |
 
 ---
 
@@ -3216,3 +3217,39 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 **残留风险**：`root_id == 0` 时按根数量线性尝试；根数受配置上限约束（当前实例 6 个），非拥有根只做一次 identity key 查询，不扫描。若未来根数量级增长，应建立 “object → root” 直接映射。
 
 **验收要点**：staging 重新编译后，对 KI-2026-11-16-02 的两个超大 PDF 以及 `cb369a9d88f52d84…` 组的副本执行 `doc-preview`，失败文本里不应再出现 `last rejected: invalid request: EmptyPath`；`content_group` 命中同一副本时仍返回 `status=Ok source=Reparse`。
+
+---
+
+## KI-2026-11-16-06 — 空闲时 `personal-indexd` 持续读盘（约 1.1 MB/s）与约 1.3% 单核 CPU
+
+- 严重性：P3（不影响正确性；影响空闲功耗与磁盘/网络盘唤醒）
+- 发现时间：2026-11-16 14:21–14:24 CST（staging 空闲采样）
+- 状态：**已记录（未修改）**
+
+**现象**（126 秒、11 个采样点，`_tmp/staging-logs/six-followups-confirm/monitor.csv`）：
+
+- `personal-indexd` CPU 时间 28.05 s → 29.61 s（+1.56 s / 124 s，约 1.3% 单核）；
+- `ReadTransferCount` 452.5 MB → 466.4 MB（+13.9 MB / 124 s，约 1.1 MB/s）；
+- Working Set 367.5 MB 平稳、线程数 48 不变、进程未重启；
+- 同期 `pending=0`、`heavy=0`、`census_settled=true`，6 个根全部 `↻no`。
+
+**初步判断**：不是索引/重扫描（无 pending/heavy，census 已收敛），更像是
+`journal-fallback-native` watcher（USN journal 读取）或普查后的维护循环在持续读盘。
+`indexd.log` 在此期间无新增行（文件 677 KB，最后写入本地时间 14:08:51），
+因此不是文档解析失败重试。
+
+**影响**：
+
+- 后台常驻约 1.3% 单核、读约 1.1 MB/s，可能阻止磁盘/网络盘休眠；
+- 对 8～16 GB 普通机器属于可接受但不应长期存在的"静默活动"。
+
+**后续**：
+
+1. 增加低开销探针（按采样间隔读 `ReadTransferCount` 增量），判断读放大是否来自
+   journal watcher 的固定节拍；
+2. 若确认为 journal watcher：评估按根目录的轮询间隔与批量读取上限，或仅在文件事件后触发；
+3. 验收目标：完全空闲 5 分钟，`personal-indexd` 平均 CPU < 0.5% 单核、读 < 0.2 MB/s。
+
+**并存问题（均非本轮新增）**：同一采样中 `indexd.log ERROR notify` 4 条（4 个 UNC 根
+`ReadDirectoryChangesW ... 64`，对应 KI-2026-11-14-07）；`WARN lopdf` 570 条来自日志尾部既有行
+（`parse_failures=319`），采样期间无新增。
