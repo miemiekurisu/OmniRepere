@@ -310,8 +310,49 @@ fn spawn_lane_seed(
 /// which reads one reply frame and therefore stranded the client after the
 /// Start frame. A new Request variant must now be classified here at compile
 /// time.
+/// True when a search carries a time/size hard filter, which the engine
+/// resolves against the writer's per-object `FileRecord` facts (size and
+/// mtime live in the ingest plane's EngineState, not in the Tantivy
+/// schema). The query mirror keeps an intentionally empty state plane, so
+/// serving such a request locally answered a silent empty result set
+/// (KI-2026-11-01-11). Those searches forward to the ingest daemon, which
+/// owns the facts; every other search keeps query-plane priority.
+fn search_requires_ingest_state(request: &Request) -> bool {
+    match request {
+        Request::SearchFiltered { filters, .. }
+        | Request::SearchFilteredOptions { filters, .. }
+        | Request::SearchPage { filters, .. }
+        | Request::SearchPageOptions { filters, .. }
+        | Request::StreamSearchFilteredOptions { filters, .. } => filters
+            .iter()
+            .any(ps_ipc::SearchFilter::requires_file_metadata),
+        Request::SearchFilteredExpr {
+            filters,
+            filter_expr,
+            ..
+        } => {
+            filters
+                .iter()
+                .any(ps_ipc::SearchFilter::requires_file_metadata)
+                || filter_expr
+                    .as_ref()
+                    .is_some_and(ps_ipc::SearchFilterExpr::requires_file_metadata)
+        }
+        _ => false,
+    }
+}
+
 fn should_serve_locally(request: &Request) -> bool {
     match request {
+        // Time/size filtered searches need the writer's FileRecord facts;
+        // the empty query mirror cannot answer them honestly, so they ride
+        // the ingest plane like DocumentPreview does.
+        Request::SearchFiltered { .. }
+        | Request::SearchFilteredOptions { .. }
+        | Request::SearchFilteredExpr { .. }
+        | Request::SearchPage { .. }
+        | Request::SearchPageOptions { .. }
+        | Request::StreamSearchFilteredOptions { .. } => !search_requires_ingest_state(request),
         // Query plane: answered from the local read-only mirror with
         // unconditional query priority (ADR-EXEC-002 sec 3). The streaming
         // family belongs here as a whole because a forwarded burst cannot be
@@ -321,15 +362,9 @@ fn should_serve_locally(request: &Request) -> bool {
         | Request::Capabilities
         | Request::ListRoots
         | Request::Search { .. }
-        | Request::SearchFiltered { .. }
-        | Request::SearchFilteredOptions { .. }
-        | Request::SearchFilteredExpr { .. }
-        | Request::SearchPage { .. }
-        | Request::SearchPageOptions { .. }
         | Request::CancelSearch { .. }
         | Request::StreamSearch { .. }
         | Request::StreamSearchOptions { .. }
-        | Request::StreamSearchFilteredOptions { .. }
         | Request::ContentGroup { .. }
         | Request::Duplicates { .. }
         | Request::PhotoPreview { .. }
@@ -456,7 +491,7 @@ fn forward_to_with_id(endpoint: &str, request: Request, request_id: Option<u64>)
 mod tests {
     use super::{
         Engine, QueryPlaneHandler, config_lanes, forward_to, load_config_from,
-        should_serve_locally, trust_forward_then_stop_to,
+        search_requires_ingest_state, should_serve_locally, trust_forward_then_stop_to,
     };
     use ps_ipc::{IndexAction, Request, Response, serve_until};
 
@@ -588,6 +623,86 @@ mod tests {
             },
         ];
         assert!(requests.iter().all(should_serve_locally));
+    }
+
+    #[test]
+    fn time_size_filters_route_to_the_ingest_plane() {
+        use ps_ipc::{SearchFilter as F, SearchFilterExpr as E};
+        let options = ps_ipc::SearchOptions::default();
+        let forwarded = [
+            Request::SearchFiltered {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![F::SizeMin(0)],
+            },
+            Request::SearchFilteredOptions {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![F::MTimeStart(0)],
+                options,
+            },
+            Request::SearchFilteredExpr {
+                query: "q".into(),
+                top_k: 5,
+                filters: Vec::new(),
+                filter_expr: Some(E::Not(Box::new(E::Leaf(F::SizeMax(1))))),
+                options,
+            },
+            Request::SearchPage {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![F::SizeMax(u64::MAX)],
+                cursor: 0,
+            },
+            Request::SearchPageOptions {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![F::MTimeEnd(0)],
+                cursor: 0,
+                options,
+            },
+            Request::StreamSearchFilteredOptions {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![F::SizeMin(1)],
+                options,
+            },
+        ];
+        for request in forwarded {
+            assert!(search_requires_ingest_state(&request), "{request:?}");
+            assert!(!should_serve_locally(&request), "must forward: {request:?}");
+        }
+        let local = [
+            Request::SearchFiltered {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![F::RootId(1), F::Kind("file".into())],
+            },
+            Request::SearchFilteredExpr {
+                query: "q".into(),
+                top_k: 5,
+                filters: vec![F::RootId(1)],
+                filter_expr: Some(E::Any(vec![E::Leaf(F::Extension("pdf".into()))])),
+                options,
+            },
+            Request::Search {
+                query: "q".into(),
+                top_k: 5,
+            },
+            Request::StreamSearchFilteredOptions {
+                query: "q".into(),
+                top_k: 5,
+                filters: Vec::new(),
+                options,
+            },
+        ];
+        for request in local {
+            assert!(!search_requires_ingest_state(&request), "{request:?}");
+            assert!(
+                should_serve_locally(&request),
+                "must stay local: {request:?}"
+            );
+        }
     }
 
     #[test]

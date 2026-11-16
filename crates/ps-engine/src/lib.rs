@@ -1851,10 +1851,11 @@ pub const fn clamp_preview_deadline_ms(ms: u64) -> u64 {
     }
 }
 
-/// Identity-row ceiling a single metadata-filter scan may walk. Exceeding
-/// it is a typed query error (narrow the filter) — never a silent scale
-/// cliff (§6 bounded scans).
-pub(crate) const FILE_FILTER_SCAN_ROWS: usize = 100_000;
+/// File-record ceiling a single metadata-filter scan may walk. The current
+/// production census is ~141k objects, so 1M keeps a full-corpus time/size
+/// query honest while still refusing an unbounded state walk (§6 bounded
+/// scans).
+pub(crate) const FILE_FILTER_SCAN_ROWS: usize = 1_000_000;
 /// Hard scan ceiling for same-time neighbours; mirrors the metadata-filter
 /// scan budget so a time query cannot make an unbounded state walk.
 pub(crate) const TIME_NEIGHBOR_SCAN_ROWS: usize = 100_000;
@@ -7222,6 +7223,21 @@ impl Engine {
                 _ => None,
             })
             .collect();
+        // A read-only query mirror keeps an intentionally empty EngineState
+        // plane, so building the FileRecord allowlist below can only produce
+        // an EMPTY allowlist; every file hit would then fail the time/size
+        // lane and the caller would get a silent empty answer for a perfectly
+        // valid filter (KI-2026-11-01-11). Refuse loudly instead: the
+        // gateway forwards such searches to the ingest daemon, which owns
+        // the size/mtime facts.
+        if plan.time_size_present && !self.ingest_plane {
+            return Err(
+                "time/size filters need the writer's per-object FileRecord facts; this \
+                 process is the read-only query mirror, so forward the request to the \
+                 ingest daemon"
+                    .to_owned(),
+            );
+        }
         if plan.root_ids.is_empty()
             && plan.kinds.is_empty()
             && !plan.time_size_present
@@ -7262,8 +7278,8 @@ impl Engine {
         Ok(Some(plan))
     }
 
-    /// Builds the id allowlist for time/size filters by scanning identity
-    /// planes + per-object `FileRecord` facts. Bounded rows (state-scan
+    /// Builds the id allowlist for time/size filters by scanning one root's
+    /// `b'o'` per-object `FileRecord` rows. Bounded rows (state-scan
     /// cap); the fast-field upgrade path removes this O(files)/query cost
     /// later — root filters narrow the scan which callers doing root+time
     /// combinations get for free.
@@ -7287,31 +7303,27 @@ impl Engine {
         let mut allowed: HashSet<u64> = HashSet::with_capacity(1024);
         let mut scanned = 0usize;
         for root_id in root_ids {
-            let mut scan = crate::identity::IdentityScan::new(
-                self.state.as_ref(),
-                root_id,
-                indexer::DIFF_CHUNK_ROWS,
-            );
-            while let Some((object_id, _record)) = scan.next_row().map_err(|e| e.to_string())? {
-                scanned += 1;
+            // `b'o'` rows ARE the per-object FileRecord facts, ordered by
+            // object id. Scanning them directly avoids one point lookup per
+            // file (141k reads/query) and keeps one refill in memory.
+            let mut scan =
+                indexer::ChunkedScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS)
+                    .map_err(|e| e.to_string())?;
+            while let Some((object_id, record)) = scan.next_row().map_err(|e| e.to_string())? {
+                scanned = scanned.saturating_add(1);
                 if scanned > FILE_FILTER_SCAN_ROWS {
                     return Err(format!(
                         "file metadata filter scan exceeds {FILE_FILTER_SCAN_ROWS} rows; \
                          narrow the query with a root or kind filter"
                     ));
                 }
-                if let Some(record) =
-                    crate::state::state_get(self.state.as_ref(), root_id, object_id)
-                        .map_err(|e| e.to_string())?
-                {
-                    let mtime_ms = i64::try_from(record.mtime_ms).unwrap_or(i64::MAX);
-                    let in_time = plan.mtime_start.is_none_or(|start| mtime_ms >= start)
-                        && plan.mtime_end.is_none_or(|end| mtime_ms <= end);
-                    let in_size = plan.size_min.is_none_or(|min| record.size >= min)
-                        && plan.size_max.is_none_or(|max| record.size <= max);
-                    if in_time && in_size {
-                        allowed.insert(object_id);
-                    }
+                let mtime_ms = i64::try_from(record.mtime_ms).unwrap_or(i64::MAX);
+                let in_time = plan.mtime_start.is_none_or(|start| mtime_ms >= start)
+                    && plan.mtime_end.is_none_or(|end| mtime_ms <= end);
+                let in_size = plan.size_min.is_none_or(|min| record.size >= min)
+                    && plan.size_max.is_none_or(|max| record.size <= max);
+                if in_time && in_size {
+                    allowed.insert(object_id);
                 }
             }
         }
@@ -14197,6 +14209,52 @@ mod tests {
     }
 
     #[test]
+    fn query_plane_refuses_time_size_filters_instead_of_answering_empty() {
+        // KI-2026-11-01-11: the mirror's EngineState plane is empty, so the
+        // FileRecord allowlist would come back empty and EVERY file hit
+        // would fail a valid time/size filter — a silent zero-result answer.
+        // The mirror must refuse loudly instead; the gateway forwards the
+        // request to the ingest daemon.
+        let dir = tmp_dir("ps-engine", "qp-time-size-refusal");
+        let engine =
+            Engine::open_query_plane_with_wait(&dir, std::time::Duration::ZERO).expect("cold open");
+        for filter in [
+            SearchFilter::SizeMin(0),
+            SearchFilter::SizeMax(u64::MAX),
+            SearchFilter::MTimeStart(0),
+            SearchFilter::MTimeEnd(i64::MAX),
+        ] {
+            let err = engine
+                .search_filtered_with_cancel(
+                    "斑马",
+                    10,
+                    std::slice::from_ref(&filter),
+                    None,
+                    None,
+                    ps_ipc::SearchOptions::default(),
+                )
+                .expect_err("mirror must refuse a time/size filter");
+            assert!(
+                err.contains("read-only query mirror"),
+                "{filter:?} -> {err}"
+            );
+        }
+        // Non-metadata filters still answer on the mirror, so the refusal
+        // stays scoped to the lanes that actually need FileRecord facts.
+        let (_, hits) = engine
+            .search_filtered_with_cancel(
+                "斑马",
+                10,
+                &[SearchFilter::Kind("file".into())],
+                None,
+                None,
+                ps_ipc::SearchOptions::default(),
+            )
+            .expect("kind filter answers on the cold mirror");
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
     fn query_plane_observes_ingest_published_generations() {
         // doc §74 generation publication (GP-1): the ingest owner commits a
         // note (object + content plane each commit once), then a SEPARATE
@@ -18295,6 +18353,22 @@ mod tests {
             ],
         }));
         assert_eq!(hits.len(), 2, "{hits:?}");
+
+        // The allowlist reads the `b'o'` FileRecord rows directly. An identity
+        // row is not required: this guards the scan against regressing to the
+        // point lookup that skipped real files when identity was absent.
+        let big_object = path_object_id(&big_a);
+        engine
+            .state
+            .remove_batch(&[crate::identity::identity_key(id_a, big_object)])
+            .expect("remove identity row");
+        let hits = expect_hits(engine.handle(Request::SearchFiltered {
+            query: "手册".into(),
+            top_k: 20,
+            filters: vec![SearchFilter::RootId(id_a), SearchFilter::SizeMin(1000)],
+        }));
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("手册big.txt"), "{hits:?}");
     });
 
     // Watchdog = convergence deadline + 60s. The convergence check below is an

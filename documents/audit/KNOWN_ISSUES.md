@@ -26,7 +26,7 @@
 | KI-2026-11-01-08 | heavy 队列无按对象状态查询，且深度被截断，"该文件是否已分析"不可判定 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-09 | `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出 | P3 | 已记录（未修改） |
 | KI-2026-11-01-10 | heavy 队列饱和期间 `refill_heavy_backlog` 永不触发，且丢弃计数不可观测 | P1 | 已记录（未修改） |
-| KI-2026-11-01-11 | `search` 的尺寸/时间过滤无条件返回空结果 | P1 | 已记录（未修改） |
+| KI-2026-11-01-11 | `search` 的尺寸/时间过滤无条件返回空结果 | P1 | 已修复（2026-11-16，见同节「实施记录」） |
 | KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已修复并验证（2026-11-09，采样精确去重通道；UAT 215 MiB 副本折叠 n=1。近似折叠仍见 KI-13 剩余项） |
 | KI-2026-11-01-13 | 大体积媒体去重修复方案（a 层三要素筛查 + b 层头/尾 64 KiB XXH3-128 判定） | P1 | 已实施并验证（2026-11-09：a/b 双层精确去重落地、新增 production 行覆盖 100%；视频近似折叠按用户指示延后） |
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
@@ -895,7 +895,7 @@ duplicates 通道传 `None`）；或修正 help 文本。**推荐前者**，因�
 
 - 严重性：P1（用户可见功能完全失效）
 - 发现时间：2026-11-01 17:35 CST
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-16，见本节「实施记录」）**
 
 ### 现象
 
@@ -911,55 +911,104 @@ search 伪娘 --mtime-start 0              -> n=0   ← 异常
 `--size-min 1` 与 `--size-max 1TB` 都是"几乎放行全部"的过滤，仍返回 0，
 说明不是"无匹配"，而是过滤通道本身把候选全删了。
 
-### 证据
+### 根因（2026-11-16 逐行复核确认）
 
-复现命令（staging Release 目录，17:35 CST）：
-
-```
-.\ps.exe config.toml search 伪娘 --top-k 3
-.\ps.exe config.toml search 伪娘 --size-min 1 --top-k 3
-```
-
-前者的 `n=3`，后者 `n=0`，两次 `generation` 相同。
-
-### 根因（待确认，未逐行复核）
-
-1. `resolve_file_filters`（`crates/ps-engine/src/lib.rs:6460` 附近）只要出现任一数值过滤
+1. `resolve_file_filters`（`crates/ps-engine/src/lib.rs`）只要出现任一数值过滤，
    就置 `plan.time_size_present = true`；
-2. `file_filter_allowlist`（同段）遍历 `IdentityScan` 行，再对每行调用
-   `state_get(store, root_id, object_id)` 取 `size`/`mtime_ms`；
-3. `hit_passes_file_filters`（`lib.rs:6540` 附近）在 `time_size_present` 为真时
-   强制要求 `allowlist.contains(object_id)`；
-4. 主要嫌疑：`state_get` 按 **file_key（`o` 前缀）** 查 `FileRecord`（`crates/ps-engine-state/src/state.rs:641`），
-   而 `IdentityScan` 按 **identity_key（`x` 前缀）** 遍历。两平面行集合不一致时
-   （例如 identity 行已建、file 行未建），`state_get` 全部返回 `None` →
-   allowlist 为空 → 所有命中被过滤掉。
+2. `file_filter_allowlist` 需要 per-object `FileRecord` 的 `size`/`mtime_ms`，
+   而这些事实只存在于 **ingest plane** 的 EngineState；
+3. `personal-queryd` 的 query mirror 由 `Engine::open_query_plane*` 打开，
+   EngineState 平面是 **`EmptyState`**（只读镜像，不持 writer 数据）；
+4. 因此 mirror 上 allowlist 恒为空 → `hit_passes_file_filters` 拒绝全部 file hit
+   → n=0，且**不报错**。用户会误判为"没有匹配文件"。
+5. 原先怀疑的 `state_get`（`o` 前缀）与 `IdentityScan`（`x` 前缀）平面不一致
+   不是主因；真正主因是 query mirror 根本没有 writer 平面。
+6. 次级问题（同一路径）：
+   - allowlist 对每个文件做一次 `state_get` 点查，14 万对象规模下每查询 14 万次点查；
+   - `FILE_FILTER_SCAN_ROWS = 100_000` 在 141k 对象规模下会把合法查询误报为"扫描超限"。
 
-`FILE_FILTER_SCAN_ROWS = 100_000`（`lib.rs:1665`），当前根只有 15,524 行，
-未触发上限，因此不是"扫描超限报错"，而是"扫到但取不到记录"。
+### 实施记录（修复）
+
+- `crates/ps-ipc/src/messages.rs`
+  - 新增 `SearchFilter::requires_file_metadata()`：仅 `MTimeStart` / `MTimeEnd` /
+    `SizeMin` / `SizeMax` 返回 `true`；
+  - 新增 `SearchFilterExpr::requires_file_metadata()`：显式栈遍历，受
+    `MAX_SEARCH_FILTER_EXPR_NODES` 硬上限约束；超预算返回 `true`（保守转发），
+    不会无界遍历。
+- `apps/ps-queryd/src/main.rs`
+  - 新增 `search_requires_ingest_state()`，覆盖 `SearchFiltered`、
+    `SearchFilteredOptions`、`SearchFilteredExpr`（含 `filter_expr` 递归检测）、
+    `SearchPage`、`SearchPageOptions`、`StreamSearchFilteredOptions` 六类请求；
+  - `should_serve_locally` 对这六类返回 `!search_requires_ingest_state(request)`：
+    带 size/mtime 过滤的搜索转发给 ingest daemon（事实所有者），其余搜索继续在
+    query plane 本地应答、保持查询优先。
+- `crates/ps-engine/src/lib.rs`
+  - query mirror 上出现 `plan.time_size_present` 时返回 typed error
+    （含 "read-only query mirror"），**绝不静默返回空集**；
+  - `file_filter_allowlist` 改为 `indexer::ChunkedScan` 直接顺序扫 `b'o'`
+    FileRecord 行，去掉了每文件一次 `state_get` 点查；
+  - `FILE_FILTER_SCAN_ROWS`：`100_000` → `1_000_000`（仍为硬上限，
+    拒绝无界状态扫描；当前 census 约 141k objects，1M 足够覆盖全语料）。
 
 ### 影响
 
-- 设置页/高级搜索里的"按大小、按时间筛选"完全不可用；
-- 只是返回 0，不报错，用户会误判为"没有匹配文件"。
+- 修复前：设置页/高级搜索里的"按大小、按时间筛选"完全不可用且误导性返回 0；
+- 修复后：数值过滤在 ingest daemon 上正确应答；mirror 遇到此类请求明确报错，
+  不会再把"无法判定"伪装成"无匹配"。
 
-### 修复方向
+### 测试
 
-1. 用只读探针确认 `state_get(root=6, object_id=<已知对象>)` 是否为 `Some`
-   （`search 伪娘 --top-k 3` 能查到的对象，其 file 记录必须存在）；
-2. 若为 `None`：`file_filter_allowlist` 改为直接读 identity 记录里的 `size`/`mtime_ms`，
-   或在 identity 行缺失时按 `ObjectIndex` 取，避免跨平面假设；
-3. 增加回归测试：`--size-min 1` / `--size-max u64::MAX` / `--mtime-start 0`
-   必须返回与不加过滤相同的集合。
+- `file_metadata_requirement_is_time_size_only_and_expr_aware`
+  （4 个数值过滤为 true；11 个非数值过滤为 false；空/深嵌套/超预算表达式）
+- `time_size_filters_route_to_the_ingest_plane`
+  （6 类带数值过滤请求必须转发；仅 root/kind 过滤继续本地应答）
+- `query_plane_refuses_time_size_filters_instead_of_answering_empty`
+  （4 种数值过滤在 mirror 上均返回含 "read-only query mirror" 的错误；
+  非数值过滤仍正常应答）
+- `search_filtered_metadata_filters_hard_cut` 追加回归：删除 identity 行后，
+  size 过滤仍必须返回该文件（防止 allowlist 退化回 identity 依赖）
+- 结果：`cargo test -p ps-engine --lib` → 1123 passed / 0 failed；
+  `cargo test -p ps-ipc -p ps-queryd` → 110 / 4 / 21 passed；
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings` → 零告警；
+  `cargo fmt --all -- --check` → 通过。
 
-### 验收要点
+### staging 实测（2026-11-16，根 12 = Paranormal Activity (2007)）
 
-- 同上三条过滤在 15k 行根上返回 `n>0`，且集合等于无过滤集合；
-- `--size-min` 设为比所有文件都大的值时返回 `n=0`（真正的空结果）。
+修复前同样命令均 `n=0`，修复后：
+
+```
+search "Paranormal" --root-id 12 --size-min 0                     -> n=5
+search "Paranormal" --mtime-start 0                               -> n=5
+search "Paranormal" --size-min 0                                  -> n=5
+search "Paranormal" --size-max 18446744073709551615               -> n=3
+search "Paranormal" --mtime-end 9223372036854775807               -> n=3
+search "Paranormal" --mtime-start 9999999999999                   -> n=0（诚实的空结果）
+search "Paranormal" --size-min 18446744073709551615               -> n=0（诚实的空结果）
+```
+
+延迟（5 次，含 CLI 进程启动开销，因此为上限估计）：
+
+```
+unfiltered            avg=17.2ms  min=14.8  max=24.0
+root+size-min         avg=17.1ms  min=14.9  max=19.4
+no-root size-min      avg=17.8ms  min=16.3  max=21.1
+no-root mtime-start   avg=18.6ms  min=16.3  max=21.9
+```
+
+结论：过滤原语相对未过滤仅 +0～1.4 ms；顺序扫描成本可控，1M 上限未触发。
+
+### 兼容性
+
+- IPC wire 结构未变更（只新增了分类判断函数）；
+- 索引 schema 未变更；
+- **无需重索引**；staging 压测索引继续沿用。
 
 ### 代码参考
 
-`crates/ps-engine/src/lib.rs:1665,6460-6510,6540`、`crates/ps-engine-state/src/state.rs:641`。
+`crates/ps-ipc/src/messages.rs`（`requires_file_metadata`）、
+`apps/ps-queryd/src/main.rs`（`search_requires_ingest_state`、`should_serve_locally`）、
+`crates/ps-engine/src/lib.rs`（`resolve_file_filters`、`file_filter_allowlist`、
+`FILE_FILTER_SCAN_ROWS`）、`crates/ps-engine/src/lib.rs` 查询平面构造（`EmptyState`）。
 
 ---
 

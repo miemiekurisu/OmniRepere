@@ -371,6 +371,22 @@ pub enum SearchFilter {
     HasImageSemantic,
 }
 
+impl SearchFilter {
+    /// True when the filter needs the writer's per-object `FileRecord`
+    /// facts (size/mtime). Only the ingest plane's EngineState carries
+    /// them; the query mirror keeps an empty state plane, where the
+    /// allowlist build would see zero rows and answer a silent empty set.
+    /// Routing callers use this to forward such a search to the ingest
+    /// daemon instead of serving it locally.
+    #[must_use]
+    pub fn requires_file_metadata(&self) -> bool {
+        matches!(
+            self,
+            Self::MTimeStart(_) | Self::MTimeEnd(_) | Self::SizeMin(_) | Self::SizeMax(_)
+        )
+    }
+}
+
 /// Bounded Boolean AST over SearchFilter. All and Any require at least one
 /// child; Not is combined with the lexical query by the engine. This is a
 /// separate wire type so the protocol never depends on backend enums.
@@ -383,6 +399,38 @@ pub enum SearchFilterExpr {
 }
 
 impl SearchFilterExpr {
+    /// True when any leaf needs the writer's per-object `FileRecord` facts.
+    /// Same explicit-stack walk as `node_count`, with the same hard bound:
+    /// an over-budget payload answers `true` (forward it) rather than
+    /// growing the walk unbounded.
+    #[must_use]
+    pub fn requires_file_metadata(&self) -> bool {
+        let mut pending = Vec::with_capacity(MAX_SEARCH_FILTER_EXPR_NODES);
+        pending.push(self);
+        let mut seen = 0usize;
+        while let Some(expression) = pending.pop() {
+            seen = seen.saturating_add(1);
+            if seen > MAX_SEARCH_FILTER_EXPR_NODES {
+                return true;
+            }
+            match expression {
+                Self::Leaf(filter) => {
+                    if filter.requires_file_metadata() {
+                        return true;
+                    }
+                }
+                Self::Not(child) => pending.push(child),
+                Self::All(children) | Self::Any(children) => {
+                    if pending.len().saturating_add(children.len()) > MAX_SEARCH_FILTER_EXPR_NODES {
+                        return true;
+                    }
+                    pending.extend(children);
+                }
+            }
+        }
+        false
+    }
+
     /// Explicit-stack traversal, matching the backend AST bound: malformed
     /// or deeply nested payload can never recurse or allocate unbounded.
     #[must_use]
@@ -2733,6 +2781,62 @@ mod tests {
             page_unknown.validate(),
             Err(RequestValidationError::UnknownFilterKind(_))
         ));
+    }
+
+    #[test]
+    fn file_metadata_requirement_is_time_size_only_and_expr_aware() {
+        use crate::SearchFilter as F;
+        for filter in [
+            F::MTimeStart(0),
+            F::MTimeEnd(0),
+            F::SizeMin(0),
+            F::SizeMax(u64::MAX),
+        ] {
+            assert!(
+                filter.requires_file_metadata(),
+                "must need FileRecord facts: {filter:?}"
+            );
+        }
+        for filter in [
+            F::Extension("pdf".into()),
+            F::RootId(1),
+            F::Kind("file".into()),
+            F::PathPrefix("D:/x".into()),
+            F::NotPathPrefix("D:/y".into()),
+            F::HasDuplicates,
+            F::HasNotes,
+            F::InAnyCollection,
+            F::HasOcr,
+            F::HasAsr,
+            F::HasImageSemantic,
+        ] {
+            assert!(
+                !filter.requires_file_metadata(),
+                "must stay mirror-answerable: {filter:?}"
+            );
+        }
+        let local = SearchFilterExpr::All(vec![
+            SearchFilterExpr::Leaf(F::Extension("pdf".into())),
+            SearchFilterExpr::Any(vec![SearchFilterExpr::Leaf(F::Kind("file".into()))]),
+        ]);
+        assert!(!local.requires_file_metadata());
+        assert!(
+            SearchFilterExpr::Not(Box::new(SearchFilterExpr::Leaf(F::SizeMax(10))))
+                .requires_file_metadata()
+        );
+        // Deep nesting inside the node bound still finds the leaf.
+        let mut nested = SearchFilterExpr::Leaf(F::MTimeStart(5));
+        for _ in 0..(super::MAX_SEARCH_FILTER_EXPR_NODES - 1) {
+            nested = SearchFilterExpr::Not(Box::new(nested));
+        }
+        assert!(nested.requires_file_metadata());
+        // Over-budget payloads never reach the wire; the walk answers true
+        // (forward it) instead of growing without bound.
+        let mut over = SearchFilterExpr::Leaf(F::Extension("pdf".into()));
+        for _ in 0..(super::MAX_SEARCH_FILTER_EXPR_NODES + 8) {
+            over = SearchFilterExpr::Not(Box::new(over));
+        }
+        assert!(over.requires_file_metadata());
     }
 
     #[test]
