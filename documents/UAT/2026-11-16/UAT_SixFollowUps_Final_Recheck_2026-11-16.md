@@ -492,4 +492,19 @@ mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求
 | 删除 `_tmp\build\gui\{ki02,ki04,ki05,ki05r,ki06-gui,ki1304,olefix,pr52b}`（保留 `current`） | 约 9.3 GB |
 
 D: 可用空间 11.7 GB → **47.6 GB**。未触碰 `_tmp\staging`（索引/模型/数据库）、`_tmp\models`、`_tmp\probe`、`_tmp\staging-logs`、`_tmp\target\release`。
-`_tmp\build\gui\pr52` 因内部有文件被其他进程占用未能删除（保留了该目录），无功能影响。
+`_tmp\build\gui\pr52` 因内部有文件被其他进程占用未能删除（保留了该目录），无功能影响。### 18.6 19:19 CST 在运行实例上的二次复跑（仍是同一份 18:30 制品）
+
+- 输出目录 `_tmp\probe\recheck-final-20261116\`：`logicprobe-all.txt` 3,108,640 B（与 §18.2 逐字节同长）、`shell-resultmenu-native.txt` 1,426 B
+- `--logic-probe --case all`：exit=0，16.6 s，`LOGICPROBE_RESULT case=all passed=55213 failed=0`
+- `--shell-probe --case resultmenu-native`：exit=0，0.1 s，`SHELLPROBE_RESULT case=resultmenu-native passed=27 failed=0`
+- 探针在 XAML 初始化之前返回，运行中的 4 个 staging 进程（97888 / 111612 / 124176 / 129132）未受干扰
+
+#### 18.6.1 右键删除动作的实际接线（代码锚点）
+
+- `apps/ps-gui-native/MainWindow.cpp:11064-11075`：`1005/1006/1007` → `DuplicateAction` → `ExecuteDuplicateAction(action, *duplicateState)`，动作对象取自 popup 前捕获的 `DuplicateMenuState`，不读"当前选中行"
+- `apps/ps-gui-native/MainWindow.cpp:10861-10873`：批量动作先走 `MessageBoxW` 二次确认（上限 4000 字符，截断时回退一个 UTF-16 代理对），确认后 `QueueDuplicateDelete`
+- `apps/ps-gui-native/MainWindow.cpp:10878-10915`：删除队列上限 4，满则拒绝点击而不是丢弃破坏性请求
+- `apps/ps-gui-native/MainWindow.cpp:10959-10971`：`ShellFileOperation::Recycle` + `permanentDelete = false`，即移入回收站；在 worker 线程执行，不持 `mutex`
+- `apps/ps-gui-native/MainWindow.cpp:10972-10980`：成功后在 generation 未变时 `expansionCache.Clear()` 并重发搜索；只删副本时父行仍在，组保持展开（对应第 3 项）
+
+结论：6 项在 19:19 复跑后仍为 **55,213 + 27 断言 / 0 失败**；第 3 项的真实鼠标路径仍待人工确认。
