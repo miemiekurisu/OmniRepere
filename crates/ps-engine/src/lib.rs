@@ -10228,8 +10228,22 @@ impl Engine {
             return Ok(terminal(PreviewStatus::Stale));
         }
         if record.seg_count == 0 {
-            // Metadata-only doc: the format carried no extractable text.
-            return Ok(terminal(PreviewStatus::NoText));
+            // A zero segment count has two very different causes. When the
+            // parser ran and produced nothing, the format genuinely has no
+            // extractable text. When the indexer skipped or failed extraction,
+            // it persisted a parse-failure row (§59) — the oversize-prefix PDF
+            // whose xref sits at EOF is the canonical case — and answering
+            // `NoText` there would blame the file for the index's own cap
+            // (KI-2026-11-16-02). The row is the proof, so it decides the
+            // status instead of the size heuristic.
+            let skipped = crate::state::parse_fail_get(self.state.as_ref(), owner_root, object_id)
+                .map_err(|e| format!("document preview parse-fail read: {e}"))?
+                .is_some();
+            return Ok(terminal(if skipped {
+                PreviewStatus::ExtractSkipped
+            } else {
+                PreviewStatus::NoText
+            }));
         }
         // Tier 0: the segment sidecar answers an exact segment/page/slide/
         // section request without opening the file. Any mismatch (no map,
@@ -23705,6 +23719,42 @@ mod tests {
             content.segments.is_empty(),
             "seg_count=0 never reads the store"
         );
+    }
+
+    #[test]
+    fn document_preview_reports_extract_skipped_when_the_index_recorded_a_parse_failure() {
+        // KI-2026-11-16-02: a zero segment count is only "the format has no
+        // text" when the parser actually ran. The §59 failure row is the
+        // index's own proof that extraction was skipped or failed (the
+        // oversize-prefix PDF cannot reach its xref at EOF), so the preview
+        // must not answer NoText and blame the file for the index's cap.
+        let engine = make_engine("document-preview-extract-skipped");
+        let path = Path::new("D:\\docs\\超限扫描.pdf");
+        let object_id = path_object_id(path);
+        forge_doc_row(&engine, 19, path, 40 << 20, 10, 0);
+        let failure = crate::state::ParseFailRecord {
+            parser_ver: crate::content::PARSER_VERSION,
+            class: crate::state::ParseErrorClass::Config,
+            attempt_count: 1,
+            retry_after_ms: 0,
+        };
+        crate::state::parse_fail_put(engine.state.as_ref(), 19, object_id, &failure)
+            .expect("parse-fail put");
+
+        let content = doc_preview(
+            &engine,
+            19,
+            object_id,
+            None,
+            None,
+            ps_ipc::PreviewMode::TextContext,
+            MAX_PREVIEW_CHARS as u32,
+        )
+        .expect("preview answers");
+        assert_eq!(content.status, PreviewStatus::ExtractSkipped);
+        assert!(content.segments.is_empty());
+        assert_eq!(content.source, None);
+        assert_eq!(content.more_segments, 0);
     }
 
     #[test]
