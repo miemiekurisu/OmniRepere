@@ -2220,7 +2220,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   ① 采样器输出使用 invariant culture（CultureInfo.InvariantCulture）并禁用千分位；
   ② 每轮按进程名重新发现 PID，而不是固定 PID 列表；
   ③ 输出后自检列数，异常行直接报错而不是静默写入。
-- 结论：esources.csv 目前只能作辅助参考，不能作为权威资源读数来源。KI-15 / KI-21 补注（2026-11-02 22:40 CST，只读）— 内存尖峰归因更正
+- 结论：Resources.csv 目前只能作辅助参考，不能作为权威资源读数来源。KI-15 / KI-21 补注（2026-11-02 22:40 CST，只读）— 内存尖峰归因更正
 - 更正对象：17.111 与 17.113 初稿中把 indexd 的 Private 尖峰称为"与 reconcile 对齐"。
 - 实测对齐结果（reconcile-8.csv，22:32:58–22:37:55 CST）：
   最高尖峰 2,121.0 MB 出现在 22:33:34.281，早于第 8 次 reconcile 开始（约 22:36:06.3）约 2.5 min。
@@ -3259,3 +3259,9 @@ CPU 时间 +2.31 s（约 1.5% 单核），读 +16.67 MB（约 111 KB/s），线�
 读速率较上一窗口下降约十倍，但 CPU 份额反而略升，说明读盘与 CPU 并非同一来源；
 pending=0 / heavy=0 / census_settled=true 不变。空闲 5 分钟目标（CPU < 0.5%、读 < 0.2 MB/s）
 仍未达成，本项继续挂账。
+
+**2026-11-16 15:08–15:09 复测**（47.2 s、8 点，`_tmp/staging-logs/verify6-20261116/monitor.csv`）：
+CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS 峰值 371.08 MB、Private 峰值 348.25 MB、
+线程 48、句柄 630、重启 0。`pending=0 / heavy=0 / heavy_in_flight=0`、`census_settled=true`、
+`object_docs=141161`、`content_docs=1293363`。CPU 份额较 14:47 窗口回落，读速率维持约 100 KB/s；
+5 分钟验收目标仍未达成，本项继续挂账。

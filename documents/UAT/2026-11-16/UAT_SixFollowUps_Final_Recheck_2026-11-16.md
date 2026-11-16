@@ -104,3 +104,77 @@
 结论：6 项后补要求不仅存在于源码，而且已编进 staging 当前运行的 GUI 与设置面板，不存在“源码有、制品无”的落差。
 
 第 3 项“删除副本后展开组不自动合拢”的**视觉**结果仍只能由真实鼠标确认（本仓库禁止代理操作真实键鼠），建议 30 秒人工验收：重复组内右键一个副本 → 删除当前文件 → 观察组是否保持展开。
+
+## 9. 2026-11-16 15:0x CST — 在当前 staging 制品上重新执行六项探针
+
+上一节的探针副本（_tmp/probe/OmniRepereProbe.exe）构建于 2026-11-15，早于 11-16 的菜单抽取与 wire v34 改动。为消除“探针二进制旧于 staging 制品”的证据落差，本轮直接用当前 staging 的 OmniRepere.exe 以 --logic-probe / --shell-probe 运行，探针在 XAML 初始化前退出，不创建窗口、不连接 daemon、不触碰运行中的四个 staging 进程。
+
+| 项 | 值 |
+| --- | --- |
+| 仓库 HEAD | `1c8c6dc` |
+| staging GUI SHA-256 | `B4AAC46D32C24A048258B73254A0E61695EA03DFFC28F9F8F9E6C2F72C3F11AE` |
+| 开发构建 SHA-256 | 同上（`_tmp/build/gui/current/Release/bin/OmniRepere.exe`） |
+| 运行进程 | OmniRepere 91208 · personal-indexd 17596 · personal-queryd 124660 · personal-searchd 85144（未重启） |
+| 结果文件 | `_tmp/probe/verify6-20261116-<case>.txt` |
+
+| case | passed | failed |
+| --- | ---: | ---: |
+| preferences | 112 | 0 |
+| resultmenu | 10401 | 0 |
+| resultmenu-native | 27 | 0 |
+| duplicate | 256 | 0 |
+| duplicateactions | 35296 | 0 |
+| expcache | 1019 | 0 |
+| docpreview | 84 | 0 |
+| rownavigation | 67 | 0 |
+| statusline | 1316 | 0 |
+| **合计** | **48578** | **0** |
+
+结论：六项后补要求（idle gate、多文件操作二级菜单、删除当前文件、另有 X 个文件原位展开、预览取消+64 上限、2500 ms 超时钳制）在当前 staging 制品上全部复验通过；右键菜单文本与 Native MF_POPUP 结构由 resultmenu-native 直接断言。
+
+## 10. 15:08–15:09 CST 空闲资源快照（47.2 s，8 次采样）
+
+原始数据：`_tmp/staging-logs/verify6-20261116/`（`summary.json`、`monitor.csv`、`index-status.csv`、`models.csv`、`errors.csv`）。
+
+| 进程 | CPU 增量 | 读盘增量 | WS 峰值 | Private 峰值 | 线程 | 句柄 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| personal-indexd | 0.41 s（约 0.9% 单核） | 4.85 MB（约 100 KB/s） | 371.08 MB | 348.25 MB | 48 | 630 |
+| personal-queryd | 0 s | 0 MB | 205.01 MB | 170.83 MB | 13 | 564 |
+| personal-searchd | 0 s | 0 MB | 7.75 MB | 2.16 MB | 3 | 83 |
+| OmniRepere | 0.02 s | 0 MB | 78.65 MB | 79.32 MB | 39 | 842 |
+
+- 重启 **0**；`pending=0 / heavy=0 / heavy_in_flight=0`；`object_docs=141161`、`content_docs=1293363`、`generations object=45296`。
+- `parse_failures=319` 未增长；`extract_errors_session=0`；模型 `ready 6/6`。
+- 日志仅 4 条 UNC `notify error 64`（KI-2026-11-14-07）与 570 条 `lopdf` WARN，无 panic/OOM。
+- 与 14:47 窗口（indexd 2.31 s / 111 KB/s）相比，本轮 CPU 降至 0.9% 单核、读盘约 100 KB/s；仍高于 KI-2026-11-16-06 的 <0.5% / <0.2 MB/s 目标，继续挂账。
+
+## 11. 15:20 CST — 当前制品字节级复核（配合 §9）
+
+针对现行 staging 制品（SHA-256 `B4AAC46D32C24A048258B73254A0E61695EA03DFFC28F9F8F9E6C2F72C3F11AE`，
+mtime 2026-11-16 11:45:23）做一次 UI 资源字节复核，确认六项要求的用户可见文本确实编进制品：
+
+| 目标 | 载体 | 检索方式 | 结果 |
+| --- | --- | --- | --- |
+| `多文件操作` | `OmniRepere.exe` | UTF-16LE 字节流 | 命中 |
+| `删除其他重复` | `OmniRepere.exe` | UTF-16LE | 命中 |
+| `删除全部（包括当前文件）` | `OmniRepere.exe` | UTF-16LE | 命中 |
+| `删除当前文件` | `OmniRepere.exe` | UTF-16LE | 命中 |
+| `另有`（"另有 X 个文件"前缀） | `OmniRepere.exe` | UTF-16LE | 命中 |
+| `只在空闲时索引` / `AnalysisIdleOnlyToggle` | `SettingsWindow.xbf` | UTF-16LE | 均命中 |
+
+说明：上述中文串在 UTF-8 编码下均未命中，符合 WinUI/XAML 资源以宽字符存储的形态；因 `OmniRepere.exe`
+是 linking 后的单一可执行体，这组命中只能来自本仓库编译产物，而非探针或外部 DLL。
+
+六项要求与证据对应关系（逐项复核后的最终状态）：
+
+| # | 要求 | KI | 代码锚点（现存） | 探针 |
+| --- | --- | --- | --- | --- |
+| 1 | 高级「只在空闲时索引」30%/90%/300 s | KI-2026-11-14-01 | `crates/ps-exec/src/governor.rs:131` `:112` `:135` `:159`；`SettingsWindow.xaml:562-564`；`SettingsWindow.cpp:1390` | `preferences` 112 / 0 |
+| 2 | 父行「多文件操作」→ 删除其他重复 / 删除全部（含当前） | KI-2026-11-14-02 | `ResultContextMenu.h:89` `:91` `:93`；`NativeResultMenu.cpp:94` `MF_POPUP` | `resultmenu` 10401 / 0、`resultmenu-native` 27 / 0 |
+| 3 | 副本行「删除当前文件」，删除后不自动合拢 | KI-2026-11-14-03 | `ResultContextMenu.h:20` `:84`；`MainWindow.cpp:10472` `PinCopyRowForMenu`、`:5391-5393` 仅父行消失时清 pin | `resultmenu` / `resultmenu-native` / `duplicateactions` 35296 / 0 |
+| 4 | 「另有 X 个文件」可点击、原位展开全部副本 | KI-2026-11-14-04 | `MainWindow.cpp:6984` `RequestGroupExpansion`、`:10794` | `expcache` 1019 / 0 |
+| 5 | 预览取消 + 活跃上限 64 | KI-2026-11-14-05 | `MainWindow.cpp:10218` `CancelDocumentPreview`；`crates/ps-engine/src/lib.rs:1815` `MAX_ACTIVE_PREVIEWS`、`:11109` 拒超 | `docpreview` 84 / 0 |
+| 6 | 预览墙钟超时 2500 ms，钳制 [1000,5000] | KI-2026-11-14-06 | `MainWindow.cpp:345` `DefaultPreviewDeadlineMs`、`:2410`；`crates/ps-engine/src/lib.rs:1836-1848` `clamp_preview_deadline_ms` | `docpreview` 84 / 0（含 `:26063` 边界单测 999→1000、5001→5000） |
+
+全部 6 项在**当前 staging 制品**上通过；除第 3 项"删除后展开组保持展开"的视觉结果需真实鼠标外，
+其余均由探针直接断言。

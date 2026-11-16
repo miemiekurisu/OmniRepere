@@ -1,15 +1,15 @@
 # UAT — 文档命中预览方案 PR-1..PR-5 覆盖审计（2026-11-16）
 
 **对象**：`documents/OmniRepere_RC_文档命中预览_增量实施方案_2026-11-08.md`（PR-1..PR-5）
-**制品**：staging Release，HEAD `93650a6`，GUI SHA-256 `7726B678E0630146AA33F9172391F2797796D8E11952B69EAB12E2AA0A158384`
+**制品**：staging Release，HEAD `1c8c6dc`，GUI SHA-256 `B4AAC46D32C24A048258B73254A0E61695EA03DFFC28F9F8F9E6C2F72C3F11AE`（2026-11-16 15:0x 直接以该制品重跑探针）
 **结论**：PR-1、PR-2、PR-3、PR-4 已实现；PR-5 为部分交付，cell 级坐标、DOCX 视觉页码、PDF 文本层 bbox 明确保持 vNext。方案文档 §7 的 Tier 2（PPTX 原版面、Shell Preview Handler）未进入本轮范围。
 
 ## 1. 逐 PR 覆盖
 
 | PR | 方案要求 | 状态 | 证据 |
 | --- | --- | --- | --- |
-| PR-1 | 文档类型化说明、多段片段、证据同步 | 已实现 | `insights/Insights.cpp:429 BuildMatches`、`:706 BuildQuickLook`、`:783 KindWantsDocumentPreview`、`:870 BuildDocumentPreviewView`、`:958 LocateDocumentPreviewMatch`；探针 `docpreview 81/0`、`expcache 1019/0`、`statusline 1316/0` |
-| PR-2 | `DocumentPreview(TextContext)`、低优先级 worker、取消 | 已实现 | `ps-ipc/messages.rs:1221/1262`；`ps-engine/lib.rs:10155` 起；`MAX_CONCURRENT_PREVIEW_PARSES=1`（`lib.rs:1822`）；GUI `MainWindow.cpp:8227 DocumentPreviewWorker`；`docpreview 81/0`；UAT 实测 p99 561 ms、取消 ack 0.602 ms |
+| PR-1 | 文档类型化说明、多段片段、证据同步 | 已实现 | `insights/Insights.cpp:429 BuildMatches`、`:706 BuildQuickLook`、`:783 KindWantsDocumentPreview`、`:870 BuildDocumentPreviewView`、`:958 LocateDocumentPreviewMatch`；探针 `docpreview 84/0`、`expcache 1019/0`、`statusline 1316/0` |
+| PR-2 | `DocumentPreview(TextContext)`、低优先级 worker、取消 | 已实现 | `ps-ipc/messages.rs:1221/1262`；`ps-engine/lib.rs:10155` 起；`MAX_CONCURRENT_PREVIEW_PARSES=1`（`lib.rs:1822`）；GUI `MainWindow.cpp:8227 DocumentPreviewWorker`；`docpreview 84/0`；UAT 实测 p99 561 ms、取消 ack 0.602 ms |
 | PR-3 | PDF 单页原版面渲染 | 已实现 | `apps/ps-gui-native/insights/PdfPageRender.cpp`（`RenderPdfPage` `:263`，`Windows.Data.Pdf` + `RenderToStreamAsync`，单并发 worker、取消令牌、10 ms deadline 轮询、WIC、16 MiB 上限）；GUI `MainWindow.cpp:8445-8507` worker、`:8625-8672` 缓存键；探针 `pdfpage 49/0` |
 | PR-4 | PPTX 真实播放顺序 / `slide-N` | 已实现（超前交付） | `ps-engine/office.rs:176 extract_office_sections`（`:708-853` 播放序）；`ps-engine/content.rs:171-196` locator 归属；单测 `content.rs:868/955/1004/1063`、`office.rs` 容器测试；UAT `slide:2` p99 3.903 ms |
 | PR-5 | DOCX 页级、XLSX sheet/cell、PDF bbox、OCR bbox | 部分交付 | 已交付：XLSX `sheet-N`（`content.rs:1063`）、OCR bbox、DOCX 标题分节、PDF 单页。vNext：`Sheet2!B42` cell 坐标（KI-2026-11-13-03）、DOCX 视觉页码、PDF 文本层 bbox（KNOWN_ISSUES 镜像条目） |
@@ -38,9 +38,32 @@
 
 `pdf_page_ready_p95` 与取消到 worker 释放延迟见 `documents/UAT/2026-11-16/UAT_Addendum_Preview_Perf_Probe_2026-11-16.md`：768 px 页渲染冷 620 ms、热 396–413 ms；取消 ack 0.32 ms、worker 释放 42 ms。
 
+### 3.1 正文前缀与 locator 重解析补充（2026-11-16 14:40 CST）
+
+ps.exe doc-preview 直接测得的三条 preview_text 路径（n=20，warmup 3，_tmp/staging-logs/preview-perf-20261116/）：
+
+| 类型 | 文件 | p50 ms | p95 ms | p99 ms | source |
+| --- | --- | ---: | ---: | ---: | --- |
+| PPTX | 述职报告 | 2.503 | 2.957 | 3.203 | BodyPrefix（1 段） |
+| PDF | 知识图谱调研 | 2.711 | 3.540 | 3.589 | BodyPrefix（1 段） |
+| XLSX | 模型报告 | 2.652 | 3.255 | 3.268 | BodyPrefix（1 段） |
+
+locator 重解析路径（n=15，warmup 2）：
+
+| 目标 | locator | p50 ms | p95 ms | p99 ms | more |
+| --- | --- | ---: | ---: | ---: | ---: |
+| PPTX | slide:1 | 46.718 | 121.657 | 121.657 | 0 |
+| PPTX | slide:9 | 52.525 | 64.333 | 64.333 | 0 |
+| PDF | page:1 | 69.267 | 83.297 | 83.297 | 8 |
+| PDF | page:7 | 64.684 | 82.188 | 82.188 | 8 |
+
+more=8 是 MAX_PREVIEW_SEGMENTS 的真实截断上报；PPTX slide:1 首次 121.7 ms 为冷读 ZIP 目录，p50 46.7 ms。
+
+检索主路径口径（方案 §5：p95 ≤60 ms、p99 ≤100 ms）由 UAT_Perf_Regression_Current_Index_2026-11-16.md §4 覆盖：四条查询 p95 29.3–46.4 ms、p99 32.5–72.3 ms，全部达标；本轮未改检索代码，不重复测量。
+
 PDF page 1/17/80 真值由 pdfplumber 核对通过；150 s 资源窗口内 `indexd` peak 349.92/332.50 MB、`queryd` 240.33/175.97 MB、`searchd` 7.75/2.15 MB，restarts=0。
 
 ## 4. 遗留
 
-- KI-2026-11-16-02：>25 MiB 容器文档正文索引为空（前缀截断导致 PDF 解析失败），本轮只记录，未修。
+- KI-2026-11-16-02：>25 MiB 容器文档正文此前只回 `NoText`。**已修复（wire v34，提交 `c47fc3f`/`a4ca62c`/`5915bd0`）**：引擎读取持久化 parse-failure 行并返回 `PreviewStatus::ExtractSkipped`（`ps-engine/src/lib.rs:10273`），IPC `messages.rs:1449` 追加枚举值（v34 向后兼容），GUI `Insights.cpp:802/890` 以“提取被跳过”文案呈现。`docpreview` 探针 84/0 覆盖该终态。
 - PR-5 剩余项与 Tier 2 均已在 KNOWN_ISSUES / 方案文档登记为 vNext，不阻塞 RC。
