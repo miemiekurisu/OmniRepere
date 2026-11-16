@@ -500,7 +500,9 @@ namespace omni::ipc::wire
     // field sits inside the segment record, decoders gate it on this floor.
     // v33 adds `Request::CancelDocumentPreview` (MSG 106) and the trailing
     // idle-policy tail on `IndexStatus`; decoders gate that tail on this floor.
-    inline constexpr std::uint16_t ProtocolMinor = 33;
+    // v34 appends `DocumentPreviewStatus::ExtractSkipped` after `Unsupported`,
+    // so every pre-v34 ordinal is unchanged and a v33 daemon never sends it.
+    inline constexpr std::uint16_t ProtocolMinor = 34;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not

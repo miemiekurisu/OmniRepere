@@ -1381,9 +1381,24 @@ pub enum PreviewStatus {
     /// The identity guard failed: size or mtime no longer match the index.
     Stale,
     /// The format carried no extractable text in this build.
+    ///
+    /// This is only an answer when the parser actually ran: a file the index
+    /// deliberately skipped (per-file byte cap, or a persisted parse failure
+    /// row such as a corrupt PDF xref) reports [`Self::ExtractSkipped`]
+    /// instead, because "no text" would be a claim about the file that the
+    /// index cannot support (KI-2026-11-16-02).
     NoText,
     /// The requested [`PreviewMode`] is not implemented by this daemon.
     Unsupported,
+    /// Extraction was skipped or failed, so this generation holds no body text
+    /// for the file — not evidence that the file has none (wire v34).
+    ///
+    /// The daemon proves it with the persisted per-object parse-failure row
+    /// (§59) that the indexer writes when `extract()` errors, including the
+    /// oversize-prefix PDF path where the xref at EOF is unreachable. The GUI
+    /// tells the user the body is unavailable for indexing reasons and offers
+    /// the original file instead of a false "no text in this format".
+    ExtractSkipped,
 }
 
 /// One verified text passage. `locator` describes THIS passage, so a reply can
