@@ -36,6 +36,8 @@
 | DOCX | section | 90.2 ms | 104.7 ms | 107.8 ms |
 | XLSX | sheet (none) | 3.26 ms | 3.70 ms | 3.92 ms |
 
+`pdf_page_ready_p95` 与取消到 worker 释放延迟见 `documents/UAT/2026-11-16/UAT_Addendum_Preview_Perf_Probe_2026-11-16.md`：768 px 页渲染冷 620 ms、热 396–413 ms；取消 ack 0.32 ms、worker 释放 42 ms。
+
 PDF page 1/17/80 真值由 pdfplumber 核对通过；150 s 资源窗口内 `indexd` peak 349.92/332.50 MB、`queryd` 240.33/175.97 MB、`searchd` 7.75/2.15 MB，restarts=0。
 
 ## 4. 遗留

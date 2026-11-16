@@ -3253,3 +3253,9 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 **并存问题（均非本轮新增）**：同一采样中 `indexd.log ERROR notify` 4 条（4 个 UNC 根
 `ReadDirectoryChangesW ... 64`，对应 KI-2026-11-14-07）；`WARN lopdf` 570 条来自日志尾部既有行
 （`parse_failures=319`），采样期间无新增。
+
+**2026-11-16 14:47–14:50 复测**（151.7 s、14 点，_tmp/staging-logs/previewperf-post-20261116/monitor.csv）：
+CPU 时间 +2.31 s（约 1.5% 单核），读 +16.67 MB（约 111 KB/s），线程 48、句柄 630、重启 0。
+读速率较上一窗口下降约十倍，但 CPU 份额反而略升，说明读盘与 CPU 并非同一来源；
+pending=0 / heavy=0 / census_settled=true 不变。空闲 5 分钟目标（CPU < 0.5%、读 < 0.2 MB/s）
+仍未达成，本项继续挂账。
