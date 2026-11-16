@@ -5,6 +5,7 @@
 #include "insights/Appearance.h"
 #include "insights/BoundedActionQueue.h"
 #include "insights/DuplicateFileActions.h"
+#include "insights/DuplicateExpansionCensus.h"
 #include "insights/DuplicateExpansionCache.h"
 #include "insights/DuplicatePresentation.h"
 #include "insights/PendingBatchPolicy.h"
@@ -70,6 +71,7 @@ namespace
     using omni::ipc::wire::ByteReader;
     using omni::ipc::wire::ByteWriter;
     using omni::ipc::wire::DecodeEvidence;
+    using omni::ipc::wire::DecodeContentGroupPayload;
     using omni::ipc::wire::DecodeHitListPayload;
     using omni::ipc::wire::MaxWireStringBytes;
 
@@ -4477,6 +4479,99 @@ namespace
             Check(groupedHits[0].indexedMtimeMs.value_or(0u) == 1700000000000ull,
                 L"wire.indexed_mtime_decodes");
         }
+
+        // Response::ContentGroupList inserts the echoed 32-byte token between the generation and
+        // the hit vector.  The defect that left "add files" and batch delete inert was decoding
+        // the frame as if the token were absent: the second generation read became the hit count
+        // and every later byte shifted.  These cases pin the real layout by choosing a generation
+        // that cannot be mistaken for a row count.
+        std::array<std::uint8_t, 32> groupToken{};
+        groupToken.front() = 0x5Au;
+        groupToken.back() = 0xA5u;
+        auto const contentGroupProbe = [&groupToken](std::uint64_t generation,
+                                                     std::uint64_t hitCount) {
+            ByteWriter writer;
+            writer.Varint(omni::ipc::wire::ResponseContentGroupList);
+            writer.Varint(generation);
+            writer.Raw(groupToken.data(), groupToken.size());
+            writer.Varint(hitCount);
+            for (std::uint64_t index = 0; index < hitCount; ++index) {
+                WriteSyntheticHit(writer, index + 1u,
+                    L"copy-" + std::to_wstring(index) + L".jpg",
+                    L"C:\\pics\\copy-" + std::to_wstring(index) + L".jpg");
+            }
+            return writer.Bytes();
+        };
+        // generation 45311 with one hit: reading the token as part of a hit would consume the
+        // token bytes and land in garbage, so a correct decode is the regression signal.
+        const std::vector<std::uint8_t> oneGroupHit = contentGroupProbe(45311u, 1u);
+        const std::vector<SearchResult> groupHits =
+            DecodeContentGroupPayload(oneGroupHit, groupToken, 64u);
+        CheckCount(groupHits.size(), 1u, L"wire.content_group_one_hit_decodes");
+        if (!groupHits.empty()) {
+            Check(groupHits[0].objectId == 1u, L"wire.content_group_hit_object_id");
+            Check(groupHits[0].name == L"copy-0.jpg", L"wire.content_group_hit_name");
+        }
+
+        const std::vector<std::uint8_t> emptyGroup = contentGroupProbe(45311u, 0u);
+        CheckCount(DecodeContentGroupPayload(emptyGroup, groupToken, 64u).size(), 0u,
+            L"wire.content_group_empty_answer_decodes");
+
+        const std::vector<std::uint8_t> twoGroupHits = contentGroupProbe(45311u, 2u);
+        CheckCount(DecodeContentGroupPayload(twoGroupHits, groupToken, 2u).size(), 2u,
+            L"wire.content_group_hit_count_at_max_is_accepted");
+        Check(Throws([&twoGroupHits, &groupToken]() {
+            DecodeContentGroupPayload(twoGroupHits, groupToken, 1u);
+        }), L"wire.content_group_hit_count_above_max_is_rejected");
+
+        // A token echoed for a different group is an answer to a question nobody asked.
+        std::array<std::uint8_t, 32> otherToken = groupToken;
+        otherToken.front() = 0x5Bu;
+        const std::vector<std::uint8_t> oneHitFrame = contentGroupProbe(45311u, 1u);
+        Check(Throws([&oneHitFrame, &otherToken]() {
+            DecodeContentGroupPayload(oneHitFrame, otherToken, 64u);
+        }), L"wire.content_group_token_mismatch_is_rejected");
+        std::array<std::uint8_t, 32> shortToken = groupToken;
+        shortToken.back() = 0xA4u;
+        Check(Throws([&oneHitFrame, &shortToken]() {
+            DecodeContentGroupPayload(oneHitFrame, shortToken, 64u);
+        }), L"wire.content_group_token_tail_mismatch_is_rejected");
+
+        // The variant tag belongs to the frame; a hit-list tag is not silently accepted.
+        Check(Throws([&oneHitFrame, &groupToken]() {
+            std::vector<std::uint8_t> wrongVariant = oneHitFrame;
+            wrongVariant[0] = 21u;
+            DecodeContentGroupPayload(wrongVariant, groupToken, 64u);
+        }), L"wire.content_group_wrong_variant_is_rejected");
+
+        std::vector<std::uint8_t> trailingGroup = oneHitFrame;
+        trailingGroup.push_back(0u);
+        Check(Throws([&trailingGroup, &groupToken]() {
+            DecodeContentGroupPayload(trailingGroup, groupToken, 64u);
+        }), L"wire.content_group_trailing_bytes_are_rejected");
+
+        std::vector<std::uint8_t> truncatedGroup(oneHitFrame.begin(), oneHitFrame.end() - 3);
+        Check(Throws([&truncatedGroup, &groupToken]() {
+            DecodeContentGroupPayload(truncatedGroup, groupToken, 64u);
+        }), L"wire.content_group_truncated_hit_is_rejected");
+
+        // Truncated inside the token: the reader must fail rather than read past the payload.
+        std::vector<std::uint8_t> truncatedToken;
+        {
+            ByteWriter writer;
+            writer.Varint(omni::ipc::wire::ResponseContentGroupList);
+            writer.Varint(45311u);
+            writer.Raw(groupToken.data(), groupToken.size() - 1u);
+            truncatedToken = writer.Bytes();
+        }
+        Check(Throws([&truncatedToken, &groupToken]() {
+            DecodeContentGroupPayload(truncatedToken, groupToken, 64u);
+        }), L"wire.content_group_truncated_token_is_rejected");
+
+        Check(Throws([&groupToken]() {
+            const std::vector<std::uint8_t> empty;
+            DecodeContentGroupPayload(empty, groupToken, 64u);
+        }), L"wire.content_group_empty_payload_is_rejected");
     }
 
     // ---------------------------------------------------------------- query policy
@@ -12535,8 +12630,229 @@ namespace omni::diagnostics
         cache.Clear();
         Check(cache.Size() == 0u, L"expcache/clear_empties");
         Check(cache.Find(token(9), 8) == nullptr, L"expcache/clear_drops_answers");
+
+        // Erase is generation-exact and total: a rejection must leave the cached census intact,
+        // because the caller keeps using it for the rows already on screen.
+        {
+            dup::ExpansionCache eraseCache;
+            Check(!eraseCache.Erase(token(6), 5), L"expcache/erase_empty_is_false");
+
+            eraseCache.Store(token(6), 5, samples(2));
+            Check(eraseCache.Size() == 1u, L"expcache/erase_setup_stored");
+            Check(!eraseCache.Erase(token(6), 6), L"expcache/erase_future_generation_is_false");
+            Check(!eraseCache.Erase(token(6), 4), L"expcache/erase_past_generation_is_false");
+            Check(!eraseCache.Erase(token(7), 5), L"expcache/erase_unknown_token_is_false");
+            {
+                std::vector<dup::CopySample> const* stillThere = eraseCache.Find(token(6), 5);
+                Check(stillThere != nullptr && stillThere->size() == 2u,
+                    L"expcache/erase_miss_keeps_the_answer");
+            }
+            Check(eraseCache.Size() == 1u, L"expcache/erase_miss_keeps_the_group");
+
+            Check(eraseCache.Erase(token(6), 5), L"expcache/erase_exact_match_returns_true");
+            Check(eraseCache.Size() == 0u, L"expcache/erase_drops_the_group");
+            Check(eraseCache.Find(token(6), 5) == nullptr, L"expcache/erase_drops_the_answer");
+            Check(!eraseCache.Erase(token(6), 5), L"expcache/erase_twice_is_false");
+
+            // Erasing cannot widen the cache: the group bound still applies afterwards.
+            for (std::uint8_t seed = 1u; seed <= 6u; ++seed) {
+                eraseCache.Store(token(seed), 9, samples(1));
+                Check(eraseCache.Erase(token(seed), 9), L"expcache/erase_after_store_succeeds");
+                eraseCache.Store(token(seed), 9, samples(1));
+            }
+            Check(eraseCache.Size() == dup::kMaxCachedGroups,
+                L"expcache/erase_keeps_group_bound");
+        }
     }
 
+    // KI-2026-11-17-01: a batch verb may only run on a census.  The window merges the engine's
+    // answer into the snapshot the menu captured, and the merge is the last place that decides
+    // whether "delete all copies" names every physical file or refuses.  These checks pin the
+    // equality rule, the identity rule and the untouched-on-failure promise.
+    void RunDuplicateCensus()
+    {
+        namespace dup = omni::insights::duplicates;
+
+        const auto sample = [](std::wstring path, std::wstring key = std::wstring{})
+        {
+            dup::CopySample item;
+            item.objectId = 1;
+            item.path = std::move(path);
+            item.key = std::move(key);
+            return item;
+        };
+        const auto baseGroup = [](std::size_t count)
+        {
+            dup::DuplicateActionInput input;
+            input.currentKey = L"c:/g/0.txt";
+            input.locations.reserve(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                const std::wstring path = L"c:/g/" + std::to_wstring(index) + L".txt";
+                dup::DuplicateLocation item;
+                item.path = path;
+                item.key = path;
+                input.locations.push_back(std::move(item));
+            }
+            input.declaredTotal = count;
+            return input;
+        };
+        const auto members = [&](std::size_t count)
+        {
+            std::vector<dup::CopySample> list;
+            list.reserve(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                const std::wstring path = L"c:/g/" + std::to_wstring(index) + L".txt";
+                list.push_back(sample(path, path));
+            }
+            return list;
+        };
+
+        // No answer is not a census, and neither is a group the engine stopped counting.
+        {
+            dup::DuplicateActionInput base = baseGroup(2);
+            dup::DuplicateActionInput merged;
+            merged.declaredTotal = 777;
+            Check(!dup::MergeCachedCensus(base, {}, merged),
+                L"dupcensus/empty_answer_is_not_a_census");
+            CheckCount(merged.declaredTotal, 777u, L"dupcensus/failure_leaves_merged_untouched");
+            Check(merged.locations.empty(), L"dupcensus/failure_leaves_locations_untouched");
+            CheckCount(base.locations.size(), 2u, L"dupcensus/failure_leaves_base_untouched");
+
+            base.currentKey.clear();
+            Check(!dup::MergeCachedCensus(base, members(2), merged),
+                L"dupcensus/no_current_key_is_refused");
+
+            base = baseGroup(2);
+            base.groupSaturated = true;
+            Check(!dup::MergeCachedCensus(base, members(2), merged),
+                L"dupcensus/saturated_group_is_refused");
+        }
+        // A declared total outside the engine's member ceiling cannot be completed by any answer.
+        {
+            dup::DuplicateActionInput merged;
+            dup::DuplicateActionInput base = baseGroup(2);
+            base.declaredTotal = 1;
+            Check(!dup::MergeCachedCensus(base, members(2), merged),
+                L"dupcensus/declared_one_is_refused");
+            base.declaredTotal = 65;
+            Check(!dup::MergeCachedCensus(base, members(65), merged),
+                L"dupcensus/declared_past_the_ceiling_is_refused");
+        }
+        // Equality, both directions: a short answer is partial and a long one leaked rows from
+        // another group, so neither may complete a batch verb.
+        {
+            // The snapshot starts with only the file the menu was opened on; the census has to
+            // supply the rest.
+            dup::DuplicateActionInput base = baseGroup(1);
+            base.declaredTotal = 3;
+            dup::DuplicateActionInput merged;
+            Check(!dup::MergeCachedCensus(base, members(2), merged),
+                L"dupcensus/short_answer_is_refused");
+            Check(!dup::MergeCachedCensus(base, members(4), merged),
+                L"dupcensus/long_answer_is_refused");
+
+            // Three known locations, none of them the current file: the count matches, but a batch
+            // verb would still act on a group the menu never pointed at.
+            dup::DuplicateActionInput noCurrent = baseGroup(1);
+            noCurrent.locations.clear();
+            for (std::size_t index = 1; index < 4; ++index) {
+                const std::wstring path = L"c:/g/" + std::to_wstring(index) + L".txt";
+                dup::DuplicateLocation item;
+                item.path = path;
+                item.key = path;
+                noCurrent.locations.push_back(std::move(item));
+            }
+            noCurrent.declaredTotal = 3;
+            std::vector<dup::CopySample> withoutCurrent = members(3);
+            withoutCurrent.erase(withoutCurrent.begin());
+            Check(!dup::MergeCachedCensus(noCurrent, withoutCurrent, merged),
+                L"dupcensus/current_file_must_be_present");
+        }
+        // A duplicate key inside the cached answer is one physical file, not two.
+        {
+            dup::DuplicateActionInput base = baseGroup(2);
+            std::vector<dup::CopySample> cached = members(2);
+            cached.push_back(sample(L"c:/g/0.txt", L"c:/g/0.txt"));
+            dup::DuplicateActionInput merged;
+            Check(dup::MergeCachedCensus(base, cached, merged),
+                L"dupcensus/duplicate_key_collapses");
+            CheckCount(merged.locations.size(), 2u, L"dupcensus/duplicate_key_is_one_location");
+            Check(merged.expansionComplete, L"dupcensus/success_marks_expansion_complete");
+
+            // The base may already carry the parent row; merging the same row again changes
+            // nothing and still succeeds.
+            dup::DuplicateActionInput again;
+            Check(dup::MergeCachedCensus(merged, cached, again),
+                L"dupcensus/second_merge_is_idempotent");
+            CheckCount(again.locations.size(), 2u, L"dupcensus/second_merge_keeps_the_census");
+        }
+        // A sample with no path names nothing and is skipped; a sample with no key still has the
+        // path as its identity.
+        {
+            dup::DuplicateActionInput base = baseGroup(2);
+            std::vector<dup::CopySample> cached = members(2);
+            cached.push_back(sample(L"", L"c:/ghost.txt"));
+            cached.push_back(sample(L"c:/g/0.txt", L""));
+            dup::DuplicateActionInput merged;
+            Check(dup::MergeCachedCensus(base, cached, merged),
+                L"dupcensus/pathless_sample_is_skipped");
+            CheckCount(merged.locations.size(), 2u, L"dupcensus/pathless_sample_is_not_a_location");
+            Check(merged.locations[0].key == L"c:/g/0.txt",
+                L"dupcensus/empty_key_falls_back_to_path");
+        }
+        // 2 / 63 / 64 are complete groups; 65 locations can never be one under the engine ceiling.
+        {
+            const std::size_t sizes[] = { 2u, 63u, 64u };
+            for (std::size_t size : sizes) {
+                dup::DuplicateActionInput merged;
+                Check(dup::MergeCachedCensus(baseGroup(size), members(size), merged),
+                    L"dupcensus/complete_group_is_accepted",
+                    L"size=" + std::to_wstring(size));
+                CheckCount(merged.locations.size(), size, L"dupcensus/complete_group_keeps_size");
+                Check(merged.expansionComplete, L"dupcensus/complete_group_is_marked_complete");
+            }
+            dup::DuplicateActionInput merged;
+            dup::DuplicateActionInput base = baseGroup(64);
+            base.declaredTotal = 64;
+            Check(!dup::MergeCachedCensus(base, members(65), merged),
+                L"dupcensus/long_answer_past_the_ceiling_is_refused");
+        }
+        // The action-input bound is checked before the append loop grows past it.
+        {
+            dup::DuplicateActionInput base = baseGroup(1);
+            base.locations.resize(dup::kMaxDuplicateActionInputs + 1u);
+            dup::DuplicateActionInput merged;
+            Check(!dup::MergeCachedCensus(base, members(2), merged),
+                L"dupcensus/base_past_the_input_bound_is_refused");
+
+            base = baseGroup(1);
+            std::vector<dup::CopySample> huge = members(dup::kMaxDuplicateActionInputs + 1u);
+            Check(!dup::MergeCachedCensus(base, huge, merged),
+                L"dupcensus/cached_past_the_input_bound_is_refused");
+        }
+        // Deterministic sweep: whenever the merge succeeds, the result is exactly the declared
+        // group and names the current file; a failure never changes the base snapshot.
+        {
+            std::uint32_t state = 0xC0FFEE11u;
+            for (int iteration = 0; iteration < 400; ++iteration) {
+                state = state * 1664525u + 1013904223u;
+                const std::size_t declared = state % 70u;
+                state = state * 1664525u + 1013904223u;
+                const std::size_t supplied = state % 70u;
+                dup::DuplicateActionInput base = baseGroup(declared == 0 ? 0u : declared);
+                base.declaredTotal = declared;
+                dup::DuplicateActionInput merged;
+                const std::size_t baseBefore = base.locations.size();
+                if (dup::MergeCachedCensus(base, members(supplied), merged)) {
+                    CheckCount(merged.locations.size(), declared,
+                        L"dupcensus/property_success_is_a_census");
+                    Check(merged.expansionComplete, L"dupcensus/property_success_is_complete");
+                }
+                CheckCount(base.locations.size(), baseBefore,
+                    L"dupcensus/property_base_never_mutates");
+            }
+        }
+    }
     // KI-2026-11-14-02 pending edge: the wait for a duplicate-group census has a wall-clock bound
     // and expiry deletes nothing.  These checks pin the clamped interval, the inclusive expiry
     // boundary, the never-zero re-arm interval and the pin-ownership predicate.
@@ -12968,6 +13284,7 @@ namespace omni::diagnostics
         matched = run(L"duplicate", TestDuplicatePresentationLogic) || matched;
         matched = run(L"duplicateactions", RunDuplicateFileActions) || matched;
         matched = run(L"expcache", RunDuplicateExpansionCache) || matched;
+        matched = run(L"dupcensus", RunDuplicateCensus) || matched;
         matched = run(L"batchpending", RunPendingBatchPolicy) || matched;
         matched = run(L"dpi", TestMonitorDpiLogic) || matched;
         matched = run(L"statusline", TestServiceStatusLine) || matched;
@@ -13026,6 +13343,7 @@ namespace omni::diagnostics
             TestDuplicatePresentationLogic();
             RunDuplicateFileActions();
             RunDuplicateExpansionCache();
+            RunDuplicateCensus();
             RunPendingBatchPolicy();
             TestMonitorDpiLogic();
             TestAppearanceLogic();

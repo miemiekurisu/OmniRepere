@@ -13,6 +13,7 @@
 #include "insights/Appearance.h"
 #include "insights/DuplicatePresentation.h"
 #include "insights/DuplicateExpansionCache.h"
+#include "insights/DuplicateExpansionCensus.h"
 #include "insights/KindGlyph.h"
 #include "insights/KeyState.h"
 #include "insights/LaunchStatus.h"
@@ -5102,6 +5103,13 @@ namespace winrt::OmniRepere::implementation
         // batch, the semantic refine, a local tab projection -- keeps whatever depth the person has
         // scrolled to, because yanking a card back to row one under someone who is reading row
         // thirty is the one thing a streaming answer must never do.
+        // A pending group verb is cancelled here when the rows it was captured from are retired.
+        // That notice has to survive the status clear below, so it is remembered and re-posted
+        // after the panel geometry has settled instead of being wiped with the old answer.
+        const bool droppedPendingBatch =
+            (generation != implementation->candidateGeneration
+                || implementation->typeFilter != implementation->candidateFilter)
+            && implementation->pendingBatchDuplicate.has_value();
         if (generation != implementation->candidateGeneration
             || implementation->typeFilter != implementation->candidateFilter) {
             implementation->candidateGeneration = generation;
@@ -5459,6 +5467,9 @@ namespace winrt::OmniRepere::implementation
         }
         SetStatusPanelVisible((busyText && busyText.Visibility() == Visibility::Visible)
             || (statusText && !statusText.Text().empty()));
+        if (droppedPendingBatch) {
+            ShowStatus(L"搜索结果已更新，删除操作已取消；请重新选择");
+        }
         // The type tabs are always part of the results surface.  Gating them on the query text made
         // the row appear for a `文档:` prefix and vanish for a plain word, which the mockups never do.
         SetElementVisibility(FilterPanel(), Visibility::Visible);
@@ -6966,10 +6977,6 @@ namespace winrt::OmniRepere::implementation
         if (objectId == 0) {
             return false;
         }
-        // Already pinned: pinning again would rebuild every row under a stationary pointer.
-        if (objectId == implementation->pinnedObjectId) {
-            return true;
-        }
         const winrt::OmniRepere::ResultItem parent = FindRenderedItem(objectId);
         if (parent == nullptr || parent.DuplicateVisibility() == Visibility::Collapsed) {
             return false;
@@ -6984,6 +6991,17 @@ namespace winrt::OmniRepere::implementation
             token = implementation->listedHits[ownerListed].groupToken;
         }
         const std::uint64_t generation = implementation->candidateGeneration;
+        if (objectId == implementation->pinnedObjectId) {
+            // Already pinned: rebuilding every row under a stationary pointer would flicker, but
+            // the count line is still the click that asks for the full group.  A group that was
+            // pinned before its census request (or whose request was lost with an earlier
+            // generation) would otherwise sit at the sample ceiling forever, because the row
+            // already reads as "expanded" and nothing else ever re-asks the engine.
+            if (token) {
+                RequestGroupExpansion(*token, generation);
+            }
+            return true;
+        }
         // The count line is the label of the group above it, so pressing it keeps that group open
         // rather than letting the hover that opened it expire back to the main list.
         SetRowExpanded(parent, true, true);
@@ -7008,10 +7026,20 @@ namespace winrt::OmniRepere::implementation
             if (implementation->expansionCache.Find(token, generation) != nullptr) {
                 return true;
             }
-            for (Implementation::GroupExpansionRequest const& queued
-                : implementation->groupExpansionRequests) {
-                if (queued.token == token) {
-                    return true;
+            // Identity is the pair, not the token alone: a group token is stamped with the
+            // generation that produced it, and a stale request for the same token would otherwise
+            // occupy the queue slot and make the fresh click wait forever on an answer that can
+            // never match this generation.
+            for (auto queued = implementation->groupExpansionRequests.begin();
+                queued != implementation->groupExpansionRequests.end();) {
+                if (queued->token == token) {
+                    if (queued->generation == generation) {
+                        return true;
+                    }
+                    queued = implementation->groupExpansionRequests.erase(queued);
+                }
+                else {
+                    ++queued;
                 }
             }
             // Four slots are enough for a quick hover between groups; the oldest request loses so
@@ -7064,22 +7092,36 @@ namespace winrt::OmniRepere::implementation
             error.clear();
             std::vector<SearchResult> hits = client.ExpandContentGroup(
                 request.token, insights::duplicates::kMaxCachedGroupMembers, error);
-            if (hits.empty() && !error.empty()) {
+            // KI-2026-11-17-01: an empty answer is not a census, whether or not the client also
+            // reported an error.  The engine answers an unknown or expired token with an empty
+            // Vec and no error at all, so a success test that only looks at `error` would cache
+            // zero rows as the whole group and leave every batch verb refusing forever.
+            if (hits.empty()) {
                 // The group keeps the samples the batch already gave it; one failed expansion is
                 // not worth a retry storm against a daemon that just refused.
+                omni::diag::RecordBoundaryFailure("worker.groupExpansion.empty", 0,
+                    error.empty() ? L"content group answer was empty"
+                                  : error.c_str());
                 PostToUi([this, token = request.token, generation = request.generation]
                 {
-                    if (!implementation
-                        || !implementation->pendingBatchDuplicate
-                        || !implementation->pendingBatchDuplicate->state.hasToken
-                        || implementation->pendingBatchDuplicate->state.token != token
-                        || implementation->pendingBatchDuplicate->state.generation != generation) {
+                    if (!implementation || generation != implementation->candidateGeneration) {
                         return;
                     }
-                    // The verb cannot run without the census it was waiting for.  Dropping the
-                    // pending click is the honest outcome: nothing was deleted and the person can
-                    // try again once the daemon answers.
-                    CancelPendingBatchDuplicate(L"无法展开重复组，删除操作已取消；请稍后重试", true);
+                    if (implementation->pendingBatchDuplicate
+                        && implementation->pendingBatchDuplicate->state.hasToken
+                        && implementation->pendingBatchDuplicate->state.token == token
+                        && implementation->pendingBatchDuplicate->state.generation == generation) {
+                        // The verb cannot run without the census it was waiting for.  Dropping the
+                        // pending click is the honest outcome: nothing was deleted and the person can
+                        // try again once the daemon answers.
+                        CancelPendingBatchDuplicate(
+                            L"无法展开重复组，删除操作已取消；请稍后重试", true);
+                        return;
+                    }
+                    // The click that asked for the rows (PinOverflowGroup) gets an answer too: a
+                    // silent no-op reads as a broken menu.  Nothing is cached here, so the next
+                    // click asks the engine again instead of reusing an empty answer.
+                    ShowStatus(L"无法展开重复组，请稍后重试");
                 });
                 continue;
             }
@@ -7114,19 +7156,22 @@ namespace winrt::OmniRepere::implementation
                     && implementation->pendingBatchDuplicate->state.hasToken
                     && implementation->pendingBatchDuplicate->state.token == token
                     && implementation->pendingBatchDuplicate->state.generation == generation) {
-                    // The census this verb waited for is here, so the deadline is stopped and the
-                    // verb is taken out of the slot before anything else can read it.  The pin is
-                    // deliberately left in place: the rows it materialised are the locations the
-                    // confirmation is about to name.
+                    // Merge before the verb leaves the slot.  Taking it first and then failing left
+                    // the pin behind and the bad answer cached, so the next click waited out the
+                    // deadline against rows that could never complete the snapshot.  A failure now
+                    // drops that entry and releases the pin through the shared cancel exit.
+                    DuplicateMenuState completed = implementation->pendingBatchDuplicate->state;
+                    if (!MergeExpansionCensus(completed)) {
+                        implementation->expansionCache.Erase(token, generation);
+                        CancelPendingBatchDuplicate(
+                            L"无法应用重复组展开结果，删除操作已取消", true);
+                        return;
+                    }
                     std::optional<PendingBatchDuplicate> pending = TakePendingBatchDuplicate();
                     if (!pending) {
                         return;
                     }
-                    if (!MergeExpansionCensus(pending->state)) {
-                        ShowStatus(L"无法应用重复组展开结果，删除操作已取消");
-                        return;
-                    }
-                    ExecuteDuplicateAction(pending->action, pending->state);
+                    ExecuteDuplicateAction(pending->action, completed);
                 }
             });
         }
@@ -10649,31 +10694,15 @@ namespace winrt::OmniRepere::implementation
         if (cached == nullptr) {
             return false;
         }
-        insights::duplicates::DuplicateActionInput& input = state.input;
-        input.expansionComplete = true;
-        for (insights::duplicates::CopySample const& location : *cached) {
-            if (location.path.empty()
-                || input.locations.size()
-                    >= insights::duplicates::kMaxDuplicateActionInputs) {
-                continue;
-            }
-            insights::duplicates::DuplicateLocation entry;
-            entry.path = location.path;
-            entry.key = location.key.empty()
-                ? NormalizePathKey(TrimTrailingSeparators(location.path))
-                : location.key;
-            bool duplicate = false;
-            for (insights::duplicates::DuplicateLocation const& kept : input.locations) {
-                if (insights::duplicates::DuplicateLocationKey(kept)
-                    == insights::duplicates::DuplicateLocationKey(entry)) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if (!duplicate) {
-                input.locations.push_back(std::move(entry));
-            }
+        // The cached vector is written only after a non-empty answer for exactly this token and
+        // generation, but "non-empty" is still not "complete": the equality and identity checks in
+        // MergeCachedCensus are what decide whether this snapshot may claim the whole group.  A
+        // failed merge leaves the snapshot untouched, so a later retry cannot inherit half a census.
+        insights::duplicates::DuplicateActionInput merged;
+        if (!insights::duplicates::MergeCachedCensus(state.input, *cached, merged)) {
+            return false;
         }
+        state.input = std::move(merged);
         return true;
     }
 
@@ -10765,6 +10794,15 @@ namespace winrt::OmniRepere::implementation
                 DuplicateMenuState completed = state;
                 if (MergeExpansionCensus(completed)) {
                     ExecuteDuplicateAction(action, completed);
+                    return;
+                }
+                // A reply for this token is already cached and still cannot complete the snapshot.
+                // Asking the engine again would decode the same rows, so the verb is refused now
+                // and the unusable entry is dropped: otherwise RequestGroupExpansion short-circuits
+                // on it and the click would sit out the whole census deadline before saying so.
+                if (implementation->expansionCache.Find(state.token, state.generation) != nullptr) {
+                    implementation->expansionCache.Erase(state.token, state.generation);
+                    ShowStatus(L"重复组信息与搜索结果不一致，删除操作已取消；请重新搜索后再试");
                     return;
                 }
                 // A second click replaces the first wait.  Anything the first verb pinned is
@@ -11035,7 +11073,12 @@ namespace winrt::OmniRepere::implementation
         insights::resultmenu::Input input;
         input.openPath = capabilities.openPath;
         input.revealAndSelect = capabilities.revealAndSelect;
-        input.hasDuplicateGroup = duplicateState.has_value();
+        // A parent row without its group token cannot ask the engine to enumerate the group, so the
+        // batch verbs could only refuse after the click.  The submenu is therefore offered only
+        // when the snapshot can actually reach a census.  A copy row keeps its single-file verb:
+        // that one names the location the person pointed at and needs no census.
+        input.hasDuplicateGroup = duplicateState.has_value()
+            && (anchor.copyRow || duplicateState->hasToken);
         input.copyRow = anchor.copyRow;
         input.systemContextMenu = capabilities.systemContextMenu;
         input.openTerminalHere = capabilities.openTerminalHere;

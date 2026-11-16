@@ -88,6 +88,22 @@ namespace omni::insights::duplicates
             return nullptr;
         }
 
+        // Drop the one answer stored for this token in this generation.  A stored vector is a real
+        // engine reply, but not every reply is a census: a truncated group or rows from a group the
+        // engine no longer stores decode to a short list.  When the census merge rejects such rows,
+        // leaving them cached would make Find short-circuit every later click on the same group and
+        // the verb would wait for an answer that can never arrive.  Returns true when removed.
+        bool Erase(GroupToken const& token, std::uint64_t generation) noexcept
+        {
+            for (auto it = groups_.begin(); it != groups_.end(); ++it) {
+                if (it->token == token && it->generation == generation) {
+                    groups_.erase(it);
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // Drop every answer.  The window calls this when a new search generation starts, because a
         // token from the old answer cannot name a group in the new one.
         void Clear() noexcept

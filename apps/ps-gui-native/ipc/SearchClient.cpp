@@ -745,13 +745,9 @@ namespace omni::ipc
         }
 
 
-        // Shared tail for the Duplicate/Similar/Photo/Video/TimeNeighbors answers:
-        // `generation` then a bounded Vec<SearchHit>.  ContentGroupList keeps the
-        // group token between them and is decoded on its own.
-        std::vector<SearchResult> DecodeHitList(ByteReader& reader, std::size_t maxHits,
+        std::vector<SearchResult> DecodeHitVector(ByteReader& reader, std::size_t maxHits,
             wchar_t const* label)
         {
-            reader.Varint(); // generation
             const std::uint64_t hitCount = reader.Varint();
             if (hitCount > maxHits) {
                 throw std::runtime_error{ Utf8(std::wstring{ L"IPC " } + label
@@ -763,6 +759,15 @@ namespace omni::ipc
                 hits.push_back(DecodeHit(reader));
             }
             return hits;
+        }
+
+        // Shared tail for the Duplicate/Similar/Photo/Video/TimeNeighbors answers:
+        // `generation` then a bounded Vec<SearchHit>.
+        std::vector<SearchResult> DecodeHitList(ByteReader& reader, std::size_t maxHits,
+            wchar_t const* label)
+        {
+            reader.Varint(); // generation
+            return DecodeHitVector(reader, maxHits, label);
         }
 
         // Decodes a full list-response payload: variant tag, generation, the bounded
@@ -780,6 +785,30 @@ namespace omni::ipc
             if (reader.Offset() != payload.size()) {
                 throw std::runtime_error{ Utf8(std::wstring{ L"trailing IPC " } + label
                     + L" data") };
+            }
+            return hits;
+        }
+        // Response::ContentGroupList keeps the echoed token between its generation and
+        // its hit vector, so the shared generation-plus-hits tail cannot be used here.
+        // Pipe-free so the probe can pin the real frame layout (variant, generation,
+        // token, count, hits) without a daemon.
+        std::vector<SearchResult> DecodeContentGroupPayload(
+            std::vector<std::uint8_t> const& payload,
+            std::array<std::uint8_t, 32> const& token, std::size_t maxHits)
+        {
+            ByteReader reader{ payload };
+            if (reader.Varint() != ResponseContentGroupList) {
+                throw std::runtime_error{ "unexpected IPC content group payload" };
+            }
+            reader.Varint(); // generation
+            const std::uint8_t* echoed = reader.Bytes(token.size());
+            if (std::memcmp(echoed, token.data(), token.size()) != 0) {
+                throw std::runtime_error{ "content group token mismatch" };
+            }
+            std::vector<SearchResult> hits =
+                DecodeHitVector(reader, maxHits, L"content group");
+            if (reader.Offset() != payload.size()) {
+                throw std::runtime_error{ "trailing IPC content group data" };
             }
             return hits;
         }
@@ -2495,20 +2524,7 @@ namespace omni::ipc
             if (reply.messageType != ContentGroupListMessageType) {
                 throw std::runtime_error{ "unexpected IPC content group response" };
             }
-            ByteReader reader{ reply.payload };
-            if (reader.Varint() != ResponseContentGroupList) {
-                throw std::runtime_error{ "unexpected IPC content group payload" };
-            }
-            reader.Varint(); // generation
-            const std::uint8_t* echoed = reader.Bytes(token.size());
-            if (std::memcmp(echoed, token.data(), token.size()) != 0) {
-                throw std::runtime_error{ "content group token mismatch" };
-            }
-            std::vector<SearchResult> hits = DecodeHitList(reader, MaxInsightHits, L"content group");
-            if (reader.Offset() != reply.payload.size()) {
-                throw std::runtime_error{ "trailing IPC content group data" };
-            }
-            return hits;
+            return DecodeContentGroupPayload(reply.payload, token, MaxInsightHits);
         }
         catch (std::exception const& failure) {
             error = FailureMessage(failure);

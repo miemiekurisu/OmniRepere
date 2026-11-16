@@ -216,8 +216,12 @@ namespace omni::ipc::wire
     // that decides whether the v30 trailing section field exists.
     void DecodeEvidence(ByteReader& reader, SearchResult& result, std::uint16_t protocolMinor);
 
-    // Bounded Vec<SearchHit>: the declared count is rejected before the first hit is
-    // decoded, so the vector can never grow past maxHits.
+    // Bounded Vec<SearchHit> with no leading generation: the declared count is rejected
+    // before the first hit is decoded, so the vector can never grow past maxHits.
+    std::vector<SearchResult> DecodeHitVector(
+        ByteReader& reader, std::size_t maxHits, wchar_t const* label);
+
+    // Bounded Vec<SearchHit> read after an already-consumed `generation`.
     std::vector<SearchResult> DecodeHitList(
         ByteReader& reader, std::size_t maxHits, wchar_t const* label);
 
@@ -229,6 +233,14 @@ namespace omni::ipc::wire
         std::uint64_t expectedVariant,
         std::size_t maxHits,
         wchar_t const* label);
+    // Response::ContentGroupList body, byte for byte: variant index, generation, the
+    // echoed 32-byte token, then a bounded hit vector and no trailing data.  The token
+    // sits between the generation and the hits, so this payload cannot reuse
+    // DecodeHitListPayload.  Pipe-free so the probe can pin the real layout.
+    std::vector<SearchResult> DecodeContentGroupPayload(
+        std::vector<std::uint8_t> const& payload,
+        std::array<std::uint8_t, 32> const& token,
+        std::size_t maxHits);
 
     // Response::SmartCollectionList body: the variant tag and then a bounded list of
     // persisted query definitions, newest update first, with no trailing data.  The
