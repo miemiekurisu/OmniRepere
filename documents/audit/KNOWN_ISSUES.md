@@ -42,7 +42,7 @@
 | KI-2026-11-14-04 | “另有 X 个文件”点击不能展开全部重复（只 pin 当前组，协议上限 64） | P2 | 已修复（2026-11-15，见同节「实施记录」；引擎组成员上限仍为 64） |
 | KI-2026-11-14-05 | 文档预览没有取消请求，选择变化后旧预览仍占后端解析线程 | P1 | 已修复（2026-11-14） |
 | KI-2026-11-14-06 | 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析 | P1 | 已修复（2026-11-14） |
-| KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（未修改） |
+| KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（根因已定位到 notify 依赖边界，修复待实施） |
 | KI-2026-11-14-08 | 视频预览只有首帧封面与场景字幕，没有应用内播放/分段抽帧预览 | P3 | 已记录（未修改，延后） |
 | KI-2026-11-16-01 | CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本 | P3 | 已修复（2026-11-16） |
 | KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已记录（未修改） |
@@ -2894,7 +2894,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P2（数据不丢，但近实时性丢失且无可观测状态）
 - 发现时间：2026-11-14 10:06 CST（来自 staging `data/logs/indexd.log` 与 `_tmp/monitor/2026-11-13/errors.csv`）
-- 状态：**已记录（未修改）**
+- 状态：**已记录（未修改；2026-11-16 根因已定位到 notify 依赖边界，修复待实施）**
 - 现象：03:58:27Z（= 11-14 03:58 CST）四个 UNC 根目录同时报
   `ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory ...: 64`，
   之后日志再无 watcher 重建记录；`ps.exe index-status` 仍显示 `offline=no`、`census_settled=true`。
@@ -2908,6 +2908,18 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 修复方向：watcher 失败后按根进入退避重建（上限与退避有界，例如 5 s→60 s，最多 N 次），重建期间该根
   状态显示为 `degraded`；连续失败转为纯轮询并上报 `watch_degraded_roots` 计数；网络恢复事件或下一次
   轮询成功时重置退避。不要把 64 静默吞掉。
+- **根因定位（2026-11-16 补充证据，已核对源码）**：`notify 8.2.0` 的
+  `src/windows.rs:357-367` 在 `ReadDirectoryChangesW` 返回未知错误时走 `_ =>` 分支，只做
+  `log::error!("unknown error in ReadDirectoryChangesW for directory ...: {code}")` + `request.unwatch()`
+  + `ReleaseSemaphore(...)` 后 `return`，**不会把 `Err` 交给用户事件回调**。
+  因此 `crates/ps-fs/src/watcher.rs:342` 的 `start_notify` 收不到任何失败回调，
+  现有“sink 返回 `Err` → reconcile/重建”的分支对该错误路径是**死代码**；
+  `notify` 内部同时不再 `start_read`，该根从此既无事件也无重试。这解释了日志中只有同一秒的 4 条 ERROR、
+  之后没有任何重建尝试，而 `ps.exe index-status` 仍显示 `offline=no`、`census_settled=true`。
+- **修复约束（由上述根因决定）**：不能依赖 `notify` 的 `Result`。必须在 `ps-fs` 侧做有界健康探测，
+  例如按根记录“最近一次收到事件/成功读取的时间戳”，超过阈值即重新 `watch()` 该根，退避 5 s→60 s 且最多 N 次；
+  或由 engine 在 reconcile 中对比“watcher 事件计数未推进，但目录扫描发现变化”来触发重建。
+  两条路径都必须保证：不形成忙循环、重建不重复入队、失败状态可在状态行观测为 `degraded`。
 - 验收要点：断开 SMB 后状态行可见 degraded；恢复网络后 watcher 重建且 `watch_degraded_roots` 归零；
   重建退避有上限，不形成忙循环；watcher 重建不触发重复入队。
 
