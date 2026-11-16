@@ -96,3 +96,49 @@ object=#1d9904a7656f241b n=2 p50_ms=3.705 p95_ms=5.535 p99_ms=5.535 status=Ok so
 - staging 制品现已包含 v34 `ExtractSkipped` 与 KI-2026-11-16-05，`data` 索引原地保留。
 - 6 项后补要求在新制品上再次全量通过（48578 断言 0 失败）。
 - 仍需人工 30 秒验收：重复组内右键副本 → 删除当前文件 → 组保持展开（不操作真实键鼠的约束不变）。
+## 8. 六项后补要求复跑（同一制品，12:10 CST）
+
+11:45 构建的 `OmniRepere.exe`（SHA-256 `B4AAC46D32C24A048258B73254A0E61695EA03DFFC28F9F8F9E6C2F72C3F11AE`）上
+重跑 9 个 case，输出 `_tmp/probe/sixcheck-<case>-recheck4-20261116.txt`：
+
+| case | 断言 | 失败 |
+| --- | ---: | ---: |
+| preferences | 112 | 0 |
+| resultmenu | 10401 | 0 |
+| resultmenu-native（`--shell-probe`） | 27 | 0 |
+| duplicateactions | 35296 | 0 |
+| expcache | 1019 | 0 |
+| docpreview | 84 | 0 |
+| rownavigation | 67 | 0 |
+| duplicate | 256 | 0 |
+| statusline | 1316 | 0 |
+| **合计** | **48578** | **0** |
+
+与第 5 节 recheck3 逐 case 数值完全一致，说明该轮结论不是旧二进制残留：
+KI-2026-11-14-01（空闲索引 30%/90%/300 s）、-02/03/04（右键多文件操作、删除当前文件、另有 X 个文件展开）、
+-05/06（预览取消与墙钟超时）均在当前 staging 制品中生效。
+
+已知边界（非回归）：引擎重复组最多存 64 个成员并置溢出标志，UI 以“至少另有 N 个文件”如实表述
+（`insights/DuplicatePresentation.h:11-14`、`KNOWN_ISSUES.md` KI-14-04）。
+
+## 9. 空闲窗口采样（12:03:06–12:13:13 CST，53 个样本，10 s 间隔）
+
+原始数据：`_tmp/staging-logs/goal-monitor-20261116-120305/`（`monitor.csv`、`index-status.csv`、
+`models.csv`、`errors.csv`、`restarts.csv`、`system-cpu.csv`、`summary.json`）。
+
+| 进程 | 窗口 CPU 秒 | 折合单核均值 | Private MB 起→止 | WS MB 峰值 |
+| --- | ---: | ---: | --- | ---: |
+| OmniRepere | 0.34 / 605.8 s | 0.06 % | 79.71→79.71 | 78.99 |
+| personal-indexd | 9.75 / 605.8 s | 1.61 % | 287.98→289.18 | 303.28 |
+| personal-queryd | 0.00 | 0.00 % | 176.09→176.09 | 239.64 |
+| personal-searchd | 0.00 | 0.00 % | 2.16→2.16 | 7.76 |
+
+- 索引终态在窗口内未变化：object_docs 141161、content_docs 1293363、pending 0、heavy 0、
+  heavy_done 20557、census_settled=true、parse_failures 319、extract_errors_session 0；
+  `expected_total=141300`、`skipped_total=144`，6 个根逐根 files/expected 与重编译前一致。
+- 模型 6/6 全程 `READY`（bge/picodet/asr 已装载，ocr/clip/vlm 工件就绪按需装载），无装载抖动。
+- `restarts=2` 是本轮 12:10 逻辑探针进程（同名 `OmniRepere`，PID 128828，14 s 退出），
+  不是 GUI 或后台重启；daemon/searchd/indexd/queryd 四个 PID 自 11:46 起未变。
+- 错误面：4 条 `indexd.log ERROR notify ... ReadDirectoryChangesW ... 64`（UNC 根，KI-2026-11-14-07），
+  581 条 `indexd.log WARN lopdf`（PDF 编码，既有噪声）；无新增 ERROR 类别。
+- 系统总 CPU 采样 9 %–22 %，期间包含探针与磁盘活动；无持续占用。
