@@ -12956,6 +12956,41 @@ namespace omni::diagnostics
                 L"batchpending/property_rearm_is_never_zero",
                 L"iteration=" + std::to_wstring(iteration));
         }
+
+        // KI-2026-11-17-02: focus loss hides only when nothing holds the window.  Each gate alone
+        // must keep it, the canonical happy case must hide it, and the exhaustive sweep proves the
+        // predicate is exactly the conjunction -- no gate silently dropped, none inverted.
+        Check(dup::ShouldHideLauncherOnFocusLoss(true, false, true, false, false, false, false),
+            L"batchpending/focus_loss_hides_when_unheld");
+        Check(!dup::ShouldHideLauncherOnFocusLoss(false, false, true, false, false, false, false),
+            L"batchpending/focus_loss_respects_opt_out");
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, true, true, false, false, false, false),
+            L"batchpending/focus_loss_keeps_expanded_browse");
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, false, false, false, false, false),
+            L"batchpending/focus_loss_ignores_hidden_window");
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, true, true, false, false, false),
+            L"batchpending/focus_loss_keeps_own_menu");
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, true, false, true, false, false),
+            L"batchpending/focus_loss_keeps_shell_menu");
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, true, false, false, true, false),
+            L"batchpending/focus_loss_keeps_pending_batch");
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, true, false, false, false, true),
+            L"batchpending/focus_loss_keeps_confirmation");
+        for (unsigned combo = 0; combo < 128u; ++combo) {
+            const bool hideEnabled = (combo & 1u) != 0u;
+            const bool expandedBrowse = (combo & 2u) != 0u;
+            const bool windowVisible = (combo & 4u) != 0u;
+            const bool ownMenu = (combo & 8u) != 0u;
+            const bool shellMenu = (combo & 16u) != 0u;
+            const bool pending = (combo & 32u) != 0u;
+            const bool confirm = (combo & 64u) != 0u;
+            const bool expected = hideEnabled && !expandedBrowse && windowVisible && !ownMenu
+                && !shellMenu && !pending && !confirm;
+            Check(dup::ShouldHideLauncherOnFocusLoss(hideEnabled, expandedBrowse, windowVisible,
+                    ownMenu, shellMenu, pending, confirm) == expected,
+                L"batchpending/focus_loss_is_exact_conjunction",
+                L"combo=" + std::to_wstring(combo));
+        }
     }
 
     void RunResultContextMenu()

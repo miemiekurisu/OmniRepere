@@ -1941,6 +1941,10 @@ namespace winrt::OmniRepere::implementation
         // menu opened by this window may not have its host destroyed by the focus loss the menu
         // itself causes.
         bool ownMenuInFlight{};
+        // KI-2026-11-17-02: the batch-delete confirmation is a modal owned by this window.  The
+        // focus loss it causes is the dialog taking the foreground, not the person leaving, so the
+        // host must not be hidden while it is up: hiding an owner hides the dialog with it.
+        bool duplicateConfirmInFlight{};
         // The tray's "open full search" is a request for the next ShowLauncher rather than a write
         // to expandedBrowse, because ShowLauncher owns the reset that makes a fresh invoke compact.
         bool openExpandedRequested{};
@@ -3584,17 +3588,22 @@ namespace winrt::OmniRepere::implementation
     // holding the window -- and a menu, whether the shell's or this window's own, is holding it.
     void MainWindow::MaybeHideOnFocusLoss()
     {
-        if (!implementation || !implementation->blurHideOnFocusLoss
-            || implementation->windowHandle == nullptr) {
+        if (!implementation || implementation->windowHandle == nullptr) {
             return;
         }
         // The expanded surface is a browsing mode the user chose, so it keeps its place; guide 10.1
         // makes "失焦自动隐藏" a compact-state default with an explicit opt-out for the expanded one.
-        if (implementation->expandedBrowse || !IsWindowVisible(implementation->windowHandle)) {
-            return;
-        }
-        if (implementation->ownMenuInFlight
-            || omni::platform::ShellService::IsSystemContextMenuTracking()) {
+        // KI-2026-11-17-02: a remembered batch verb and its confirmation are transient states of a
+        // click that is still being carried out.  Hiding in either one would clear the query (the
+        // census answer is then discarded by generation) or hide the owner of the modal dialog.
+        const bool hide = omni::insights::duplicates::ShouldHideLauncherOnFocusLoss(
+            implementation->blurHideOnFocusLoss, implementation->expandedBrowse,
+            IsWindowVisible(implementation->windowHandle) != FALSE,
+            implementation->ownMenuInFlight,
+            omni::platform::ShellService::IsSystemContextMenuTracking(),
+            implementation->pendingBatchDuplicate.has_value(),
+            implementation->duplicateConfirmInFlight);
+        if (!hide) {
             return;
         }
         HideLauncher();
@@ -7142,6 +7151,17 @@ namespace winrt::OmniRepere::implementation
                     return;
                 }
                 if (generation != implementation->candidateGeneration) {
+                    // The rows this census was asked for are retired.  A pending batch verb that
+                    // still waits for exactly this answer can never be completed, so it is
+                    // cancelled out loud instead of being left to run out its deadline against
+                    // rows that no longer exist.
+                    if (implementation->pendingBatchDuplicate
+                        && implementation->pendingBatchDuplicate->state.hasToken
+                        && implementation->pendingBatchDuplicate->state.token == token
+                        && implementation->pendingBatchDuplicate->state.generation == generation) {
+                        CancelPendingBatchDuplicate(
+                            L"搜索结果已更新，删除操作已取消；请重新选择", true);
+                    }
                     return;
                 }
                 implementation->expansionCache.Store(token, generation, std::move(samples));
@@ -10743,6 +10763,15 @@ namespace winrt::OmniRepere::implementation
             }
         }
         if (!status.empty()) {
+            // A cancellation the person must read cannot be written to a surface a focus loss has
+            // already hidden: the click would look like it did nothing.  Only a user-facing notice
+            // re-presents the window; the silent cancels (new generation, replaced click) pass an
+            // empty status and leave visibility exactly as the person left it.
+            if (implementation->windowHandle != nullptr
+                && !IsWindowVisible(implementation->windowHandle)) {
+                ShowWindow(implementation->windowHandle, SW_SHOW);
+                SetForegroundWindow(implementation->windowHandle);
+            }
             ShowStatus(status);
         }
     }
@@ -10908,8 +10937,17 @@ namespace winrt::OmniRepere::implementation
                     text.pop_back();
                 }
             }
+            // KI-2026-11-17-02: the dialog is owned by this window, so a hidden owner would hide
+            // it.  Re-present the host first and mark the modal window as in flight for the whole
+            // call, so the focus loss the dialog causes cannot hide the host that owns it.
+            if (!IsWindowVisible(implementation->windowHandle)) {
+                ShowWindow(implementation->windowHandle, SW_SHOW);
+            }
+            SetForegroundWindow(implementation->windowHandle);
+            implementation->duplicateConfirmInFlight = true;
             const int answer = MessageBoxW(implementation->windowHandle, text.c_str(),
                 filePlan.title.c_str(), MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND);
+            implementation->duplicateConfirmInFlight = false;
             if (answer != IDOK) {
                 return;
             }
