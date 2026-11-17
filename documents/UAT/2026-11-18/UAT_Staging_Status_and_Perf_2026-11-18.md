@@ -193,3 +193,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui-verify\Monitor-Sta
 - PDF 单页 raster 的 **GUI 端到端**（`Windows.Data.Pdf` + WIC）本次只用代码闸门核验，
   仍需人工在 GUI 里选中一个 PDF 命中页确认画面与缓存复用；CLI 不能替代该证据。
 - PR-5（DOCX 页级、XLSX sheet/cell、PDF 文本 bbox）按方案仍属 vNext，不在本次范围。
+
+## 11. queryd 常驻内存归因（KI-2026-11-16-07 复核，2026-11-18 03:20–03:45 CST）
+
+- 实例：staging generation=45318，personal-queryd PID 114488，自 2026-11-17 18:50 启动后未重启；索引 `pending=0 heavy=0 census_settled=true`。
+- 方法：PowerShell 采样 `PrivateMemorySize64` 与 `WorkingSet64`，在真实 daemon 上先做一次普通查询，再按 15 s 间隔连续采样 2 分钟。
+
+| 时刻 | Private | Working Set | 说明 |
+| --- | ---: | ---: | --- |
+| 空闲基线 | 174.7 MB | 228.0 MB | 无查询 |
+| 首次查询 `旅游` 后 | 326.0 MB | 383.4 MB | +151.3 MB |
+| +15 / +30 / +45 / +60 s | 326.0 MB | 383.4 MB | 保持 |
+| +75 / +90 / +105 / +120 s | 173.9 MB | 228.4 MB | 已回落 |
+
+- 结论：非泄漏。增量是查询侧语义 lane 首次使用时按需装载 CLIP text tower；`L2_CLIP_TEXT_IDLE_TTL=60 s` 与 `L2_CLIP_REAPER_TICK=5 s`（`crates/ps-engine/src/lib.rs:478`、`:481`，释放 `:4531`）在最后一次查询后 60–65 s 释放，实测落在 +60～+75 s 窗口。
+- 原 KI 条目“空闲后不回落”的判断源于采样窗口短于 TTL；无需改代码，无需重索引。
+- 预览路径对照：`doc-preview --locator page:17` 3 轮 Reparse（p50 758.031 ms / p95 1041.116 ms）前后 Private 172.6 → 169.5 MB，未持有文档映射。
+- 语义 lane 健康检查：`猫` n=3、`风景 照片` n=2、`sunset beach` n=1；`适合做海报的旅游生活照` n=0 属真实无匹配，不是 lane 失效。
+- 采样脚本产物：`_tmp/staging-logs/preview-gate-20261118-20261118-031920/`（60 s、6 样本；peak private queryd 172.64 MB、indexd 303.87 MB、GUI 79.38 MB、0 次重启；该窗口内 queryd 处于 TTL 释放后的空闲态）。
