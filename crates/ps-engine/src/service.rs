@@ -575,6 +575,24 @@ const COMPACT_INTERVAL: Duration = Duration::from_secs(10);
 /// in-flight jobs.
 const HEAVY_REFILL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// One reachability `stat` pass per watcher root per minute. Slow enough to
+/// add no measurable NAS load (one metadata call per root per minute) and
+/// fast enough that a dropped share degrades long before the 300 s reconcile
+/// cadence would notice it (KI-2026-11-14-07).
+const WATCH_PROBE_INTERVAL_MS: u64 = 60_000;
+
+/// True when the probe pass is due; arms the next deadline. `now_ms` is the
+/// maintenance loop monotonic clock, the same one the attach backoff uses.
+fn probe_due(clock: &mut Option<u64>, now_ms: u64) -> bool {
+    match *clock {
+        Some(due) if now_ms < due => false,
+        _ => {
+            *clock = Some(now_ms.saturating_add(WATCH_PROBE_INTERVAL_MS));
+            true
+        }
+    }
+}
+
 fn maintenance_loop(
     engine: Arc<crate::Engine>,
     config: IndexServiceConfig,
@@ -589,6 +607,7 @@ fn maintenance_loop(
     // gate is a plain integer comparison (deterministic, unit-testable).
     let loop_started = std::time::Instant::now();
     let mut attach_clock: HashMap<u64, u64> = HashMap::new();
+    let mut probe_clock: Option<u64> = None;
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
@@ -597,6 +616,16 @@ fn maintenance_loop(
             let now_ms = u64::try_from(loop_started.elapsed().as_millis()).unwrap_or(u64::MAX);
             if let Err(e) = registry_step(&engine, &config, &mut attach_clock, now_ms) {
                 tracing::warn!(error = %e, "registry reconciliation failed; retrying next tick");
+            }
+            // A dropped SMB handle never reaches the notify sink on Windows,
+            // so every Watching root is stat-ed on a slow cadence. Runs after
+            // registry_step so a root that just attached is validated on the
+            // same tick; the probe itself is per-source gated and off-thread.
+            if probe_due(&mut probe_clock, now_ms) {
+                let dispatched = engine.probe_live_watchers();
+                if dispatched > 0 {
+                    tracing::debug!(roots = dispatched, "watch reachability probes dispatched");
+                }
             }
             tick_step(&engine, &queue, &mut heavy_clock);
             dup_plane_step(&engine, &mut dup_clock);
@@ -749,6 +778,15 @@ fn registry_step(
     // Single-root rebuilds hold the same gate while they stop, purge, and
     // arm a root, so this step can never re-register it mid-purge.
     let _maintenance = engine.root_maintenance_guard()?;
+    // A share that disappeared under a live watcher leaves the handle
+    // silently dead; degrade it here so the same step re-attaches it on
+    // the bounded backoff instead of never noticing (KI-2026-11-14-07).
+    for root_id in engine.expire_dead_watchers() {
+        tracing::warn!(
+            root = root_id,
+            "watch handle lost; root degraded for re-attach"
+        );
+    }
     let roots = match engine.roots_for_registry(now_ms) {
         Ok(roots) => roots,
         Err(e) => {
@@ -1134,6 +1172,26 @@ mod tests {
             assert!(clock.is_empty(), "clock pruned: {clock:?}");
         }
     );
+
+    timed_test!(registry_step_degrades_a_lost_watch_handle, 30, {
+        let engine = make_engine("service-watch-lost");
+        let corpus = tmp_dir("ps-engine", "service-watch-lost-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let root_id = add_root(&engine, &corpus, "lost-watch");
+        let rid = u64::try_from(root_id).expect("positive root id");
+        let cfg = make_config(WatchMode::PollWith(Duration::from_millis(80)));
+        let mut clock: HashMap<u64, u64> = HashMap::new();
+        let _ = registry_step(&engine, &cfg, &mut clock, 0);
+        let watching = wait_attach(&engine, rid, crate::AttachPhase::Watching);
+        assert!(engine.mark_root_watch_lost(rid), "live watcher marked lost");
+        let _ = registry_step(&engine, &cfg, &mut clock, 1_000);
+        let degraded = wait_attach(&engine, rid, crate::AttachPhase::Degraded);
+        assert_eq!(
+            degraded.attempts,
+            watching.attempts.saturating_add(1),
+            "{degraded:?}"
+        );
+    });
 
     fn add_root(engine: &Engine, corpus: &std::path::Path, label: &str) -> i64 {
         let ack = engine.handle(Request::AddRoot {
@@ -1820,5 +1878,23 @@ mod tests {
             },
         );
         assert_eq!(ran.get(), 3);
+    }
+
+    // Boundary: the probe pass must fire exactly once per interval, including
+    // on the deadline tick itself, and must never overflow the deadline.
+    #[test]
+    fn probe_due_fires_once_per_interval() {
+        let mut clock = None;
+        assert!(probe_due(&mut clock, 0), "first pass always dispatches");
+        assert_eq!(clock, Some(WATCH_PROBE_INTERVAL_MS));
+        assert!(!probe_due(&mut clock, 1));
+        assert!(!probe_due(&mut clock, WATCH_PROBE_INTERVAL_MS - 1));
+        assert!(probe_due(&mut clock, WATCH_PROBE_INTERVAL_MS));
+        assert_eq!(clock, Some(WATCH_PROBE_INTERVAL_MS * 2));
+        assert!(!probe_due(&mut clock, WATCH_PROBE_INTERVAL_MS * 2 - 1));
+        assert!(probe_due(&mut clock, WATCH_PROBE_INTERVAL_MS * 2));
+        assert!(probe_due(&mut clock, u64::MAX), "saturating deadline");
+        assert_eq!(clock, Some(u64::MAX));
+        assert!(probe_due(&mut clock, u64::MAX), "deadline reached again");
     }
 }

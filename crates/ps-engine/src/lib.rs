@@ -12812,6 +12812,93 @@ impl Engine {
         true
     }
 
+    /// Dispatches one reachability probe per root whose watcher is present
+    /// and reported `Watching`. Returns how many probes were dispatched.
+    ///
+    /// Necessary because notify never surfaces the dropped-share error to
+    /// the sink on Windows; see
+    /// `ps_fs::ChangeSource::spawn_reachability_probe`. Non-blocking: the
+    /// probe takes a per-source gate and spawns its own thread, so the
+    /// `stat` never runs under the registry lock. Callers throttle to one
+    /// pass per `WATCH_PROBE_INTERVAL_MS`.
+    pub fn probe_live_watchers(&self) -> usize {
+        let Ok(registry) = self.indexers.lock() else {
+            return 0;
+        };
+        let mut dispatched = 0usize;
+        for runtime in registry.values() {
+            if runtime.attach != AttachPhase::Watching {
+                continue;
+            }
+            let Some(watcher) = runtime.watcher.as_ref() else {
+                continue;
+            };
+            if watcher.spawn_reachability_probe() {
+                dispatched += 1;
+            }
+        }
+        dispatched
+    }
+
+    /// Degrades every root whose OS watch handle died underneath a live
+    /// ChangeSource: a dropped SMB share or unmounted volume leaves
+    /// notify holding a handle that never reports again, so the source
+    /// marks itself lost and the root must be rebuilt like any other
+    /// failed attach (KI-2026-11-14-07).
+    ///
+    /// The registry lock only swaps the handles out. ChangeSource::stop
+    /// joins the watcher thread, so it runs after the lock is released --
+    /// holding the registry across that wait would stall every root.
+    ///
+    /// Returns the degraded root ids so the maintenance loop can log one
+    /// warning per transition; the roots then follow the normal bounded
+    /// attach backoff (retry_root_attach + register_root).
+    pub fn expire_dead_watchers(&self) -> Vec<u64> {
+        let Ok(mut registry) = self.indexers.lock() else {
+            return Vec::new();
+        };
+        let mut dead: Vec<(u64, ChangeSource, Option<JoinHandle<()>>)> = Vec::new();
+        for (root_id, runtime) in registry.iter_mut() {
+            if !runtime.watcher.as_ref().is_some_and(|w| w.watch_lost()) {
+                continue;
+            }
+            let Some(watcher) = runtime.watcher.take() else {
+                continue;
+            };
+            let pump = runtime.pump.take();
+            runtime.attach = AttachPhase::Degraded;
+            runtime.attach_attempts = runtime.attach_attempts.saturating_add(1);
+            dead.push((*root_id, watcher, pump));
+        }
+        drop(registry);
+        let mut ids = Vec::with_capacity(dead.len());
+        for (root_id, mut watcher, pump) in dead {
+            watcher.stop();
+            if let Some(handle) = pump {
+                let _ = handle.join();
+            }
+            ids.push(root_id);
+        }
+        ids
+    }
+
+    /// Test hook: marks a registered root's watcher lost so
+    /// expire_dead_watchers can be exercised without dropping a real SMB
+    /// share. Returns false when the root has no live watcher.
+    pub fn mark_root_watch_lost(&self, root_id: u64) -> bool {
+        let Ok(registry) = self.indexers.lock() else {
+            return false;
+        };
+        let Some(runtime) = registry.get(&root_id) else {
+            return false;
+        };
+        let Some(watcher) = runtime.watcher.as_ref() else {
+            return false;
+        };
+        watcher.mark_watch_lost();
+        true
+    }
+
     /// Stops watcher + pump for a root (idempotent). The indexer plane of
     /// the root is NOT purged here — explicit flows (remove-root) decide.
     pub fn unregister_root(&self, root_id: u64) -> Result<bool, String> {
@@ -22227,6 +22314,153 @@ mod tests {
             "a watched root must not re-arm"
         );
     });
+
+    // KI-2026-11-14-07: a share that disappears under a live watcher leaves
+    // `notify` holding a handle that never reports again. The source marks
+    // itself lost; the maintenance step must degrade the root and stop the
+    // dead threads instead of reporting `Watching` forever.
+    timed_test!(expire_dead_watchers_degrades_a_lost_share, 30, {
+        let root = tmp_dir("ps-engine", "watch-lost");
+        std::fs::create_dir_all(&root).expect("root dir");
+        let engine = Arc::new(make_engine("watch-lost"));
+        engine
+            .register_root(
+                1,
+                root.clone(),
+                WatchMode::Native,
+                8,
+                indexer::IndexerConfig::default(),
+            )
+            .expect("register live root");
+        let mut watching = None;
+        for _ in 0..240 {
+            if let Some(attach) = engine.root_attach(1)
+                && attach.phase == AttachPhase::Watching
+            {
+                watching = Some(attach);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let watching = watching.expect("live watcher");
+        assert!(
+            engine.expire_dead_watchers().is_empty(),
+            "a healthy root must not degrade"
+        );
+        assert!(
+            !engine.mark_root_watch_lost(404),
+            "unregistered root is inert"
+        );
+        assert!(
+            engine.mark_root_watch_lost(1),
+            "live watcher can be marked lost"
+        );
+        assert_eq!(engine.expire_dead_watchers(), vec![1]);
+        let degraded = engine.root_attach(1).expect("registered root");
+        assert_eq!(degraded.phase, AttachPhase::Degraded, "{degraded:?}");
+        assert_eq!(
+            degraded.attempts,
+            watching.attempts.saturating_add(1),
+            "{degraded:?}"
+        );
+        assert!(
+            !engine.mark_root_watch_lost(1),
+            "the dead watcher was taken out of the runtime"
+        );
+        assert!(
+            engine.expire_dead_watchers().is_empty(),
+            "the swap is one-shot"
+        );
+        assert!(engine.retry_root_attach(1), "degraded root re-arms");
+        engine
+            .register_root(
+                1,
+                root,
+                WatchMode::Native,
+                8,
+                indexer::IndexerConfig::default(),
+            )
+            .expect("re-register");
+        let mut reattached = None;
+        for _ in 0..240 {
+            if let Some(attach) = engine.root_attach(1)
+                && attach.phase == AttachPhase::Watching
+            {
+                reattached = Some(attach);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let reattached = reattached.expect("re-attach must restore a live watcher");
+        // +1 for the degrade, +1 for the successful re-attach dispatch.
+        assert_eq!(reattached.attempts, watching.attempts.saturating_add(2));
+    });
+
+    // KI-2026-11-14-07: notify never surfaces the dropped-share error on
+    // Windows, so the maintenance loop stats every Watching root itself. The
+    // probe must be dispatched once per watching root and must leave a
+    // healthy root untouched.
+    timed_test!(probe_live_watchers_spares_a_healthy_root, 30, {
+        let root = tmp_dir("ps-engine", "watch-probe");
+        std::fs::create_dir_all(&root).expect("root dir");
+        let engine = Arc::new(make_engine("watch-probe"));
+        assert_eq!(engine.probe_live_watchers(), 0, "no registered roots");
+        engine
+            .register_root(
+                1,
+                root,
+                WatchMode::Native,
+                8,
+                indexer::IndexerConfig::default(),
+            )
+            .expect("register live root");
+        let mut watching = false;
+        for _ in 0..240 {
+            if engine
+                .root_attach(1)
+                .is_some_and(|attach| attach.phase == AttachPhase::Watching)
+            {
+                watching = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(watching, "a real directory must reach Watching");
+        assert_eq!(
+            engine.probe_live_watchers(),
+            1,
+            "exactly one probe per watching root"
+        );
+        // A local `stat` may already have finished, so the gate cannot be
+        // asserted here; ps-fs covers it deterministically.
+        // Let the probe thread finish, then verify nothing was degraded.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(
+            engine.expire_dead_watchers().is_empty(),
+            "a reachable root must not degrade"
+        );
+        assert_eq!(
+            engine.root_attach(1).map(|attach| attach.phase),
+            Some(AttachPhase::Watching)
+        );
+        assert_eq!(engine.probe_live_watchers(), 1, "the gate reopens");
+    });
+    // The watch-maintenance entry points must fail closed when the registry
+    // lock is poisoned: no probe dispatch, no degrade, and no panic while a
+    // torn-down engine is still reachable from the maintenance loop.
+    #[test]
+    fn registry_poison_fails_closed_for_watch_maintenance() {
+        let engine = make_engine("watch-registry-poisoned");
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = engine.indexers.lock().expect("registry");
+            panic!("poison the registry lock");
+        }));
+        assert!(poison.is_err(), "the guard must panic");
+        assert!(engine.indexers.lock().is_err(), "registry must be poisoned");
+        assert_eq!(engine.probe_live_watchers(), 0);
+        assert!(engine.expire_dead_watchers().is_empty());
+        assert!(!engine.mark_root_watch_lost(1));
+    }
 
     // AGENTS.md §9: the registry lock owns the dispatch claim, so concurrent
     // `register_root` callers for one root must produce exactly ONE watcher

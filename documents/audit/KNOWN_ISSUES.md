@@ -42,7 +42,7 @@
 | KI-2026-11-14-04 | “另有 X 个文件”点击不能展开全部重复（只 pin 当前组，协议上限 64） | P2 | 已修复（2026-11-15，见同节「实施记录」；引擎组成员上限仍为 64） |
 | KI-2026-11-14-05 | 文档预览没有取消请求，选择变化后旧预览仍占后端解析线程 | P1 | 已修复（2026-11-14） |
 | KI-2026-11-14-06 | 文档预览没有墙钟超时，超大/畸形文件可长时间占用解析 | P1 | 已修复（2026-11-14） |
-| KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已记录（根因已定位到 notify 依赖边界，修复待实施） |
+| KI-2026-11-14-07 | UNC 根目录的 ReadDirectoryChangesW watcher 在网络中断后不重建，静默退化到 300 s 轮询 | P2 | 已修复（2026-11-18，见同节「实施记录」） |
 | KI-2026-11-14-08 | 视频预览只有首帧封面与场景字幕，没有应用内播放/分段抽帧预览 | P3 | 已记录（未修改，延后） |
 | KI-2026-11-16-01 | CLI `doc-preview` 无法按路径解析折叠重复组中的非代表副本 | P3 | 已修复（2026-11-16） |
 | KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已修复（2026-11-16，wire v34） |
@@ -2966,7 +2966,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P2（数据不丢，但近实时性丢失且无可观测状态）
 - 发现时间：2026-11-14 10:06 CST（来自 staging `data/logs/indexd.log` 与 `_tmp/monitor/2026-11-13/errors.csv`）
-- 状态：**已记录（未修改；2026-11-16 根因已定位到 notify 依赖边界，修复待实施）**
+- 状态：**已修复（2026-11-18；根因见 2026-11-16 复核，实施见同节「2026-11-18 实施记录」）**
 - 现象：03:58:27Z（= 11-14 03:58 CST）四个 UNC 根目录同时报
   `ERROR notify::windows: unknown error in ReadDirectoryChangesW for directory ...: 64`，
   之后日志再无 watcher 重建记录；`ps.exe index-status` 仍显示 `offline=no`、`census_settled=true`。
@@ -2996,6 +2996,13 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   重建退避有上限，不形成忙循环；watcher 重建不触发重复入队。
 - **2026-11-16 19:32 CST 复核（按行首 level 正确分级）**：staging `indexd.log` 全量 1802 条记录中 `ERROR` 仅 12 条，全部是本条同一错误（4 个 UNC 根 × 3 天，日志时间 UTC 19:58:27 / 19:58:30 / 19:58:32，即 CST 11-14、11-15、11-16 的 03:58，呈每日固定时点断连特征）；18:51 启动后的本次运行窗口 **0 条 ERROR**。`WARN` 1265 条全部来自 `lopdf::object` 字体编码回退（`InvalidEncodingDifferenceGlyph` 与 `DictKey("ToUnicode")`），属 PDF 解析良性降级，不影响索引。结论：除本条已记录的 UNC watcher 缺陷外，日志中没有未归类的真实索引错误。分类脚本与原始输出：`_tmp/staging-logs/logscan-20261116/`。
 
+- **2026-11-18 实施记录（已修复；未改动索引结构）**：既然 `notify 8.2.0` 在 Windows 未知错误路径不会回调 `Err`（见 2026-11-16 复核），改为在 `ps-fs` 侧主动探测根可达性，不再依赖 watcher 事件流：
+  - `crates/ps-fs/src/watcher.rs`：`ChangeSource` 新增 `probe_root: PathBuf` 与 `probe_in_flight: Arc<AtomicBool>`；`spawn_reachability_probe()` 用 `swap(true)` 作单飞门闸，后台线程执行 `std::fs::metadata(&probe_root)`，失败时 `watch_lost.store(true)`；线程结束（含 spawn 失败）复位门闸并返回本次是否真正派发，因此不会产生忙循环。
+  - `is_fatal_watch_error()` 保留：Portable 覆盖 `NotFound` / `NotConnected` / `ConnectionAborted` / `ConnectionReset` / `BrokenPipe`，Windows 覆盖 raw 21/53/55/59/64/1167/1231；sink 分支只作补充信号，真实信号是探测。
+  - `crates/ps-engine/src/lib.rs`：`probe_live_watchers()` 只在锁内挑选 `attach == Watching` 且持有 watcher 的根并派发探测（`stat` 不在锁内执行），返回派发数；`expire_dead_watchers()` 把 `watch_lost` 的根置为 `Degraded` 并 `attach_attempts+1`，`stop()` 与 pump `join()` 均在释放 registry 锁之后执行。
+  - `crates/ps-engine/src/service.rs`：`registry_step` 先调用 `expire_dead_watchers()`，随后对 `Degraded` 根按既有有界退避执行 `retry_root_attach()` + `register_root()`，即重建 watcher 并重新扫描；`WATCH_PROBE_INTERVAL_MS = 60_000`，`probe_due()` 用 `saturating_add` 处理 `u64::MAX`；探测在 `registry_step` 之后执行，使本 tick 刚 attach 的根立即被验证。
+  - 测试：`windows_share_errors_are_fatal_by_raw_code`、`reachability_probe_keeps_a_live_root_watching`、`reachability_probe_marks_a_vanished_root_lost`、`probe_slot_admits_one_probe_at_a_time`、`probe_dispatches_again_after_the_previous_one_finishes`、`probe_due_fires_once_per_interval`、`probe_live_watchers_spares_a_healthy_root`；`cargo test -p ps-engine --lib` = 1136 passed，`cargo test -p ps-fs --lib watcher` 全通过。
+  - 残余边界：探测只能证明根路径当前可访问，不能证明 `ReadDirectoryChangesW` 句柄本身仍有效；若 SMB 断开后 `metadata` 仍由本机缓存成功返回，会继续退化到 300 s 轮询。彻底收敛需增加“事件计数长期不推进 + 目录扫描发现变化”的对比触发，作为后续加固项，不阻塞本条结案。
 ## KI-2026-11-14-08 — 视频预览只有首帧封面与场景字幕，没有应用内播放/分段预览
 
 - 严重性：P3（能力缺口，不产生误导性结论）

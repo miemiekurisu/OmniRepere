@@ -181,6 +181,19 @@ pub struct ChangeSource {
     /// Latest journal position (Journal backend only) for persistence by
     /// the daemon across restarts (doc §12.1 cursor durability).
     journal_cursor: Option<Arc<std::sync::Mutex<Option<crate::usn_journal::UsnCursor>>>>,
+    /// Set when the backend reports a *fatal* watch error (share dropped,
+    /// watch handle invalidated). The reconcile flag alone keeps the scan
+    /// correct; this flag additionally tells the engine the watcher is dead
+    /// and must be rebuilt: `notify` keeps the handle alive and reports
+    /// nothing else once ReadDirectoryChangesW loses the share.
+    watch_lost: Arc<AtomicBool>,
+    /// Canonical root the reachability probe stats (see
+    /// [`ChangeSource::spawn_reachability_probe`]).
+    probe_root: PathBuf,
+    /// Gate so at most one probe thread per source is in flight. A stalled
+    /// network `stat` can hang for tens of seconds; without the gate every
+    /// maintenance tick would queue another thread behind it.
+    probe_in_flight: Arc<AtomicBool>,
 }
 
 impl ChangeSource {
@@ -277,6 +290,11 @@ impl ChangeSource {
         let reconcile = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let published = Arc::new(std::sync::Mutex::new(saved_cursor));
+        // Journal polling reports failures as reconcile marks only; a lost
+        // volume is detected by the scan, not by this flag.
+        let watch_lost = Arc::new(AtomicBool::new(false));
+        // Cloned before the canonical root moves into the journal thread.
+        let probe_root = watch_root.clone();
         let holder = spawn_journal_thread(
             watch_root,
             root.to_path_buf(),
@@ -300,6 +318,9 @@ impl ChangeSource {
                 stop,
                 watcher_holder: Some(holder),
                 journal_cursor: Some(published),
+                watch_lost,
+                probe_root,
+                probe_in_flight: Arc::new(AtomicBool::new(false)),
             },
             "journal",
         ))
@@ -348,6 +369,8 @@ impl ChangeSource {
         let queue = Arc::new(BoundedQueue::new(queue_cap));
         let reconcile = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let watch_lost = Arc::new(AtomicBool::new(false));
+        let probe_in_flight = Arc::new(AtomicBool::new(false));
         // Backend-normalized event paths are absolute regardless of how the
         // root was spelled (Linux inotify yields /home/…/root/… for a
         // relative `_x` root); re-anchor into the caller's spelling so
@@ -355,14 +378,20 @@ impl ChangeSource {
         let sink_factory = {
             let queue = Arc::clone(&queue);
             let reconcile = Arc::clone(&reconcile);
+            let watch_lost = Arc::clone(&watch_lost);
             let anchor = root.to_path_buf();
             let watch_root = watch_root.clone();
             move || {
                 let queue = Arc::clone(&queue);
                 let reconcile = Arc::clone(&reconcile);
+                let watch_lost = Arc::clone(&watch_lost);
                 let anchor = anchor.clone();
                 let watch_root = watch_root.clone();
                 move |event: notify::Result<notify::Event>| {
+                    // Classify before if let moves the result. A fatal error
+                    // means the OS watch handle is dead even though this
+                    // ChangeSource (and notify's watcher) are still Some.
+                    let fatal = event.as_ref().err().is_some_and(is_fatal_watch_error);
                     if let Ok(event) = event {
                         let mut normalized = Vec::new();
                         normalize_event(&event, &mut normalized);
@@ -399,7 +428,18 @@ impl ChangeSource {
                             }
                         }
                     } else {
+                        // Errors reach the sink only for some backends and
+                        // platforms. notify 8.2 Windows RDCW handler logs
+                        // and calls `request.unwatch()` on an unknown error
+                        // code WITHOUT delivering `Err`, so a dropped SMB
+                        // share never arrives here; the reachability probe
+                        // (`spawn_reachability_probe`) is the signal that
+                        // actually fires. Where an error does arrive, a fatal
+                        // one also means the handle must be rebuilt.
                         reconcile.store(true, Ordering::SeqCst);
+                        if fatal {
+                            watch_lost.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -464,6 +504,9 @@ impl ChangeSource {
                 stop,
                 watcher_holder: Some(holder),
                 journal_cursor: None,
+                watch_lost,
+                probe_root: watch_root.clone(),
+                probe_in_flight,
             },
             backend_name,
         ))
@@ -490,6 +533,72 @@ impl ChangeSource {
         self.reconcile_needed.store(true, Ordering::SeqCst);
     }
 
+    /// `true` once the backend reported a fatal watch error: the OS watch
+    /// handle is dead even though this source still exists. The engine
+    /// degrades such a root and rebuilds it on the attach backoff instead of
+    /// believing the root is still watched (KI-2026-11-14-07).
+    #[must_use]
+    pub fn watch_lost(&self) -> bool {
+        self.watch_lost.load(Ordering::SeqCst)
+    }
+
+    /// Marks the watch as lost. Idempotent; also used by tests and by callers
+    /// that detect a dead handle outside the `notify` sink.
+    pub fn mark_watch_lost(&self) {
+        self.watch_lost.store(true, Ordering::SeqCst);
+    }
+
+    /// `true` when no probe is currently running for this source.
+    #[cfg(test)]
+    fn probe_slot_free(&self) -> bool {
+        !self.probe_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Takes the single probe slot. `false` when a probe is already running.
+    fn claim_probe_slot(&self) -> bool {
+        !self.probe_in_flight.swap(true, Ordering::SeqCst)
+    }
+
+    /// Probes the watch root on a background thread and marks the watch
+    /// lost when the root is no longer reachable (KI-2026-11-14-07).
+    ///
+    /// This is the only signal that works for a dropped SMB share: notify
+    /// 8.2 Windows `ReadDirectoryChangesW` handler (windows.rs, the `_ =>`
+    /// arm of the error-code match) logs and calls `request.unwatch()`
+    /// without invoking the event handler, and an idle share produces no
+    /// further events to react to. `std::fs::metadata` fails with
+    /// ERROR_BAD_NETPATH / ERROR_NETNAME_DELETED once the share is gone,
+    /// which is what the degraded-root path keys off.
+    ///
+    /// Cheap by construction: the caller throttles the cadence
+    /// (`WATCH_PROBE_INTERVAL_MS` in ps-engine), only one probe runs per
+    /// source, and the syscall happens off the caller thread so a hung
+    /// network path never stalls the maintenance loop.
+    ///
+    /// Returns `true` when a probe was dispatched, `false` when one was
+    /// already in flight or the thread could not be spawned.
+    pub fn spawn_reachability_probe(&self) -> bool {
+        if !self.claim_probe_slot() {
+            return false;
+        }
+        let watch_lost = Arc::clone(&self.watch_lost);
+        let in_flight = Arc::clone(&self.probe_in_flight);
+        let root = self.probe_root.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("ps-watch-probe-{}", root.display()))
+            .spawn(move || {
+                if std::fs::metadata(&root).is_err() {
+                    watch_lost.store(true, Ordering::SeqCst);
+                }
+                in_flight.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            self.probe_in_flight.store(false, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
     /// Stops the watcher and joins its holder thread.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -497,6 +606,52 @@ impl ChangeSource {
         if let Some(handle) = self.watcher_holder.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Classifies a `notify` watch error as fatal (the OS watch is gone and the
+/// watcher must be rebuilt) or transient (the stream keeps delivering).
+///
+/// ReadDirectoryChangesW on a dropped SMB share reports
+/// ERROR_BAD_NETPATH (53), ERROR_UNEXP_NET_ERR (59), ERROR_NETNAME_DELETED
+/// (64), ERROR_DEVICE_NOT_CONNECTED (1167), ERROR_NETWORK_UNREACHABLE (1231)
+/// and friends, which `notify` wraps in `ErrorKind::Io`. Without this
+/// classification the sink only sets the reconcile flag, and because the
+/// handle stays `Some`, the root never degrades and never re-attaches
+/// (KI-2026-11-14-07).
+fn is_fatal_watch_error(error: &notify::Error) -> bool {
+    match &error.kind {
+        notify::ErrorKind::PathNotFound | notify::ErrorKind::WatchNotFound => true,
+        notify::ErrorKind::Io(io) => {
+            use std::io::ErrorKind as Kind;
+            let portable = matches!(
+                io.kind(),
+                Kind::NotFound
+                    | Kind::NotConnected
+                    | Kind::ConnectionAborted
+                    | Kind::ConnectionReset
+                    | Kind::BrokenPipe
+            );
+            #[cfg(windows)]
+            {
+                // 21 ERROR_NOT_READY, 53 ERROR_BAD_NETPATH,
+                // 55 ERROR_DEV_NOT_EXIST, 59 ERROR_UNEXP_NET_ERR,
+                // 64 ERROR_NETNAME_DELETED,
+                // 1167 ERROR_DEVICE_NOT_CONNECTED,
+                // 1231 ERROR_NETWORK_UNREACHABLE.
+                matches!(
+                    io.raw_os_error(),
+                    Some(21 | 53 | 55 | 59 | 64 | 1167 | 1231)
+                ) || portable
+            }
+            #[cfg(not(windows))]
+            {
+                portable
+            }
+        }
+        notify::ErrorKind::Generic(_)
+        | notify::ErrorKind::InvalidConfig(_)
+        | notify::ErrorKind::MaxFilesWatch => false,
     }
 }
 
@@ -830,5 +985,139 @@ mod tests {
             &mut out,
         );
         assert_eq!(out[0].kind, WatchEventKind::Modify);
+    }
+    #[test]
+    fn watch_lost_starts_false_and_mark_is_idempotent() {
+        let root = tmp_dir("watch-lost-flag");
+        let (mut source, _) = ChangeSource::start(&root, WatchMode::Poll, 8).unwrap();
+        assert!(!source.watch_lost());
+        source.mark_watch_lost();
+        assert!(source.watch_lost());
+        source.mark_watch_lost();
+        assert!(source.watch_lost());
+        source.stop();
+    }
+
+    #[test]
+    fn fatal_watch_errors_are_classified_as_lost() {
+        for kind in [
+            notify::ErrorKind::PathNotFound,
+            notify::ErrorKind::WatchNotFound,
+        ] {
+            assert!(is_fatal_watch_error(&notify::Error::new(kind)));
+        }
+        for io_kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::NotConnected,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+        ] {
+            assert!(is_fatal_watch_error(&notify::Error::new(
+                notify::ErrorKind::Io(std::io::Error::new(io_kind, "share dropped"))
+            )));
+        }
+    }
+
+    #[test]
+    fn transient_watch_errors_keep_the_watcher_alive() {
+        for kind in [
+            notify::ErrorKind::Generic("opaque".to_owned()),
+            notify::ErrorKind::InvalidConfig(notify::Config::default()),
+            notify::ErrorKind::MaxFilesWatch,
+        ] {
+            assert!(!is_fatal_watch_error(&notify::Error::new(kind)));
+        }
+        assert!(!is_fatal_watch_error(&notify::Error::new(
+            notify::ErrorKind::Io(std::io::Error::other("budget exhausted"))
+        )));
+    }
+
+    fn wait_probe_idle(source: &ChangeSource, budget: Duration) -> bool {
+        let deadline = std::time::Instant::now() + budget;
+        while std::time::Instant::now() < deadline {
+            if source.probe_slot_free() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn reachability_probe_keeps_a_live_root_watching() {
+        let root = tmp_dir("probe-live");
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        let (mut source, _) = ChangeSource::start(&root, WatchMode::Poll, 8).unwrap();
+        assert!(source.spawn_reachability_probe());
+        assert!(wait_probe_idle(&source, Duration::from_secs(5)));
+        assert!(!source.watch_lost(), "a reachable root must not be lost");
+        source.stop();
+    }
+
+    #[test]
+    fn reachability_probe_marks_a_vanished_root_lost() {
+        let root = tmp_dir("probe-gone");
+        let (mut source, _) = ChangeSource::start(&root, WatchMode::Poll, 8).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(source.spawn_reachability_probe());
+        assert!(wait_probe_idle(&source, Duration::from_secs(5)));
+        assert!(source.watch_lost(), "an unreachable root must degrade");
+        source.stop();
+    }
+
+    #[test]
+    fn probe_slot_admits_one_probe_at_a_time() {
+        let root = tmp_dir("probe-slot");
+        let (mut source, _) = ChangeSource::start(&root, WatchMode::Poll, 8).unwrap();
+        assert!(source.claim_probe_slot());
+        assert!(!source.claim_probe_slot(), "second claim must be refused");
+        assert!(!source.spawn_reachability_probe());
+        source.probe_in_flight.store(false, Ordering::SeqCst);
+        assert!(source.probe_slot_free());
+        assert!(source.spawn_reachability_probe());
+        assert!(wait_probe_idle(&source, Duration::from_secs(5)));
+        source.stop();
+    }
+
+    #[test]
+    fn wait_probe_idle_reports_a_stuck_probe_slot() {
+        let root = tmp_dir("probe-stuck");
+        let (mut source, _) = ChangeSource::start(&root, WatchMode::Poll, 8).unwrap();
+        assert!(source.claim_probe_slot());
+        assert!(
+            !wait_probe_idle(&source, Duration::from_millis(30)),
+            "an in-flight probe must time out instead of spinning"
+        );
+        source.probe_in_flight.store(false, Ordering::SeqCst);
+        assert!(wait_probe_idle(&source, Duration::from_secs(5)));
+        source.stop();
+    }
+
+    #[test]
+    fn probe_dispatches_again_after_the_previous_one_finishes() {
+        let root = tmp_dir("probe-repeat");
+        let (mut source, _) = ChangeSource::start(&root, WatchMode::Poll, 8).unwrap();
+        for _ in 0..3 {
+            assert!(source.spawn_reachability_probe());
+            assert!(wait_probe_idle(&source, Duration::from_secs(5)));
+        }
+        assert!(!source.watch_lost());
+        source.stop();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_share_errors_are_fatal_by_raw_code() {
+        for code in [21, 53, 55, 59, 64, 1167, 1231] {
+            let error = notify::Error::new(notify::ErrorKind::Io(
+                std::io::Error::from_raw_os_error(code),
+            ));
+            assert!(is_fatal_watch_error(&error), "raw code {code}");
+        }
+        // ERROR_ACCESS_DENIED is a local permission failure, not a lost share.
+        let denied =
+            notify::Error::new(notify::ErrorKind::Io(std::io::Error::from_raw_os_error(5)));
+        assert!(!is_fatal_watch_error(&denied));
     }
 }
