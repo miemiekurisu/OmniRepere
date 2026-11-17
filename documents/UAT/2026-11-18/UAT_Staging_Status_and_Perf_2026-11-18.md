@@ -148,3 +148,48 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui-verify\Monitor-Sta
 - KI-2026-11-13-03、KI-2026-11-14-07、KI-2026-11-14-08、KI-2026-11-01-06/-07/-09、
   KI-2026-11-13-02 按既定决策延后；
 - Tab 切换仅有局部优化（批次计数、虚拟列表），没有独立的帧时间回归基准，因此不宣称“已量化达标”。
+## 10. 文档预览方案 §5 硬约束核验（2026-11-18 实机 staging 证据）
+
+对象：`documents/OmniRepere_RC_文档命中预览_增量实施方案_2026-11-08.md` §5。
+全部读数取自当前 staging 实例（索引 generation=45318，未重建索引）。
+
+### 10.1 约束 → 实现锚点 → 实测
+
+| 约束 | 实现锚点 | 实测 / 结论 |
+| --- | --- | --- |
+| 检索主路径 p95 ≤60ms / p99 ≤100ms | `ps.exe benchmark` | `数据提取` p50 19.731 / p95 23.112 / p99 23.355；`发动机` p50 19.703 / p95 22.369 / p99 22.963。满足 |
+| 文本响应 ≤8 KiB | `crates/ps-ipc/src/messages.rs:193` `MAX_PREVIEW_CHARS=8192`；engine `budget = max_chars.min(MAX_PREVIEW_CHARS)` | 实回 8192 / 8190 bytes，未越界 |
+| 仅当前页 raster，640–768px，约 1 MP | `insights/PdfPageRender.h:22-24` `PdfRenderMinWidth=640` / `PdfRenderMaxWidth=768` / `PdfRenderMaxPixels=1024*1024`；GUI 请求 `PdfRenderMaxWidth` | 代码闸门完整（min/max 夹取 + 面积回缩） |
+| 图像进现有 48 条 / 128 MiB LRU | `insights/PreviewCache.h:28-29` `MaxPreviewCacheEntries=48` / `MaxPreviewCacheBytes=128 MiB` | 无独立大图缓存 |
+| 缓存键含对象代际 + 页/幻灯片 + 宽度 + renderer 版本 | `MainWindow.cpp:501-509` `PreviewCacheKeyFor(objectId,path,stamp,renderWidth,page,rendererVersion)` | 键字段齐全 |
+| hover 不反复读整文档 | `MainWindow.cpp:2434` / `:7628`：hover 只 arm 定时器；`lib.rs::preview_reparse` 仅在 locator 为 Page/Slide/Section 时打开文件，`None` 直接回退 | 普通 hover 只走 Tier 0（segment sidecar）或索引前缀 |
+| 并发最多 1 个解析 / 1 个渲染 | `lib.rs:1846` `MAX_CONCURRENT_PREVIEW_PARSES=1`；`try_begin_preview_parse()` 忙时降级 | 忙时返回 Tier 0/前缀，不阻塞连接线程 |
+| 解析超时降级 | `lib.rs:1862-1864` deadline 1000–5000 ms，默认 2500 | 取消/超时都退化为终态内容，不抛 IPC 错误 |
+| 输入防护 | `ContentLimits::default` `max_file_bytes=25 MiB`；`refuse_cloud_path`；`canonicalize` 双重根校验；path→objectId 一致性 | 大文件、云占位、junction 逃逸均回退 |
+| 改名/更新后缓存与证据失效 | GUI `stamp = size+mtime`（`PreviewStampFor` 不 stat，UI 线程零 I/O）；engine 校验 size/mtime/`content_ver`/`parser_ver` → `Stale` | 修改或换版本即 miss/Stale，不返回旧文本 |
+
+### 10.2 `doc-preview` 实测（CLI 走真实 daemon 路径）
+
+| 类型 | 文件 | locator | source | n | p50 ms | p95 ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| PDF | `Z:\OneDrive\文档\书籍\A Field Guide to GP.pdf` | none | BodyPrefix | 20 | 2.294 | 3.022 |
+| PDF | 同上 | page:17 | Reparse | 10 | 769.072 | 829.836 |
+| PPTX | `...\PPT模板\Eco Friendly Electric Car PowerPoint Templates.pptx` | slide:1 | Reparse | 5 | 125.593 | 148.147 |
+| DOCX | `...\理赔数据结构资料\数据提取说明文档.docx` | none | BodyPrefix | 10 | 2.345 | 3.667 |
+
+- PDF `page-17` 回 3 段共 2066 bytes；PPTX `slide-1` 回真实标题文本，证明 locator 落到正确页/张。
+- Tier 0/前缀路径 2–4 ms；唯一开销较大的 Reparse 也在 deadline 内（830 ms < 2500 ms）。
+
+### 10.3 取消与资源
+
+- `doc-preview --locator page:17 --cancel-after-ms 100`：127.122 ms 返回 `BodyPrefix`，
+  `ack="cancelled 1 preview(s)"`，`ack_ms=0.602`；同条件不取消需 830 ms。
+  取消能在解析中途真正释放 worker，而不是只丢弃 UI 结果。
+- 60 轮 `doc-preview`（10 轮 warmup）后 `personal-queryd` private 332 MB → 328 MB（Δ −4 MB），
+  预览路径无累积泄漏。
+
+### 10.4 本次核验仍未覆盖
+
+- PDF 单页 raster 的 **GUI 端到端**（`Windows.Data.Pdf` + WIC）本次只用代码闸门核验，
+  仍需人工在 GUI 里选中一个 PDF 命中页确认画面与缓存复用；CLI 不能替代该证据。
+- PR-5（DOCX 页级、XLSX sheet/cell、PDF 文本 bbox）按方案仍属 vNext，不在本次范围。
