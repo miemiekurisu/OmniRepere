@@ -157,8 +157,9 @@ pub fn extract_office(
 }
 
 /// One ordered text unit of an OOXML container. `section` is the verified
-/// locator: `slide-N` in presentation order, `sheet-N` in workbook order
-/// (both 1-based), or the author-declared DOCX heading text. It is empty for
+/// locator: `slide-N` in presentation order, `SheetN!B42` for a workbook
+/// sheet (its 1-based position and the address of the first text-bearing
+/// cell), or the author-declared DOCX heading text. It is empty for
 /// flat kinds, for a pptx/xlsx whose order cannot be proven, and for the
 /// DOCX preamble before the first heading. `text` is its body.
 #[derive(Debug, Clone, PartialEq)]
@@ -172,7 +173,7 @@ pub struct OfficeSection {
 /// DOCX its heading paragraphs when at least two are readable. A PPTX/XLSX
 /// whose order cannot be verified, and a DOCX with fewer than two headings,
 /// return one flat, label-less section, so a corrupt manifest degrades to
-/// text recall instead of a fabricated `slide-N` / `sheet-N`.
+/// text recall instead of a fabricated `slide-N` / `SheetN!A1`.
 pub fn extract_office_sections(
     bytes: &[u8],
     ext: &str,
@@ -914,7 +915,7 @@ fn resolve_slide_target(target: &str) -> Option<String> {
 // reorder, insert or delete sheets without renumbering parts. Order lives in
 // `xl/workbook.xml` (`sheets/sheet`) as relationship ids that
 // `xl/_rels/workbook.xml.rels` maps to worksheet parts. Only that mapping
-// mints `sheet-N`; when it cannot be proven the file falls back to the flat
+// mints `SheetN!<cell>`; when it cannot be proven the file falls back to the flat
 // shared-string lane, never to a guessed position.
 
 /// Workbook manifest cap: the part holds names and relationship ids only.
@@ -943,7 +944,7 @@ const MAX_SHARED_CHARS: usize = 8 * 1024 * 1024;
 /// tiny part to inflate enormously; this bounds the whole-file work.
 const WORKSHEET_BYTES_BUDGET: u64 = 64 * 1024 * 1024;
 
-/// Reads the workbook manifest and returns ordered `sheet-N` sections, or
+/// Reads the workbook manifest and returns one ordered `SheetN!<cell>` section per sheet, or
 /// `None` when the order cannot be verified (missing/oversized manifest or
 /// relationship part, unmapped id, unsafe target, missing sheet member).
 fn extract_xlsx_sections(
@@ -976,7 +977,7 @@ fn extract_xlsx_sections(
     for id in &sheet_ids {
         match targets.get(id.as_str()) {
             // A chartsheet slot carries no cell text but still occupies a
-            // position: dropping it would renumber every later `sheet-N`.
+            // position: dropping it would renumber every later `SheetN!`.
             Some(None) => ordered.push(None),
             Some(Some(target)) => {
                 let Some(path) = resolve_worksheet_target(target) else {
@@ -1012,6 +1013,7 @@ fn extract_xlsx_sections(
         let remaining = max_text_chars.saturating_sub(used);
         let mut text = String::new();
         let mut sheet_cut = false;
+        let mut first_cell: Option<String> = None;
         if let Some(entry) = slot {
             if part_budget == 0 {
                 truncated = true;
@@ -1026,12 +1028,17 @@ fn extract_xlsx_sections(
             // prefix: scan it and mark the sheet truncated, exactly like an
             // oversized plaintext file. Short-circuiting on `cut` would drop
             // every cell of a large first sheet.
-            let scan_cut = scan_sheet_cells(&sheet_xml, &shared, remaining, &mut text);
+            let scan_cut =
+                scan_sheet_cells(&sheet_xml, &shared, remaining, &mut text, &mut first_cell);
             sheet_cut = cut || scan_cut;
         }
         used = used.saturating_add(text.chars().count());
+        // The sheet number alone cannot tell a reader where in the sheet the
+        // text sits; the first text-bearing cell can. An empty sheet or a
+        // chartsheet slot still names a valid position honestly.
+        let address = first_cell.as_deref().unwrap_or("A1");
         out.push(OfficeSection {
-            section: format!("sheet-{}", index.saturating_add(1)),
+            section: format!("Sheet{}!{}", index.saturating_add(1), address),
             text,
         });
         if sheet_cut {
@@ -1323,10 +1330,18 @@ enum CellValue {
 }
 
 /// Scans one worksheet part and appends its cell text to `out`. Returns
-/// whether a hard cap (cells, characters, malformed XML) cut the sheet.
+/// whether a hard cap (cells, characters, malformed XML) cut the sheet, and
+/// records the address of the first cell that actually contributed text so
+/// the caller can name a real position instead of a bare sheet number.
 /// Bounded: at most [`MAX_SHEET_CELLS`] cells, [`MAX_CELL_CHARS`] per cell
 /// and `budget` characters of output.
-fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut String) -> bool {
+fn scan_sheet_cells(
+    xml: &str,
+    shared: &[String],
+    budget: usize,
+    out: &mut String,
+    first_cell: &mut Option<String>,
+) -> bool {
     let bytes = xml.as_bytes();
     let mut pos = 0usize;
     let mut remaining = budget;
@@ -1339,6 +1354,7 @@ fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut Strin
     let mut kind = CellValue::Literal;
     let mut capture = CellCapture::None;
     let mut rph_depth = 0u32;
+    let mut cell_ref: Option<&str> = None;
     while pos < bytes.len() {
         if bytes[pos] != b'<' {
             let start = pos;
@@ -1396,7 +1412,10 @@ fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut Strin
             "c" => {
                 if closing {
                     if in_cell {
-                        emit_cell(
+                        // Only a cell that really contributed text can name
+                        // the section: a boolean, error, or unresolvable shared
+                        // index leaves the sheet anchor untouched.
+                        let emitted = emit_cell(
                             out,
                             &mut remaining,
                             &mut capped,
@@ -1405,9 +1424,13 @@ fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut Strin
                             cell_capped,
                             shared,
                         );
+                        if emitted {
+                            record_first_cell(first_cell, cell_ref);
+                        }
                         in_cell = false;
                     }
                     capture = CellCapture::None;
+                    cell_ref = None;
                 } else {
                     cells = cells.saturating_add(1);
                     if cells > MAX_SHEET_CELLS {
@@ -1417,7 +1440,7 @@ fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut Strin
                     if in_cell {
                         // Malformed nesting: keep the previous cell's text
                         // rather than discarding it, then start over.
-                        emit_cell(
+                        let emitted = emit_cell(
                             out,
                             &mut remaining,
                             &mut capped,
@@ -1426,11 +1449,21 @@ fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut Strin
                             cell_capped,
                             shared,
                         );
+                        if emitted {
+                            record_first_cell(first_cell, cell_ref);
+                        }
                     }
                     in_cell = !self_closing;
                     cell.clear();
                     cell_chars = 0;
                     cell_capped = false;
+                    // The coordinate is read before the body: a part cut
+                    // mid-cell loses tags, never an address already read.
+                    cell_ref = if self_closing {
+                        None
+                    } else {
+                        cell_address(attrs)
+                    };
                     // Shared strings, inline strings, string formula results
                     // and ISO dates are text; numeric cells keep their machine
                     // text so id lookups work; booleans and errors stay out.
@@ -1480,6 +1513,10 @@ fn scan_sheet_cells(xml: &str, shared: &[String], budget: usize, out: &mut Strin
     capped
 }
 
+/// Appends one cell's text, if it has any, and reports whether that text
+/// landed in `out`. A cell whose body is dropped (boolean, error,
+/// unresolvable shared index, or a budget already spent) reports `false`,
+/// so it can never become the section locator.
 fn emit_cell(
     out: &mut String,
     remaining: &mut usize,
@@ -1488,7 +1525,8 @@ fn emit_cell(
     cell: &str,
     cell_capped: bool,
     shared: &[String],
-) {
+) -> bool {
+    let before = out.len();
     if cell_capped {
         *capped = true;
     }
@@ -1496,13 +1534,13 @@ fn emit_cell(
         CellValue::Shared => {
             // A truncated index cannot be trusted to name a string.
             if cell_capped {
-                return;
+                return false;
             }
             let Some(index) = cell.trim().parse::<usize>().ok() else {
-                return;
+                return false;
             };
             let Some(text) = shared.get(index) else {
-                return;
+                return false;
             };
             append_normalized(out, remaining, capped, text);
         }
@@ -1516,6 +1554,9 @@ fn emit_cell(
         }
         CellValue::Skip => {}
     }
+    // A budget that ran out mid-cell can leave nothing but a separator,
+    // which is not text the user could ever search for.
+    out[before..].chars().any(|c| c != ' ')
 }
 
 /// Appends `text` with runs of whitespace collapsed to one space and a
@@ -1591,6 +1632,78 @@ fn attribute_value<'a>(attrs: &'a str, wanted: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// True when `raw` is a worksheet cell address: 1-3 uppercase column letters
+/// followed by 1-7 digits naming a row in `1..=1_048_576`.
+fn is_cell_address(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if !(2..=10).contains(&bytes.len()) {
+        return false;
+    }
+    let mut letters = 0usize;
+    while letters < bytes.len() && bytes[letters].is_ascii_uppercase() {
+        letters += 1;
+    }
+    if letters == 0 || letters > 3 {
+        return false;
+    }
+    let digits = &bytes[letters..];
+    if digits.is_empty() || digits.len() > 7 {
+        return false;
+    }
+    let mut row = 0u32;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return false;
+        }
+        row = row
+            .saturating_mul(10)
+            .saturating_add(u32::from(*digit - b'0'));
+    }
+    (1..=1_048_576).contains(&row)
+}
+
+/// `<c r="B42">` carries the cell's own coordinate. A value that is not a
+/// well-formed address is treated as absent: it is copied verbatim into a
+/// section label the UI shows, so it must never carry free text.
+fn cell_address(attrs: &str) -> Option<&str> {
+    let raw = attribute_value(attrs, "r")?;
+    if is_cell_address(raw) {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Records `cell_ref` as the sheet's leading text-bearing cell, once.
+fn record_first_cell(first_cell: &mut Option<String>, cell_ref: Option<&str>) {
+    if first_cell.is_none()
+        && let Some(address) = cell_ref
+    {
+        *first_cell = Some(address.to_owned());
+    }
+}
+
+/// True for a label this module mints for a workbook sheet: the current
+/// `SheetN!B42` form, and the legacy `sheet-N` form written by earlier
+/// builds. The preview re-parse gate uses this to refuse an XLSX section
+/// request for a file of any other format.
+pub(crate) fn is_xlsx_section_label(label: &str) -> bool {
+    if label.starts_with("sheet-") {
+        return true;
+    }
+    let Some(rest) = label.strip_prefix("Sheet") else {
+        return false;
+    };
+    let Some((sheet, address)) = rest.split_once('!') else {
+        return false;
+    };
+    !sheet.is_empty()
+        && !sheet.starts_with('0')
+        && sheet.len() <= 3
+        && sheet.bytes().all(|c| c.is_ascii_digit())
+        && is_cell_address(address)
 }
 
 /// One XML element tag without its text nodes.
@@ -2457,12 +2570,12 @@ mod tests {
         let (sections, truncated) = extract_office_sections(&container, "xlsx", 65536).unwrap();
         assert!(!truncated);
         assert_eq!(sections.len(), 2);
-        assert_eq!(sections[0].section, "sheet-1");
+        assert_eq!(sections[0].section, "Sheet1!A1");
         assert_eq!(
             sections[0].text,
             "alpha inline-cell 12345 formula-text 2026-11-12"
         );
-        assert_eq!(sections[1].section, "sheet-2");
+        assert_eq!(sections[1].section, "Sheet2!A1");
         assert_eq!(sections[1].text, "beta");
         for section in &sections {
             assert!(!section.text.contains("#N/A"));
@@ -2472,7 +2585,7 @@ mod tests {
         assert!(sections[0].text.contains("12345"));
     }
 
-    /// `sheet-N` follows the workbook manifest (playback order), not the
+    /// `SheetN!<cell>` numbering follows the workbook manifest (playback order), not the
     /// `sheetN.xml` member number.
     #[test]
     fn xlsx_sheet_numbering_follows_manifest_not_member_names() {
@@ -2492,9 +2605,9 @@ mod tests {
             None,
         );
         let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
-        assert_eq!(sections[0].section, "sheet-1");
+        assert_eq!(sections[0].section, "Sheet1!A1");
         assert!(sections[0].text.contains("played-first"));
-        assert_eq!(sections[1].section, "sheet-2");
+        assert_eq!(sections[1].section, "Sheet2!A1");
         assert!(sections[1].text.contains("played-second"));
     }
 
@@ -2515,10 +2628,113 @@ mod tests {
         );
         let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
         assert_eq!(sections.len(), 2);
-        assert_eq!(sections[0].section, "sheet-1");
+        assert_eq!(sections[0].section, "Sheet1!A1");
         assert!(sections[0].text.is_empty());
-        assert_eq!(sections[1].section, "sheet-2");
+        assert_eq!(sections[1].section, "Sheet2!A1");
         assert_eq!(sections[1].text, "real-sheet");
+    }
+    /// The locator names a real position: the first cell that actually
+    /// contributed text, so a reader is not sent to a bare sheet number.
+    #[test]
+    fn xlsx_section_names_the_first_text_bearing_cell() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row r=\"42\">",
+            "<c r=\"A42\" t=\"b\"><v>1</v></c>",
+            "<c r=\"B42\" t=\"inlineStr\"><is><t>payload</t></is></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, sheet)], None);
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert_eq!(sections[0].section, "Sheet1!B42");
+        assert_eq!(sections[0].text, "payload");
+    }
+
+    /// A leading cell that resolves to no text (an out-of-range shared index)
+    /// cannot become the anchor; the next text-bearing cell names the sheet.
+    #[test]
+    fn xlsx_section_skips_a_cell_that_contributes_no_text() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row>",
+            "<c r=\"A1\" t=\"s\"><v>9</v></c>",
+            "<c r=\"C1\" t=\"inlineStr\"><is><t>after</t></is></c>",
+            "</row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(
+            &[("rId1", "xl/worksheets/sheet1.xml", false, sheet)],
+            Some("<sst><si><t>only</t></si></sst>"),
+        );
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert_eq!(sections[0].section, "Sheet1!C1");
+        assert_eq!(sections[0].text, "after");
+    }
+
+    /// A malformed `r` must never be echoed into a label the UI renders: it
+    /// falls back to A1 instead.
+    #[test]
+    fn xlsx_invalid_cell_reference_falls_back_to_a1_without_echoing_raw_attributes() {
+        for raw in ["b42", "A0", "A1048577", "A1 extra", "AAAA1"] {
+            let sheet = format!(
+                "<worksheet><sheetData><row><c r=\"{raw}\" t=\"inlineStr\">\
+                 <is><t>body</t></is></c></row></sheetData></worksheet>"
+            );
+            let container = xlsx_container(
+                &[("rId1", "xl/worksheets/sheet1.xml", false, sheet.as_str())],
+                None,
+            );
+            let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+            assert_eq!(sections[0].section, "Sheet1!A1", "raw {raw}");
+            assert_eq!(sections[0].text, "body");
+        }
+    }
+
+    /// A sheet with no `r` on its cells still has a truthful anchor.
+    #[test]
+    fn xlsx_cells_without_a_reference_anchor_at_a1() {
+        let sheet = concat!(
+            "<worksheet><sheetData><row><c t=\"inlineStr\">",
+            "<is><t>no-ref</t></is></c></row></sheetData></worksheet>"
+        );
+        let container = xlsx_container(&[("rId1", "xl/worksheets/sheet1.xml", false, sheet)], None);
+        let (sections, _) = extract_office_sections(&container, "xlsx", 65536).unwrap();
+        assert_eq!(sections[0].section, "Sheet1!A1");
+    }
+
+    #[test]
+    fn cell_address_accepts_the_full_excel_grid_and_nothing_else() {
+        for ok in ["A1", "B42", "ZZ1", "AAA1048576"] {
+            assert!(is_cell_address(ok), "{ok} must be accepted");
+        }
+        for bad in [
+            "", "A", "1", "A0", "A1048577", "AAAA1", "XFE1x", "a1", "A 1", "A1\n",
+        ] {
+            assert!(!is_cell_address(bad), "{bad} must be rejected");
+        }
+    }
+
+    #[test]
+    fn xlsx_section_label_predicate_accepts_current_and_legacy_forms() {
+        for ok in [
+            "sheet-1",
+            "sheet-12",
+            "Sheet1!A1",
+            "Sheet12!B42",
+            "Sheet1!AAA1048576",
+        ] {
+            assert!(is_xlsx_section_label(ok), "{ok} must be accepted");
+        }
+        for bad in [
+            "Sheet1!b42",
+            "Sheet1!A0",
+            "Sheet!A1",
+            "Sheet01!A1",
+            "Sheet1A1",
+            "Sheet1!A1x",
+            "sheet",
+            "slide-1",
+            "",
+        ] {
+            assert!(!is_xlsx_section_label(bad), "{bad} must be rejected");
+        }
     }
 
     /// Inline strings need no shared table; a missing `sharedStrings.xml`
@@ -3748,18 +3964,27 @@ mod tests {
     #[test]
     fn sheet_cells_report_each_truncation_entry_point() {
         let mut out = String::new();
-        assert!(scan_sheet_cells("<worksheet><!-- open", &[], 16, &mut out));
+        let mut first_cell: Option<String> = None;
+        assert!(scan_sheet_cells(
+            "<worksheet><!-- open",
+            &[],
+            16,
+            &mut out,
+            &mut first_cell
+        ));
         assert!(scan_sheet_cells(
             "<worksheet><sheetData><c t=\"inlineStr\"><is><t>abc<",
             &[],
             16,
-            &mut out
+            &mut out,
+            &mut first_cell
         ));
         assert!(scan_sheet_cells(
             "<worksheet><sheetData><c t=\"inlineStr\"><is><t>abc",
             &[],
             16,
-            &mut out
+            &mut out,
+            &mut first_cell
         ));
     }
 
@@ -3947,11 +4172,13 @@ mod tests {
     #[test]
     fn sheet_cells_ignore_stray_closing_cell_tags() {
         let mut out = String::new();
+        let mut first_cell: Option<String> = None;
         let capped = scan_sheet_cells(
             "</c><c t=\"inlineStr\"><is><t>a</t></is></c>",
             &[],
             64,
             &mut out,
+            &mut first_cell,
         );
         assert!(!capped);
         assert_eq!(out, "a");

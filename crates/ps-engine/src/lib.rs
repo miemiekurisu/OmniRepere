@@ -10750,11 +10750,12 @@ impl Engine {
         {
             return Ok(PreviewReparse::Fallback);
         }
-        // Only the XLSX lane emits `sheet-N`; any other format has no
-        // verified sheet order to re-parse.
+        // Only the XLSX lane emits `SheetN!<cell>` (and the legacy
+        // `sheet-N`); any other format has no verified sheet order to
+        // re-parse.
         if section_label
             .as_deref()
-            .is_some_and(|label| label.starts_with("sheet-"))
+            .is_some_and(crate::office::is_xlsx_section_label)
             && ext != "xlsx"
         {
             return Ok(PreviewReparse::Fallback);
@@ -25101,7 +25102,7 @@ mod tests {
     }
 
     /// Writes a real XLSX container whose manifest order is `order` (indices
-    /// into `members`), so tests can prove `sheet-N` follows the workbook
+    /// into `members`), so tests can prove `SheetN!<cell>` follows the workbook
     /// manifest rather than the `sheetN.xml` member numbers.
     fn write_xlsx_fixture(
         dir: &Path,
@@ -25113,7 +25114,7 @@ mod tests {
             "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
         let cell_xml = |text: &str| {
             format!(
-                "<worksheet><sheetData><row><c t=\"inlineStr\"><is><t>{text}</t></is></c>\
+                "<worksheet><sheetData><row><c r=\"A1\" t=\"inlineStr\"><is><t>{text}</t></is></c>\
                  </row></sheetData></worksheet>"
             )
         };
@@ -25556,7 +25557,7 @@ mod tests {
             object_id,
             &path,
             &file,
-            PreviewLocator::Section("sheet-1".to_owned()),
+            PreviewLocator::Section("Sheet1!A1".to_owned()),
             MAX_PREVIEW_CHARS as u32,
         );
 
@@ -25564,7 +25565,7 @@ mod tests {
         assert_eq!(content.source, Some(PreviewSource::Reparse));
         assert_eq!(
             content.segments[0].locator,
-            PreviewLocator::Section("sheet-1".to_owned())
+            PreviewLocator::Section("Sheet1!A1".to_owned())
         );
         assert!(
             content.segments[0].text.contains("member two"),
@@ -25603,7 +25604,7 @@ mod tests {
             object_id,
             &path,
             &file,
-            PreviewLocator::Section("sheet-9".to_owned()),
+            PreviewLocator::Section("Sheet9!A1".to_owned()),
             MAX_PREVIEW_CHARS as u32,
         );
 
@@ -25635,7 +25636,7 @@ mod tests {
             object_id,
             &path,
             &file,
-            PreviewLocator::Section("sheet-1".to_owned()),
+            PreviewLocator::Section("Sheet1!A1".to_owned()),
             MAX_PREVIEW_CHARS as u32,
         );
 

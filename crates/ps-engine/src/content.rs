@@ -173,7 +173,7 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
         if sections.iter().any(|section| !section.section.is_empty()) {
             // Ordered lanes: each slide/sheet/heading section is chunked on
             // its own so no chunk crosses a boundary, and every chunk carries
-            // its author-declared locator — `slide-N` / `sheet-N` from a
+            // its author-declared locator — `slide-N` / `SheetN!<cell>` from a
             // verified manifest order, or the DOCX heading text (PR-5.3).
             // Empty slides, chartsheet slots, and DOCX preamble keep their
             // position in the flow but mint no labeled chunk.
@@ -1071,7 +1071,7 @@ mod tests {
         let got = extract(&file, "xlsx", &limits(4096, 200)).unwrap();
         assert_eq!(
             got.sections,
-            vec!["sheet-1".to_string(), "sheet-2".to_string()]
+            vec!["Sheet1!A1".to_string(), "Sheet2!A1".to_string()]
         );
         assert!(
             got.segments[0].contains("first sheet"),
@@ -1097,8 +1097,8 @@ mod tests {
         assert_eq!(got.segments.len(), got.sections.len());
         for (segment, section) in got.segments.iter().zip(got.sections.iter()) {
             match section.as_str() {
-                "sheet-1" => assert!(!segment.contains("beta"), "{segment}"),
-                "sheet-2" => assert!(!segment.contains("alpha"), "{segment}"),
+                "Sheet1!A1" => assert!(!segment.contains("beta"), "{segment}"),
+                "Sheet2!A1" => assert!(!segment.contains("alpha"), "{segment}"),
                 other => panic!("unexpected section {other}"),
             }
         }
@@ -1112,7 +1112,7 @@ mod tests {
         ]);
         let file = tmp_file("chart.xlsx", &bytes);
         let got = extract(&file, "xlsx", &limits(4096, 200)).unwrap();
-        assert_eq!(got.sections, vec!["sheet-2".to_string()]);
+        assert_eq!(got.sections, vec!["Sheet2!A1".to_string()]);
         assert!(got.segments[0].contains("real"), "{:?}", got.segments);
     });
 

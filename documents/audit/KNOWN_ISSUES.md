@@ -33,7 +33,7 @@
 | KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05；2026-11-18 强杀复验通过） |
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
 | KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改） |
-| KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已记录（未修改） |
+| KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已修复并验证（2026-11-18，标签改为 SheetN!<cell>） |
 | KI-2026-11-13-04 | 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词 | P3 | 已修复并验证（2026-11-15，见同节「实施记录」） |
 | KI-2026-11-13-05 | 文档预览片段定位只认精确词，近似词命中会回退到正文开头 | P3 | 已修复（2026-11-13，见同节「实施记录」） |
 | KI-2026-11-14-01 | 高级选项缺少“只在空闲时索引”开关（30%/90%/300 s 契约未落地） | P2 | 已修复（2026-11-14） |
@@ -2713,7 +2713,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P3（vNext 能力缺失；不影响 RC 的 sheet 级证据）
 - 发现时间：2026-11-13 16:40 CST
-- 状态：**已修复（2026-11-16，wire v34）**，见本节末「落地记录」
+- 状态：**已修复（2026-11-18）**，见本节末「落地记录」
 - 现象：`scan_sheet_cells` 只把 `<c>` 内的文本追加到输出，`r="B42"` 的坐标被丢弃；预览与证据栏只能给出 `sheet-N`，不能给出 `Sheet2!B42`。
 - 证据：`crates/ps-engine/src/office.rs:1327` 起的扫描器不读取 `r` 属性；表征测试 `xlsx_sheet_cells_use_shared_and_inline_text_and_skip_numbers`（`office.rs:2576`）只断言文本内容。
 - 根因：PR-5.1 的最小实现只承诺 sheet 级定位；cell 级定位需要同时保存坐标并扩展证据字段。
@@ -2721,6 +2721,27 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 修复方向：在 `scan_sheet_cells` 保留 `(row, col)` 或原始 `r` 值，再评估证据字段扩展是否改变持久化结构；若改变，须先给出迁移与重索引方案并向用户报告。
 - 验收要点：数字单元格不产出文本但坐标可用于定位；`sharedStrings` 与 inline string 都能定位；截断时坐标与文本保持一致。
 - 代码参考：`crates/ps-engine/src/office.rs:1029`、`:1327`、`:2576`。
+
+### 实施记录（2026-11-18）
+
+- section 标签由 `sheet-N` 改为 `SheetN!<cell>`：`N` 仍是 manifest（播放顺序）的 1-based sheet 序号，
+  `<cell>` 是该 sheet 中**第一个真正写入正文文本的单元格**的 `r` 坐标；空 sheet、chartsheet 槽位、
+  全部单元格都没有 `r` 时回退 `SheetN!A1`。
+- `scan_sheet_cells` 读取 `<c r="...">`；`emit_cell` 返回是否真的写入文本，布尔/错误/越界 shared index/
+  预算耗尽的单元格不会被当作锚点；坐标在正文之前读取，part 在单元格中途截断时已读坐标仍有效。
+- `is_cell_address` 校验 1–3 个大写列字母 + 1–7 位数字 + 行号 `1..=1_048_576`；`r` 会原样进入 UI 标签，
+  所以非法值视为“没有坐标”，绝不回显原文。
+- 预览重解析闸门改用 `office::is_xlsx_section_label`：同时接受新式 `SheetN!<cell>` 与旧式 `sheet-N`，
+  因此旧索引行的 XLSX section 请求行为不变。
+- 索引 schema、content 文本、wire 协议均未改变。旧标签重解析不到新 section 时回退 `BodyPrefix`，
+  与既有“section 不存在”降级一致；已索引 XLSX 如需新标签按对象 `reanalyze` 重新抽取，不需要全库重索引。
+- 设计决策变更：`documents/UAT/2026-11-11/UAT_Addendum_PR5_Evaluation_2026-11-11.md` §56 主张 section 保持
+  `sheet-N` 稳定。改为 `SheetN!<cell>` 后每个 sheet 只有一个、且与命中位置无关的锚点（首个有文本的单元格），
+  同一文件重复抽取结果稳定，不引入“同一 sheet 多个 section”的问题。
+- 测试：`cargo test -p ps-engine --lib` 1144 passed / 0 failed（新增 6 例，包含 `A0`/`A1048577`/`AAAA1`/
+  小写 `b42` 等 Boundary±1）；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
+- 未验证：全仓覆盖率未重跑（上次 91.66%，未达 AGENTS.md §5 的 100%）；staging 二进制未重建，
+  尚未在活索引上做 `reanalyze` 验证。详见 `documents/UAT/2026-11-18/UAT_KI13_03_XLSX_Cell_Anchor_2026-11-18.md`。
 
 ---
 
@@ -2762,7 +2783,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   返回 `status=Ok source=Reparse segments=1`，p50 404.784 ms；正文确为
   「采 购 验 收 报 告」单字空格形态，证明触发条件真实存在。
 - 影响面：仅扫描件/OCR 来源的预览正文着色；不改索引结构，不需要重索引。
-- 剩余 vNext：XLSX cell 坐标（KI-2026-11-13-03）、DOCX 页级定位、PDF 文本层 bbox。
+- 剩余 vNext：DOCX 页级定位、PDF 文本层 bbox。
 
 ---
 
