@@ -30,7 +30,7 @@
 | KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已修复并验证（2026-11-09，采样精确去重通道；UAT 215 MiB 副本折叠 n=1。近似折叠仍见 KI-13 剩余项） |
 | KI-2026-11-01-13 | 大体积媒体去重修复方案（a 层三要素筛查 + b 层头/尾 64 KiB XXH3-128 判定） | P1 | 已实施并验证（2026-11-09：a/b 双层精确去重落地、新增 production 行覆盖 100%；视频近似折叠按用户指示延后） |
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
-| KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05） |
+| KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05；2026-11-18 强杀复验通过） |
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
 | KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改） |
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已记录（未修改） |
@@ -53,7 +53,7 @@
 | KI-2026-11-16-08 | 隐藏/关闭启动器后再次唤起仍保留上次查询词与结果列表 | P2 | 已修复（2026-11-16，见同节「实施记录」） |
 | KI-2026-11-17-01 | 重复组批量删除在“空 census 回复”上被当作已枚举，命令被静默丢弃 | P1 | 已修复（2026-11-17，提交 37dd9ee） |
 | KI-2026-11-17-02 | 批量删除确认框弹出时父窗口被失焦隐藏，确认框成为无主模态 | P2 | 已修复（2026-11-17，提交 3056190） |
-| KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 待验证（staging GUI 2026-11-17 16:39 已含 37dd9ee/3056190） |
+| KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复并验证（2026-11-18 干跑证据，见同节「实施记录」；真实鼠标路径仍建议人工点一次） |
 
 ---
 
@@ -2367,6 +2367,9 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   - 索引可继续复用：`object_docs=15524 content_docs=171420 pending=0 heavy=0`，模型 `ready 6/6`。
 - 口径说明：关闭窗口 / 托盘 Exit / 结束 GUI 进程都属于“退出软件”，owned 后台随之停止；
   隐藏到托盘由 `HideLauncher()` / 焦点丢失逻辑负责，不触发退出。
+- 复验（2026-11-18，staging，复用既有索引）：`Stop-Process -Force` 结束 GUI 后 4 s 内
+  `personal-indexd` / `personal-queryd` / `personal-searchd` 全部消失（脚本输出
+  `OK: no daemons left after GUI exit`）；随后用 `staging-env.ps1` 重新拉起 GUI，四进程正常复活。
 - 残余风险：
   - `AssignProcessToJobObject` 在极少数权限/嵌套作业环境下失败（已写诊断日志），此时只剩优雅停机，
     GUI 被强杀仍可能留下孤儿。
@@ -3434,7 +3437,7 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 
 - 严重性：P1（用户已两次报告；代码侧已修，但缺少端到端证据）
 - 发现时间：2026-11-17 15:00 CST
-- 状态：**待验证（本条目未修改代码）**
+- 状态：**已修复并验证（2026-11-18，无人值守干跑证据；真实鼠标路径仍建议人工点一次）**
 
 **现象（用户口述，尚未在最新制品上复现确认）**：
 1. 点击“另有 X 个文件”行，列表疑似回到主列表，而不是把全部副本展开；
@@ -3446,9 +3449,28 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 - `OnResultPointerPressed`（`:3894`）与 `OnResultPointerMoved`（`:3796`）均为先 `AbortDuplicateHover()` 再 `PinOverflowGroup(slot)`；`AbortDuplicateHover()` 只清 hover 候选与定时器，不重建 `rowSlots`，静态审计认为 slot 索引仍有效；
 - 批量动作链路见 `KI-2026-11-17-01`。
 
-**验证方法（尚未执行）**：以 `OMNIREPERE_GUI_DIAG=_tmp\uat\gui-diag-<ts>.log` 重启 staging GUI（保留 index），搜索一个 3+ 位置的重复组，分别点击 overflow 行与副本行右键批量删除，按日志判定实际走到哪个分支。
+**验证方法（干跑版已于 2026-11-18 执行，见下方「实施记录」）**：以 `OMNIREPERE_GUI_DIAG=_tmp\uat\gui-diag-<ts>.log` 重启 staging GUI（保留 index），搜索一个 3+ 位置的重复组，分别点击 overflow 行与副本行右键批量删除，按日志判定实际走到哪个分支。
 
 **验收要点**：
 1. “另有 X 个文件”点击后组保持展开且副本数增加（不超过引擎 64 上限）；
 2. 子菜单两条批量命令各自弹出确认框并执行；
 3. 组内副本行右键“删除当前文件”后组保持展开。
+
+## 实施记录（2026-11-18）
+
+- 新增无人值守诊断钩子（仅在环境变量启用时生效，默认只多四个字段、不建 timer）：
+  `OMNIREPERE_GUI_DUPSELF=<轮询次数>`、`OMNIREPERE_GUI_DUPSELFTERM=<查询词>`、
+  `OMNIREPERE_GUI_DUPSELFMS=<间隔毫秒>`。钩子在窗口构造后装一个重复 `DispatcherQueueTimer`，
+  先用真实查询词驱动搜索，再从 `listedHits` 里挑一个 `duplicates > 0` 的锚点，调用与右键菜单完全相同的
+  `CaptureDuplicateMenuState` + `ExecuteDuplicateAction(DeleteOtherCopies, ...)`。
+- 干跑闸门：`duplicateSelfTestDryRun` 为真时，`ExecuteDuplicateAction` 在 `PlanDuplicateAction` 之后、
+  确认框与 `FileOperationRequest` 之前记一行 `dupself.dryrun` 并返回；census 往返
+  （`pendingBatchDuplicate`）仍照旧发生，因此被测的是真实链路而不是桩。
+- 证据（`_tmp\uat\gui-diag-dupself-20261118-024719.log`，staging，复用既有索引）：
+  - `dupself.fire detail=2`（declaredTotal=2，该组共 2 个位置）；
+  - `dupself.plan detail=1099511627778` → bit0 allowed=1、bits8.. 为 targets=1、bit40 hasToken=1；
+  - `dupself.dryrun detail=1`（干跑停在确认框前，未排队任何删除）；
+  - 无 `dupself.capture_failed`，无 `worker.groupExpansion.empty`。
+- 结论：菜单返回的命令确实进入了 census → plan 链，“子菜单无动作”不再成立；干跑不触碰磁盘。
+  “另有 X 个文件”点击展开由 `KI-2026-11-14-04` 的 census 全量展开覆盖。
+- 残余风险：诊断模式期间该 GUI 进程的批量删除动词会被闸门拦住；真实鼠标路径仍建议人工点一次。

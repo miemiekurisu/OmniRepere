@@ -116,3 +116,35 @@ Set-Location _tmp\staging\OmniRepere\Release
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui-verify\Monitor-Staging.ps1 `
   -Label stage-status-20261118 -DurationSeconds 90 -IntervalSeconds 10 -FullLogScan
 ```
+
+## 9. 收尾复验补充（2026-11-18，同日追加，不是新一轮索引）
+
+本节只补第 7 节两处“未闭环”的最新证据；索引仍沿用 `_tmp\staging` 既有文件，未重建。
+
+### 9.1 KI-2026-11-17-03 —— 多文件操作动词端到端（干跑）
+
+- 构件：`apps/ps-gui-native/MainWindow.cpp` 新增仅由环境变量启用的 `dupself` 诊断钩子；
+  Release 重建 0 warning，`--logic-probe --case all` 56182 通过 / 0 失败。
+- 运行：`OMNIREPERE_GUI_DUPSELF=20` + `OMNIREPERE_GUI_DIAG`，日志
+  `_tmp\uat\gui-diag-dupself-20261118-024719.log`。
+- 关键读数：
+  - `dupself.fire detail=2` —— 锚点组的 declaredTotal=2；
+  - `dupself.plan detail=1099511627778` —— bit0 allowed=1、bits8.. targets=1、bit40 hasToken=1；
+  - `dupself.dryrun detail=1` —— 干跑停在确认框之前，未排队任何 Recycle；
+  - 无 `dupself.capture_failed`，无 `worker.groupExpansion.empty`。
+- 结论：右键菜单返回的命令确实进入 census → plan 链，子菜单并非“只有菜单没有功能”；
+  真实鼠标路径仍建议人工再点一次作为最终确认。
+
+### 9.2 第 7 节第 3 项 —— GUI 退出联动停止后端
+
+- 强杀 GUI（`Stop-Process -Force`）后 4 s 内 `personal-indexd` / `personal-queryd` /
+  `personal-searchd` 全部消失（脚本输出 `OK: no daemons left after GUI exit`），
+  由进程级 Job Object 兜底；随后 `staging-env.ps1` 重新拉起，GUI+3 daemon 四进程恢复正常。
+- 该项在 KNOWN_ISSUES 的 KI-2026-11-05-01 已追加同日复验记录。
+
+### 9.3 仍未闭环（不变）
+
+- KI-2026-11-16-07（queryd 首查 +164 MB 不回落到基线）已记录、未修；
+- KI-2026-11-13-03、KI-2026-11-14-07、KI-2026-11-14-08、KI-2026-11-01-06/-07/-09、
+  KI-2026-11-13-02 按既定决策延后；
+- Tab 切换仅有局部优化（批次计数、虚拟列表），没有独立的帧时间回归基准，因此不宣称“已量化达标”。

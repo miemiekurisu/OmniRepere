@@ -2012,6 +2012,18 @@ namespace winrt::OmniRepere::implementation
         // coming up, and the walk disarmed itself before it had a single tab switch to measure.
         // Holding the surface up keeps the thing under test -- the realisation loop -- running.
         bool tabSelfTestHold{};
+        // Diagnostics only: the duplicate-verb walk.  Same shape as the tab walk -- counter, step,
+        // term and one repeating timer -- so a launch without the variable pays four fields and no
+        // timer.  duplicateSelfTestFired latches the single click the walk is allowed to raise.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer duplicateSelfTestTimer{ nullptr };
+        int duplicateSelfTestSteps{};
+        std::uint32_t duplicateSelfTestStep{};
+        std::wstring duplicateSelfTestTerm;
+        bool duplicateSelfTestFired{};
+        // True only while the walk owns the verb.  ExecuteDuplicateAction stops at the plan instead
+        // of opening the confirmation and queueing a Recycle, so a destructive path can be verified
+        // against a real library without anything leaving the disk.
+        bool duplicateSelfTestDryRun{};
         // Set only while the self-test presents the launcher: the surface is shown without raising
         // it and without taking the caret, so a measurement never moves the window in use.
         bool passivePresent{};
@@ -2290,6 +2302,7 @@ namespace winrt::OmniRepere::implementation
             settingsWindow = nullptr;
             beatTimer = nullptr;
             tabSelfTestTimer = nullptr;
+            duplicateSelfTestTimer = nullptr;
             busyTimer = nullptr;
             hoverTimer = nullptr;
             collapseTimer = nullptr;
@@ -2511,6 +2524,7 @@ namespace winrt::OmniRepere::implementation
         // Diagnostics only, and they return without creating a timer unless the round count is set.
         StartTabSelfTest();
         StartSessionSelfTest();
+        StartDuplicateSelfTest();
         // The preview box band belongs to the launcher design table, because the height arithmetic
         // that decides how tall the card has to be reads the same two numbers.
         if (auto box = PreviewBox()) {
@@ -10810,6 +10824,18 @@ namespace winrt::OmniRepere::implementation
         input.action = action;
         const insights::duplicates::DuplicateActionPlan plan =
             insights::duplicates::PlanDuplicateAction(input);
+        if (implementation->duplicateSelfTestDryRun) {
+            // Diagnostics only.  The detail packs the decision so one line answers "did the verb
+            // reach the planner" and "was the census still missing": bit0 allowed, bit1 needsCensus,
+            // bit40 hasToken, bits 8..39 the number of named targets.
+            auto& log = omni::diag::LatencyLog::Instance();
+            log.Phase("dupself.plan", std::chrono::microseconds{ 0 },
+                (plan.allowed ? 1ull : 0ull) | (plan.needsCensus ? 2ull : 0ull)
+                | (static_cast<std::uint64_t>(plan.targets.size()) << 8)
+                | (state.hasToken ? (1ull << 40) : 0ull));
+            log.Phase("dupself.declared", std::chrono::microseconds{ 0 },
+                static_cast<std::uint64_t>(state.input.declaredTotal));
+        }
         if (!plan.allowed) {
             // A batch verb refused solely because the census is still on the wire is recoverable:
             // remember the exact verb and snapshot, ask the engine, and run it when the answer
@@ -10891,6 +10917,14 @@ namespace winrt::OmniRepere::implementation
             return;
         }
 
+        if (implementation->duplicateSelfTestDryRun) {
+            // The walk stops where the confirmation dialog would begin.  Every path the dialog
+            // would name has already been produced by the same planner, and nothing is queued, so
+            // a dry run against a real library cannot recycle a file.
+            omni::diag::LatencyLog::Instance().Phase("dupself.dryrun", std::chrono::microseconds{ 0 },
+                static_cast<std::uint64_t>(plan.targets.size()));
+            return;
+        }
         insights::FileOperationRequest request;
         request.operation = insights::FileOperation::Recycle;
         request.targets.reserve(plan.targets.size());
@@ -11702,6 +11736,124 @@ namespace winrt::OmniRepere::implementation
         omni::diag::LatencyLog::Instance().Phase("tab.selftest", std::chrono::microseconds{ 0 }, step);
         if (remaining <= 0 && implementation->tabSelfTestTimer != nullptr) {
             implementation->tabSelfTestTimer.Stop();
+        }
+    }
+
+    // Diagnostics: arm the duplicate-verb walk.  The verb under test is the one a right-click hands
+    // back through ShowSelectedContextMenu, so the walk reaches the same ExecuteDuplicateAction the
+    // menu command reaches -- including the census round trip a batch verb waits for -- and then
+    // stops at the plan.  Nothing is confirmed and nothing is deleted.
+    void MainWindow::StartDuplicateSelfTest()
+    {
+        if (!implementation) {
+            return;
+        }
+        const std::uint32_t polls = EnvironmentU32(L"OMNIREPERE_GUI_DUPSELF", 0, 120);
+        if (polls == 0) {
+            return;
+        }
+        implementation->duplicateSelfTestTerm =
+            EnvironmentText(L"OMNIREPERE_GUI_DUPSELFTERM", L"e");
+        implementation->duplicateSelfTestStep = 0;
+        // Two framing steps -- plant the query, present the card -- then one poll per tick.
+        implementation->duplicateSelfTestSteps = static_cast<int>(polls) + 2;
+        implementation->duplicateSelfTestFired = false;
+        implementation->duplicateSelfTestDryRun = true;
+        const std::uint32_t intervalMs = EnvironmentU32(L"OMNIREPERE_GUI_DUPSELFMS", 700, 60000);
+        implementation->duplicateSelfTestTimer = CreateTimer(static_cast<int>(intervalMs), true,
+            [this] { AdvanceDuplicateSelfTest(); });
+        if (implementation->duplicateSelfTestTimer != nullptr) {
+            implementation->duplicateSelfTestTimer.Start();
+        }
+    }
+
+    void MainWindow::AdvanceDuplicateSelfTest()
+    {
+        if (!implementation || implementation->duplicateSelfTestSteps <= 0) {
+            return;
+        }
+        const std::uint32_t step = implementation->duplicateSelfTestStep++;
+        auto& log = omni::diag::LatencyLog::Instance();
+        if (step == 0) {
+            if (auto box = SearchBox()) {
+                box.Text(winrt::hstring{ implementation->duplicateSelfTestTerm });
+            }
+            log.Phase("dupself.plant", std::chrono::microseconds{ 0 }, 0);
+        }
+        else if (step == 1) {
+            if (implementation->windowHandle == nullptr
+                || !IsWindowVisible(implementation->windowHandle)) {
+                implementation->passivePresent = true;
+                ShowLauncher();
+                implementation->passivePresent = false;
+            }
+            log.Phase("dupself.present", std::chrono::microseconds{ 0 }, 0);
+        }
+        else {
+            // The walk never clicks twice: one verb per run keeps the log readable and stops a group
+            // that keeps answering from being pinned open over and over.
+            std::vector<omni::insights::MenuAnchor> candidates;
+            std::size_t listed = 0;
+            {
+                std::lock_guard lock{ implementation->mutex };
+                listed = implementation->listedHits.size();
+                for (SearchResult const& hit : implementation->listedHits) {
+                    if (hit.duplicates == 0 || candidates.size() >= 4) {
+                        continue;
+                    }
+                    omni::insights::MenuAnchor anchor{};
+                    anchor.valid = true;
+                    anchor.path = hit.path;
+                    anchor.objectId = static_cast<std::int64_t>(hit.objectId);
+                    candidates.push_back(std::move(anchor));
+                }
+            }
+            log.Phase("dupself.listed", std::chrono::microseconds{ 0 },
+                static_cast<std::uint64_t>(listed));
+            log.Phase("dupself.candidates", std::chrono::microseconds{ 0 },
+                static_cast<std::uint64_t>(candidates.size()));
+            if (listed == 0 && !implementation->duplicateSelfTestFired) {
+                // The walk starts with the window, so its first query can outrun the daemons the
+                // supervisor is still bringing up.  Alternating empty and term produces a real
+                // text change each tick, which is what re-arms the search instead of re-sending
+                // an identical query the box would swallow.
+                if (auto box = SearchBox()) {
+                    box.Text((step % 2u) == 0u
+                        ? winrt::hstring{}
+                        : winrt::hstring{ implementation->duplicateSelfTestTerm });
+                }
+            }
+            if (!candidates.empty() && !implementation->duplicateSelfTestFired
+                && !implementation->pendingBatchDuplicate) {
+                implementation->duplicateSelfTestFired = true;
+                const std::optional<DuplicateMenuState> state =
+                    CaptureDuplicateMenuState(candidates.front());
+                if (!state.has_value()) {
+                    log.Phase("dupself.capture_failed", std::chrono::microseconds{ 0 }, 0);
+                }
+                else {
+                    log.Phase("dupself.fire", std::chrono::microseconds{ 0 },
+                        static_cast<std::uint64_t>(state->input.declaredTotal));
+                    ExecuteDuplicateAction(
+                        insights::duplicates::DuplicateAction::DeleteOtherCopies, *state);
+                }
+            }
+        }
+        const int remaining = --implementation->duplicateSelfTestSteps;
+        if (remaining <= 0) {
+            if (implementation->duplicateSelfTestTimer != nullptr) {
+                implementation->duplicateSelfTestTimer.Stop();
+            }
+            // The walk releases the pin it caused, so a diagnostic run leaves the list as it found it.
+            if (implementation->pinnedObjectId != 0) {
+                const winrt::OmniRepere::ResultItem parent =
+                    FindRenderedItem(implementation->pinnedObjectId);
+                if (parent != nullptr) {
+                    SetRowExpanded(parent, false, true);
+                }
+            }
+            implementation->duplicateSelfTestDryRun = false;
+            log.Phase("dupself.done", std::chrono::microseconds{ 0 }, 0);
         }
     }
 

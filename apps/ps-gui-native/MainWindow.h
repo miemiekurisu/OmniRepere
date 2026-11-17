@@ -383,6 +383,11 @@ namespace winrt::OmniRepere::implementation
         void StartSessionSelfTest();
         void AdvanceSessionSelfTest();
         void AdvanceTabSelfTest();
+        // Diagnostics-only duplicate walk: it fires the menu verb a right-click hands back, so the
+        // census -> plan chain runs on an unattended desktop.  The walk stops where the
+        // confirmation dialog would begin and never recycles anything.
+        void StartDuplicateSelfTest();
+        void AdvanceDuplicateSelfTest();
         void RefitLauncherHeight();
         void FlushParkedLauncherHeight();
         void ApplyDensity();
