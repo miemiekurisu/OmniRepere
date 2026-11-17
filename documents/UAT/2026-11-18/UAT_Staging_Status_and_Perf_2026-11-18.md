@@ -190,8 +190,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui-verify\Monitor-Sta
 
 ### 10.4 本次核验仍未覆盖
 
-- PDF 单页 raster 的 **GUI 端到端**（`Windows.Data.Pdf` + WIC）本次只用代码闸门核验，
-  仍需人工在 GUI 里选中一个 PDF 命中页确认画面与缓存复用；CLI 不能替代该证据。
+- PDF 单页 raster 的渲染闸门与耗时已在 HEAD 制品上实测（`--case pdfpage` 49/49、
+  `--case pdfpagepath` 5 个来源各 10 轮，p95 76–182 ms，见 §12）。
+- 仍未覆盖：GUI 窗口内真实选中 PDF 命中后 `preview.pdf.render` / `preview.pdf.paint`
+  的运行时日志样本。staging 的 `data/logs/gui` 为空（诊断日志默认关闭），需要人工选中一次
+  或打开 GUI 诊断才能拿到；无头探针不能替代这一条证据。
 - PR-5（DOCX 页级、XLSX sheet/cell、PDF 文本 bbox）按方案仍属 vNext，不在本次范围。
 
 ## 11. queryd 常驻内存归因（KI-2026-11-16-07 复核，2026-11-18 03:20–03:45 CST）
@@ -211,3 +214,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\gui-verify\Monitor-Sta
 - 预览路径对照：`doc-preview --locator page:17` 3 轮 Reparse（p50 758.031 ms / p95 1041.116 ms）前后 Private 172.6 → 169.5 MB，未持有文档映射。
 - 语义 lane 健康检查：`猫` n=3、`风景 照片` n=2、`sunset beach` n=1；`适合做海报的旅游生活照` n=0 属真实无匹配，不是 lane 失效。
 - 采样脚本产物：`_tmp/staging-logs/preview-gate-20261118-20261118-031920/`（60 s、6 样本；peak private queryd 172.64 MB、indexd 303.87 MB、GUI 79.38 MB、0 次重启；该窗口内 queryd 处于 TTL 释放后的空闲态）。
+
+## 12. PDF 单页 raster：GUI 侧闸门与实测耗时（2026-11-18 03:55 CST）
+
+- 制品：staging `OmniRepere.exe`（2026-11-18 02:46:49，2,988,544 bytes）复制为同目录临时探针
+  `OmniRepereProbe-20261118.exe`，以 `--logic-probe` 运行；探针在 XAML 初始化前退出，不创建窗口、
+  不连接 daemon、不触碰运行中的 4 个 staging 进程。运行后该副本已删除。
+- 调用点：`apps/ps-gui-native/MainWindow.cpp:8598` 在 `PdfPageWorker` 线程调用 `RenderPdfPage`，
+  结果经 `LatencyLog::Phase("preview.pdf.render")` 记账后由 `PresentPdfPage` 在 UI 线程校验
+  （generation + objectId + path + page）再 paint；旧 generation 与已离开的行不入队、不渲染。
+- 闸门：`--case pdfpage` → `LOGICPROBE_RESULT case=pdfpage passed=49 failed=0`。覆盖 fixture 可达、
+  真实渲染 step==0、宽度 768、高度上限、stride=4、单一有界缓冲、画面非空白、第 2 页被拒（step==3）、
+  预取消、缺失文件 step==1、page 1..N 边界、640/768 宽度上下限、超宽/超高/零/负/NaN/Inf 拒绝、deadline 边界。
+- 耗时：`--case pdfpagepath`，page 1，768 px，warmup 2 + 10 轮。
+
+| 来源 | 文档 | 体积 | p50 | p95 |
+| --- | --- | ---: | ---: | ---: |
+| 本地 fixture | `one-page.pdf` | 1 页 | 74.77 ms | 76.43 ms |
+| SMB `Z:` | `A Field Guide to GP.pdf` | 3.59 MB | 75.64 ms | 90.05 ms |
+| SMB `Z:` | `HMM学习最佳范例.pdf` | 0.39 MB | 90.29 ms | 104.19 ms |
+| SMB `Z:` | `workshop.bayes.pdf` | 1.94 MB | 75.24 ms | 76.78 ms |
+| SMB `Z:` | `费马大定理-解开一个古代数学难题的秘密.pdf` | 2.11 MB | 176.85 ms | 182.23 ms |
+| 本地副本（同一 GP 字节） | `gp-field-guide.pdf` | 3.59 MB | 75.46 ms | 90.71 ms |
+
+- 结论：单页 raster p95 ≤ 182 ms，远低于 `PdfRenderTimeoutMs = 2500`；SMB 直读与本地副本同量级，
+  说明预览路径不会因网络盘退化到不可用。
+- 探针陷阱（记录以免复现）：`Start-Process -ArgumentList` 的数组参数不会自动给含空格的值加引号。
+  `A Field Guide to GP.pdf` 未加引号时被拆成 5 个 argv，`RenderPdfPage` 在 step 1（打开）立即失败，
+  12 次尝试合计 409 ms；这不是产品缺陷——加引号后同一文件 10/10 通过。定位方式：同字节本地副本可渲染、
+  无空格的 SMB 文档可渲染。
