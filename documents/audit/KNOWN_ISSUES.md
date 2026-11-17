@@ -51,6 +51,9 @@
 | KI-2026-11-16-06 | 空闲时 `personal-indexd` 持续读盘约 1.1 MB/s、约 1.3% 单核 | P3 | 已验收（2026-11-16，提交 3333d80；18:51 重启后 562 s 空闲实测 CPU 0.003% 单核、读 9.3 KB/s） |
 | KI-2026-11-16-07 | queryd 首次查询一次性装载约 +164 MB 且空闲后不回落 | P2 | 已记录（未修改） |
 | KI-2026-11-16-08 | 隐藏/关闭启动器后再次唤起仍保留上次查询词与结果列表 | P2 | 已修复（2026-11-16，见同节「实施记录」） |
+| KI-2026-11-17-01 | 重复组批量删除在“空 census 回复”上被当作已枚举，命令被静默丢弃 | P1 | 已修复（2026-11-17，提交 37dd9ee） |
+| KI-2026-11-17-02 | 批量删除确认框弹出时父窗口被失焦隐藏，确认框成为无主模态 | P2 | 已修复（2026-11-17，提交 3056190） |
+| KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 待验证（staging GUI 2026-11-17 16:39 已含 37dd9ee/3056190） |
 
 ---
 
@@ -3370,3 +3373,82 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 - 单元/逻辑探针：`--logic-probe --case launchersession` → `passed=7 failed=0`（空串 false；`" "`、`"   "`、`"e"`、`"report final"`、CJK、4096 长串均 true）。全量 `--case all` → `passed=55220 failed=0`。
 - 集成走查：`OMNIREPERE_GUI_SESSIONSELF=2 OMNIREPERE_GUI_SESSIONSELFMS=700`，日志 `session.selftest` 两轮各四步，`detail` 低 32 位为相位、高 32 位为检查位：`1`（写入有文本）、`3`（可见+有文本）、`7`（隐藏前有文本+可见+隐藏后为空）、`3`（再次唤起可见+为空）。
 - 会话边界：关闭 GUI 后 `personal-searchd`/`personal-indexd`/`personal-queryd` 全部跟随退出；重新启动时三者随前端拉起。
+
+---
+
+## KI-2026-11-17-01 — 重复组批量删除在“空 census 回复”上被当作已枚举，命令被静默丢弃
+
+- 严重性：P1（用户明确要求的多文件删除能力在真实点击下无效）
+- 发现时间：2026-11-17 07:40 CST（用户验收反馈：多文件时的删除“似乎只有菜单，没有功能”）
+- 状态：**已修复（2026-11-17，提交 37dd9ee）**
+
+**现象**：重复组展开后，对副本行右键，“多文件操作”子菜单可以打开，选择“删除其他重复 / 删除全部（包括当前文件）”后没有任何动作，也不出现确认框。
+
+**根因**：`ContentGroupList` 回复帧把 32 字节的 `GroupToken` 排在 `generation` 与 `hits` 之间。旧解码路径先读 `generation`，随后把这个 32 字节 token 的前 8 字节当成第二个 generation，导致 `hits` 向量解码错位；解码失败时 `CaptureDuplicateMenuState` 返回 `nullopt`，`ShowSelectedContextMenu` 拿到空快照就静默丢弃命令，菜单看起来“只有壳”。
+
+**修复**：拆出独立的 hit 向量读取器，按真实帧布局解码；在取走 pending verb 之前先合并缓存 census；丢弃不可用的缓存条目；只有快照确实能到达 census 时才展示批量子菜单。
+
+**代码参考**：
+- `apps/ps-gui-native/MainWindow.cpp:10618` `CaptureDuplicateMenuState`、`:11095` `ShowSelectedContextMenu`
+- `apps/ps-gui-native/MainWindow.cpp:7104`（空答案不是 census）
+- `apps/ps-gui-native/tests/LogicProbe.cpp:12668`（批量动词只在 census 上执行）
+
+**验收要点**：
+1. 展开含 3 个以上物理位置的重复组，副本行右键 → “多文件操作”二级菜单出现两条命令；
+2. “删除其他重复”确认框列出的路径数 = 组内位置数 − 1；
+3. “删除全部（包括当前文件）”确认框列出的路径数 = 组内位置数；
+4. census 未返回时不得展示可执行子菜单。
+
+---
+
+## KI-2026-11-17-02 — 批量删除确认框弹出时父窗口被失焦隐藏
+
+- 严重性：P2（确认框成为无主模态，用户看不到“删什么、删几个”）
+- 发现时间：2026-11-17 14:10 CST（37dd9ee 之后批量动作能到达确认框，但确认框一弹出启动器即消失）
+- 状态：**已修复（2026-11-17，提交 3056190）**
+
+**现象**：点击“删除其他重复”后启动器窗口立即隐藏，确认框脱离列表上下文，父行（重复组标题行）也随之消失。
+
+**根因**：`MessageBoxW` 是本窗口拥有的模态，模态抢焦点触发 `Guide 10.1` 的失焦隐藏路径；`ShouldHideLauncherOnFocusLoss` 只挡菜单与 pending batch verb，不挡“确认框正在显示”，隐藏把 owner 与对话框一起带走。
+
+**修复**：
+- `PendingBatchPolicy.h` 增加 `confirmationInFlight` 参数，确认框在飞时禁止失焦隐藏；
+- 弹出前若窗口不可见先 `SW_SHOW` 再 `SetForegroundWindow`；
+- 整个 `MessageBoxW` 调用期间置 `duplicateConfirmInFlight`；
+- 确认框期间父行保持可见，不因行重建而折叠。
+
+**代码参考**：
+- `apps/ps-gui-native/insights/PendingBatchPolicy.h` `ShouldHideLauncherOnFocusLoss`
+- `apps/ps-gui-native/MainWindow.cpp:1944`、`:3596`、`:10940`
+- `apps/ps-gui-native/tests/LogicProbe.cpp:12960`
+
+**验收要点**：
+1. 确认框显示期间启动器可见、父行仍在列表里；
+2. 取消后启动器仍在，组仍展开；
+3. 确认后只剩被保留的路径，组重新收敛；
+4. 没有待确认动作时，失焦隐藏行为与之前一致。
+
+---
+
+## KI-2026-11-17-03 — 重复组两处交互待真实鼠标复验
+
+- 严重性：P1（用户已两次报告；代码侧已修，但缺少端到端证据）
+- 发现时间：2026-11-17 15:00 CST
+- 状态：**待验证（本条目未修改代码）**
+
+**现象（用户口述，尚未在最新制品上复现确认）**：
+1. 点击“另有 X 个文件”行，列表疑似回到主列表，而不是把全部副本展开；
+2. 多文件操作菜单“只有菜单，没有功能”。
+
+**代码侧现状**：
+- `KI-2026-11-14-04` 已于 2026-11-15 实现“另有 X 个文件”请求完整 census（引擎组成员上限仍为 64）；
+- `PinOverflowGroup`（`apps/ps-gui-native/MainWindow.cpp:6966`）在 `FindRenderedItem` 为 null、`DuplicateVisibility()==Collapsed`、token 缺失时存在静默早退，可能表现为“点了没反应”；
+- `OnResultPointerPressed`（`:3894`）与 `OnResultPointerMoved`（`:3796`）均为先 `AbortDuplicateHover()` 再 `PinOverflowGroup(slot)`；`AbortDuplicateHover()` 只清 hover 候选与定时器，不重建 `rowSlots`，静态审计认为 slot 索引仍有效；
+- 批量动作链路见 `KI-2026-11-17-01`。
+
+**验证方法（尚未执行）**：以 `OMNIREPERE_GUI_DIAG=_tmp\uat\gui-diag-<ts>.log` 重启 staging GUI（保留 index），搜索一个 3+ 位置的重复组，分别点击 overflow 行与副本行右键批量删除，按日志判定实际走到哪个分支。
+
+**验收要点**：
+1. “另有 X 个文件”点击后组保持展开且副本数增加（不超过引擎 64 上限）；
+2. 子菜单两条批量命令各自弹出确认框并执行；
+3. 组内副本行右键“删除当前文件”后组保持展开。
