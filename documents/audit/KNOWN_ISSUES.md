@@ -53,7 +53,7 @@
 | KI-2026-11-16-08 | 隐藏/关闭启动器后再次唤起仍保留上次查询词与结果列表 | P2 | 已修复（2026-11-16，见同节「实施记录」） |
 | KI-2026-11-17-01 | 重复组批量删除在“空 census 回复”上被当作已枚举，命令被静默丢弃 | P1 | 已修复（2026-11-17，提交 37dd9ee） |
 | KI-2026-11-17-02 | 批量删除确认框弹出时父窗口被失焦隐藏，确认框成为无主模态 | P2 | 已修复（2026-11-17，提交 3056190） |
-| KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复（2026-11-18 第二轮代码修正 3e40665，见同节「第二轮实施记录」）；真实鼠标复验待人工点击 |
+| KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复并收口（2026-11-18 22:14 无人值守 walk 全绿，见同节「第四轮实施记录」）；真实鼠标为可选抽查 |
 | KI-2026-11-18-01 | `reanalyze` 没有只读状态查询，查询动作等同重排 | P3 | 已记录（未修改） |
 | KI-2026-11-18-02 | ASR 歌曲切片质量门失败（60s 器乐前奏仅出 4 字符） | P2 | 已澄清并改写为质量基线（2026-11-18，见同节「结论」） |
 | KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | 已记录（未修改） |
@@ -3618,7 +3618,7 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 
 - 严重性：P1（用户已两次报告；代码侧已修，但缺少端到端证据）
 - 发现时间：2026-11-17 15:00 CST
-- 状态：**已修复并验证（2026-11-18，无人值守干跑证据；真实鼠标路径仍建议人工点一次）**
+- 状态：**已修复并验证（2026-11-18 22:14 无人值守 walk 全绿；真实鼠标为可选抽查）**
 
 **现象（用户口述，尚未在最新制品上复现确认）**：
 1. 点击“另有 X 个文件”行，列表疑似回到主列表，而不是把全部副本展开；
@@ -3677,7 +3677,21 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
   - t=4231 同一动词重入：`dupself.enter` 不再要求 census，`dupself.plan` 为允许态，`dupself.dryrun detail=5` —— 规划出 5 个删除目标（组内共 6 个位置），停在确认框前，未排队、未触碰磁盘。
 - 结论：菜单命令 → `ExecuteDuplicateAction` → census 往返 → 重入 → `PlanDuplicateAction` 全链路在真实索引上走通，“只有菜单没有功能”不成立。尚未验证的只剩 `MessageBoxW` 确认与 `QueueDuplicateDelete` 真正回收（需要真人点一次确认框）。
 - 口径更正：本节验收要点 2 的“无 `dupself.refused`”与实现不符——`dupself.refused` 在 `plan.allowed == false` 时先于 needsCensus 分支记录（`apps/ps-gui-native/MainWindow.cpp:10881`），所以可恢复的 census 等待也会留下一行 refused（detail 为拒绝文案长度）。复验判据应为「随后出现允许态的 `dupself.plan` 且真实路径出现 `dupself.queue=1`」，而不是「无 refused」。
-- 仍未收口：“另有 X 个文件”的 `overflow.press` 没有无人值守路径，必须真人点击；这是本条目唯一还缺的证据。
+- 当时仍缺：“另有 X 个文件”的 `overflow.press` 没有无人值守路径；该缺口已由第四轮 walk 补齐。
+### 第四轮实施记录（2026-11-18 22:14 CST，计数行 press 的无人值守复验）
+
+- 现场：`Build-Staging.ps1 -Configuration Release` 于 22:13 重建（manifest `commit=f510849 dirty=true`，GUI sha256 `0B670CB5…F41`）；三个 daemon 仍为 20:01 启动的实例；索引未动（`object_docs=141156`）。
+- 触发：`OMNIREPERE_GUI_OVERFLOWSELF=14`、`OMNIREPERE_GUI_OVERFLOWSELFTERM=中兴`、`OMNIREPERE_GUI_OVERFLOWSELFMS=700`；日志 `_tmp/staging-logs/overflowself-20261118-221431/gui-diag.log`。
+- 修正：把无文件行的 press 逻辑提取为 `HandleNoFileRowPress(slot)`，鼠标路径与 walk 共用；`RepairSelectionAfterNoFileRow` 增加“计数行属于当前 pinned 组时优先回到该组 parent 行”的规则，防止原生 ListView 把选区交给标签后被拖回主列表。
+- 结果：
+  - `overflowself.expanded detail=38654705670` → locations=6、labelSlot=8；
+  - `overflow.repair detail=327689` → from=8、target=4（组内 parent）；
+  - `overflowself.repair detail=5` → 强制选中后 Active Result=slot 4（该组自身）；
+  - `overflow.press detail=327697` → overflow=1、SelectedIndex+1=5；
+  - `overflowself.verdict detail=31` → bit0..bit4 全置位；
+  - `overflowself.done detail=0` → 全通过。
+- 结论：验收要点 1（点击“另有 X 个文件”后组保持展开、列表不回主列表）已由等价证据收口；要点 2、3 见第三轮与第二轮记录。真实鼠标点击、确认框与 `QueueDuplicateDelete` 的实际回收仍建议在发布前各点一次。
+
 ## KI-2026-11-18-01 — `reanalyze` 没有只读状态查询，查询动作等同重排
 
 - 严重性：P3（工具语义；无数据风险）

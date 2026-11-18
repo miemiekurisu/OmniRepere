@@ -2027,6 +2027,15 @@ namespace winrt::OmniRepere::implementation
         // of opening the confirmation and queueing a Recycle, so a destructive path can be verified
         // against a real library without anything leaving the disk.
         bool duplicateSelfTestDryRun{};
+        // Diagnostics only: the count-line walk.  Same shape as the duplicate walk above; the two
+        // flags latch the one group it expands and the verdict it reached, so the tail of the log
+        // carries one number a reader can check without decoding every step.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer overflowSelfTestTimer{ nullptr };
+        int overflowSelfTestSteps{};
+        std::uint32_t overflowSelfTestStep{};
+        std::wstring overflowSelfTestTerm;
+        bool overflowSelfTestFired{};
+        bool overflowSelfTestFailed{};
         // Set only while the self-test presents the launcher: the surface is shown without raising
         // it and without taking the caret, so a measurement never moves the window in use.
         bool passivePresent{};
@@ -2306,6 +2315,7 @@ namespace winrt::OmniRepere::implementation
             beatTimer = nullptr;
             tabSelfTestTimer = nullptr;
             duplicateSelfTestTimer = nullptr;
+            overflowSelfTestTimer = nullptr;
             // A walk that was cut short by a hide, an exit or a crash must never leave the
             // dry-run switch armed: the next real menu verb would then reach the planner and stop
             // silently, which reads exactly like "the menu has no function".
@@ -2532,6 +2542,7 @@ namespace winrt::OmniRepere::implementation
         StartTabSelfTest();
         StartSessionSelfTest();
         StartDuplicateSelfTest();
+        StartOverflowSelfTest();
         // The preview box band belongs to the launcher design table, because the height arithmetic
         // that decides how tall the card has to be reads the same two numbers.
         if (auto box = PreviewBox()) {
@@ -3912,6 +3923,37 @@ namespace winrt::OmniRepere::implementation
         ScheduleHoverCollapse();
     }
 
+    bool MainWindow::HandleNoFileRowPress(int slot)
+    {
+        if (!implementation || slot < 0
+            || static_cast<std::size_t>(slot) >= implementation->rowSlots.size()) {
+            return false;
+        }
+        const RowSlot& entry = implementation->rowSlots[static_cast<std::size_t>(slot)];
+        if (!insights::IsNoFileRowSlot(entry.listed, entry.copy)) {
+            return false;
+        }
+        // Read the ownership before PinOverflowGroup rebuilds rowSlots: the reference above is gone
+        // the moment the group expands.  A press on the count line still pins the group it counts,
+        // so the click does not fold the copy list back into the main answer, and a press on the
+        // blank padding past the answer stops the hover timer instead of arming a chevron.
+        const bool overflow = entry.overflow;
+        implementation->pendingChevronId = 0;
+        AbortDuplicateHover();
+        if (overflow) {
+            PinOverflowGroup(slot);
+            if (implementation->collapseTimer) {
+                implementation->collapseTimer.Stop();
+            }
+        }
+        omni::diag::LatencyLog::Instance().Phase("overflow.press",
+            std::chrono::microseconds{ 0 },
+            (overflow ? 1ull : 0ull)
+            | (static_cast<std::uint64_t>(slot) << 1)
+            | ((static_cast<std::uint64_t>(ResultList().SelectedIndex()) + 1ull) << 16));
+        return true;
+    }
+
     void MainWindow::OnResultPointerPressed(IInspectable const&, Input::PointerRoutedEventArgs const& arguments)
     {
         if (!implementation) {
@@ -3929,31 +3971,12 @@ namespace winrt::OmniRepere::implementation
                     const RowSlot& entry =
                         implementation->rowSlots[static_cast<std::size_t>(slot)];
                     if (insights::IsNoFileRowSlot(entry.listed, entry.copy)) {
-                        // The count line and blank padding name no file, so a press there must
-                        // not arm the chevron or hand the list a row without an Active Result.
-                        // A press on the count line still pins the group it counts, so the click
-                        // does not fold the copy list back into the main answer.
-                        const bool overflow = entry.overflow;
-                        implementation->pendingChevronId = 0;
-                        AbortDuplicateHover();
-                        if (overflow) {
-                            PinOverflowGroup(slot);
-                            if (implementation->collapseTimer) {
-                                implementation->collapseTimer.Stop();
-                            }
-                        }
                         // A row that names no file is a label, not an answer.  Leaving the press
-                        // unhandled lets the native ListView hand the selection to that label;
-                        // RepairSelectionAfterNoFileRow then drags the selection back to the
-                        // group's parent row and the list scrolls away from the copies the person
-                        // just asked to see, which reads as "the group folded back into the main
-                        // answer".  The press is therefore consumed here, after the pin.
-                        omni::diag::LatencyLog::Instance().Phase("overflow.press",
-                            std::chrono::microseconds{ 0 },
-                            (overflow ? 1ull : 0ull)
-                            | (static_cast<std::uint64_t>(slot) << 1)
-                            | ((static_cast<std::uint64_t>(ResultList().SelectedIndex()) + 1ull)
-                                << 16));
+                        // unhandled lets the native ListView hand the selection to that label,
+                        // which is what used to fold the copies back into the main answer.  The
+                        // press is consumed here, after the helper has pinned the group; the
+                        // diagnostic walk reaches the same helper, so the two cannot drift.
+                        HandleNoFileRowPress(slot);
                         arguments.Handled(true);
                         return;
                     }
@@ -7304,6 +7327,21 @@ namespace winrt::OmniRepere::implementation
         // here is what tells a log reader whether the repair moved the caret back up the list.
         const int repairedFrom = ResultList().SelectedIndex();
         int target = -1;
+        // A press on the count line asks for the group above it.  When the native list still hands
+        // that label the selection, the caret belongs to that group and not to whatever row held it
+        // before; preferring the pinned group's own row is what keeps the repair from arrowing out
+        // of the copies the person just asked to see.
+        if (implementation->pinnedObjectId != 0 && repairedFrom >= 0
+            && static_cast<std::size_t>(repairedFrom) < implementation->rowSlots.size()
+            && implementation->rowSlots[static_cast<std::size_t>(repairedFrom)].overflow) {
+            const int owner = insights::OwningParentRowForSlot(
+                implementation->rowSlots, limit, repairedFrom);
+            if (owner >= 0 && static_cast<std::size_t>(owner) < implementation->rows.size()
+                && implementation->rows[static_cast<std::size_t>(owner)].ObjectId()
+                    == implementation->pinnedObjectId) {
+                target = owner;
+            }
+        }
         // The row that held the Active Result before this change is the only honest target.
         // RemovedItems is the one place the list still names it after the selection moved.
         const auto removed = arguments.RemovedItems();
@@ -11907,6 +11945,186 @@ namespace winrt::OmniRepere::implementation
             }
             implementation->duplicateSelfTestDryRun = false;
             log.Phase("dupself.done", std::chrono::microseconds{ 0 }, 0);
+        }
+    }
+
+    // Diagnostics: arm the count-line walk.  The row this presses is the one the person clicks when
+    // a group has more locations than the wire sampled, so the walk expands a real truncated group,
+    // lands the native selection on that label on purpose and then reaches the press through the
+    // same helper a mouse press uses.  Nothing is shown, raised or focused.
+    void MainWindow::StartOverflowSelfTest()
+    {
+        if (!implementation) {
+            return;
+        }
+        const std::uint32_t polls = EnvironmentU32(L"OMNIREPERE_GUI_OVERFLOWSELF", 0, 120);
+        if (polls == 0) {
+            return;
+        }
+        implementation->overflowSelfTestTerm =
+            EnvironmentText(L"OMNIREPERE_GUI_OVERFLOWSELFTERM", L"中兴");
+        implementation->overflowSelfTestStep = 0;
+        implementation->overflowSelfTestSteps = static_cast<int>(polls) + 2;
+        implementation->overflowSelfTestFired = false;
+        implementation->overflowSelfTestFailed = false;
+        const std::uint32_t intervalMs =
+            EnvironmentU32(L"OMNIREPERE_GUI_OVERFLOWSELFMS", 700, 60000);
+        implementation->overflowSelfTestTimer = CreateTimer(static_cast<int>(intervalMs), true,
+            [this] { AdvanceOverflowSelfTest(); });
+        if (implementation->overflowSelfTestTimer != nullptr) {
+            implementation->overflowSelfTestTimer.Start();
+        }
+    }
+
+    void MainWindow::AdvanceOverflowSelfTest()
+    {
+        if (!implementation || implementation->overflowSelfTestSteps <= 0) {
+            return;
+        }
+        const std::uint32_t step = implementation->overflowSelfTestStep++;
+        auto& log = omni::diag::LatencyLog::Instance();
+        if (step == 0) {
+            if (auto box = SearchBox()) {
+                box.Text(winrt::hstring{ implementation->overflowSelfTestTerm });
+            }
+            log.Phase("overflowself.plant", std::chrono::microseconds{ 0 }, 0);
+        }
+        else if (step == 1) {
+            if (implementation->windowHandle == nullptr
+                || !IsWindowVisible(implementation->windowHandle)) {
+                implementation->passivePresent = true;
+                ShowLauncher();
+                implementation->passivePresent = false;
+            }
+            log.Phase("overflowself.present", std::chrono::microseconds{ 0 }, 0);
+        }
+        else if (!implementation->overflowSelfTestFired) {
+            // The count line only exists while the wire's sample list is shorter than the group: a
+            // hit carries three samples, so four or more additional locations guarantee that the
+            // expansion cannot name every file and the "另有 N 个文件" row is drawn.
+            std::int64_t groupId = 0;
+            std::uint32_t locations = 0;
+            {
+                std::lock_guard lock{ implementation->mutex };
+                for (SearchResult const& hit : implementation->listedHits) {
+                    if (hit.duplicates < 4 || !hit.groupToken.has_value()) {
+                        continue;
+                    }
+                    groupId = static_cast<std::int64_t>(hit.objectId);
+                    locations = static_cast<std::uint32_t>(hit.duplicates) + 1u;
+                    break;
+                }
+            }
+            if (groupId == 0) {
+                if (auto box = SearchBox()) {
+                    // Alternating empty and term makes every tick a real change, which is what
+                    // re-arms a search whose first frame arrived before the daemons were up.
+                    box.Text((step % 2u) == 0u
+                        ? winrt::hstring{}
+                        : winrt::hstring{ implementation->overflowSelfTestTerm });
+                }
+            }
+            else {
+                const winrt::OmniRepere::ResultItem parent = FindRenderedItem(groupId);
+                if (parent != nullptr) {
+                    implementation->overflowSelfTestFired = true;
+                    // Open the group the way the arrow does, with the wire's three samples; the
+                    // count line then names the rest.
+                    SetRowExpanded(parent, true, true);
+                    auto findOverflow = [this, groupId]() -> int {
+                        const std::size_t limit = std::min(
+                            implementation->realRowCount,
+                            std::min(implementation->rowSlots.size(),
+                                implementation->rows.size()));
+                        for (std::size_t slot = 0; slot < limit; ++slot) {
+                            if (!implementation->rowSlots[slot].overflow) {
+                                continue;
+                            }
+                            const int owner = insights::OwningParentRowForSlot(
+                                implementation->rowSlots, limit, static_cast<int>(slot));
+                            if (owner >= 0
+                                && static_cast<std::size_t>(owner) < implementation->rows.size()
+                                && implementation->rows[static_cast<std::size_t>(owner)]
+                                    .ObjectId() == groupId) {
+                                return static_cast<int>(slot);
+                            }
+                        }
+                        return -1;
+                    };
+                    int checks = 0;
+                    const int labelSlot = findOverflow();
+                    log.Phase("overflowself.expanded", std::chrono::microseconds{ 0 },
+                        static_cast<std::uint64_t>(locations)
+                            | (static_cast<std::uint64_t>(labelSlot + 1) << 32));
+                    if (labelSlot >= 0) {
+                        checks |= 1 << 0;
+                        // Start the caret away from the group so the repair cannot pass by
+                        // accident: only the pinned-group rule can bring it back inside.
+                        int otherSlot = -1;
+                        const std::size_t limit = std::min(
+                            implementation->realRowCount,
+                            std::min(implementation->rowSlots.size(),
+                                implementation->rows.size()));
+                        for (std::size_t slot = 0; slot < limit; ++slot) {
+                            const std::optional<SearchResult> hit = SlotHit(static_cast<int>(slot));
+                            if (hit.has_value()
+                                && static_cast<std::int64_t>(hit->objectId) != groupId) {
+                                otherSlot = static_cast<int>(slot);
+                                break;
+                            }
+                        }
+                        if (otherSlot >= 0) {
+                            const RestoreFlag updating{ implementation->updatingRows };
+                            implementation->updatingRows = true;
+                            ResultList().SelectedIndex(otherSlot);
+                        }
+                        // The worst case, forced on purpose: the native list still hands the
+                        // label the selection, and the repair has to land inside the group.
+                        ResultList().SelectedIndex(labelSlot);
+                        const int selected = ResultList().SelectedIndex();
+                        const std::optional<SearchResult> active = SlotHit(selected);
+                        if (selected >= 0 && active.has_value()
+                            && static_cast<std::int64_t>(active->objectId) == groupId) {
+                            checks |= 1 << 1;
+                        }
+                        log.Phase("overflowself.repair", std::chrono::microseconds{ 0 },
+                            static_cast<std::uint64_t>(selected + 1));
+                        // The press itself, through the entry point a mouse press reaches.
+                        if (HandleNoFileRowPress(findOverflow())) {
+                            checks |= 1 << 2;
+                        }
+                        if (implementation->pinnedObjectId == groupId) {
+                            checks |= 1 << 3;
+                        }
+                        if (parent.DuplicateVisibility() == Visibility::Visible) {
+                            checks |= 1 << 4;
+                        }
+                        if ((checks & 0x1E) != 0x1E) {
+                            implementation->overflowSelfTestFailed = true;
+                        }
+                    }
+                    else {
+                        implementation->overflowSelfTestFailed = true;
+                    }
+                    log.Phase("overflowself.verdict", std::chrono::microseconds{ 0 },
+                        static_cast<std::uint64_t>(checks));
+                    if (implementation->pinnedObjectId != 0) {
+                        const winrt::OmniRepere::ResultItem pinned =
+                            FindRenderedItem(implementation->pinnedObjectId);
+                        if (pinned != nullptr) {
+                            SetRowExpanded(pinned, false, true);
+                        }
+                    }
+                }
+            }
+        }
+        const int remaining = --implementation->overflowSelfTestSteps;
+        if (remaining <= 0) {
+            if (implementation->overflowSelfTestTimer != nullptr) {
+                implementation->overflowSelfTestTimer.Stop();
+            }
+            log.Phase("overflowself.done", std::chrono::microseconds{ 0 },
+                implementation->overflowSelfTestFailed ? 1ull : 0ull);
         }
     }
 

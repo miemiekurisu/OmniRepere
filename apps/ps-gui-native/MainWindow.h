@@ -388,6 +388,11 @@ namespace winrt::OmniRepere::implementation
         // confirmation dialog would begin and never recycles anything.
         void StartDuplicateSelfTest();
         void AdvanceDuplicateSelfTest();
+        // Diagnostics-only count-line walk: it expands a real truncated group, lands the native
+        // selection on the "另有 N 个文件" row and then presses it through the shared handler, so
+        // the caret staying inside the group is proven without a mouse.
+        void StartOverflowSelfTest();
+        void AdvanceOverflowSelfTest();
         void RefitLauncherHeight();
         void FlushParkedLauncherHeight();
         void ApplyDensity();
@@ -487,6 +492,11 @@ namespace winrt::OmniRepere::implementation
         // or holding the pointer on it pins that group so the count does not close the very list
         // it is counting.  Answers whether a group was found and is now pinned.
         bool PinOverflowGroup(int slot);
+        // The count line and the blank padding name no file, so a press there is consumed here
+        // instead of being left to the native ListView.  Answers whether the slot was a no-file
+        // row and has been handled, so the pointer handler and the diagnostic walk reach one
+        // implementation and the log line names either caller.
+        bool HandleNoFileRowPress(int slot);
         // KI-2026-11-14-04: ask the engine for every location of one group and cache the answer
         // under the generation that asked.  The hand-off to the worker is bounded and deduped by
         // token, and a stale generation is never stored or applied.
