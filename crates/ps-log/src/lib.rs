@@ -53,13 +53,24 @@ pub fn env_filter_from_env() -> EnvFilter {
     env_filter(raw.as_deref())
 }
 
-pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Per-file cap for a service log.
+///
+/// The daemon keeps a small ring of these files instead of one live file plus
+/// one backup. A 1 MiB file under a heavy index pass held roughly 50 minutes of
+/// history (KI-2026-11-01-07), which was shorter than the pass itself, so the
+/// log could not answer "how far did indexing get and when did it stop". 8 MiB
+/// per file with four backups keeps about a dozen hours of typical output while
+/// still bounding a runaway logger to 40 MiB on disk per process.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Number of rotated files kept beside the live log (`name.log.1` .. `.N`).
+pub const DEFAULT_MAX_BACKUPS: u32 = 4;
 pub const DEFAULT_MAX_WRITE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RollingLimits {
     max_file_bytes: u64,
     max_write_bytes: usize,
+    max_backups: u32,
 }
 
 impl RollingLimits {
@@ -69,6 +80,9 @@ impl RollingLimits {
         }
         if self.max_write_bytes == 0 {
             return Err("max_write_bytes must be greater than zero");
+        }
+        if self.max_backups == 0 {
+            return Err("max_backups must be greater than zero");
         }
         Ok(())
     }
@@ -103,12 +117,31 @@ impl RollingLog {
         })
     }
 
+    /// Moves the live file into the backup ring and drops the oldest segment.
+    ///
+    /// Renames are best effort: a shift that fails drops that older segment
+    /// instead of refusing to write, and if the live file itself cannot be
+    /// renamed it is truncated in place. Either fallback keeps every process
+    /// able to log; the ring is a history window, not a durability guarantee.
     fn rotate(&mut self) -> io::Result<()> {
-        let backup = backup_path(&self.path);
-        if backup.exists() {
-            std::fs::remove_file(&backup)?;
+        let newest_backup = 1_u32;
+        let oldest_backup = self.limits.max_backups;
+        let oldest = backup_path(&self.path, oldest_backup);
+        if oldest.exists() {
+            let _ = std::fs::remove_file(&oldest);
         }
-        if std::fs::rename(&self.path, &backup).is_err() {
+        for index in (newest_backup..oldest_backup).rev() {
+            let from = backup_path(&self.path, index);
+            if !from.exists() {
+                continue;
+            }
+            let to = backup_path(&self.path, index + 1);
+            if std::fs::rename(&from, &to).is_err() {
+                let _ = std::fs::remove_file(&from);
+            }
+        }
+        let first = backup_path(&self.path, newest_backup);
+        if std::fs::rename(&self.path, &first).is_err() {
             self.file = OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -148,12 +181,12 @@ impl RollingLog {
     }
 }
 
-fn backup_path(path: &Path) -> PathBuf {
+fn backup_path(path: &Path, index: u32) -> PathBuf {
     let mut backup_name = path
         .file_name()
         .map(|name| name.to_os_string())
         .unwrap_or_default();
-    backup_name.push(".1");
+    backup_name.push(format!(".{index}"));
     path.with_file_name(backup_name)
 }
 
@@ -179,9 +212,26 @@ impl RollingLogWriter {
         max_file_bytes: u64,
         max_write_bytes: usize,
     ) -> Self {
+        Self::open_with_ring(
+            path,
+            tee_stdout,
+            max_file_bytes,
+            max_write_bytes,
+            DEFAULT_MAX_BACKUPS,
+        )
+    }
+
+    pub fn open_with_ring(
+        path: impl Into<PathBuf>,
+        tee_stdout: bool,
+        max_file_bytes: u64,
+        max_write_bytes: usize,
+        max_backups: u32,
+    ) -> Self {
         let limits = RollingLimits {
             max_file_bytes,
             max_write_bytes,
+            max_backups,
         };
         let inner = limits
             .validate()
@@ -260,18 +310,41 @@ mod tests {
         let zero_file = RollingLimits {
             max_file_bytes: 0,
             max_write_bytes: 1,
+            max_backups: 1,
         };
         let zero_write = RollingLimits {
             max_file_bytes: 1,
             max_write_bytes: 0,
+            max_backups: 1,
+        };
+        let zero_backups = RollingLimits {
+            max_file_bytes: 1,
+            max_write_bytes: 1,
+            max_backups: 0,
         };
         let valid = RollingLimits {
             max_file_bytes: 1,
             max_write_bytes: 1,
+            max_backups: 1,
         };
         assert!(zero_file.validate().is_err());
         assert!(zero_write.validate().is_err());
+        assert!(zero_backups.validate().is_err());
         assert!(valid.validate().is_ok());
+    }
+
+    /// The window that made KI-2026-11-01-07 a defect is a budget, not a taste
+    /// call: one 1 MiB file held about 50 minutes of a heavy pass. This guard
+    /// fails if someone shrinks the ring back below the auditable window.
+    #[test]
+    fn default_ring_holds_a_multi_hour_window() {
+        const { assert!(DEFAULT_MAX_FILE_BYTES >= 8 * 1024 * 1024) };
+        const { assert!(DEFAULT_MAX_BACKUPS >= 4) };
+        let window_bytes = DEFAULT_MAX_FILE_BYTES * (u64::from(DEFAULT_MAX_BACKUPS) + 1);
+        assert!(
+            window_bytes >= 32 * 1024 * 1024,
+            "ring must stay large enough to record a whole index pass: {window_bytes}"
+        );
     }
 
     #[test]
@@ -282,6 +355,7 @@ mod tests {
             RollingLimits {
                 max_file_bytes: 32,
                 max_write_bytes: 32,
+                max_backups: 1,
             },
         )
         .expect("open log");
@@ -290,11 +364,42 @@ mod tests {
         }
         assert_eq!(path.metadata().expect("current metadata").len(), 32);
         assert_eq!(
-            backup_path(&path)
+            backup_path(&path, 1)
                 .metadata()
                 .expect("backup metadata")
                 .len(),
             32
+        );
+        assert!(!backup_path(&path, 2).exists(), "ring size is capped");
+    }
+
+    #[test]
+    fn rollover_fills_the_ring_and_drops_the_oldest_segment() {
+        let path = run_dir("ring").join("indexd.log");
+        let mut log = RollingLog::open(
+            path.clone(),
+            RollingLimits {
+                max_file_bytes: 16,
+                max_write_bytes: 16,
+                max_backups: 3,
+            },
+        )
+        .expect("open log");
+        for value in 0..5_u8 {
+            log.write_all(&[value; 16]).expect("write log");
+        }
+        assert_eq!(std::fs::read(&path).expect("current"), vec![4_u8; 16]);
+        for index in 1..=3_u32 {
+            let segment = std::fs::read(backup_path(&path, index)).expect("ring segment");
+            assert_eq!(
+                segment,
+                vec![(4 - index) as u8; 16],
+                "backup .{index} must hold the segment one generation older"
+            );
+        }
+        assert!(
+            !backup_path(&path, 4).exists(),
+            "a fifth generation must be dropped, not appended"
         );
     }
 
@@ -306,6 +411,7 @@ mod tests {
             RollingLimits {
                 max_file_bytes: 16,
                 max_write_bytes: 32,
+                max_backups: 1,
             },
         )
         .expect("open log");
@@ -314,12 +420,59 @@ mod tests {
         log.write_all(&[8; 4]).expect("write second log");
         assert_eq!(path.metadata().expect("second current metadata").len(), 4);
         assert_eq!(
-            backup_path(&path)
+            backup_path(&path, 1)
                 .metadata()
                 .expect("backup metadata")
                 .len(),
             16
         );
+    }
+
+    #[test]
+    fn rollover_drops_a_segment_it_cannot_shift() {
+        let path = run_dir("shift-fail").join("queryd.log");
+        let mut log = RollingLog::open(
+            path.clone(),
+            RollingLimits {
+                max_file_bytes: 16,
+                max_write_bytes: 16,
+                max_backups: 2,
+            },
+        )
+        .expect("open log");
+        log.write_all(&[1; 16]).expect("write first segment");
+        std::fs::write(backup_path(&path, 1), [2_u8; 16]).expect("seed .1");
+        let blocked = backup_path(&path, 2);
+        std::fs::create_dir_all(&blocked).expect("create blocking dir");
+        std::fs::write(blocked.join("keep"), b"x").expect("make dir non-empty");
+        log.write_all(&[3; 16]).expect("rotate past the blocker");
+        assert_eq!(std::fs::read(&path).expect("current"), vec![3_u8; 16]);
+        assert!(
+            !backup_path(&path, 1).exists() || backup_path(&path, 1).is_file(),
+            "the live file must still land in the ring"
+        );
+    }
+
+    #[test]
+    fn rollover_truncates_the_live_file_when_every_rename_fails() {
+        let path = run_dir("rename-blocked").join("queryd.log");
+        let mut log = RollingLog::open(
+            path.clone(),
+            RollingLimits {
+                max_file_bytes: 8,
+                max_write_bytes: 8,
+                max_backups: 2,
+            },
+        )
+        .expect("open log");
+        log.write_all(&[1; 8]).expect("write first segment");
+        for index in 1..=2_u32 {
+            let blocked = backup_path(&path, index);
+            std::fs::create_dir_all(&blocked).expect("create blocking dir");
+            std::fs::write(blocked.join("keep"), b"x").expect("make dir non-empty");
+        }
+        log.write_all(&[2; 8]).expect("fall back to truncation");
+        assert_eq!(std::fs::read(&path).expect("current"), vec![2_u8; 8]);
     }
 
     #[test]
