@@ -84,7 +84,11 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v35: adds the trailing `IndexStatus.heavy_dropped_oldest` counter so
 /// the heavy-lane cap evictions behind KI-2026-11-01-10 are observable.
 /// Additive: a v34 peer ignores the tail.
-pub const PROTOCOL_MINOR: u16 = 35;
+/// v36: adds the trailing `IndexStatus.sample_backfill_pending_roots` /
+/// `sample_backfill_roots_total` pair so the legacy-row sample backfill
+/// (KI-2026-11-08-01) is observable while it runs. Additive: a v35 peer
+/// ignores the tail.
+pub const PROTOCOL_MINOR: u16 = 36;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -350,7 +354,8 @@ mod tests {
     // preview-cancel request (MSG 106) and the trailing idle-gate status
     // fields (KI-2026-11-14-01/05); v34 adds the trailing
     // `PreviewStatus::ExtractSkipped` variant (KI-2026-11-16-02); v35
-    // adds the trailing `IndexStatus.heavy_dropped_oldest` counter.
+    // adds the trailing `IndexStatus.heavy_dropped_oldest` counter; v36
+    // adds the trailing sample-backfill progress pair (KI-2026-11-08-01).
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -362,7 +367,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x23, 0x00, // protocol_minor = 35 (v35: heavy_dropped_oldest tail), LE
+                0x24, 0x00, // protocol_minor = 36 (v36: sample-backfill tail), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

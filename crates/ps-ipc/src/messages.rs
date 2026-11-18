@@ -843,6 +843,17 @@ pub struct IndexStatus {
     /// additive field (ADR-IPC-WIRE-003).
     #[serde(default)]
     pub heavy_dropped_oldest: u64,
+    /// KI-2026-11-08-01: legacy-row sample backfill (head/tail XXH3 for
+    /// oversized files). `sample_backfill_pending_roots` counts enabled roots
+    /// whose durable cursor has not latched `done`;
+    /// `sample_backfill_roots_total` is the denominator. Both are zero when no
+    /// root runtime is attached (and an older daemon sends neither byte), so
+    /// clients must treat `total == 0` as "unknown", never as "complete".
+    /// Trailing additive field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub sample_backfill_pending_roots: u64,
+    #[serde(default)]
+    pub sample_backfill_roots_total: u64,
 }
 
 /// `heavy_enabled` defaults to `true`: an all-zero status must never read as
@@ -882,6 +893,8 @@ impl Default for IndexStatus {
             cpu_busy_percent: None,
             idle_probe_interval_secs: 300,
             heavy_dropped_oldest: 0,
+            sample_backfill_pending_roots: 0,
+            sample_backfill_roots_total: 0,
         }
     }
 }
@@ -4423,6 +4436,8 @@ mod tests {
                 cpu_busy_percent: Some(12),
                 idle_probe_interval_secs: 300,
                 heavy_dropped_oldest: 41,
+                sample_backfill_pending_roots: 2,
+                sample_backfill_roots_total: 5,
             },
         };
         let resp_back: Response =
@@ -4479,6 +4494,8 @@ mod tests {
             cpu_busy_percent: Some(255),
             idle_probe_interval_secs: 3_600,
             heavy_dropped_oldest: u64::MAX,
+            sample_backfill_pending_roots: u64::MAX,
+            sample_backfill_roots_total: u64::MAX,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);

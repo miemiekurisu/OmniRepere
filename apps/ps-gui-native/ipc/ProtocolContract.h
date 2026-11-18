@@ -504,7 +504,9 @@ namespace omni::ipc::wire
     // so every pre-v34 ordinal is unchanged and a v33 daemon never sends it.
     // v35 appends the trailing `IndexStatus.heavy_dropped_oldest` counter
     // (KI-2026-11-01-10); the decoder ignores the tail on older daemons.
-    inline constexpr std::uint16_t ProtocolMinor = 35;
+    // v36 appends the trailing sample-backfill progress pair
+    // (KI-2026-11-08-01); a v35 daemon ends the frame before those bytes.
+    inline constexpr std::uint16_t ProtocolMinor = 36;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not

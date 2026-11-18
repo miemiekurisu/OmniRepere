@@ -249,6 +249,14 @@ namespace winrt::OmniRepere::implementation
             AppendDiagnosticsLine(text, L"内容段: " + std::to_wstring(status.contentDocs));
             AppendDiagnosticsLine(text, L"待处理变更: " + std::to_wstring(status.pendingChanges));
             AppendDiagnosticsLine(text, L"深度索引待处理: " + std::to_wstring(status.heavyPending));
+            if (status.sampleBackfillKnown && status.sampleBackfillRootsTotal > 0) {
+                AppendDiagnosticsLine(text, L"大文件采样回填: "
+                    + (status.sampleBackfillPendingRoots == 0
+                        ? std::wstring{ L"已完成" }
+                        : std::to_wstring(status.sampleBackfillPendingRoots) + L"/"
+                            + std::to_wstring(status.sampleBackfillRootsTotal)
+                            + L" 个目录待回填"));
+            }
             // KI-DOC-OBS-1: a v27 daemon reports durable parse failures.  A
             // v26 daemon has no answer, and printing "0" for it would be a
             // false all-clear, so the line appears only when known.
@@ -657,6 +665,9 @@ namespace winrt::OmniRepere::implementation
                 snapshot.idleWait = index.idleWait;
                 snapshot.cpuBusyPercent = index.cpuBusyPercent;
                 snapshot.idleProbeIntervalSecs = index.idleProbeIntervalSecs;
+                snapshot.sampleBackfillKnown = index.sampleBackfillKnown;
+                snapshot.sampleBackfillPendingRoots = index.sampleBackfillPendingRoots;
+                snapshot.sampleBackfillRootsTotal = index.sampleBackfillRootsTotal;
                 snapshot.detail = L"索引服务已连接 · 服务版本 " + version;
             }
             catch (std::exception const& error) {

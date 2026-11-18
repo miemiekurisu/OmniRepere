@@ -517,6 +517,8 @@ mod tests {
                     cpu_busy_percent: None,
                     idle_probe_interval_secs: 300,
                     heavy_dropped_oldest: 0,
+                    sample_backfill_pending_roots: 0,
+                    sample_backfill_roots_total: 0,
                 },
             },
             Request::ObjectStatus { root_id, object_id } => Response::ObjectStatus {

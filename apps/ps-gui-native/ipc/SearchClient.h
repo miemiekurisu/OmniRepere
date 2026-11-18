@@ -232,6 +232,12 @@ namespace omni::ipc
         bool idleWait{};
         std::optional<std::uint8_t> cpuBusyPercent;
         std::uint64_t idleProbeIntervalSecs{ 300 };
+        // KI-2026-11-08-01 sample-backfill progress (trailing v36 pair).  A v35
+        // daemon ends the frame before this group, so `sampleBackfillKnown`
+        // stays false and callers must not read "0 of 0" as "complete".
+        bool sampleBackfillKnown{};
+        std::uint64_t sampleBackfillPendingRoots{};
+        std::uint64_t sampleBackfillRootsTotal{};
     };
 
     struct SearchRequest

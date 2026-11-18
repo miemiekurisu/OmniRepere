@@ -9770,6 +9770,13 @@ impl Engine {
         // being attached; summing those zeros yields a denominator that covers
         // only part of the tree. The GUI must not divide by it (KI-2026-11-08).
         let mut census_settled = true;
+        // KI-2026-11-08-01: sample-backfill progress. The cursor is a single
+        // durable key per root (`b'S' + root`), so this is one bounded point
+        // read per registered root, never a walk of the identity plane. Only
+        // enabled roots are counted: a paused root runs no maintenance lane,
+        // and reporting it as "pending" forever would be a false backlog.
+        let mut sample_backfill_pending_roots = 0u64;
+        let mut sample_backfill_roots_total = 0u64;
         for root in store.list_source_roots().map_err(|e| e.to_string())? {
             let root_id_u = u64::try_from(root.id).unwrap_or(u64::MAX);
             let (
@@ -9809,6 +9816,18 @@ impl Engine {
             };
             if root.enabled && !offline && !census_published {
                 census_settled = false;
+            }
+            // Absent or corrupt cursor both mean "not latched done": the lane
+            // restarts from object 0 and rewrites the cursor on its next pass.
+            let sample_backfill_complete =
+                crate::identity::sample_backfill_get(self.state.as_ref(), root_id_u)
+                    .map_err(|e| format!("sample backfill cursor read: {e}"))?
+                    .is_some_and(|cursor| cursor.done);
+            if root.enabled {
+                sample_backfill_roots_total = sample_backfill_roots_total.saturating_add(1);
+                if !sample_backfill_complete {
+                    sample_backfill_pending_roots = sample_backfill_pending_roots.saturating_add(1);
+                }
             }
             roots.push(RootStatus {
                 id: root.id,
@@ -9911,6 +9930,8 @@ impl Engine {
                 .heavy_queue
                 .as_ref()
                 .map_or(0, |queue| queue.dropped_oldest()),
+            sample_backfill_pending_roots,
+            sample_backfill_roots_total,
         })
     }
 
@@ -21698,7 +21719,81 @@ mod tests {
         assert!(!status.heavy_done_saturated);
         assert_eq!(status.heavy_done, 0);
         assert_eq!(status.heavy_in_flight, 0);
+        assert_eq!(status.sample_backfill_pending_roots, 0);
+        assert_eq!(status.sample_backfill_roots_total, 0);
     }
+
+    // KI-2026-11-08-01: the sample-backfill lane must be observable per
+    // enabled root without walking the identity plane.  A missing cursor, a
+    // corrupt cursor and a cursor that has not latched `done` all read as
+    // pending; a paused root leaves the denominator out so it cannot look
+    // like a permanent backlog.
+    timed_test!(index_status_reports_sample_backfill_per_enabled_root, 60, {
+        let engine = make_engine("sample-backfill-status");
+        let corpus = tmp_dir("ps-engine", "sample-backfill-status-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let root_id = engine
+            .add_root(&corpus.to_string_lossy(), "backfill")
+            .expect("root added");
+        let root_u = u64::try_from(root_id).expect("root id fits u64");
+
+        let status = engine.index_status().expect("status");
+        assert_eq!(status.sample_backfill_roots_total, 1);
+        assert_eq!(
+            status.sample_backfill_pending_roots, 1,
+            "an absent cursor is pending, never complete"
+        );
+
+        // A corrupt cursor cannot be decoded, so it also means "not done".
+        engine
+            .state
+            .put_batch(&[(crate::identity::sample_backfill_key(root_u), vec![9u8])])
+            .expect("corrupt cursor written");
+        let status = engine.index_status().expect("status");
+        assert_eq!(status.sample_backfill_pending_roots, 1);
+
+        engine
+            .state
+            .put_batch(&[(
+                crate::identity::sample_backfill_key(root_u),
+                crate::identity::SampleBackfillCursor {
+                    next_object_id: 5,
+                    done: false,
+                }
+                .encode()
+                .to_vec(),
+            )])
+            .expect("running cursor written");
+        let status = engine.index_status().expect("status");
+        assert_eq!(status.sample_backfill_pending_roots, 1);
+
+        engine
+            .state
+            .put_batch(&[(
+                crate::identity::sample_backfill_key(root_u),
+                crate::identity::SampleBackfillCursor {
+                    next_object_id: 5,
+                    done: true,
+                }
+                .encode()
+                .to_vec(),
+            )])
+            .expect("done cursor written");
+        let status = engine.index_status().expect("status");
+        assert_eq!(status.sample_backfill_roots_total, 1);
+        assert_eq!(status.sample_backfill_pending_roots, 0);
+
+        assert!(engine.set_root(root_id, false).expect("disable root"));
+        let status = engine.index_status().expect("status");
+        assert_eq!(
+            (
+                status.sample_backfill_roots_total,
+                status.sample_backfill_pending_roots
+            ),
+            (0, 0),
+            "a paused root must not report a false backlog"
+        );
+    });
 
     // KI-2026-11-01-08: one object's heavy-lane state must be answerable
     // without scanning the queue or rescanning the file.

@@ -2065,6 +2065,20 @@ namespace omni::ipc
             status.cpuBusyPercent = static_cast<std::uint8_t>(raw);
         }
         status.idleProbeIntervalSecs = reader.Varint();
+        // v35 tail: heavy-lane cap evictions.  Not surfaced in the GUI yet, but
+        // it must be consumed so the v36 pair below lands on the right bytes.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        static_cast<void>(reader.Varint());
+        // KI-2026-11-08-01 sample-backfill tail.  A v35 daemon ends right here;
+        // a frame that stops inside the pair trips the truncation check.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.sampleBackfillPendingRoots = reader.Varint();
+        status.sampleBackfillRootsTotal = reader.Varint();
+        status.sampleBackfillKnown = true;
         return status;
     }
 

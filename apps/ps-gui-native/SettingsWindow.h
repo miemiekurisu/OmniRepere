@@ -78,6 +78,14 @@ namespace winrt::OmniRepere::implementation
         // non-zero backlog will never drain on its own.
         bool heavyEnabled = true;
 
+        // KI-2026-11-08-01 legacy-row sample backfill (head/tail XXH3 for
+        // oversized files).  `known` is false against a pre-v36 daemon, and a
+        // known zero denominator means no root runtime is attached; neither
+        // may be painted as "已完成".
+        bool sampleBackfillKnown = false;
+        std::uint64_t sampleBackfillPendingRoots = 0;
+        std::uint64_t sampleBackfillRootsTotal = 0;
+
         bool paused = false;
 
         // False when IndexStatus could not be read at all.  The progress line then says

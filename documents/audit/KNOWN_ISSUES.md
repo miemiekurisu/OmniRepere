@@ -2486,7 +2486,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P2（可观测性；用户无法判断“为什么这两个大文件还没合并”）
 - 发现时间：2026-11-08 CST
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-18）**，Rust 与 C++ 侧均通过测试；staging 实例尚未用新二进制复测
 - 现象：`IdentityRecord` 的 head/tail 采样（KI-2026-11-01-05 / -12）是新增字段；
   旧索引行没有 `sample`，由 `Indexer::backfill_samples` 每次维护 pass 最多处理
   `SAMPLE_BACKFILL_CHUNK=256` 行、最多写 `SAMPLE_BACKFILL_ROWS=32` 行，逐步补齐。
@@ -2495,12 +2495,24 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 影响：在回填完成前，旧索引里超过采样阈值的大文件只有 a 层（文件名 + 文本 SimHash +
   文件大小）可用，b 层（size + XXH3-128(head ‖ tail)）尚未生效；这不是索引损坏，
   也不需要重索引。
-- 修复方向（未实施）：
-  1. `IndexStatus` 追加只读字段 `sample_backfill_pending_objects` / `sample_backfill_done`
-     （trailing additive 字段，遵守 ADR-IPC-WIRE-003）；
-  2. `doctor` 输出每个 root 的回填游标位置；
-  3. GUI 设置页在去重相关说明旁显示“大文件采样回填中 N 行”。
-- 验收要点：索引空闲后能明确显示“回填已完成”，且不会因为状态查询触发额外全表扫描。
+- 实现（2026-11-18）：
+  1. `IndexStatus` 追加 trailing additive 字段
+     `sample_backfill_pending_roots` / `sample_backfill_roots_total`（协议 minor 35→36，
+     遵守 ADR-IPC-WIRE-003）；状态查询对每个 enabled root 只做一次游标点读，
+     不扫描 identity plane，也没有新增全表扫描。
+  2. 游标缺失、损坏或 `done == false` 计为 pending；仅统计 enabled root，
+     paused/offline root 不会产生假积压。`total == 0` 一律表示“unknown”，
+     客户端不得解读为“已完成”。
+  3. `ps doctor` 在 pending 时输出 `sample-backfill` 问题项，
+     `index-status` 输出 `sample_backfill=unknown|done|pending N/M`。
+  4. GUI 设置页诊断区显示“大文件采样回填: 已完成”或“N/M 个目录待回填”，
+     C++ 解码器同时补齐 v35 `heavy_dropped_oldest` 尾部字段的消费，
+     否则 v36 的两个字段会落在错误偏移。
+- 验证：`ps-engine` 新增 6 态测试（空 root / 无游标 / 损坏游标 / 运行中 / 已完成 /
+  已禁用）通过；`ps-ipc` 110 项 + wire golden 4 项通过；
+  `ps-cli` 53 项通过；GUI LogicProbe `--case all` 56182 项通过、失败 0。
+- 残余验收：需要用含新二进制的 staging 实例确认 `index-status` 在回填结束后输出
+  `sample_backfill=done`。
 
 ## KI-2026-11-08-02 — b 层“同一文件”判定不要求文件名/SimHash 一致（已定案）
 

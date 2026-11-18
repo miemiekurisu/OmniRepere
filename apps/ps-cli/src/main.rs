@@ -1107,6 +1107,9 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
     if status.heavy_pending > 0 && !status.heavy_enabled {
         problems.push("heavy-disabled-backlog");
     }
+    if status.sample_backfill_pending_roots > 0 {
+        problems.push("sample-backfill");
+    }
     if status.parse_failures > 0 {
         problems.push("parse-failures");
     }
@@ -1133,8 +1136,20 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
 }
 
 fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
+    // KI-2026-11-08-01: `total == 0` means the daemon has no attached root
+    // runtime (or predates v36), so "0 of 0" must not read as complete.
+    let sample_backfill = if status.sample_backfill_roots_total == 0 {
+        "unknown".to_owned()
+    } else if status.sample_backfill_pending_roots == 0 {
+        "done".to_owned()
+    } else {
+        format!(
+            "pending {}/{}",
+            status.sample_backfill_pending_roots, status.sample_backfill_roots_total
+        )
+    };
     let mut out = format!(
-        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_done={} heavy_done_saturated={} heavy_enabled={} census_settled={} parse_failures={} parse_failures_saturated={} extract_errors_session={} heavy_dropped_oldest={}\n",
+        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_done={} heavy_done_saturated={} heavy_enabled={} census_settled={} parse_failures={} parse_failures_saturated={} extract_errors_session={} heavy_dropped_oldest={} sample_backfill={}\n",
         status.paused,
         status.object_docs,
         status.content_docs,
@@ -1150,6 +1165,7 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         status.parse_failures_saturated,
         status.extract_errors_session,
         status.heavy_dropped_oldest,
+        sample_backfill,
     );
     out.push_str(&format!(
         "generations object={} content={}\n",
@@ -2909,6 +2925,19 @@ mod tests {
         );
         assert!(text.contains("permission: 7 entries skipped"), "{text}");
         assert!(text.contains(permission_fix_hint()), "{text}");
+        assert!(text.contains("sample_backfill=unknown"), "{text}");
+    }
+
+    #[test]
+    fn format_index_status_sample_backfill_three_states() {
+        let mut status = ps_ipc::IndexStatus::default();
+        assert!(format_index_status(&status).contains("sample_backfill=unknown"));
+        status.sample_backfill_roots_total = 5;
+        status.sample_backfill_pending_roots = 0;
+        assert!(format_index_status(&status).contains("sample_backfill=done"));
+        status.sample_backfill_pending_roots = 2;
+        assert!(format_index_status(&status).contains("sample_backfill=pending 2/5"));
+        assert_eq!(doctor_problems(&status), vec!["sample-backfill"]);
     }
 
     #[test]
