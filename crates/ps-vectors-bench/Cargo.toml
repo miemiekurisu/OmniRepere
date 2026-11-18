@@ -9,7 +9,7 @@ ps-vectors.workspace = true
 hnsw_rs = { version = "0.3.4", optional = true }
 usearch = { version = "2.26.2", optional = true, default-features = false }
 sqlite-vec = { version = "=0.1.9", optional = true }
-rusqlite = { version = "0.40.2", features = ["bundled", "load_extension"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "load_extension"], optional = true }
 
 [features]
 default = ["hnsw"]
