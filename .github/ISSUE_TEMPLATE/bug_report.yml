@@ -1,0 +1,52 @@
+name: Bug 报告
+description: 报告可复现的问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先确认使用的是 1.1 Beta 或更新的版本，并尽量提供可复现步骤。
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 设置页或关于对话框中的版本号
+      placeholder: "1.1.0-beta"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 环境
+      description: Windows 版本、CPU、内存、磁盘类型（SSD/HDD/网络盘）
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 诊断信息
+      description: 设置页“读取诊断信息/导出诊断文件”的输出（请先脱敏）
+    validations:
+      required: false
