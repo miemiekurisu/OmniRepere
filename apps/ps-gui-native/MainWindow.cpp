@@ -1928,7 +1928,7 @@ namespace winrt::OmniRepere::implementation
         // user's browsing mode and opt-out of that is what "扩展浏览态可关闭" means.
         bool blurHideOnFocusLoss{ true };
         // Guide 5.2/10.1: on invoke, select the retained query (default) or clear it.
-        bool selectAllOnInvoke{ true };
+        bool selectAllOnInvoke{ false };
         // Guide 10.4 preview preferences: the hover delay is tunable and "off" is a legal choice, and
         // the switch itself may be pinned to a default instead of remembering the last choice.
         std::uint32_t previewHoverDelayMs{ insights::DefaultPreviewHoverDelayMs };
@@ -2630,7 +2630,7 @@ namespace winrt::OmniRepere::implementation
             implementation->blurHideOnFocusLoss = insights::ToggleFromSetting(
                 client.GetSetting(L"gui.blur_hide"), true);
             implementation->selectAllOnInvoke = insights::ToggleFromSetting(
-                client.GetSetting(L"gui.invoke_select_all"), true);
+                client.GetSetting(L"gui.invoke_select_all"), false);
         }
         catch (...) {
         }
@@ -2924,7 +2924,7 @@ namespace winrt::OmniRepere::implementation
             blurHideOnFocusLoss = insights::ToggleFromSetting(
                 client.GetSetting(L"gui.blur_hide"), true);
             selectAllOnInvoke = insights::ToggleFromSetting(
-                client.GetSetting(L"gui.invoke_select_all"), true);
+                client.GetSetting(L"gui.invoke_select_all"), false);
         }
         catch (...) {
             return;
@@ -11463,6 +11463,12 @@ namespace winrt::OmniRepere::implementation
         // Guide 2.5/10.4: the surface the user is about to look at has to be the one the settings
         // describe, so a pinned preview default is re-applied on every show.
         ApplyPinnedPreviewDefault();
+        // A launcher invoked after it was hidden starts from an empty box unless the retained-
+        // query option is on: replaying the query the person just dismissed would also reopen the
+        // list they dismissed it with, and the height chosen below depends on the box actually shown.
+        if (!implementation->selectAllOnInvoke && !SearchBox().Text().empty()) {
+            SearchBox().Text(L"");
+        }
         // 4: the show trace starts before any placement or activation work so the
         // measured hotkey-to-visible cost includes the whole ShowLauncher path.
         implementation->showTraceId = omni::diag::LatencyLog::Instance().BeginTrace(omni::diag::TraceKind::Show);

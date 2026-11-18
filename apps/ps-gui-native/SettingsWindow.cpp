@@ -991,7 +991,7 @@ namespace winrt::OmniRepere::implementation
                         blurHide = insights::ToggleFromSetting(
                             client.GetSetting(BlurHideSetting), true);
                         invokeSelectAll = insights::ToggleFromSetting(
-                            client.GetSetting(InvokeSelectAllSetting), true);
+                            client.GetSetting(InvokeSelectAllSetting), false);
                         l2 = indexStatus.l2;
                         l2Clip = indexStatus.l2Clip;
                         videoFrames = indexStatus.videoFrames;
@@ -1138,7 +1138,7 @@ namespace winrt::OmniRepere::implementation
                         blurHide = insights::ToggleFromSetting(
                             client.GetSetting(BlurHideSetting), true);
                         invokeSelectAll = insights::ToggleFromSetting(
-                            client.GetSetting(InvokeSelectAllSetting), true);
+                            client.GetSetting(InvokeSelectAllSetting), false);
                         // A stored delay of 800 ms reads back as 800 while the picker said 1000, so
                         // the delay is compared against what the picker asked for, not the raw echo.
                         const bool preferencesMatch = *terminal == action.terminal

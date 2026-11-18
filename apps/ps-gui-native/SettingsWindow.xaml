@@ -255,7 +255,7 @@
                                 AutomationProperties.AutomationId="InvokeSelectAllToggle"
                                 Header="唤起时全选上次查询"
                                 OnContent="全选"
-                                OffContent="保留光标"
+                                OffContent="清空查询"
                                 IsOn="True" />
                         </StackPanel>
                         <ToggleSwitch
