@@ -32,6 +32,7 @@ b 层头/尾 64 KiB XXH3-128 判定，≤64 MiB 走 BLAKE3；去重隔离 E2E 10
 - XLSX 单元格锚点：`2026-11-18/UAT_KI13_03_XLSX_Cell_Anchor_2026-11-18.md`
 - 视频关键帧门控：`2026-11-18/UAT_KI_11_01_06_Keyframe_Gate_2026-11-18.md`
 - 解析失败定性（319 条）：`2026-11-18/UAT_ParseFailures_Triage_2026-11-18.md`
+- 查询负载与常驻资源窗口：`2026-11-18/UAT_Staging_QueryLoad_And_Resource_2026-11-18.md`
 
 要点：仓库 HEAD `3d19a0d`；staging `personal-*` 构建于 11-18 15:44 CST，索引终态 `object_docs=141156 /
 content_docs=1292980 / pending=0 / heavy=0 / census_settled=true`；空闲 188 s 采样中 indexd 单核 0.158%、
@@ -43,3 +44,5 @@ content_docs=1292980 / pending=0 / heavy=0 / census_settled=true`；空闲 188 s
 解析失败定性：`parse_failures=319` 全部 `permanent`，其中 120 条体积 > 25 MiB 属于
 「被 25 MiB 读取上限截断后仍交给容器解析器」的误分类（KI-2026-11-18-06），
 另记录 `reanalyze` 成功语义不一致（KI-2026-11-18-07）。
+
+**查询负载实测（2026-11-18 19:02）**：索引终态 `object_docs=141156 / content_docs=1292980 / pending=0`；模型通道 6/6；244.5 s 窗口内 indexd 单核 0.17%（CPU 增量 0.42 s）、WS 稳定 310.9–311.0 MB，queryd WS 88.5→359.8 MB 为 bge+picodet+asr 装载、窗口读 476 MB；系统 CPU min 4% / avg 11% / max 20%；窗口内新增 WARN/ERROR 为 0。CLI 直连 p95：`中兴` 30.56 ms、`重型任务` 20.29 ms、`report` 19.32 ms、`风景`（语义）30.58 ms；多词 AND `钱穆 中兴` p95 46.4 ms（含进程冷启动）。
