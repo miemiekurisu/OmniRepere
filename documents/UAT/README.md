@@ -31,6 +31,7 @@ b 层头/尾 64 KiB XXH3-128 判定，≤64 MiB 走 BLAKE3；去重隔离 E2E 10
 - PDF ToUnicode 修复后的空闲基线：`2026-11-18/UAT_Staging_Idle_Monitor_Post_PdfFix_2026-11-18.md`
 - XLSX 单元格锚点：`2026-11-18/UAT_KI13_03_XLSX_Cell_Anchor_2026-11-18.md`
 - 视频关键帧门控：`2026-11-18/UAT_KI_11_01_06_Keyframe_Gate_2026-11-18.md`
+- 解析失败定性（319 条）：`2026-11-18/UAT_ParseFailures_Triage_2026-11-18.md`
 
 要点：仓库 HEAD `3d19a0d`；staging `personal-*` 构建于 11-18 15:44 CST，索引终态 `object_docs=141156 /
 content_docs=1292980 / pending=0 / heavy=0 / census_settled=true`；空闲 188 s 采样中 indexd 单核 0.158%、
@@ -38,3 +39,7 @@ content_docs=1292980 / pending=0 / heavy=0 / census_settled=true`；空闲 188 s
 
 **更正**：`2026-11-16/UAT_DocPreview_PR_Coverage_2026-11-16.md` 曾把 PR-5 的 XLSX 单元格坐标列为 vNext，
 该项已于 2026-11-18 交付（KI-2026-11-13-03，标签改为 `SheetN!<cell>`），以 11-18 报告为准。
+
+解析失败定性：`parse_failures=319` 全部 `permanent`，其中 120 条体积 > 25 MiB 属于
+「被 25 MiB 读取上限截断后仍交给容器解析器」的误分类（KI-2026-11-18-06），
+另记录 `reanalyze` 成功语义不一致（KI-2026-11-18-07）。

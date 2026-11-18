@@ -58,6 +58,8 @@
 | KI-2026-11-18-02 | ASR 歌曲切片质量门失败（60s 器乐前奏仅出 4 字符） | P2 | 已澄清并改写为质量基线（2026-11-18，见同节「结论」） |
 | KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | 已记录（未修改） |
 | KI-2026-11-18-03 | staged 监控脚本把日志历史记录计入本次采样窗口 | P2 | 已修复（2026-11-18，`errors.csv` 增加 `in_window_count`，见同节「修复记录」） |
+| KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | 已定性，修法待决策（2026-11-18，见同节） |
+| KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已记录（未修改） |
 
 ---
 
@@ -3854,3 +3856,65 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
 - 复验注意事项：`reanalyze` 每次调用都会把已完成的行重新 armed（幂等语义），所以连续轮询该命令
   会一直打印 `state=pending`；这不是队列停滞。判定是否完成请看 `doc-preview` 输出或下一次 drain 后的终态。
 - 全量重扫未执行：staging 索引是相对压测基线（object_docs=141155 / content_docs=1292979），按约定保留。
+
+## KI-2026-11-18-06 — 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 `permanent`
+
+- 严重性：P2（诊断语义失真 + 正文检索不可达；不崩溃、不产生巨量 I/O）
+- 发现时间：2026-11-18（`parse-failures` 只读枚举）
+- 状态：**已定性，未修改 production code**（修法候选见下，待决策）
+- 现象：`ps.exe index-status` 报 `parse_failures=319`，全部 `class=permanent`。
+  枚举后发现其中 **120 条（37.6%）文件体积 > 25 MiB**，按代码推断不是文件损坏，
+  而是被本地读取上限截断后仍交给容器解析器导致的解析失败。
+- 证据（`documents/UAT/2026-11-18/UAT_ParseFailures_Triage_2026-11-18.md`）：
+  - 319 行 = root #9 `z:\OneDrive\` 318 行 + root #10 损坏探针 1 行；
+  - 扩展名：`.pdf` 275、`.xlsx` 17、`.pptx` 16、`.docx` 11；
+  - 体积：> 25 MiB 120 条（103 pdf / 16 pptx / 1 xlsx）、0 字节 7 条（全部 docx）、
+    其余 192 条在 25 MiB 以内；
+  - `.pptx` 16 条**全部**超限（16/16），与「ZIP 中央目录在尾部」的机制一致；
+  - 319 个路径当前全部存在（`present=true`、`stale=false`），`parser_ver` 均为 3。
+- 根因（逐行核对）：
+  1. `crates/ps-engine/src/content.rs:42` `DEFAULT_MAX_FILE_BYTES = 25 * 1024 * 1024`；
+  2. `content.rs:134 extract()` 以 `take(max_file_bytes + 1)` 读取（`:141`），超限时
+     在 `:146-148` 截断字节，随后仍把截断结果交给 `extract_pdf_text`（`:160`）/
+     `extract_epub`（`:165`）/ `extract_office_sections`（`:172`）；
+  3. `crates/ps-engine/src/pdf.rs:82-97`：只有 `budget == 0` 才返回 `PdfError::Limit`
+     （`:84`），截断路径不经过该分支；`looks_like_pdf` 对前缀成立，随后
+     `Document::load_mem_with_options(strict: true)` 因尾部 xref/trailer 缺失失败，
+     映射为 `PdfError::Parse(_)`；
+  4. `content.rs:91-109 classify_extract_error`：`PdfError::Parse(_) => Permanent`（`:96`），
+     `OfficeError::Corrupt(_) => Permanent`（`:98`）；`Config` 只在真正的 limit 错误上可达；
+  5. `indexer.rs:4014-4066` 失败路径**不比较** `plan.size` 与 `max_file_bytes`，只按错误分类落行。
+- 影响：
+  - `class` 字段失真：数据库把「读不完」写成「永久损坏」，后续自动化与人工诊断都会被误导；
+  - 与 KI-2026-11-16-02 的预览侧降级叠加后不自洽：预览文案说「因索引限制或解析失败」，
+    但持久化行仍记 `permanent`；
+  - 正文检索对这批文件不可达（文件名/路径/元数据检索仍可用）。
+- 修法候选（A/B 均**不需重索引**：只改 `ParseFailRecord.class` 的值，不改索引结构）：
+  - **A（最小）**：`extract()` 在 `truncated == true` 且容器解析失败时，把容器错误重映射为
+    「超限」错误（`PdfError::Limit` 或新增等价变体），使 `classify_extract_error` 归 `Config`；
+  - **B**：`indexer.rs:4031` 分类前用 `plan.size > content.max_file_bytes` 直接判 `Config`；
+  - **C**：索引侧双段读取（前缀 + 尾部预算；ZIP 先读中央目录），真正让这批文件可索引；
+    需重新核算 `extract_budget_bytes` 与预览墙钟预算，若提升 `PARSER_VERSION` 则需重索引；
+  - 已核对：`state.rs:448-456 parse_fail_backoff_ms` 对 `Permanent` 与 `Config` 都是
+    7 * 86_400_000 ms，因此 A/B **不会**引发重解析风暴，只是语义修正。
+- 验收要点（AGENTS.md §2/§5）：
+  - 单测覆盖 `25 MiB − 1 / 25 MiB / 25 MiB + 1` × `pdf / office / epub` 三类容器；
+  - 截断且解析失败的容器必须分类为 `Config`；截断但解析成功（linearized PDF）仍保留部分正文；
+  - 重扫后 120 条体积超限行的 `class` 变为 `config`，其余 192 条保持 `permanent`。
+
+## KI-2026-11-18-07 — `reanalyze` 对「重扫成功但正文抽取仍失败」返回 `done`
+
+- 严重性：P3（用户可见语义误导，不损坏数据）
+- 发现时间：2026-11-18（对 root #10 `corrupt-probe.pdf` 做 reanalyze 复验时）
+- 状态：**已记录，未修改**
+- 现象：对故意损坏的 PDF 发起 `ps.exe reanalyze 10 0x...` 得到 `state=done`，
+  但随后 `parse-failures` 仍返回该行（`attempts` 增加），正文仍搜不到。
+- 根因：`crates/ps-engine/src/lib.rs:10272 execute_reanalyze`
+  - `:10296` 只判断 `indexer.force_rescan(file_path)` 的 `Result`；
+  - `force_rescan` 内部走 `extract()`，抽取失败时写回 `ParseFailRecord` 并降级为
+    metadata-only，但**返回 `Ok`**；
+  - 因此 `:10309` 无条件返回 `ReanalyzeOutcome::Done`。
+- 修复方向：让成功语义区分「重扫完成且正文可用」与「重扫完成但抽取仍失败」，后者回
+  `Failed(REANALYZE_ERR_EXTRACT_FAILED)` 或新增 `Partial` 终态；涉及
+  `resolve_reanalyze_target` / `force_rescan` 返回抽取结果的签名变更，需同步单测与
+  `ps.exe reanalyze` 输出文案。
