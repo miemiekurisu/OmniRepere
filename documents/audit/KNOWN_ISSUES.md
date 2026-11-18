@@ -1618,8 +1618,15 @@ no-root mtime-start   avg=18.6ms  min=16.3  max=21.9
 1. `object_docs=2` 塌陷的归因未完成。已确认 `diff_against_state(rows, collect_removes=false)` 不产生任何
    removals、瞬时错误路径不会删除已提交行，因此塌陷来源只能是提交/发布时序或 doctor 读到的实例与
    indexd 不一致；需单独排查。
-2. doctor `files=0` 的显示口径：无活跃扫描时应显示 idle/unknown，而不是 0。
-3. 分阶段进度尚未剥离各阶段分子/分母（与 KI-2026-11-01-01 的后续口径改造一并处理）。
+2. ~~doctor `files=0` 的显示口径~~ —— **已修（2026-11-18）**：`ps-cli format_index_status`
+   不再把 `expected_files == 0` 打印成数字分母。未发布完整普查的 root 显示
+   `expected=unknown`，汇总行显示 `scan expected_total=unsettled unknown_roots=N`
+   （离线 root 除外，仍以 `offline=yes` 表达）。`expected_files == 0` 的既有语义
+   “unknown/truncated/denied/deferred” 未改变，因此不需要 IPC 改版。
+3. ~~分阶段进度尚未剥离各阶段分子/分母~~ —— **已交付（KI-2026-11-08 之后）**：
+   `IndexStatus.heavy_done` / `heavy_pending` / `heavy_in_flight` 提供 heavy 独立分母，
+   GUI `insights/ServiceStatusLine.h` 分别渲染“轻任务进度”和 heavy 进度，任一 backlog
+   不再封顶另一阶段。此处从 KI-16 移除。
 4. staging 二进制尚未重建，尚未在真实 UNC 断连场景复测。
 
 ### 证据来源

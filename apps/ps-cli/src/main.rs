@@ -1173,12 +1173,29 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
     ));
     // Plain sums over the root list: nested roots are counted once per
     // root here, so this is a debug total, not the deduped GUI figure.
-    let expected_total: u64 = status.roots.iter().map(|r| r.expected_files).sum();
     let skipped_total: u64 = status.roots.iter().map(|r| r.skipped_files).sum();
-    out.push_str(&format!(
-        "scan expected_total={} skipped_total={} (roots may nest)\n",
-        expected_total, skipped_total
-    ));
+    // `expected_files == 0` means the root has not published a complete census
+    // yet (unknown, truncated, denied, deferred, or not attached). Summing such
+    // roots as zero produced the KI-2026-11-02-16 "files=0 / expected=0" lie
+    // while a scan was demonstrably still running, so surface it as unsettled
+    // instead of a clean denominator.
+    let unknown_roots = status
+        .roots
+        .iter()
+        .filter(|root| root.expected_files == 0 && !root.offline)
+        .count();
+    if unknown_roots == 0 {
+        let expected_total: u64 = status.roots.iter().map(|r| r.expected_files).sum();
+        out.push_str(&format!(
+            "scan expected_total={} skipped_total={} (roots may nest)\n",
+            expected_total, skipped_total
+        ));
+    } else {
+        out.push_str(&format!(
+            "scan expected_total=unsettled unknown_roots={} skipped_total={} (roots may nest)\n",
+            unknown_roots, skipped_total
+        ));
+    }
     let total_denied: u64 = status
         .roots
         .iter()
@@ -1191,7 +1208,11 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
             if root.needs_reconcile { "yes" } else { "no" },
             if root.watcher_alive { "up" } else { "--" },
             root.indexed_files,
-            root.expected_files,
+            if root.expected_files == 0 && !root.offline {
+                "unknown".to_string()
+            } else {
+                root.expected_files.to_string()
+            },
             root.skipped_files,
             root.permission_denied_skipped,
             root.hash_computes,
@@ -2971,9 +2992,11 @@ mod tests {
         };
         let text = format_index_status(&status);
         assert!(text.contains("denied=0"), "{text}");
-        assert!(text.contains("expected=0 skipped=0"), "{text}");
+        assert!(text.contains("expected=unknown skipped=0"), "{text}");
         assert!(
-            text.contains("scan expected_total=0 skipped_total=0 (roots may nest)"),
+            text.contains(
+                "scan expected_total=unsettled unknown_roots=1 skipped_total=0 (roots may nest)"
+            ),
             "{text}"
         );
         assert!(!text.contains("permission:"), "{text}");
