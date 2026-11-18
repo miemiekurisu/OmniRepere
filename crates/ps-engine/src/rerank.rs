@@ -35,6 +35,31 @@ const MAX_EXT_LEN: usize = 8;
 /// Cap on contiguous CJK runs extracted per query (v2).
 const MAX_SUBSTRINGS: usize = 32;
 
+/// Single-hanzi query shaping (UAT 2026-11-19).
+///
+/// A one-character CJK query is a launcher-style substring probe: the user
+/// expects the files whose NAME is that word first, and every path/body hit
+/// after them. The lexical plane scores every name hit of this shape as one
+/// constant (see `single_cjk_substring_query` in ps-search), so this grader
+/// alone decides the order. Quality is graded from name geometry:
+///
+/// - position: a name that opens with the character beats one that mentions
+///   it halfway through (`中国资本市场...` > `...（中）...`);
+/// - length: a short name is closer to "this file IS 猫.jpg";
+/// - repeats: the character twice is stronger evidence than once;
+/// - cleanliness: CJK chars spaced one per token (`國 産 TS系 列 ...`) are
+///   rename/OCR debris, not a Chinese title.
+///
+/// A hit with no name evidence falls back to `SINGLE_CJK_PATH_ONLY` when the
+/// path contains the character (the file sits in a folder named after the
+/// query) and to 0.0 otherwise. The result is a MULTIPLIER, not an additive
+/// bonus: RRF rank steps are ~1e-4, so a small additive term cannot separate
+/// rows whose fused scores already straddle dozens of rank steps.
+const SINGLE_CJK_SHORT_NAME: f64 = 8.0;
+const SINGLE_CJK_PATH_ONLY: f64 = 0.2;
+const SINGLE_CJK_FLOOR: f64 = 0.55;
+const SINGLE_CJK_SLOPE: f64 = 1.10;
+
 /// Lowercase tokenization: ASCII alphanumeric runs are words, CJK chars
 /// are single-word units. Deterministic, allocation-bounded via caps.
 pub(crate) fn tokens_of(text: &str) -> Vec<String> {
@@ -112,6 +137,75 @@ fn cjk_substrings(query: &str) -> Vec<String> {
     runs
 }
 
+/// The query is exactly one non-ASCII, non-whitespace character. The
+/// `0x2E80` floor is the same CJK-and-neighbours boundary `tokens_of` uses,
+/// so the classifier and the tokenizer agree on "one CJK unit".
+pub(crate) fn single_cjk_char(query: &str) -> Option<char> {
+    let mut chars = query.trim().chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() || ch.is_ascii() || ch.is_whitespace() || (ch as u32) < 0x2E80 {
+        return None;
+    }
+    Some(ch)
+}
+
+/// Fraction of CJK chars delimited by a real whitespace neighbour on BOTH
+/// sides. A normal Chinese title has none (`复旦大学 专利...` keeps 学 next
+/// to 大); space-gridded rename/OCR debris (`國 産 TS系 列 高 顔 値 ...`) is
+/// almost entirely isolated. String boundaries do not count as whitespace,
+/// so a one-character name stays clean.
+fn fragmentation_ratio(name: &str) -> f64 {
+    let mut total = 0usize;
+    let mut isolated = 0usize;
+    let mut previous: Option<char> = None;
+    let mut chars = name.chars().peekable();
+    while let Some(current) = chars.next() {
+        let next = chars.peek().copied();
+        if (current as u32) >= 0x2E80 {
+            total += 1;
+            let before = previous.is_some_and(|c| c.is_whitespace());
+            let after = next.is_some_and(|c| c.is_whitespace());
+            if before && after {
+                isolated += 1;
+            }
+        }
+        previous = Some(current);
+    }
+    if total == 0 {
+        0.0
+    } else {
+        isolated as f64 / total as f64
+    }
+}
+
+/// Quality in 0..=1 for one hit against a single-hanzi query. Pure and
+/// allocation-free; callers cap the name they hand in.
+fn single_cjk_quality(ch: char, name: &str, path: &str) -> f64 {
+    let mut occurrences = 0usize;
+    let mut first_index = None;
+    for (index, candidate) in name.chars().enumerate() {
+        if candidate == ch {
+            occurrences += 1;
+            if first_index.is_none() {
+                first_index = Some(index);
+            }
+        }
+    }
+    let Some(first) = first_index else {
+        return if path.contains(ch) {
+            SINGLE_CJK_PATH_ONLY
+        } else {
+            0.0
+        };
+    };
+    let length = name.chars().count().max(1) as f64;
+    let position = 1.0 - (first as f64 / length);
+    let shortness = SINGLE_CJK_SHORT_NAME / (SINGLE_CJK_SHORT_NAME + length);
+    let repeats = (occurrences as f64).min(3.0) / 3.0;
+    let cleanliness = 1.0 - fragmentation_ratio(name);
+    (0.40 * position + 0.30 * shortness + 0.12 * repeats + 0.18 * cleanliness).clamp(0.0, 1.0)
+}
+
 fn query_features(query: &str) -> QueryFeatures {
     QueryFeatures {
         tokens: tokens_of(query),
@@ -162,6 +256,11 @@ fn name_bonus(features: &QueryFeatures, name: &str) -> f64 {
 /// climb above equal-strength lexical rows (VECTOR_FUSE discipline).
 /// Stable ordering: equal scores keep their pre-rerank order.
 pub(crate) fn rerank_merged(merged: Vec<MergedHit>, query: &str) -> Vec<MergedHit> {
+    // One hanzi has its own grader (see `single_cjk_quality`); every other
+    // shape keeps the v1/v2 token ladder unchanged.
+    if let Some(ch) = single_cjk_char(query) {
+        return rerank_single_cjk(merged, ch);
+    }
     let anchor = merged.iter().map(|h| h.1.0).fold(0.0f64, f64::max);
     if anchor <= 0.0 {
         return merged;
@@ -176,22 +275,49 @@ pub(crate) fn rerank_merged(merged: Vec<MergedHit>, query: &str) -> Vec<MergedHi
         if *vector_only {
             continue;
         }
-        // Names are display projections and can be long; the cap bounds
-        // the work per hit.
-        let cut = name.char_indices().nth(MAX_NAME_WORDS * 8);
-        let name_view = cut.map_or(name.as_str(), |(i, _)| &name[..i]);
-        let bonus = name_bonus(&features, name_view);
+        let bonus = name_bonus(&features, name_view(name.as_str()));
         if bonus > 0.0 {
             *score += bonus * anchor;
         }
     }
+    sort_merged(&mut merged);
+    merged
+}
+
+/// Single-hanzi ranking: multiplicative quality reweighting (the constants
+/// above explain why additive terms cannot work here).
+fn rerank_single_cjk(merged: Vec<MergedHit>, ch: char) -> Vec<MergedHit> {
+    let anchor = merged.iter().map(|h| h.1.0).fold(0.0f64, f64::max);
+    if anchor <= 0.0 {
+        return merged;
+    }
+    let mut merged = merged;
+    for (_, (score, name, path, vector_only, _evidence)) in merged.iter_mut() {
+        if *vector_only {
+            continue;
+        }
+        let quality = single_cjk_quality(ch, name_view(name.as_str()), path.as_str());
+        *score *= SINGLE_CJK_FLOOR + SINGLE_CJK_SLOPE * quality;
+    }
+    sort_merged(&mut merged);
+    merged
+}
+
+/// Display names are projections and can be long; the cap bounds the work
+/// per hit (MAX_NAME_WORDS words, 8 bytes each, as before).
+fn name_view(name: &str) -> &str {
+    let cut = name.char_indices().nth(MAX_NAME_WORDS * 8);
+    cut.map_or(name, |(i, _)| &name[..i])
+}
+
+/// Score descending, then object id: deterministic for equal scores.
+fn sort_merged(merged: &mut [MergedHit]) {
     merged.sort_by(|a, b| {
         b.1.0
             .partial_cmp(&a.1.0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.cmp(&b.0))
     });
-    merged
 }
 
 #[cfg(test)]
@@ -336,10 +462,145 @@ mod tests {
     }
 
     #[test]
-    fn single_cjk_char_query_keeps_v1_exact_signal() {
-        let merged = vec![hit(1, 1.0, "斑马.png", false)];
-        let ranked = rerank_merged(merged, "斑");
-        assert!((ranked[0].1.0 - 1.05).abs() < 1e-12);
+    fn single_cjk_char_detection_boundaries() {
+        assert_eq!(single_cjk_char("猫"), Some('猫'));
+        assert_eq!(single_cjk_char("  猫  "), Some('猫')); // trimmed
+        assert_eq!(single_cjk_char("猫狗"), None);
+        assert_eq!(single_cjk_char("猫 狗"), None);
+        assert_eq!(single_cjk_char("cat"), None);
+        assert_eq!(single_cjk_char("c"), None);
+        assert_eq!(single_cjk_char(""), None);
+        assert_eq!(single_cjk_char("   "), None);
+        assert_eq!(single_cjk_char("1"), None);
+        assert_eq!(single_cjk_char("猫猫"), None);
+    }
+
+    #[test]
+    fn single_cjk_char_query_rewards_name_evidence_over_body_noise() {
+        // Every name hit arrives with one identical constant score from the
+        // lexical plane, so only the grader decides.
+        let merged = vec![
+            hit(1, 1.0, "orig_dict.txt", false), // char only in the body
+            hit(2, 1.0, "柚子猫.mp4", false),
+        ];
+        let ranked = rerank_merged(merged, "猫");
+        assert_eq!(ranked[0].0, 2);
+        assert_eq!(ranked[1].0, 1);
+        // The body-only row is damped, never dropped (SINGLE_CJK_FLOOR).
+        assert!((ranked[1].1.0 - SINGLE_CJK_FLOOR).abs() < 1e-12);
+    }
+
+    #[test]
+    fn single_cjk_char_query_prefers_leading_char_in_short_name() {
+        // UAT: "中" used to surface a rename-debris TS file first.
+        let merged = vec![
+            hit(
+                1,
+                1.0,
+                "guochan2048.com-[原创]03母狗情趣内衣（中）（已更新） - 副本.ts",
+                false,
+            ),
+            hit(2, 1.0, "中国资本市场的中长期动量研究.pdf", false),
+        ];
+        let ranked = rerank_merged(merged, "中");
+        assert_eq!(ranked[0].0, 2);
+    }
+
+    #[test]
+    fn single_cjk_char_query_demotes_space_gridded_names() {
+        // UAT: "大" used to surface a per-char space-gridded TS name first.
+        let merged = vec![
+            hit(
+                1,
+                1.0,
+                "國 産 TS系 列 高 顔 值 的 人 妖 姐 姐 在 直 播 平 台 叫 上 閨 蜜 一 起 上 演 3P互 操 大 秀.mp4",
+                false,
+            ),
+            hit(2, 1.0, "复旦大学 专利共同申请协议.docx", false),
+        ];
+        let ranked = rerank_merged(merged, "大");
+        assert_eq!(ranked[0].0, 2);
+    }
+
+    #[test]
+    fn single_cjk_char_query_prefers_name_over_path_only() {
+        let mut path_only = hit(1, 1.0, "unrelated.mp4", false);
+        path_only.1.2 = "/p/猫乐多/unrelated.mp4".to_owned();
+        let mut name_hit = hit(2, 1.0, "柚子猫.mp4", false);
+        name_hit.1.2 = "/p/other/柚子猫.mp4".to_owned();
+        let ranked = rerank_merged(vec![path_only, name_hit], "猫");
+        assert_eq!(ranked[0].0, 2);
+        // Path-only evidence is graded, not discarded: it keeps the
+        // floor-plus-path multiplier, which sits below a name hit.
+        let expected = SINGLE_CJK_FLOOR + SINGLE_CJK_SLOPE * SINGLE_CJK_PATH_ONLY;
+        assert!((ranked[1].1.0 - expected).abs() < 1e-12);
+        assert!(ranked[1].1.0 > 0.0 && ranked[1].1.0 < ranked[0].1.0);
+    }
+
+    #[test]
+    fn single_cjk_char_query_counts_repeats() {
+        let merged = vec![
+            hit(1, 1.0, "猫好爽.mp4", false),
+            hit(2, 1.0, "猫猫好爽.mp4", false),
+        ];
+        let ranked = rerank_merged(merged, "猫");
+        assert_eq!(ranked[0].0, 2); // equal length/position; two hits win
+    }
+
+    #[test]
+    fn single_cjk_char_query_is_bounded_and_keeps_every_row() {
+        let merged = vec![
+            hit(1, 1.0, "猫.txt", false),
+            hit(2, 1.0, "noise.txt", false),
+        ];
+        let ranked = rerank_merged(merged, "猫");
+        assert_eq!(ranked.len(), 2);
+        // Ideal-name multiplier is SINGLE_CJK_FLOOR + SINGLE_CJK_SLOPE.
+        assert!(ranked[0].1.0 > 1.0);
+        assert!(ranked[0].1.0 <= SINGLE_CJK_FLOOR + SINGLE_CJK_SLOPE + 1e-12);
+        assert!(ranked[1].1.0 > 0.0);
+    }
+
+    #[test]
+    fn single_cjk_char_query_zero_anchor_short_circuits() {
+        let merged = vec![hit(1, 0.0, "猫.txt", false)];
+        let ranked = rerank_merged(merged.clone(), "猫");
+        assert_eq!(ranked, merged);
+    }
+
+    #[test]
+    fn single_cjk_char_query_stable_ties_for_equal_quality() {
+        let merged = vec![
+            hit(9, 1.0, "noise-a.txt", false),
+            hit(3, 1.0, "noise-b.txt", false),
+        ];
+        let ranked = rerank_merged(merged, "猫");
+        assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [3, 9]);
+    }
+
+    #[test]
+    fn fragmentation_ratio_boundaries() {
+        assert_eq!(fragmentation_ratio(""), 0.0);
+        assert_eq!(fragmentation_ratio("猫"), 0.0);
+        assert_eq!(fragmentation_ratio("猫乐多"), 0.0);
+        assert_eq!(fragmentation_ratio("复旦大学 专利"), 0.0);
+        assert!(fragmentation_ratio("國 産 系 列 高") > 0.5);
+        assert!((fragmentation_ratio("猫 猫 猫") - 1.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn single_cjk_quality_boundaries() {
+        // No evidence at all.
+        assert_eq!(single_cjk_quality('猫', "report.txt", "/p/report.txt"), 0.0);
+        // Path-only evidence is a fixed small quality.
+        assert_eq!(
+            single_cjk_quality('猫', "report.txt", "/p/猫/report.txt"),
+            SINGLE_CJK_PATH_ONLY
+        );
+        // Ideal name saturates the top of the range.
+        let best = single_cjk_quality('猫', "猫.txt", "/p/猫.txt");
+        assert!((0.0..=1.0).contains(&best));
+        assert!(best > 0.7);
     }
 
     #[test]

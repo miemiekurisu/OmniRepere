@@ -1525,6 +1525,36 @@ fn rrf_contribution(rrf_k: f64, rank: usize) -> f64 {
     1.0 / (rrf_k + rank as f64)
 }
 
+/// UAT 2026-11-19: field-aware fusion weight for the A.5.2 RRF merge.
+///
+/// RRF is rank-only: without a weight, a body match at content rank 1 and a
+/// file-name match at object rank 1 both contribute `1/(k+1)`, so a dictionary
+/// entry or an ASR caption that merely mentions the query can outrank files
+/// whose NAME contains it -- the exact failure single-hanzi queries exposed.
+/// The planar BM25 boosts only order rows *inside* a plane; folding their
+/// square root into the contribution carries the same intent across planes
+/// while damping a 5x name boost to a ~2.2x fusion weight instead of letting
+/// it swamp the semantic channel.
+///
+/// `scale` is the strongest configured boost across both planes, so the best
+/// evidenced field keeps weight 1.0 and nothing is globally inflated. A hit
+/// with no recognized field keeps the neutral 1.0 (pre-existing behaviour).
+fn fusion_weight(scale: f64, weight: f64) -> f64 {
+    if scale <= 0.0 || weight <= 0.0 {
+        return 1.0;
+    }
+    (weight / scale).sqrt()
+}
+
+/// Strongest configured boost among the fields that actually matched, or 0.0
+/// when no configured field matched (the caller then uses the neutral 1.0).
+fn matched_weight(boosts: &HashMap<LexicalField, f64>, matched: &[LexicalField]) -> f64 {
+    matched
+        .iter()
+        .filter_map(|field| boosts.get(field).copied())
+        .fold(0.0f64, f64::max)
+}
+
 /// CJK ideograph ranges that count as natural-language evidence (BMP main
 /// block, extension A, compatibility ideographs).
 fn is_cjk_char(ch: char) -> bool {
@@ -5731,6 +5761,16 @@ impl Engine {
         // OCR text is calibrated search text (ADR-MODEL-002): neutral 1.0
         // boost — the concept lever applies to concept aliases only.
         content_boosts.insert(LexicalField::Ocr, self.ranking.content_ocr_boost);
+        // Cross-plane fusion scale and per-field weights (see
+        // `fusion_weight`): computed before the plane requests consume the
+        // maps, and only two-or-three entries each, so the clone is trivial.
+        let fusion_scale = object_boosts
+            .values()
+            .chain(content_boosts.values())
+            .copied()
+            .fold(0.0f64, f64::max);
+        let object_weights = object_boosts.clone();
+        let content_weights = content_boosts.clone();
         let cancel_for_plane = cancel.map(Arc::clone);
         let object_request = LexicalRequest {
             query: query.to_owned(),
@@ -5847,7 +5887,8 @@ impl Engine {
                 .saturating_add(content_result.hits.len()),
         );
         for (rank, hit) in object_result.hits.iter().enumerate() {
-            let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1);
+            let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1)
+                * fusion_weight(fusion_scale, matched_weight(&object_weights, &hit.matched));
             rrf.entry(hit.object_id.0)
                 .and_modify(|row| row.0 += contrib)
                 .or_insert_with(|| (contrib, hit.name.clone(), hit.path.clone()));
@@ -5878,7 +5919,8 @@ impl Engine {
             row.absorb(hit);
         }
         for (object_id, row) in content_fold {
-            let contrib = rrf_contribution(self.ranking.rrf_k, row.rank);
+            let contrib = rrf_contribution(self.ranking.rrf_k, row.rank)
+                * fusion_weight(fusion_scale, matched_weight(&content_weights, &row.fields));
             rrf.entry(object_id)
                 .and_modify(|row| row.0 += contrib)
                 .or_insert((contrib, row.name, row.path));

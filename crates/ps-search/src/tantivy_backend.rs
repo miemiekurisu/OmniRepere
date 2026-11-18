@@ -821,17 +821,25 @@ fn field_clause(
                 term_query(word_field, &tokens[0])
             }
             LexicalField::Name | LexicalField::Path => {
-                let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![
-                    (Occur::Should, term_query(word_field, &tokens[0])),
-                    (Occur::Should, term_query(ngram_field, &tokens[0])),
-                ];
                 // One hanzi has no word-token boundary to hit (the whole CJK
-                // run is one token) and sits below the ngram floor, so add
-                // the regex substring clause for it (ADR-SEARCH-001 addendum).
-                if let Some(regex) = single_cjk_substring_query(word_field, &tokens[0]) {
-                    clauses.push((Occur::Should, regex));
+                // run is one token) and sits below the ngram floor, so the
+                // regex substring clause is the only clause that can find it
+                // (ADR-SEARCH-001 addendum). It is scored as a CONSTANT on
+                // purpose: when the same hanzi also happens to be its own
+                // token (`國 産 TS系 列 ... 大 秀`) BM25 handed that row a
+                // 2-4x boost over a hanzi embedded in a run (`复旦大学`), so
+                // rename/OCR debris outranked real names (UAT 2026-11-19).
+                // Ordering for this query shape is the rerank's job
+                // (`rerank::single_cjk_quality`), not BM25's. The ngram
+                // clause cannot match: its floor is MIN_NGRAM >= 2.
+                match single_cjk_substring_query(word_field, &tokens[0]) {
+                    Some(regex) => Box::new(ConstScoreQuery::new(regex, 1.0)),
+                    None => Box::new(BooleanQuery::new(vec![
+                        (Occur::Should, term_query(word_field, &tokens[0])),
+                        (Occur::Should, term_query(ngram_field, &tokens[0])),
+                    ]
+                        as Vec<(Occur, Box<dyn Query>)>)),
                 }
-                Box::new(BooleanQuery::new(clauses))
             }
             LexicalField::SourceOcr
             | LexicalField::SourceAsr
