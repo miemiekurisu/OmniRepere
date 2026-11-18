@@ -58,7 +58,7 @@
 | KI-2026-11-18-02 | ASR 歌曲切片质量门失败（60s 器乐前奏仅出 4 字符） | P2 | 已澄清并改写为质量基线（2026-11-18，见同节「结论」） |
 | KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | 已记录（未修改） |
 | KI-2026-11-18-03 | staged 监控脚本把日志历史记录计入本次采样窗口 | P2 | 已修复（2026-11-18，`errors.csv` 增加 `in_window_count`，见同节「修复记录」） |
-| KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | 已定性，修法待决策（2026-11-18，见同节） |
+| KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | **已修复**（2026-11-18，采用方案 A，见同节） |
 | KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已记录（未修改） |
 
 ---
@@ -3901,6 +3901,24 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
   - 单测覆盖 `25 MiB − 1 / 25 MiB / 25 MiB + 1` × `pdf / office / epub` 三类容器；
   - 截断且解析失败的容器必须分类为 `Config`；截断但解析成功（linearized PDF）仍保留部分正文；
   - 重扫后 120 条体积超限行的 `class` 变为 `config`，其余 192 条保持 `permanent`。
+
+### 修复落地（2026-11-18，方案 A）
+
+- 代码：`crates/ps-engine/src/content.rs`
+  - 新增 `map_capped_parse<T, E>`：当读取被 `max_file_bytes` 截断、且容器解析失败时，
+    把 `PdfError` / `EbookError` / `OfficeError` 统一重映射为 `ContentError::Config`，
+    错误文本保留原解析器信息与上限字节数；未截断时的失败保持原有映射，
+    `classify_extract_error` 仍归 `Permanent`。
+  - 三处调用点（pdf / epub / office）全部经由该 helper；office 分支同时修正了
+    原先误用外层 `truncated` 作为返回值的缺陷，改为使用解析器给出的 `sections_truncated`。
+- 单测（`content::tests`）：
+  - `truncated_container_prefix_failure_is_a_limit_not_corruption` — 截断前缀解析失败 ⇒ `Config`；
+  - `intact_container_corruption_stays_permanent` — 未截断的损坏容器仍 ⇒ `Permanent`；
+  - `raising_the_cap_reads_the_whole_container` — 提高上限后完整读取且 `truncated == false`。
+- 影响范围：只改变已落库 `ParseFailRecord.class` 的取值语义，不改索引结构，
+  **不需要重索引**；已存量的错误分类会在下一次重扫该文件时刷新。
+- 验证：`cargo test -p ps-engine --lib` 1163 通过；`cargo clippy -p ps-engine -D warnings`
+  与 `cargo fmt --all -- --check` 均通过。
 
 ## KI-2026-11-18-07 — `reanalyze` 对「重扫成功但正文抽取仍失败」返回 `done`
 
