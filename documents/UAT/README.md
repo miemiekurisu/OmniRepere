@@ -23,3 +23,18 @@
 BGE 下限 0.60、CLIP 下限 0.30 已固化到 staging `config.toml`；64 MiB 以上大文件按 a 层三要素筛查 +
 b 层头/尾 64 KiB XXH3-128 判定，≤64 MiB 走 BLAKE3；去重隔离 E2E 10 个夹具得到 groups=2 / metas=7，
 与预期一致；索引 `CODEC_VERSION=2` 未变，保留 `object_docs=15525 / content_docs=171420`，无需重索引。
+
+## 2026-11-18 — RC 阶段文档预览、模型通道与 staging 空闲基线
+
+- 文档预览 PR 覆盖：`2026-11-18/UAT_DocPreview_Perf_and_Cancel_2026-11-18.md`
+- 模型通道 6/6 与监控口径：`2026-11-18/UAT_Staging_Models_6of6_and_Monitor_Window_2026-11-18.md`
+- PDF ToUnicode 修复后的空闲基线：`2026-11-18/UAT_Staging_Idle_Monitor_Post_PdfFix_2026-11-18.md`
+- XLSX 单元格锚点：`2026-11-18/UAT_KI13_03_XLSX_Cell_Anchor_2026-11-18.md`
+- 视频关键帧门控：`2026-11-18/UAT_KI_11_01_06_Keyframe_Gate_2026-11-18.md`
+
+要点：仓库 HEAD `3d19a0d`；staging `personal-*` 构建于 11-18 15:44 CST，索引终态 `object_docs=141156 /
+content_docs=1292980 / pending=0 / heavy=0 / census_settled=true`；空闲 188 s 采样中 indexd 单核 0.158%、
+读盘 9.4 KB/s、Private 293.63 MB，queryd 168.26 MB，searchd 2.17 MB；窗口内新增 WARN/ERROR 为 0。
+
+**更正**：`2026-11-16/UAT_DocPreview_PR_Coverage_2026-11-16.md` 曾把 PR-5 的 XLSX 单元格坐标列为 vNext，
+该项已于 2026-11-18 交付（KI-2026-11-13-03，标签改为 `SheetN!<cell>`），以 11-18 报告为准。
