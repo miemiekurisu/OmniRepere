@@ -4,6 +4,51 @@ use serde::Deserialize;
 
 pub const DEFAULT_ENDPOINT_NAME: &str = "personal-searchd.sock";
 pub const MAX_ENDPOINT_NAME_LEN: usize = 200;
+
+/// Historical ingest-plane endpoint (ADR-EXEC-002).
+pub const DEFAULT_INDEXD_ENDPOINT: &str = "personal-indexd";
+/// Suffix that turns a renamed query endpoint into its ingest endpoint.
+pub const INDEXD_ENDPOINT_SUFFIX: &str = "-indexd";
+
+/// Ingest endpoint paired with `query_endpoint`.
+///
+/// KI-2026-11-08-03: the ingest endpoint used to be a compile-time constant,
+/// so two daemons that differed only in `ipc.endpoint_name` still shared one
+/// indexd, and the second instance wrote into the first instance's data dir.
+/// Deriving the name keeps the historical default
+/// (`personal-searchd.sock` -> `personal-indexd`) and gives every renamed
+/// instance its own single writer. The result is bounded by
+/// [`MAX_ENDPOINT_NAME_LEN`] so a path-backed socket on Unix never exceeds the
+/// platform name limit; over-long names are truncated with a stable digest.
+#[must_use]
+pub fn indexd_endpoint_for(query_endpoint: &str) -> String {
+    let trimmed = query_endpoint.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_INDEXD_ENDPOINT.to_owned();
+    }
+    let stem = trimmed
+        .strip_suffix(".sock")
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(trimmed);
+    if stem == "personal-searchd" {
+        return DEFAULT_INDEXD_ENDPOINT.to_owned();
+    }
+    if stem.len() + INDEXD_ENDPOINT_SUFFIX.len() <= MAX_ENDPOINT_NAME_LEN {
+        return format!("{stem}{INDEXD_ENDPOINT_SUFFIX}");
+    }
+    let keep = MAX_ENDPOINT_NAME_LEN.saturating_sub(INDEXD_ENDPOINT_SUFFIX.len() + 1 + 8);
+    let mut head = String::with_capacity(keep);
+    for ch in stem.chars() {
+        if head.len() + ch.len_utf8() > keep {
+            break;
+        }
+        head.push(ch);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(stem, &mut hasher);
+    let digest = std::hash::Hasher::finish(&hasher) as u32;
+    format!("{head}-{digest:08x}{INDEXD_ENDPOINT_SUFFIX}")
+}
 /// Ranking bounds keep pathological configs from disabling fusion or
 /// admitting every semantic row. `k=60` remains the v1 default.
 pub const MIN_RRF_K: f64 = 1.0;
@@ -928,6 +973,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn indexd_endpoint_keeps_historical_default() {
+        assert_eq!(
+            indexd_endpoint_for("personal-searchd.sock"),
+            DEFAULT_INDEXD_ENDPOINT
+        );
+        assert_eq!(
+            indexd_endpoint_for(" personal-searchd.sock "),
+            DEFAULT_INDEXD_ENDPOINT
+        );
+        assert_eq!(indexd_endpoint_for(""), DEFAULT_INDEXD_ENDPOINT);
+        assert_eq!(indexd_endpoint_for("   "), DEFAULT_INDEXD_ENDPOINT);
+        assert_eq!(indexd_endpoint_for(".sock"), ".sock-indexd");
+    }
+
+    #[test]
+    fn indexd_endpoint_derives_from_renamed_query_endpoint() {
+        assert_eq!(
+            indexd_endpoint_for("personal-searchd-dedupe"),
+            "personal-searchd-dedupe-indexd"
+        );
+        assert_eq!(
+            indexd_endpoint_for("personal-searchd-dedupe.sock"),
+            "personal-searchd-dedupe-indexd"
+        );
+        assert_eq!(indexd_endpoint_for("uat-A"), "uat-A-indexd");
+    }
+
+    #[test]
+    fn indexd_endpoint_is_stable_and_distinct_per_name() {
+        let a = indexd_endpoint_for("personal-searchd-a");
+        let b = indexd_endpoint_for("personal-searchd-b");
+        assert_eq!(a, indexd_endpoint_for("personal-searchd-a"));
+        assert_ne!(a, b);
+        assert_ne!(a, DEFAULT_INDEXD_ENDPOINT);
+        assert_ne!(b, DEFAULT_INDEXD_ENDPOINT);
+    }
+
+    #[test]
+    fn indexd_endpoint_bounded_for_max_length_names() {
+        let long = "x".repeat(MAX_ENDPOINT_NAME_LEN);
+        let derived = indexd_endpoint_for(&long);
+        assert!(
+            derived.len() <= MAX_ENDPOINT_NAME_LEN,
+            "len {}",
+            derived.len()
+        );
+        assert!(derived.ends_with(INDEXD_ENDPOINT_SUFFIX));
+        assert_eq!(derived, indexd_endpoint_for(&long));
+
+        let other = format!("{}{}", "x".repeat(MAX_ENDPOINT_NAME_LEN - 1), "y");
+        assert_ne!(derived, indexd_endpoint_for(&other));
+
+        let unicode = "目录".repeat(MAX_ENDPOINT_NAME_LEN);
+        let derived = indexd_endpoint_for(&unicode);
+        assert!(derived.len() <= MAX_ENDPOINT_NAME_LEN);
+        assert!(derived.ends_with(INDEXD_ENDPOINT_SUFFIX));
+    }
+
+    #[test]
+    fn indexd_endpoint_boundary_lengths() {
+        let fits = "y".repeat(MAX_ENDPOINT_NAME_LEN - INDEXD_ENDPOINT_SUFFIX.len());
+        let derived = indexd_endpoint_for(&fits);
+        assert_eq!(derived.len(), MAX_ENDPOINT_NAME_LEN);
+        assert_eq!(derived, format!("{fits}{INDEXD_ENDPOINT_SUFFIX}"));
+
+        let over = "y".repeat(MAX_ENDPOINT_NAME_LEN - INDEXD_ENDPOINT_SUFFIX.len() + 1);
+        let derived = indexd_endpoint_for(&over);
+        assert!(derived.len() <= MAX_ENDPOINT_NAME_LEN);
+        assert!(derived.ends_with(INDEXD_ENDPOINT_SUFFIX));
+    }
     #[test]
     fn index_idle_only_absent_keeps_default_and_explicit_false() {
         assert!(

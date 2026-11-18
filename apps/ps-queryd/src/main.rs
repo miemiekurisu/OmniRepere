@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use tracing::{info, warn};
 
-use ps_engine::{Engine, indexd_endpoint};
+use ps_engine::Engine;
 use ps_ipc::{Handler, IndexAction, IpcError, Request, Response, ServerShutdown, serve_until};
 
 fn init_tracing(config: &ps_config::Config) {
@@ -84,16 +84,19 @@ fn main() -> anyhow::Result<()> {
         lanes.concepts,
     );
     let lane_epoch = Arc::new(std::sync::Mutex::new(0u64));
+    // KI-2026-11-08-03: forward to the ingest plane that belongs to this
+    // instance, never to another instance's single writer.
+    let ingest_endpoint = ps_engine::indexd_endpoint_or(&config.ipc.endpoint_name);
     spawn_lane_seed(
         Arc::clone(&engine),
-        indexd_endpoint(),
+        ingest_endpoint.clone(),
         lanes,
         Arc::clone(&lane_epoch),
     );
     info!(
         version = Engine::version(),
         endpoint = %config.ipc.endpoint_name,
-        indexd_endpoint = indexd_endpoint(),
+        indexd_endpoint = %ingest_endpoint,
         data_dir = %config.data.data_dir.display(),
         "personal-queryd starting (query/process split per ADR-EXEC-002)"
     );
@@ -101,7 +104,7 @@ fn main() -> anyhow::Result<()> {
     let handler = QueryPlaneHandler {
         engine: Arc::clone(&engine),
         shutdown: Arc::clone(&shutdown),
-        ingest_endpoint: indexd_endpoint(),
+        ingest_endpoint,
         lane_epoch,
     };
     let result = serve_until(&config.ipc.endpoint_name, handler, &shutdown);

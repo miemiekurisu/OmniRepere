@@ -2485,19 +2485,27 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P2（多实例 / 测试隔离；正常单实例使用不受影响）
 - 发现时间：2026-11-08 CST
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-18）**，已通过双实例隔离 E2E 验证
 - 现象：用独立 config（`ipc.endpoint_name = "personal-searchd-dedupe"`、独立 `data.data_dir`）
   启动第二个 `personal-searchd` 时，兼容启动器仍按 `ps_engine::indexd_endpoint()` 的默认值
   `personal-indexd` 派生子进程。首个实例的 indexd 已占用该端点，于是第二个实例的
   `wait_for_indexd` 连上的是首个实例的 indexd，索引请求被写入首个实例的数据目录。
-- 证据：2026-11-08 隔离去重 E2E 中，dedupe 实例的 `index-status` 返回
+- 证据（修复前）：2026-11-08 隔离去重 E2E 中，dedupe 实例的 `index-status` 返回
   `root #6 path=Z:\Library\电影\Other\zhcn` 与 `object_docs=15535`，即 staging 索引；
   从 staging 移除误加的 root 后恢复 `object_docs=15525`。
-- 规避（已验证）：启动第二实例前设置 `PS_INDEXD_ENDPOINT=<独立端点>`；
-  设置后 dedupe 实例 `object_docs=10`、staging 保持 15525，完全隔离。
-- 修复方向（未实施）：启动器按 `ipc.endpoint_name` 派生 indexd 端点，
-  例如 `${endpoint_name}-indexd`；或在 config 增加显式 `[ipc] indexd_endpoint` 字段，
-  并保留不带后缀时的默认值以兼容既有部署。
+- 修复实现：新增 `ps_config::indexd_endpoint_for(query_endpoint)` 作为唯一派生规则，
+  历史默认 `personal-searchd.sock` 仍映射为 `personal-indexd`，其他名称派生为
+  `<stem>-indexd`，超长名称按 `MAX_ENDPOINT_NAME_LEN` 截断并追加 8 位稳定摘要。
+  `ps_engine::indexd_endpoint_or(query_endpoint)` 统一“显式 `PS_INDEXD_ENDPOINT` 覆盖优先、
+  空值忽略”的优先级，`ps-daemon` 的等待预算、`spawn_sibling` 注入的子进程环境、
+  `ps-queryd` 的转发目标与 `ps-indexd` 的 bind 端点全部走同一函数，不再有编译期常量分叉。
+- 证据（修复后，2026-11-18，debug 二进制双实例 E2E）：
+  第二实例 `ipc.endpoint_name = "personal-searchd-iso1108"`，派生端点
+  `personal-searchd-iso1108-indexd`；daemon / indexd / queryd 三条日志一致；
+  第二实例 `index-status` 返回 `object_docs=0 content_docs=0`，
+  staging 保持 `object_docs=141155 content_docs=1293415`，互不污染。
+- 兼容性：显式设置 `PS_INDEXD_ENDPOINT` 的部署（含 staging `personal-indexd-staging`）
+  行为不变，三进程均优先使用该覆盖值。
 - 影响面：单实例部署无影响；影响并行测试、双实例对照实验和多用户同机场景。
 
 ## KI-2026-11-09-04 — 轻任务整轮持有 `upsert_lock`，重任务深度分析永远停在 0%

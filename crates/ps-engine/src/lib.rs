@@ -154,12 +154,30 @@ pub const INDEXD_ENDPOINT: &str = "personal-indexd";
 static INDEXD_ENDPOINT_CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 #[must_use]
 pub fn indexd_endpoint() -> String {
-    String::from(INDEXD_ENDPOINT_CELL.get_or_init(|| {
-        std::env::var("PS_INDEXD_ENDPOINT")
-            .ok()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| INDEXD_ENDPOINT.to_owned())
-    }))
+    String::from(
+        INDEXD_ENDPOINT_CELL.get_or_init(|| indexd_endpoint_or(ps_config::DEFAULT_ENDPOINT_NAME)),
+    )
+}
+
+/// Ingest endpoint paired with a query-plane endpoint name.
+///
+/// KI-2026-11-08-03: the ingest endpoint must follow the instance identity.
+/// An explicit `PS_INDEXD_ENDPOINT` (parallel UAT) wins verbatim; otherwise
+/// the name is derived from `query_endpoint`, so a second daemon with its own
+/// `ipc.endpoint_name` can never share the first instance's single writer.
+#[must_use]
+pub fn indexd_endpoint_or(query_endpoint: &str) -> String {
+    indexd_endpoint_with(query_endpoint, std::env::var("PS_INDEXD_ENDPOINT").ok())
+}
+
+/// Environment-free half of [`indexd_endpoint_or`]; kept public so the
+/// precedence rule (explicit override wins, empty override is ignored) is
+/// testable without mutating process-global state.
+#[must_use]
+pub fn indexd_endpoint_with(query_endpoint: &str, env_override: Option<String>) -> String {
+    env_override
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| ps_config::indexd_endpoint_for(query_endpoint))
 }
 /// Hard TextStore budget, shared across every root (doc §37/§52). Bodies
 /// beyond budget are still token-searchable in the inverted index.
@@ -27342,5 +27360,28 @@ mod tests {
             engine.end_preview_token(*request_id, token);
         }
         assert_eq!(preview_registry_live(&engine), 0);
+    }
+
+    #[test]
+    fn indexd_endpoint_with_prefers_explicit_override() {
+        assert_eq!(
+            indexd_endpoint_with(
+                "personal-searchd-staging",
+                Some("personal-indexd-uat-42".to_owned())
+            ),
+            "personal-indexd-uat-42"
+        );
+    }
+
+    #[test]
+    fn indexd_endpoint_with_ignores_empty_override_and_derives() {
+        assert_eq!(
+            indexd_endpoint_with("personal-searchd-staging", Some(String::new())),
+            "personal-searchd-staging-indexd"
+        );
+        assert_eq!(
+            indexd_endpoint_with("personal-searchd.sock", None),
+            INDEXD_ENDPOINT
+        );
     }
 }

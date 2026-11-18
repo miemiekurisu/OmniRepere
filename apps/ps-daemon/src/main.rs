@@ -73,9 +73,18 @@ fn sibling_path(name: &str) -> anyhow::Result<std::path::PathBuf> {
     Ok(path)
 }
 
-fn spawn_sibling(name: &str, config_args: &[std::ffi::OsString]) -> anyhow::Result<Child> {
+fn spawn_sibling(
+    name: &str,
+    config_args: &[std::ffi::OsString],
+    ingest_endpoint: &str,
+) -> anyhow::Result<Child> {
     Command::new(sibling_path(name)?)
         .args(config_args)
+        // KI-2026-11-08-03: the launcher pins the resolved ingest endpoint
+        // for both children, so a second instance with its own
+        // `ipc.endpoint_name` can never attach to the first instance's
+        // indexd (that cross-write silently indexed into the wrong tree).
+        .env("PS_INDEXD_ENDPOINT", ingest_endpoint)
         .spawn()
         .with_context(|| format!("spawn {name}"))
 }
@@ -220,18 +229,22 @@ fn main() -> anyhow::Result<()> {
         );
     }
     let config_args: Vec<_> = std::env::args_os().skip(1).collect();
+    // One resolution for this instance: wait budget, child env and log all
+    // agree, and a differently-configured second launcher resolves a
+    // different endpoint.
+    let ingest_endpoint = ps_engine::indexd_endpoint_or(&config.ipc.endpoint_name);
     let mut children = ChildPair::default();
     let indexd = match start_with_retries(
         INDEXD_START_ATTEMPTS,
         INDEXD_RETRY_BACKOFF,
-        || spawn_sibling(INDEXD_NAME, &config_args),
+        || spawn_sibling(INDEXD_NAME, &config_args, &ingest_endpoint),
         |child, attempt| {
             let timeout = if attempt == 1 {
                 INDEXD_FIRST_READY_TIMEOUT
             } else {
                 INDEXD_RETRY_READY_TIMEOUT
             };
-            wait_for_indexd(child, &ps_engine::indexd_endpoint(), timeout)
+            wait_for_indexd(child, &ingest_endpoint, timeout)
         },
         |mut child| {
             let _ = child.kill();
@@ -247,7 +260,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     children.children.insert(ProcessKind::Indexd, indexd);
-    match spawn_sibling(QUERYD_NAME, &config_args) {
+    match spawn_sibling(QUERYD_NAME, &config_args, &ingest_endpoint) {
         Ok(child) => {
             children.children.insert(ProcessKind::Queryd, child);
         }
@@ -260,7 +273,7 @@ fn main() -> anyhow::Result<()> {
     let pair = Arc::new(Mutex::new(children));
     info!(
         endpoint = %config.ipc.endpoint_name,
-        indexd = ps_engine::indexd_endpoint(),
+        indexd = %ingest_endpoint,
         "personal-searchd compatibility launcher started"
     );
 

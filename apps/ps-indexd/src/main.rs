@@ -153,10 +153,13 @@ fn main() -> anyhow::Result<()> {
         idle_only = config.index.idle_only,
         idle_probe_interval_secs, "idle-only indexing policy seeded"
     );
-    let shutdown = Arc::new(ServerShutdown::for_endpoint(&ps_engine::indexd_endpoint()));
+    // KI-2026-11-08-03: bind the ingest endpoint that belongs to this
+    // instance's query endpoint instead of the historical shared constant.
+    let ingest_endpoint = ps_engine::indexd_endpoint_or(&config.ipc.endpoint_name);
+    let shutdown = Arc::new(ServerShutdown::for_endpoint(&ingest_endpoint));
     info!(
         version = Engine::version(),
-        endpoint = ps_engine::indexd_endpoint(),
+        endpoint = %ingest_endpoint,
         data_dir = %config.data.data_dir.display(),
         "personal-indexd starting (ingest process per ADR-EXEC-002)"
     );
@@ -165,7 +168,7 @@ fn main() -> anyhow::Result<()> {
     let shutdown_for_handler = Arc::clone(&shutdown);
     let engine_for_handler = Arc::clone(&engine);
     let result = serve_until(
-        &ps_engine::indexd_endpoint(),
+        &ingest_endpoint,
         move |request, request_id| {
             // The request-id gateway returns the bounded Start→Lexical→Fused
             // burst for StreamSearch (§7A.3/§38D.1) and a single response
