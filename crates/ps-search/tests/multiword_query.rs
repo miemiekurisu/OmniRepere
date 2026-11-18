@@ -255,11 +255,19 @@ fn verify_backend<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) 
         "a quoted CJK phrase must match the contiguous filename"
     );
 
-    // One hanzi is below MIN_NGRAM on purpose (doc A.5.4): it is too noisy
-    // for a name/path substring match, quoted or not.
-    assert!(
-        search(&backend, "\"季\"", true).is_empty(),
-        "a single CJK character must not match whole filenames"
+    // A lone hanzi sits below MIN_NGRAM, and `ps_simple` keeps a CJK run as
+    // one word token, so it used to be unreachable on the name/path plane.
+    // It is now answered by word-field substring containment (tantivy
+    // RegexQuery, memory `contains`), quoted or not: all three 季 names hit.
+    assert_eq!(
+        sorted(search(&backend, "\"季\"", true)),
+        vec![10, 11, 12],
+        "a single CJK character must match filenames containing it"
+    );
+    assert_eq!(
+        sorted(search(&backend, "季", true)),
+        vec![10, 11, 12],
+        "the unquoted single hanzi must match the same docs as the quoted form"
     );
 
     // An empty quoted phrase has no term to match; the lexer rejects it

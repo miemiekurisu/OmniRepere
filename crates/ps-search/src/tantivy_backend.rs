@@ -25,7 +25,7 @@ use tantivy::index::{SegmentId as TantivySegmentId, SegmentMeta};
 use tantivy::indexer::{LogMergePolicy, MergeCandidate, MergePolicy, NoMergePolicy};
 use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, EmptyQuery, FuzzyTermQuery, Occur,
-    PhraseQuery, Query, RangeQuery, TermQuery,
+    PhraseQuery, Query, RangeQuery, RegexQuery, TermQuery,
 };
 use tantivy::schema::{
     IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions,
@@ -768,6 +768,32 @@ fn has_non_ascii(tokens: &[String]) -> bool {
     tokens.iter().any(|tk| !tk.is_ascii())
 }
 
+/// Single non-ASCII character (one hanzi, kana, hangul syllable ...) matched
+/// as a substring of a word field. `ps_simple` keeps a whole CJK run as one
+/// token, so a hanzi can never be a token of `猫狗.jpg`, and the substring
+/// flank starts at `MIN_NGRAM == 2`. Widening the ngram dictionary would
+/// require a full reindex (forbidden by the beta release rules); a regex over
+/// the existing word dictionary needs none. Measured on the live 1.29M-doc
+/// staging index: 12-22 ms per field versus 117-400 ms for the ngram fields,
+/// and the match set is identical for a CJK run, because such a run is one
+/// token that contains the character.
+///
+/// The pattern is built from exactly ONE non-ASCII character, so no regex
+/// metacharacter can appear. `None` means "not this shape" (ASCII, or more
+/// than one char) and the caller keeps its existing clauses.
+fn single_cjk_substring_query(
+    field: tantivy::schema::Field,
+    token: &str,
+) -> Option<Box<dyn Query>> {
+    if token.chars().count() != 1 || token.is_ascii() {
+        return None;
+    }
+    let pattern = format!(".*{token}.*");
+    RegexQuery::from_pattern(&pattern, field)
+        .ok()
+        .map(|query| Box::new(query) as Box<dyn Query>)
+}
+
 /// Per-field OR clause with the caller's boost folded in. Clause respects
 /// per-field capabilities: Extension is a raw single-term filter (no
 /// phrase/positions); Body is word-level only; Name/Path have dual simple
@@ -794,11 +820,19 @@ fn field_clause(
             LexicalField::Body | LexicalField::Section | LexicalField::Ocr => {
                 term_query(word_field, &tokens[0])
             }
-            LexicalField::Name | LexicalField::Path => Box::new(BooleanQuery::new(vec![
-                (Occur::Should, term_query(word_field, &tokens[0])),
-                (Occur::Should, term_query(ngram_field, &tokens[0])),
-            ]
-                as Vec<(Occur, Box<dyn Query>)>)),
+            LexicalField::Name | LexicalField::Path => {
+                let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![
+                    (Occur::Should, term_query(word_field, &tokens[0])),
+                    (Occur::Should, term_query(ngram_field, &tokens[0])),
+                ];
+                // One hanzi has no word-token boundary to hit (the whole CJK
+                // run is one token) and sits below the ngram floor, so add
+                // the regex substring clause for it (ADR-SEARCH-001 addendum).
+                if let Some(regex) = single_cjk_substring_query(word_field, &tokens[0]) {
+                    clauses.push((Occur::Should, regex));
+                }
+                Box::new(BooleanQuery::new(clauses))
+            }
             LexicalField::SourceOcr
             | LexicalField::SourceAsr
             | LexicalField::SourceImageSemantic => return None,
@@ -1103,8 +1137,9 @@ fn compile_phrase(
     // (`ps_simple`), so a per-character phrase can never match there and
     // `"季度报告"` would silently return nothing. Contiguity is expressed by
     // the substring n-gram field with the exact concatenated query instead —
-    // the same rule the unquoted CJK path uses (ADR-SEARCH-001), including
-    // the `MIN_NGRAM` floor that keeps one hanzi from matching every name.
+    // the same rule the unquoted CJK path uses (ADR-SEARCH-001). A lone
+    // hanzi sits below the ngram floor and uses the word-field regex
+    // substring clause (ADR-SEARCH-001 addendum) instead of being dropped.
     let cjk_concat = tokens
         .iter()
         .any(|tk| !tk.is_ascii())
@@ -1120,9 +1155,15 @@ fn compile_phrase(
             LexicalField::Name | LexicalField::Path => match &cjk_concat {
                 Some(concat) => {
                     if concat.chars().count() < MIN_NGRAM {
-                        continue;
+                        // `cjk_concat` is Some only when a token is
+                        // non-ASCII, so a one-char concat is a lone hanzi.
+                        match single_cjk_substring_query(word_field, concat) {
+                            Some(query) => query,
+                            None => continue,
+                        }
+                    } else {
+                        term_query(ngram_field, concat)
                     }
-                    term_query(ngram_field, concat)
                 }
                 None => phrase_query(word_field, &tokens),
             },

@@ -164,10 +164,73 @@ fn cjk_bigram_precision<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalEr
         !ids.contains(&ObjectId(41)),
         "non-contiguous (大学北京) must NOT match the 北京大学 phrase: {ids:?}"
     );
-    // single-char CJK now misses the name/path substring flank, but body
-    // per-char unigrams still recall the char (bigram did not remove them).
+    // Single-char CJK on the body plane: per-char unigrams still recall the
+    // char (the bigram bonus never affects match/no-match). The name/path
+    // plane for a lone hanzi is pinned by `single_cjk_name_substring`.
     let single = backend.search(&request("图", 10)).unwrap();
     assert!(single.hits.iter().any(|h| h.object_id == ObjectId(40)));
+}
+
+/// ADR-SEARCH-001 addendum: a lone hanzi is a legal query. `ps_simple` keeps
+/// a CJK run as ONE word token and the substring flank starts at
+/// `MIN_NGRAM == 2`, so before this rule `猫` could not reach `猫狗合影.jpg` at all.
+/// Name/Path answer it by substring containment (tantivy: `RegexQuery(".*X.*")`
+/// over the word field; memory: `contains`). The ASCII floor is untouched:
+/// a lone `c` must still miss `cat.jpg`.
+fn single_cjk_name_substring<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-singlecjk")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(60, &[(LexicalField::Name, "猫狗合影.jpg".into())])),
+            IndexOp::Upsert(doc(61, &[(LexicalField::Name, "小狗散步.mp4".into())])),
+            IndexOp::Upsert(doc(62, &[(LexicalField::Name, "全家福.jpg".into())])),
+            // Hanzi only in the path: the path plane must match it too.
+            IndexOp::Upsert(doc(
+                64,
+                &[
+                    (LexicalField::Name, "IMG_0001.jpg".into()),
+                    (LexicalField::Path, "D:/宠物/猫/IMG_0001.jpg".into()),
+                ],
+            )),
+            // Body-only hit: the per-char unigram plane must keep working.
+            IndexOp::Upsert(doc(65, &[(LexicalField::Body, "这里有猫".into())])),
+            // ASCII control: a lone `c` must stay below the substring floor.
+            IndexOp::Upsert(doc(66, &[(LexicalField::Name, "cat.jpg".into())])),
+        ])
+        .unwrap();
+
+    fn ids<B: SearchBackend>(backend: &B, query: &str) -> Vec<u64> {
+        let mut ids: Vec<u64> = backend
+            .search(&request(query, 10))
+            .unwrap_or_else(|error| panic!("search of {query:?} failed: {error:?}"))
+            .hits
+            .iter()
+            .map(|hit| hit.object_id.0)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    assert_eq!(
+        ids(&backend, "猫"),
+        vec![60, 64, 65],
+        "one hanzi reaches name, path and body"
+    );
+    assert_eq!(
+        ids(&backend, "狗"),
+        vec![60, 61],
+        "one hanzi matches every file name containing it"
+    );
+    assert_eq!(
+        ids(&backend, "猫狗"),
+        vec![60],
+        "a two-hanzi substring keeps its existing semantics"
+    );
+    assert_eq!(
+        ids(&backend, "c"),
+        Vec::<u64>::new(),
+        "a lone ASCII character must stay below the ngram floor"
+    );
 }
 
 fn phrase_requires_contiguous_text<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
@@ -1026,6 +1089,11 @@ macro_rules! contract_suite {
             #[test]
             fn cjk_bigram_precision() {
                 super::cjk_bigram_precision::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn single_cjk_name_substring() {
+                super::single_cjk_name_substring::<$backend>(<$backend>::open);
             }
 
             #[test]

@@ -36,8 +36,13 @@ pub fn tokenize(text: &str) -> Vec<String> {
 }
 
 /// Minimum CJK/substring n-gram length for the Name/Path substring flank
-/// (doc 附录 A.5.4: `min_gram` 1→2). A single character is too noisy to
-/// substring-match filenames, so it is no longer indexed or matched there.
+/// (doc 附录 A.5.4: `min_gram` 1→2). A single ASCII character is too noisy
+/// to substring-match filenames (`p` must not hit `presentation`), so it is
+/// neither indexed nor matched there. A single non-ASCII character is NOT
+/// excluded: `ps_simple` keeps a whole CJK run as one token, so a hanzi can
+/// never be a token and would otherwise be unreachable; both backends answer
+/// it by substring containment (tantivy: word-field `RegexQuery`), pinned by
+/// ADR-SEARCH-001 addendum.
 pub const MIN_NGRAM: usize = 2;
 
 /// Longest indexed substring n-gram. Mirrors the tantivy `ps_ngram`
@@ -287,11 +292,17 @@ impl MemoryBackend {
                 && query_tokens.len() == 1
                 && query_tokens[0].chars().count() < MIN_NGRAM
             {
-                // A.5.4 min_gram 1→2: a single character is no longer
-                // indexed on the name/path substring flank, so it must not
-                // match there either. Multi-character CJK/ASCII substrings
-                // keep working via `contains`.
-                false
+                // A.5.4 min_gram 1→2 keeps the ngram flank at two chars, so
+                // a lone ASCII character must not match ("p" must never hit
+                // "presentation"). A lone CJK hanzi is a different case:
+                // `ps_simple` keeps a whole CJK run as ONE word token, so
+                // "猫" can never be a token of "猫狗.jpg" and was silently
+                // unreachable. One character is the smallest meaningful CJK
+                // query, so answer it by substring containment - the exact
+                // analogue of the tantivy `RegexQuery(".*X.*")` over the
+                // word field (ADR-SEARCH-001 addendum). Multi-character
+                // substrings and the ASCII floor are unchanged.
+                !query_tokens[0].is_ascii() && text_lower.contains(query_tokens[0].as_str())
             } else if matches!(field, LexicalField::Name | LexicalField::Path)
                 && query_tokens.len() == 1
             {
@@ -539,10 +550,11 @@ impl MemoryBackend {
         }
         let mut total = 0.0f64;
         let mut matched: Vec<LexicalField> = Vec::new();
-        // Name/path hold no per-character index; a lone hanzi sits below
-        // MIN_NGRAM by design (doc A.5.4), so the reference must not match a
-        // whole filename on one character here either.
-        let single_cjk = tokens.len() < MIN_NGRAM && tokens.iter().any(|tk| !tk.is_ascii());
+        // A lone hanzi sits below MIN_NGRAM and `ps_simple` keeps a CJK run
+        // as one word token, so a token-window phrase can never match it.
+        // Answer it with substring containment on name/path - the same rule
+        // as the unquoted single-hanzi arm and tantivy's RegexQuery.
+        let single_cjk = tokens.len() == 1 && !tokens[0].is_ascii();
         for field in [
             LexicalField::Name,
             LexicalField::Path,
@@ -551,6 +563,15 @@ impl MemoryBackend {
             LexicalField::Ocr,
         ] {
             if single_cjk && matches!(field, LexicalField::Name | LexicalField::Path) {
+                let Some(text) = field_terms(doc, field) else {
+                    continue;
+                };
+                if !text.to_lowercase().contains(tokens[0].as_str()) {
+                    continue;
+                }
+                let boost = self_boost(request, field);
+                total += boost;
+                matched.push(field);
                 continue;
             }
             let Some(text) = field_terms(doc, field) else {
@@ -655,7 +676,9 @@ pub fn name_path_term_match_with_terms(
         ((MIN_NGRAM..=MAX_NGRAM).contains(&length) && text_lower.contains(concat.as_str()))
             || terms.iter().any(|term| term == &concat)
     } else if tokens.len() == 1 && tokens[0].chars().count() < MIN_NGRAM {
-        false
+        // Lone hanzi: substring containment (tantivy RegexQuery analogue).
+        // A lone ASCII char stays rejected by the ngram floor.
+        !tokens[0].is_ascii() && text_lower.contains(tokens[0].as_str())
     } else {
         tokens.iter().all(|token| {
             (token.chars().count() >= MIN_NGRAM
@@ -1060,8 +1083,15 @@ mod tests {
     }
 
     #[test]
-    fn name_single_char_misses_after_min_gram_two() {
-        assert!(try_match(&doc(LexicalField::Name, "北京大学.txt"), &req("北")).is_none());
+    fn name_single_hanzi_matches_by_containment() {
+        // ADR-SEARCH-001 addendum: a lone hanzi has no word-token boundary to
+        // hit (`ps_simple` keeps a CJK run whole), so substring containment
+        // answers it. Every name containing it matches; a missing one does not.
+        assert!(try_match(&doc(LexicalField::Name, "北京大学.txt"), &req("北")).is_some());
+        assert!(try_match(&doc(LexicalField::Name, "北京大学.txt"), &req("学")).is_some());
+        assert!(try_match(&doc(LexicalField::Name, "北京大学.txt"), &req("南")).is_none());
+        // The ASCII floor is untouched: one ASCII char stays below MIN_NGRAM.
+        assert!(try_match(&doc(LexicalField::Name, "cat.jpg"), &req("c")).is_none());
     }
 
     #[test]
