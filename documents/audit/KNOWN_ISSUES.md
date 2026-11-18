@@ -3655,3 +3655,40 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 
 - 对已完成对象连续调用只读查询 N 次，`index-status` 的 `heavy_done` / 队列深度不变化；
 - 只读查询仍能返回 `state=done|failed|absent` 与 `error_code`。
+
+## KI-2026-11-18-02 — ASR 歌曲切片质量门测试失败（60s 歌曲仅出 4 个字符）
+
+- 严重性：P2（歌曲/音乐类音频的语义搜索召回可能显著低于语音）
+- 发现时间：2026-11-18 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+真实 Dolphin 集成测试 `crates/ps-asr/tests/integration.rs::transcribes_real_song_slice_60s`
+（`PS_ASR_DOLPHIN_DIR=_tmp/models/dolphin`、`SHERPA_ONNX_DLL_DIR=_tmp/runtime/sherpa`、
+`cargo test --release -p ps-asr --test integration`）本次实测：
+
+- `song60s.wav` 60 s → `text="静くやつ"`（4 字符），断言要求 `> 40` 字符 → FAILED；
+- 同批 `vocal02/vocal05/vocal13` 60 s 切片分别输出 72 / 84 / 47 字符，`vocal13` 为 47；
+- 语音对照 `speech_zh.wav` 5 s → `"对我做了介绍哈那么我想说的是呢大家如果对我的研究感兴趣呢。"`，
+  `transcribes_reference_chinese_wav_with_timestamps` 通过；
+- `decodes_real_flac_24bit_48k_then_transcribes`、`missing_dll_dir_is_structured_not_found`、
+  `corrupt_onnx_*` 均通过。
+
+### 影响
+
+- 歌曲/音乐类文件的 ASR 文本可能极短，语义搜索与字幕预览对这类媒体基本失效；
+- 该测试为既有 fixture 期望，失败原因（音频段几乎无唱词 / 模型对歌声识别弱 / VAD 窗口切分）
+  尚未区分，不能直接改断言掩盖。
+
+### 修复方向
+
+1. 对该 `song60s.wav` 做人工核对：确认 60 s 窗口内是否真的有可识别唱词；
+2. 若确有唱词，比较“直接 60 s 送入”与“VAD 分段后逐窗送入”的差异，定位是模型能力还是切分问题；
+3. 若确认是模型能力限制，改写断言为可接受的区间并在 UAT 报告标注歌曲检索的实测召回边界；
+4. 歌曲/音乐类媒体的 ASR lane 结果需要与语音类分开报告质量指标。
+
+### 验收要点
+
+- 歌曲切片测试在固定 fixture 上稳定通过或改为“质量基线”记录（不静默 skip）；
+- 语音类与歌曲类分别给出字符数、耗时与可搜索性结论。
