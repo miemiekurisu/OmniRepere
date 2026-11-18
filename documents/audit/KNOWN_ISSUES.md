@@ -3833,3 +3833,24 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
 - 合规 ToUnicode 的既有文档输出不变；
 - 预算边界下原行为不变；
 - 重扫后 `Could not parse the encoding` WARN 数量应显著下降。
+### staging 端到端复验（2026-11-18，未全量重扫）
+
+- 构建：`tools/gui-verify/Build-Staging.ps1 -Configuration Release -SkipGui`，`personal-indexd.exe` 42238464 字节，HEAD `d0314b3`。
+- 新会话（07:45Z 起）`indexd.log` 中 `Could not parse the encoding` 新增 **0 条**；历史累计 7629 条、今日 5365 条全部落在修复前会话（最后一条 06:51:29Z）。告警归因成立。
+- `doc-preview` 同一真实文件四页（首次调用含冷启动）：
+
+| locator | 修复前 | 修复后 | source | 内容 |
+|---|---|---|---|---|
+| page:1 | 2176 ms | 1198 ms | `BodyPrefix` | 正确（见下条刷新） |
+| page:2 | 2176 ms | 1495 ms（p50 1390.9） | `Reparse` | `Applied Deep Learning with Python` / scikit-learn… / Alex Galea Luis Capelo |
+| page:17 | 1034 ms | 755 ms（p50 581.9） | `Reparse` | `Why Do Neural Networks Work So Well? Representation Learning` |
+| page:80 | 984 ms | 723 ms（p50 684.7） | `Reparse` | `We call sns.heatmap and pass the pairwise correlation matrix…` |
+
+- 历史正文刷新：旧索引里 page:1 走 `BodyPrefix`，仍存修复前的乱码正文。对单个对象执行
+  `ps.exe reanalyze 9 0x6a8d8887c0fba258`（内部走 `Indexer::force_rescan`，只版本化重解析该文件）后，
+  `doc-preview --locator page:1` 返回 `source=BodyPrefix` 且文本正确：
+  `Applied Deep Learning with Python Use scikit-learn, TensorFlow, and Keras … Alex Galea Luis Capelo`，
+  p50 1053.6 ms。**无需全量重扫**即可修复存量索引中的该文件。
+- 复验注意事项：`reanalyze` 每次调用都会把已完成的行重新 armed（幂等语义），所以连续轮询该命令
+  会一直打印 `state=pending`；这不是队列停滞。判定是否完成请看 `doc-preview` 输出或下一次 drain 后的终态。
+- 全量重扫未执行：staging 索引是相对压测基线（object_docs=141155 / content_docs=1292979），按约定保留。
