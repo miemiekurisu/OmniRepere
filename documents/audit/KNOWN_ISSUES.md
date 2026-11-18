@@ -2486,7 +2486,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P2（可观测性；用户无法判断“为什么这两个大文件还没合并”）
 - 发现时间：2026-11-08 CST
-- 状态：**已修复（2026-11-18）**，Rust 与 C++ 侧均通过测试；staging 实例尚未用新二进制复测
+- 状态：**已修复并验收（2026-11-18）**，Rust 与 C++ 侧均通过测试；staging v36 实例实测输出 `sample_backfill=done`
 - 现象：`IdentityRecord` 的 head/tail 采样（KI-2026-11-01-05 / -12）是新增字段；
   旧索引行没有 `sample`，由 `Indexer::backfill_samples` 每次维护 pass 最多处理
   `SAMPLE_BACKFILL_CHUNK=256` 行、最多写 `SAMPLE_BACKFILL_ROWS=32` 行，逐步补齐。
@@ -2511,8 +2511,10 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 验证：`ps-engine` 新增 6 态测试（空 root / 无游标 / 损坏游标 / 运行中 / 已完成 /
   已禁用）通过；`ps-ipc` 110 项 + wire golden 4 项通过；
   `ps-cli` 53 项通过；GUI LogicProbe `--case all` 56182 项通过、失败 0。
-- 残余验收：需要用含新二进制的 staging 实例确认 `index-status` 在回填结束后输出
-  `sample_backfill=done`。
+- 残余验收（2026-11-18 已闭合）：staging Release 实例（`protocol=0.36`）在基线索引
+  （`object_docs=141155` / `content_docs=1293415`）上输出
+  `sample_backfill=done`，`census_settled=true`，6 个 enabled root 全部普查完成。
+  证据见 `documents/UAT/2026-11-18/UAT_Staging_v36_SampleBackfill_and_Preview_Gates_2026-11-18.md`。
 
 ## KI-2026-11-08-02 — b 层“同一文件”判定不要求文件名/SimHash 一致（已定案）
 
