@@ -2306,6 +2306,10 @@ namespace winrt::OmniRepere::implementation
             beatTimer = nullptr;
             tabSelfTestTimer = nullptr;
             duplicateSelfTestTimer = nullptr;
+            // A walk that was cut short by a hide, an exit or a crash must never leave the
+            // dry-run switch armed: the next real menu verb would then reach the planner and stop
+            // silently, which reads exactly like "the menu has no function".
+            duplicateSelfTestDryRun = false;
             busyTimer = nullptr;
             hoverTimer = nullptr;
             collapseTimer = nullptr;
@@ -3938,6 +3942,19 @@ namespace winrt::OmniRepere::implementation
                                 implementation->collapseTimer.Stop();
                             }
                         }
+                        // A row that names no file is a label, not an answer.  Leaving the press
+                        // unhandled lets the native ListView hand the selection to that label;
+                        // RepairSelectionAfterNoFileRow then drags the selection back to the
+                        // group's parent row and the list scrolls away from the copies the person
+                        // just asked to see, which reads as "the group folded back into the main
+                        // answer".  The press is therefore consumed here, after the pin.
+                        omni::diag::LatencyLog::Instance().Phase("overflow.press",
+                            std::chrono::microseconds{ 0 },
+                            (overflow ? 1ull : 0ull)
+                            | (static_cast<std::uint64_t>(slot) << 1)
+                            | ((static_cast<std::uint64_t>(ResultList().SelectedIndex()) + 1ull)
+                                << 16));
+                        arguments.Handled(true);
                         return;
                     }
                 }
@@ -7283,6 +7300,9 @@ namespace winrt::OmniRepere::implementation
         const std::size_t limit = std::min(
             implementation->realRowCount,
             static_cast<std::size_t>(ResultList().Items().Size()));
+        // The selection has already moved onto the label by the time this runs; the pair recorded
+        // here is what tells a log reader whether the repair moved the caret back up the list.
+        const int repairedFrom = ResultList().SelectedIndex();
         int target = -1;
         // The row that held the Active Result before this change is the only honest target.
         // RemovedItems is the one place the list still names it after the selection moved.
@@ -7328,6 +7348,10 @@ namespace winrt::OmniRepere::implementation
             implementation->updatingRows = true;
             ResultList().SelectedIndex(target);
         }
+        omni::diag::LatencyLog::Instance().Phase("overflow.repair",
+            std::chrono::microseconds{ 0 },
+            ((static_cast<std::uint64_t>(repairedFrom) + 1ull)
+                | ((static_cast<std::uint64_t>(target) + 1ull) << 16)));
     }
     void MainWindow::UpdatePreview()
     {
@@ -10827,6 +10851,19 @@ namespace winrt::OmniRepere::implementation
         input.action = action;
         const insights::duplicates::DuplicateActionPlan plan =
             insights::duplicates::PlanDuplicateAction(input);
+        // KI-2026-11-18-08: one line for "the verb reached the planner", packed so a log reader can
+        // tell a refusal that still owes a census from one that can never run.  No path or name is
+        // recorded: Section 32 keeps personal text out of diagnostics.
+        omni::diag::LatencyLog::Instance().Phase("dupself.enter",
+            std::chrono::microseconds{ 0 },
+            static_cast<std::uint64_t>(input.action)
+            | (plan.allowed ? (1ull << 2) : 0ull)
+            | (plan.needsCensus ? (1ull << 3) : 0ull)
+            | (state.hasToken ? (1ull << 4) : 0ull)
+            | (input.expansionComplete ? (1ull << 5) : 0ull)
+            | (static_cast<std::uint64_t>(input.locations.size()) << 8)
+            | (static_cast<std::uint64_t>(plan.targets.size()) << 20)
+            | (static_cast<std::uint64_t>(input.declaredTotal) << 32));
         if (implementation->duplicateSelfTestDryRun) {
             // Diagnostics only.  The detail packs the decision so one line answers "did the verb
             // reach the planner" and "was the census still missing": bit0 allowed, bit1 needsCensus,
@@ -10840,6 +10877,10 @@ namespace winrt::OmniRepere::implementation
                 static_cast<std::uint64_t>(state.input.declaredTotal));
         }
         if (!plan.allowed) {
+            // The refusal text's length is enough to tell which rule fired without logging it.
+            omni::diag::LatencyLog::Instance().Phase("dupself.refused",
+                std::chrono::microseconds{ 0 },
+                static_cast<std::uint64_t>(plan.refusal.size()));
             // A batch verb refused solely because the census is still on the wire is recoverable:
             // remember the exact verb and snapshot, ask the engine, and run it when the answer
             // lands.  Every other refusal (foreign group, saturated group, corrupt input) stays a
@@ -10995,7 +11036,10 @@ namespace winrt::OmniRepere::implementation
         for (insights::duplicates::DuplicateLocation const& target : plan.targets) {
             targets.push_back(target.path);
         }
-        if (!QueueDuplicateDelete(std::move(targets), state.generation)) {
+        const bool queued = QueueDuplicateDelete(std::move(targets), state.generation);
+        omni::diag::LatencyLog::Instance().Phase("dupself.queue",
+            std::chrono::microseconds{ 0 }, queued ? 1ull : 0ull);
+        if (!queued) {
             ShowStatus(L"删除任务繁忙，请稍后重试");
         }
     }
