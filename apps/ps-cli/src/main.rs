@@ -160,6 +160,26 @@ enum Command {
     /// lane; it never blocks search or ingest. Repeating it while pending is
     /// idempotent; repeating a finished one re-arms it.
     Reanalyze { root_id: u64, object_id: ObjectKey },
+    /// Read-only re-analysis snapshot for one object (KI-2026-11-18-01).
+    ///
+    /// Same reply as the reanalyze command, but this path never queues and
+    /// never re-arms a row, so polling "did my request finish?" costs one
+    /// state read and no extraction work.
+    ReanalyzeStatus { root_id: u64, object_id: ObjectKey },
+    /// Enumerate durable parse-failure rows of one root (KI-DOC-OBS-1).
+    ///
+    /// Read-only: one root prefix, at most limit rows per page, ordered by
+    /// object id. cursor is the last object id a previous page printed, so a
+    /// caller walks the plane page by page without materialising it.
+    ParseFailures {
+        root_id: u64,
+        /// Last object id already delivered; omit to start at the prefix.
+        #[arg(long)]
+        cursor: Option<u64>,
+        /// Page size clamp (1..=256); defaults to the protocol maximum.
+        #[arg(long, default_value_t = ps_ipc::PARSE_FAIL_PAGE_MAX)]
+        limit: u32,
+    },
     /// List near-duplicate texts of one indexed object (SimHash 64-bit;
     /// hamming distance as the score column).
     SimilarTo {
@@ -766,6 +786,33 @@ fn run(cli: Cli) -> anyhow::Result<String> {
                 _ => bail!("unexpected response to reanalyze"),
             }
         }
+        Command::ReanalyzeStatus { root_id, object_id } => {
+            match conn.request(Request::ReanalyzeStatusQuery {
+                root_id,
+                object_id: object_id.value(),
+            })? {
+                Response::ReanalyzeStatus { status } => Ok(format_reanalyze_status(&status)),
+                Response::Error { message } => bail!("reanalyze-status rejected: {message}"),
+                _ => bail!("unexpected response to reanalyze-status"),
+            }
+        }
+        Command::ParseFailures {
+            root_id,
+            cursor,
+            limit,
+        } => match conn.request(Request::ParseFailures {
+            root_id,
+            cursor,
+            limit,
+        })? {
+            Response::ParseFailureList {
+                generation,
+                rows,
+                next_cursor,
+            } => Ok(format_parse_failures(generation, &rows, next_cursor)),
+            Response::Error { message } => bail!("parse-failures rejected: {message}"),
+            _ => bail!("unexpected response to parse-failures"),
+        },
         Command::SimilarTo {
             root_id,
             object_id,
@@ -1462,6 +1509,47 @@ fn format_reanalyze_status(status: &ps_ipc::ReanalyzeJobStatus) -> String {
         status.root_done,
         status.root_failed,
     )
+}
+
+/// Page of durable parse-failure rows: one header line plus one line per row.
+/// class prints the wire code and, when known, its name, so an operator can
+/// triage without decoding the enum by hand.
+fn format_parse_failures(
+    generation: u64,
+    rows: &[ps_ipc::ParseFailureRow],
+    next_cursor: Option<u64>,
+) -> String {
+    let next = match next_cursor {
+        Some(cursor) => cursor.to_string(),
+        None => "none".to_string(),
+    };
+    let mut out = format!(
+        "parse-failures generation={generation} n={} next={next}\n",
+        rows.len()
+    );
+    for row in rows {
+        let class = match row.class {
+            0 => "retryable".to_string(),
+            1 => "permanent".to_string(),
+            2 => "config".to_string(),
+            other => format!("code{other}"),
+        };
+        let path = row.path.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "root={} id={} parser_ver={} class_code={} class={} attempts={} retry_after_ms={} stale={} present={} path={}\n",
+            row.root_id,
+            row.object_id,
+            row.parser_ver,
+            row.class,
+            class,
+            row.attempt_count,
+            row.retry_after_ms,
+            row.stale,
+            row.file_present,
+            path,
+        ));
+    }
+    out
 }
 
 fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {

@@ -20,9 +20,9 @@ use ps_ipc::{
     DocumentPreviewContent, DocumentPreviewSegment, HierarchyDir, IndexAction, IndexMode,
     IndexStatus, MAX_PREVIEW_CHARS, MAX_PREVIEW_IMAGE_SIDE, MAX_PREVIEW_SEGMENT_BOXES,
     MAX_PREVIEW_SEGMENTS, ModelLaneStatus, ModelStatus, ObjectHeavyStatus, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, PreviewLocator, PreviewSegmentBox, PreviewSegmentGeometry, PreviewSource,
-    PreviewStatus, ReanalyzeJobState, ReanalyzeJobStatus, Request, Response, RootInfo, RootStatus,
-    SearchFilter, SearchFilterExpr, SearchHit,
+    PROTOCOL_MINOR, ParseFailureRow, PreviewLocator, PreviewSegmentBox, PreviewSegmentGeometry,
+    PreviewSource, PreviewStatus, ReanalyzeJobState, ReanalyzeJobStatus, Request, Response,
+    RootInfo, RootStatus, SearchFilter, SearchFilterExpr, SearchHit,
 };
 use ps_model::TextEmbedder as _;
 use ps_search::backend::{
@@ -10018,6 +10018,103 @@ impl Engine {
         })
     }
 
+    /// KI-2026-11-18-01: read-only status for one object. A zero root means
+    /// "resolve from the object", exactly like reanalyze_object, but this
+    /// path never enqueues and never re-arms a row.
+    fn reanalyze_status_query(
+        &self,
+        root_id: u64,
+        object_id: u64,
+    ) -> Result<ReanalyzeJobStatus, String> {
+        let owner = if root_id == 0 {
+            self.preview_state_row(0, object_id)?
+                .map_or(0, |(root, _)| root)
+        } else {
+            root_id
+        };
+        self.reanalyze_status(owner, object_id)
+    }
+
+    /// KI-DOC-OBS-1: one bounded page of durable parse-failure rows.
+    ///
+    /// Read-only on both planes: answering "which files failed to parse"
+    /// costs no extraction and cannot re-arm a row. Rows are ordered by the
+    /// key's big-endian object_id, so cursor names the last delivered id
+    /// and the next page starts one past it. limit + 1 rows are probed so
+    /// next_cursor is proven instead of guessed; the extra row is never
+    /// delivered.
+    fn parse_failures_page(
+        &self,
+        root_id: u64,
+        cursor: Option<u64>,
+        limit: u32,
+    ) -> Result<(u64, Vec<ParseFailureRow>, Option<u64>), String> {
+        let limit = usize::try_from(limit)
+            .unwrap_or(usize::MAX)
+            .clamp(1, ps_ipc::PARSE_FAIL_PAGE_MAX as usize);
+        let generation = self
+            .object
+            .backend()
+            .stats()
+            .map_or(0, |stats| stats.generation_id);
+        let end = state::parse_fail_prefix_end(root_id);
+        let start = match cursor {
+            None => state::parse_fail_prefix_start(root_id),
+            Some(last) => match last.checked_add(1) {
+                // The cursor already sits at the top of the id space, so no
+                // row can follow it and this root's prefix is exhausted.
+                None => return Ok((generation, Vec::new(), None)),
+                Some(next) => state::parse_fail_key(root_id, next),
+            },
+        };
+        let scan_cap = limit.saturating_add(1);
+        let rows = self
+            .state
+            .scan_range(&start, &end, scan_cap)
+            .map_err(|e| format!("parse failure scan: {e}"))?;
+        let mut out: Vec<ParseFailureRow> = Vec::new();
+        let mut last_object: Option<u64> = None;
+        let mut more = false;
+        for (key, value) in rows {
+            let Some((row_root, object_id)) = state::parse_fail_parse_key(&key) else {
+                continue;
+            };
+            if row_root != root_id {
+                continue;
+            }
+            if out.len() >= limit {
+                more = true;
+                break;
+            }
+            last_object = Some(object_id);
+            let record = match state::ParseFailRecord::decode(&value) {
+                Ok(record) => record,
+                Err(e) => {
+                    tracing::debug!(root_id, object_id, "corrupt parse-fail row skipped: {e}");
+                    continue;
+                }
+            };
+            let file_present = self
+                .state
+                .get(&state::file_key(root_id, object_id))
+                .map_err(|e| format!("parse failure file row read: {e}"))?
+                .is_some();
+            out.push(ParseFailureRow {
+                root_id,
+                object_id,
+                parser_ver: record.parser_ver,
+                class: record.class.code(),
+                attempt_count: record.attempt_count,
+                retry_after_ms: record.retry_after_ms,
+                stale: record.is_stale(crate::content::PARSER_VERSION),
+                file_present,
+                path: self.reanalyze_path(object_id)?,
+            });
+        }
+        let next_cursor = if more { last_object } else { None };
+        Ok((generation, out, next_cursor))
+    }
+
     /// Stored physical path of one object, read from the object projection.
     ///
     /// `Ok(None)` means the projection has no usable path (a metadata-only or
@@ -11956,6 +12053,24 @@ impl Engine {
                     Err(e) => Response::Error { message: e },
                 }
             }
+            Request::ReanalyzeStatusQuery { root_id, object_id } => {
+                match self.reanalyze_status_query(root_id, object_id) {
+                    Ok(status) => Response::ReanalyzeStatus { status },
+                    Err(e) => Response::Error { message: e },
+                }
+            }
+            Request::ParseFailures {
+                root_id,
+                cursor,
+                limit,
+            } => match self.parse_failures_page(root_id, cursor, limit) {
+                Ok((generation, rows, next_cursor)) => Response::ParseFailureList {
+                    generation,
+                    rows,
+                    next_cursor,
+                },
+                Err(e) => Response::Error { message: e },
+            },
             Request::Duplicates {
                 root_id,
                 object_id,

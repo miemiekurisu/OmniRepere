@@ -430,7 +430,9 @@ fn should_serve_locally(request: &Request) -> bool {
         | Request::PhotoSimilar { .. }
         | Request::PhotoDupes { .. }
         | Request::VideoSimilar { .. }
-        | Request::PhotoMetadataSearch { .. } => false,
+        | Request::PhotoMetadataSearch { .. }
+        | Request::ReanalyzeStatusQuery { .. }
+        | Request::ParseFailures { .. } => false,
         // DocumentPreview re-reads the writer's FileRecord identity row
         // (size/mtime generation guard) plus the ingest textstore, so the
         // empty query mirror cannot answer it: forward to the index daemon.

@@ -373,6 +373,13 @@ namespace omni::ipc::wire
     // Appended after ReanalyzeObject in messages.rs (v33).
     inline constexpr std::uint64_t RequestCancelDocumentPreview = 70;
 
+    // v37 appends the read-only observation pair the CLI uses to triage durable
+    // rows. The GUI never sends them; the indices are pinned here so the shared
+    // golden table and this header stay comparable.
+    inline constexpr std::uint64_t RequestReanalyzeStatusQuery = 71;
+
+    inline constexpr std::uint64_t RequestParseFailures = 72;
+
     inline constexpr std::uint64_t ResponseAck = 18;
 
     inline constexpr std::uint64_t ResponseRootList = 19;
@@ -506,7 +513,9 @@ namespace omni::ipc::wire
     // (KI-2026-11-01-10); the decoder ignores the tail on older daemons.
     // v36 appends the trailing sample-backfill progress pair
     // (KI-2026-11-08-01); a v35 daemon ends the frame before those bytes.
-    inline constexpr std::uint16_t ProtocolMinor = 36;
+    // v37 appends the CLI-only observation pair (ReanalyzeStatusQuery /
+    // ParseFailures); the GUI decodes neither, so no tail gate is needed.
+    inline constexpr std::uint16_t ProtocolMinor = 37;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not

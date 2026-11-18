@@ -88,7 +88,13 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// `sample_backfill_roots_total` pair so the legacy-row sample backfill
 /// (KI-2026-11-08-01) is observable while it runs. Additive: a v35 peer
 /// ignores the tail.
-pub const PROTOCOL_MINOR: u16 = 36;
+/// v37: adds the read-only `Request::ParseFailures` /
+/// `Response::ParseFailureList` family (MSG 107/108) and the read-only
+/// `Request::ReanalyzeStatusQuery` (MSG 109, answered with the existing
+/// MSG_REANALYZE_OBJECT_REPLY). Message-family only: no existing frame
+/// shape changes, and the request variants are appended after
+/// `CancelDocumentPreview` so no postcard index moves.
+pub const PROTOCOL_MINOR: u16 = 37;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -355,7 +361,8 @@ mod tests {
     // fields (KI-2026-11-14-01/05); v34 adds the trailing
     // `PreviewStatus::ExtractSkipped` variant (KI-2026-11-16-02); v35
     // adds the trailing `IndexStatus.heavy_dropped_oldest` counter; v36
-    // adds the trailing sample-backfill progress pair (KI-2026-11-08-01).
+    // adds the trailing sample-backfill progress pair (KI-2026-11-08-01);
+    // v37 adds the read-only parse-failure/reanalyze-status family.
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -367,7 +374,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x24, 0x00, // protocol_minor = 36 (v36: sample-backfill tail), LE
+                0x25, 0x00, // protocol_minor = 37 (v37: parse-failure read family), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

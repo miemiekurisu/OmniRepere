@@ -591,6 +591,37 @@ mod tests {
             Request::CancelDocumentPreview { .. } => Response::Ack {
                 message: "mock".into(),
             },
+            Request::ReanalyzeStatusQuery { root_id, object_id } => Response::ReanalyzeStatus {
+                status: crate::messages::ReanalyzeJobStatus {
+                    root_id,
+                    object_id,
+                    queued: true,
+                    state: crate::messages::ReanalyzeJobState::Done,
+                    error_code: 0,
+                    root_pending: 0,
+                    root_done: 1,
+                    root_failed: 0,
+                },
+            },
+            Request::ParseFailures {
+                root_id,
+                cursor,
+                limit: _,
+            } => Response::ParseFailureList {
+                generation: 0,
+                rows: vec![crate::messages::ParseFailureRow {
+                    root_id,
+                    object_id: cursor.unwrap_or(1),
+                    parser_ver: 1,
+                    class: 1,
+                    attempt_count: 1,
+                    retry_after_ms: 0,
+                    stale: false,
+                    file_present: true,
+                    path: Some("mock/path".into()),
+                }],
+                next_cursor: None,
+            },
             Request::Capabilities => Response::CapabilitiesList {
                 capabilities: vec!["mock".into()],
             },

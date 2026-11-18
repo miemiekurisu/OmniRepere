@@ -172,6 +172,16 @@ pub const MSG_REANALYZE_OBJECT_REPLY: u16 = 105;
 // frame request id. Distinct from MSG_CANCEL_SEARCH so a cancelled preview
 // never consumes a search-cancellation slot; the reply is MSG_ACK.
 pub const MSG_CANCEL_DOCUMENT_PREVIEW: u16 = 106;
+// v37 (KI-DOC-OBS-1 / KI-2026-11-18-01): read-only enumeration of durable
+// parse-failure rows plus read-only re-analysis job state. Both answer
+// questions a diagnostic must not pay an extraction for.
+pub const MSG_PARSE_FAILURES: u16 = 107;
+pub const MSG_PARSE_FAILURE_LIST: u16 = 108;
+pub const MSG_REANALYZE_STATUS_QUERY: u16 = 109;
+
+/// Hard page cap for `Request::ParseFailures`. One page is bounded by
+/// `rows * (row + path)` so the reply stays well inside `MAX_PAYLOAD_LEN`.
+pub const PARSE_FAIL_PAGE_MAX: u32 = 256;
 
 /// Hard cursor ceiling for paged search (§7A.2 bounded queries): deeper
 /// offset pages must be narrowed by filters, not walked blindly.
@@ -1330,6 +1340,30 @@ pub enum Request {
     CancelDocumentPreview {
         request_id: u64,
     },
+    /// KI-2026-11-18-01: read-only queue state for one object. Same reply
+    /// shape as [`Request::ReanalyzeObject`], but this variant never enqueues
+    /// or re-arms: polling "did my request finish?" must not cost work.
+    ReanalyzeStatusQuery {
+        root_id: u64,
+        object_id: u64,
+    },
+    /// KI-DOC-OBS-1: read-only enumeration of durable parse-failure rows.
+    /// Answers [`Response::ParseFailureList`].
+    ///
+    /// Rows live in the ingest-owned state plane (the read-only mirror does
+    /// not carry them), so this request is served by the ingest daemon. The
+    /// scan is bounded three ways: one root prefix, `limit` clamped to
+    /// [`PARSE_FAIL_PAGE_MAX`], and an ascending `object_id` cursor so a
+    /// caller walks the plane in pages instead of materialising it.
+    ParseFailures {
+        /// Real root id; zero is a caller bug because the plane is keyed by
+        /// root first and a global scan would be unbounded.
+        root_id: u64,
+        /// Last `object_id` already delivered; `None` starts at the prefix.
+        cursor: Option<u64>,
+        /// Requested page size, clamped to `1..=PARSE_FAIL_PAGE_MAX`.
+        limit: u32,
+    },
 }
 
 /// Point-in-time heavy-lane evidence for one `(root, object)` pair.
@@ -1388,6 +1422,31 @@ pub struct ReanalyzeJobStatus {
     pub root_pending: u32,
     pub root_done: u32,
     pub root_failed: u32,
+}
+
+/// One durable parse-failure row as reported by [`Request::ParseFailures`].
+///
+/// `class` is the raw on-disk byte (0 Retryable, 1 Permanent, 2 Config) so a
+/// newer daemon can report a class this client does not know; callers render
+/// unknown codes verbatim instead of failing the frame.
+///
+/// `stale` means the row predates the running parser (`parser_ver < current`)
+/// and will be re-armed automatically; a stale row is evidence of a past
+/// failure, not of a present one. `file_present` proves the `FileRecord`
+/// still exists, so a row with `file_present == false` is a GC candidate
+/// rather than a live failure. `path` is display data read from the object
+/// projection; a missing projection yields `None` and never an invented path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParseFailureRow {
+    pub root_id: u64,
+    pub object_id: u64,
+    pub parser_ver: u32,
+    pub class: u8,
+    pub attempt_count: u32,
+    pub retry_after_ms: u64,
+    pub stale: bool,
+    pub file_present: bool,
+    pub path: Option<String>,
 }
 
 /// Where a document hit verifiably lives inside one file (PR-2, Tier 1).
@@ -1778,9 +1837,20 @@ pub enum Response {
     DocumentPreviewContent {
         content: DocumentPreviewContent,
     },
-    /// Durable queue state for [`Request::ReanalyzeObject`].
+    /// Durable queue state for [`Request::ReanalyzeObject`] and
+    /// [`Request::ReanalyzeStatusQuery`].
     ReanalyzeStatus {
         status: ReanalyzeJobStatus,
+    },
+    /// One bounded page of durable parse-failure rows for
+    /// [`Request::ParseFailures`].
+    ///
+    /// `next_cursor` is `None` only when this root's prefix is exhausted, so
+    /// a caller walks the plane page by page without materialising it.
+    ParseFailureList {
+        generation: u64,
+        rows: Vec<ParseFailureRow>,
+        next_cursor: Option<u64>,
     },
 }
 
@@ -1831,6 +1901,9 @@ pub enum RequestValidationError {
     InvalidPreviewSection,
     /// `Page(0)` / `Slide(0)` are not real positions (pages are 1-based).
     InvalidPreviewLocator,
+    /// `limit` must stay inside `1..=PARSE_FAIL_PAGE_MAX`; zero would make
+    /// "no rows" indistinguishable from "the page cap rejected the request".
+    ParseFailLimitOutOfRange(u32),
 }
 
 /// Kind strings are fixed vocabulary; the bound only rejects absurd input
@@ -1946,6 +2019,25 @@ impl Request {
             Request::CancelDocumentPreview { request_id } => {
                 if *request_id == 0 {
                     return Err(RequestValidationError::InvalidId(0));
+                }
+                Ok(())
+            }
+            // Same identity rule as `ReanalyzeObject`: a zero root means
+            // "resolve from the object" and a zero object is a caller bug.
+            Request::ReanalyzeStatusQuery { object_id, .. } => {
+                if *object_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+                Ok(())
+            }
+            // The plane is keyed by root, so a zero root would be a global
+            // scan; `limit` is an explicit page budget the caller must state.
+            Request::ParseFailures { root_id, limit, .. } => {
+                if *root_id == 0 {
+                    return Err(RequestValidationError::InvalidId(0));
+                }
+                if *limit == 0 || *limit > PARSE_FAIL_PAGE_MAX {
+                    return Err(RequestValidationError::ParseFailLimitOutOfRange(*limit));
                 }
                 Ok(())
             }
@@ -2555,6 +2647,8 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::DocumentPreview { .. } => MSG_DOCUMENT_PREVIEW,
         Request::ReanalyzeObject { .. } => MSG_REANALYZE_OBJECT,
         Request::CancelDocumentPreview { .. } => MSG_CANCEL_DOCUMENT_PREVIEW,
+        Request::ReanalyzeStatusQuery { .. } => MSG_REANALYZE_STATUS_QUERY,
+        Request::ParseFailures { .. } => MSG_PARSE_FAILURES,
     }
 }
 
@@ -2596,6 +2690,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::ObjectStatus { .. } => MSG_OBJECT_STATUS_REPLY,
         Response::DocumentPreviewContent { .. } => MSG_DOCUMENT_PREVIEW_REPLY,
         Response::ReanalyzeStatus { .. } => MSG_REANALYZE_OBJECT_REPLY,
+        Response::ParseFailureList { .. } => MSG_PARSE_FAILURE_LIST,
     }
 }
 
@@ -2661,6 +2756,8 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::DocumentPreview { .. } => MSG_DOCUMENT_PREVIEW_REPLY,
         Request::ReanalyzeObject { .. } => MSG_REANALYZE_OBJECT_REPLY,
         Request::CancelDocumentPreview { .. } => MSG_ACK,
+        Request::ReanalyzeStatusQuery { .. } => MSG_REANALYZE_OBJECT_REPLY,
+        Request::ParseFailures { .. } => MSG_PARSE_FAILURE_LIST,
         Request::ListSchedule => MSG_SCHEDULE_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }
@@ -6086,5 +6183,98 @@ mod tests {
             postcard::from_bytes::<Response>(&bytes).expect("decode not-indexed reply"),
             not_indexed
         );
+    }
+
+    #[test]
+    fn parse_failure_observation_wire_is_read_only_and_bounded() {
+        // Declaration order is the wire discriminant, so pin the appended pair:
+        // inserting anything in front of them must fail here, not against a live
+        // daemon mid-query.
+        let status = Request::ReanalyzeStatusQuery {
+            root_id: 7,
+            object_id: 1234,
+        };
+        assert_eq!(message_type_of_request(&status), MSG_REANALYZE_STATUS_QUERY);
+        assert_eq!(expected_response_type(&status), MSG_REANALYZE_OBJECT_REPLY);
+        assert_eq!(postcard::to_allocvec(&status).unwrap()[0], 71);
+
+        let failures = Request::ParseFailures {
+            root_id: 7,
+            cursor: Some(1234),
+            limit: PARSE_FAIL_PAGE_MAX,
+        };
+        assert_eq!(message_type_of_request(&failures), MSG_PARSE_FAILURES);
+        assert_eq!(expected_response_type(&failures), MSG_PARSE_FAILURE_LIST);
+        assert_eq!(postcard::to_allocvec(&failures).unwrap()[0], 72);
+
+        // A zero object is a caller bug; a zero root is legal because it means
+        // "resolve the owning root from the object projection".
+        assert_eq!(
+            Request::ReanalyzeStatusQuery {
+                root_id: 7,
+                object_id: 0,
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+        assert_eq!(
+            Request::ReanalyzeStatusQuery {
+                root_id: 0,
+                object_id: 1,
+            }
+            .validate(),
+            Ok(())
+        );
+
+        // limit 0 and 257 sit outside the protocol page width, 1 and 256 inside.
+        for limit in [0u32, PARSE_FAIL_PAGE_MAX + 1] {
+            assert_eq!(
+                Request::ParseFailures {
+                    root_id: 7,
+                    cursor: None,
+                    limit,
+                }
+                .validate(),
+                Err(RequestValidationError::ParseFailLimitOutOfRange(limit))
+            );
+        }
+        for limit in [1u32, PARSE_FAIL_PAGE_MAX] {
+            assert_eq!(
+                Request::ParseFailures {
+                    root_id: 7,
+                    cursor: None,
+                    limit,
+                }
+                .validate(),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            Request::ParseFailures {
+                root_id: 0,
+                cursor: None,
+                limit: 1,
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+
+        let page = Response::ParseFailureList {
+            generation: 9,
+            rows: vec![ParseFailureRow {
+                root_id: 7,
+                object_id: 1234,
+                parser_ver: 3,
+                class: 1,
+                attempt_count: 2,
+                retry_after_ms: 0,
+                stale: true,
+                file_present: false,
+                path: None,
+            }],
+            next_cursor: Some(1234),
+        };
+        let bytes = postcard::to_allocvec(&page).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), page);
     }
 }
