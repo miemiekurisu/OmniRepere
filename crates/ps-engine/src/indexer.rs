@@ -1237,6 +1237,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// cadence. Observing consumes nothing; `reconcile` clears the flag
     /// sources, `process_pending` routes to reconcile.
     pub fn needs_reconcile(&self) -> bool {
+        // KI-2026-11-02-16: a source parked inside its offline backoff window
+        // cannot make progress, so a maintenance tick must not route into
+        // `reconcile()` for it (the 90 ms tick turned one offline UNC share
+        // into 3.4-4.2 `light.reconcile` spans per second). Returning false
+        // consumes nothing: pending overflow, the explicit request flag and
+        // the persisted root flag all stay armed, and the parked helper goes
+        // false the moment `retry_after_ms` elapses.
+        if self.source_parked_offline() {
+            return false;
+        }
         if self.pending.lock().is_ok_and(|p| p.overflow) {
             return true;
         }
@@ -1377,10 +1387,28 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// scan; otherwise an oversized root or locked directory could delete
     /// live index rows merely because part of the tree was unreadable.
     pub fn reconcile(&self) -> Result<ReconcileReport, String> {
-        let _phase = crate::index_timing::start("light.reconcile").root(self.root_id);
         if self.maintenance_cancelled() {
             return Err(CANCELLED_PASS.to_string());
         }
+        // KI-2026-11-02-16: park BEFORE the timing span and BEFORE any flag is
+        // consumed. The old ordering cleared `reconcile_requested` and
+        // `pending.overflow`, opened a `light.reconcile` span, and only then
+        // discovered the parked window -- so an offline share re-armed itself
+        // and every 90 ms maintenance tick logged another span. A parked pass
+        // now does one cheap state read and returns `deferred`; the persisted
+        // root flag keeps the retry armed until `retry_after_ms` elapses.
+        if self.source_parked_offline() {
+            return Ok(ReconcileReport {
+                files_seen: 0,
+                upserted: 0,
+                deleted: 0,
+                truncated: false,
+                permission_denied: 0,
+                offline: true,
+                deferred: true,
+            });
+        }
+        let _phase = crate::index_timing::start("light.reconcile").root(self.root_id);
         self.reconcile_requested.store(false, Ordering::SeqCst);
         // A prior failed pass must never leave the incremental progress series
         // armed for a watcher upsert.
@@ -1394,21 +1422,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // untouched and the persisted reconcile flag retries at the backoff
         // cadence (daemon ticks, cheap state read per tick). Never hot,
         // never destructive.
-        let now_ms = now_unix_ms();
-        let source_row = crate::state::source_state_get(self.state.as_ref(), self.root_id)
-            .map_err(|e| format!("engine state: {e}"))?;
-        if source_row.is_some_and(|src| src.offline && now_ms < src.retry_after_ms) {
-            return Ok(ReconcileReport {
-                files_seen: 0,
-                upserted: 0,
-                deleted: 0,
-                truncated: false,
-                permission_denied: 0,
-                offline: true,
-                deferred: true,
-            });
-        }
-
         let mut rows: Vec<(ScanRow, PathBuf)> = Vec::new();
         let mut truncated = false;
         let mut permission_denied = 0u64;
@@ -2713,6 +2726,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     fn source_clear(&self) -> Result<(), String> {
         crate::state::source_state_remove(self.state.as_ref(), self.root_id)
             .map_err(|e| format!("engine state: {e}"))
+    }
+
+    /// KI-2026-11-02-16: true while the persisted source row says offline and
+    /// its backoff window has not elapsed. One bounded state read per caller;
+    /// a corrupt or unreadable row degrades to "not parked" so `reconcile()`
+    /// can surface the real error instead of silently skipping the pass.
+    fn source_parked_offline(&self) -> bool {
+        let now_ms = now_unix_ms();
+        crate::state::source_state_get(self.state.as_ref(), self.root_id)
+            .ok()
+            .flatten()
+            .is_some_and(|src| src.offline && now_ms < src.retry_after_ms)
     }
 
     /// Identity-plane row for one upsert: physical identity (dev/ino where
@@ -13988,6 +14013,106 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(indexer.source_status(), SourceStatus::Online);
         assert_eq!(state_file_count(&indexer), 1);
     });
+
+    #[test]
+    fn needs_reconcile_parks_offline_source_until_backoff_elapses() {
+        let root = tmp_dir("offline-park", "needs");
+        let indexer = make_indexer("offline-park-needs", &root);
+        let now = now_unix_ms();
+        crate::state::source_state_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            &crate::state::SourceState {
+                offline: true,
+                class: crate::state::OfflineClass::Io.code(),
+                attempt_count: 1,
+                retry_after_ms: now + 60_000,
+                since_ms: now,
+            },
+        )
+        .expect("seed offline");
+        // Even an explicit request and an overflow hint must NOT route the
+        // maintenance tick into a scan that the backoff window forbids.
+        indexer.reconcile_requested.store(true, Ordering::SeqCst);
+        indexer.pending.lock().expect("pending").overflow = true;
+        assert!(!indexer.needs_reconcile(), "parked source is not scanned");
+        assert!(
+            indexer.reconcile_requested.load(Ordering::SeqCst),
+            "observing a parked source consumes no request flag"
+        );
+
+        // Backoff expiry re-arms the pass without any external poke.
+        crate::state::source_state_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            &crate::state::SourceState {
+                offline: true,
+                class: crate::state::OfflineClass::Io.code(),
+                attempt_count: 1,
+                retry_after_ms: now.saturating_sub(1),
+                since_ms: now,
+            },
+        )
+        .expect("expire window");
+        assert!(indexer.needs_reconcile(), "expired window retries");
+    }
+
+    #[test]
+    fn parked_reconcile_keeps_flags_and_reports_deferred() {
+        let root = tmp_dir("offline-park", "flags");
+        let indexer = make_indexer("offline-park-flags", &root);
+        let now = now_unix_ms();
+        crate::state::source_state_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            &crate::state::SourceState {
+                offline: true,
+                class: crate::state::OfflineClass::Io.code(),
+                attempt_count: 1,
+                retry_after_ms: now + 60_000,
+                since_ms: now,
+            },
+        )
+        .expect("seed offline");
+        indexer.reconcile_requested.store(true, Ordering::SeqCst);
+        indexer.pending.lock().expect("pending").overflow = true;
+
+        let report = indexer.reconcile().expect("parked pass");
+        assert!(report.deferred);
+        assert!(report.offline);
+        assert_eq!(report.files_seen, 0);
+        assert_eq!(report.upserted, 0);
+        assert_eq!(report.deleted, 0);
+        assert!(
+            indexer.reconcile_requested.load(Ordering::SeqCst),
+            "a parked pass must not swallow the explicit reconcile request"
+        );
+        assert!(
+            indexer.pending.lock().expect("pending").overflow,
+            "a parked pass must not swallow the pending-overflow hint"
+        );
+
+        // A reachable source on the next pass clears the row and the flags.
+        write_file(&root, "back.txt", "content");
+        crate::state::source_state_put(
+            indexer.state.as_ref(),
+            indexer.root_id,
+            &crate::state::SourceState {
+                offline: true,
+                class: crate::state::OfflineClass::Io.code(),
+                attempt_count: 1,
+                retry_after_ms: now.saturating_sub(1),
+                since_ms: now,
+            },
+        )
+        .expect("expire window");
+        let report = indexer.reconcile().expect("recovering pass");
+        assert!(!report.deferred);
+        assert!(!report.offline);
+        assert!(!indexer.reconcile_requested.load(Ordering::SeqCst));
+        assert!(!indexer.pending.lock().expect("pending").overflow);
+        assert_eq!(indexer.source_status(), SourceStatus::Online);
+    }
 
     timed_test!(
         io_offline_backoff_grows_across_failures_and_class_resets,
