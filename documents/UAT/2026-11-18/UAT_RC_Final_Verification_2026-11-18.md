@@ -39,7 +39,7 @@ Tier 0、Tier 1 与 Tier 2 的 PDF 单页渲染均已实现并有实测证据；
 | `2880ed3` | 截断容器解析失败归类为 cap 而非 corruption（KI-2026-11-18-06） | `UAT_CappedParse_And_SessionSelfTest_2026-11-18.md` |
 | `24c7afb` | 会话自测按 clear/keep 设置断言并输出裁决 | 同上 |
 | `3e40665` | “另有 X 个文件”press 被消费，选区不再被拉回 parent（KI-2026-11-17-03） | `overflow.press` / `overflow.repair` 诊断；见第 6 节 |
-| 工作树（待提交） | 计数行 press walk + pinned 组的选区修复优先规则（KI-2026-11-17-03） | `overflowself.*` 全绿；见第 6.1 节 |
+| `fc9d680` | 计数行 press walk + pinned 组的选区修复优先规则（KI-2026-11-17-03） | `overflowself.*` 全绿；见第 6.1 节 |
 
 ## 5. 实测数据（本轮采样）
 
