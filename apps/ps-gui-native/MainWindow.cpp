@@ -2004,6 +2004,9 @@ namespace winrt::OmniRepere::implementation
         int sessionSelfTestSteps{};
         std::uint32_t sessionSelfTestStep{};
         std::wstring sessionSelfTestTerm;
+        // Latched when any step of the walk disagreed with the setting it ran under, so the tail of
+        // the log carries one verdict a reader can check without decoding every payload.
+        bool sessionSelfTestFailed{};
         // True only while the walk's own step is inside HideLauncher.  That hide is the walk asking
         // for it, not a person closing the card, so it must not disarm a tab walk still running.
         bool sessionSelfTestHiding{};
@@ -11878,6 +11881,7 @@ namespace winrt::OmniRepere::implementation
         }
         implementation->sessionSelfTestTerm = EnvironmentText(L"OMNIREPERE_GUI_SESSIONSELFTERM", L"e");
         implementation->sessionSelfTestStep = 0;
+        implementation->sessionSelfTestFailed = false;
         // Four steps per round: plant the query, summon, hide, summon again.
         implementation->sessionSelfTestSteps = static_cast<int>(rounds) * 4;
         const std::uint32_t intervalMs = EnvironmentU32(L"OMNIREPERE_GUI_SESSIONSELFMS", 700, 60000);
@@ -11898,11 +11902,19 @@ namespace winrt::OmniRepere::implementation
         }
         const std::uint32_t step = implementation->sessionSelfTestStep++;
         const std::uint32_t phase = step % 4u;
+        // The expected shape of the box depends on the retained-query setting: "clear" (the
+        // default) must open empty, "keep" must still hold the text and select it.  The walk reads
+        // the same field ShowLauncher reads, so both modes are asserted instead of one being
+        // reported as a failure that is really a setting change (P2-07).
+        const bool keepMode = implementation->selectAllOnInvoke;
         std::uint64_t checks = 0;
+        bool stepOk = false;
         if (auto box = SearchBox()) {
             if (phase == 0) {
                 box.Text(winrt::hstring{ implementation->sessionSelfTestTerm });
-                checks = box.Text().empty() ? 0ULL : 1ULL;
+                const bool typed = !box.Text().empty();
+                checks = typed ? 1ULL : 0ULL;
+                stepOk = typed;
             }
             else if (phase == 1) {
                 if (implementation->windowHandle == nullptr
@@ -11911,9 +11923,13 @@ namespace winrt::OmniRepere::implementation
                     ShowLauncher();
                     implementation->passivePresent = false;
                 }
-                checks = (implementation->windowHandle != nullptr
-                        && IsWindowVisible(implementation->windowHandle) ? 1ULL : 0ULL)
-                    | (box.Text().empty() ? 0ULL : 2ULL);
+                const bool visible = implementation->windowHandle != nullptr
+                    && IsWindowVisible(implementation->windowHandle);
+                const bool hasText = !box.Text().empty();
+                // bit0 visible, bit1 text present, bit2 keep mode in force.
+                checks = (visible ? 1ULL : 0ULL) | (hasText ? 2ULL : 0ULL)
+                    | (keepMode ? 4ULL : 0ULL);
+                stepOk = visible && hasText == keepMode;
             }
             else if (phase == 2) {
                 // The claim under test: the hide withdraws the text it was holding.  hadText and
@@ -11925,8 +11941,10 @@ namespace winrt::OmniRepere::implementation
                 implementation->sessionSelfTestHiding = true;
                 HideLauncher();
                 implementation->sessionSelfTestHiding = false;
+                const bool emptied = box.Text().empty();
                 checks = (hadText ? 1ULL : 0ULL) | (visible ? 2ULL : 0ULL)
-                    | (box.Text().empty() ? 4ULL : 0ULL);
+                    | (emptied ? 4ULL : 0ULL);
+                stepOk = visible && emptied;
             }
             else {
                 // The second summon: the box must come up empty.  The walk puts the surface back
@@ -11935,19 +11953,30 @@ namespace winrt::OmniRepere::implementation
                 implementation->passivePresent = true;
                 ShowLauncher();
                 implementation->passivePresent = false;
-                checks = (implementation->windowHandle != nullptr
-                        && IsWindowVisible(implementation->windowHandle) ? 1ULL : 0ULL)
-                    | (box.Text().empty() ? 2ULL : 0ULL);
+                const bool visible = implementation->windowHandle != nullptr
+                    && IsWindowVisible(implementation->windowHandle);
+                const bool emptied = box.Text().empty();
+                checks = (visible ? 1ULL : 0ULL) | (emptied ? 2ULL : 0ULL);
+                stepOk = visible && emptied;
                 implementation->sessionSelfTestHiding = true;
                 HideLauncher();
                 implementation->sessionSelfTestHiding = false;
             }
         }
+        if (!stepOk) {
+            implementation->sessionSelfTestFailed = true;
+        }
         const int remaining = --implementation->sessionSelfTestSteps;
-        omni::diag::LatencyLog::Instance().Phase("session.selftest", std::chrono::microseconds{ 0 },
+        auto& log = omni::diag::LatencyLog::Instance();
+        log.Phase("session.selftest", std::chrono::microseconds{ 0 },
             static_cast<std::uint64_t>(phase) | (checks << 32));
-        if (remaining <= 0 && implementation->sessionSelfTestTimer != nullptr) {
-            implementation->sessionSelfTestTimer.Stop();
+        if (remaining <= 0) {
+            // 1 = every step matched the setting it ran under; 0 = at least one did not.
+            log.Phase("session.selftest.verdict", std::chrono::microseconds{ 0 },
+                implementation->sessionSelfTestFailed ? 0ULL : 1ULL);
+            if (implementation->sessionSelfTestTimer != nullptr) {
+                implementation->sessionSelfTestTimer.Stop();
+            }
         }
     }
 
