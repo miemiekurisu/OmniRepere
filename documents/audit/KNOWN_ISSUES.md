@@ -3667,6 +3667,17 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
   2. 右键重复组 → 多文件操作 → 删除其他重复 → 出现确认框（census 未到时先显示“正在展开重复组，随后会请求确认”）；日志出现 `dupself.enter` 且 `dupself.queue=1`，无 `dupself.refused`。
 - 未收口：截至 21:22 CST 日志 643 行只有 `ui.beat`，没有 `overflow.*` / `dupself.*`，即真实鼠标路径尚未执行。因此“多文件删除只有菜单”的根因不能宣布排除：dry-run 闸门只在自测进程里为真，当前实例未设置 `OMNIREPERE_GUI_DUPSELF`，闸门不是本次现象的充分解释。
 
+### 第三轮实施记录（2026-11-18 21:39 CST，无人值守干跑复验）
+
+- 现场：staging GUI 以 `OMNIREPERE_GUI_DUPSELF=12`、`OMNIREPERE_GUI_DUPSELFTERM=中兴`、`OMNIREPERE_GUI_DUPSELFMS=800` 启动；日志 `_tmp/staging-logs/dupself-20261118-213950/gui-diag.log`；三个 daemon 自 20:01 运行，索引未动。
+- 结果（t 为 GUI 启动后毫秒）：
+  - `dupself.listed detail=7`、`dupself.candidates detail=2`：真实查询返回 7 条命中，其中 2 组带重复；
+  - `dupself.fire detail=6`：被测组 declaredTotal=6；
+  - t=4040 `dupself.enter`：allowed=0、needsCensus=1、hasToken=1、expansionComplete=0、locations=4，随后 `dupself.refused detail=27` —— 走的是“census 尚未到齐”的可恢复拒绝分支，并已发出 `RequestGroupExpansion`；
+  - t=4231 同一动词重入：`dupself.enter` 不再要求 census，`dupself.plan` 为允许态，`dupself.dryrun detail=5` —— 规划出 5 个删除目标（组内共 6 个位置），停在确认框前，未排队、未触碰磁盘。
+- 结论：菜单命令 → `ExecuteDuplicateAction` → census 往返 → 重入 → `PlanDuplicateAction` 全链路在真实索引上走通，“只有菜单没有功能”不成立。尚未验证的只剩 `MessageBoxW` 确认与 `QueueDuplicateDelete` 真正回收（需要真人点一次确认框）。
+- 口径更正：本节验收要点 2 的“无 `dupself.refused`”与实现不符——`dupself.refused` 在 `plan.allowed == false` 时先于 needsCensus 分支记录（`apps/ps-gui-native/MainWindow.cpp:10881`），所以可恢复的 census 等待也会留下一行 refused（detail 为拒绝文案长度）。复验判据应为「随后出现允许态的 `dupself.plan` 且真实路径出现 `dupself.queue=1`」，而不是「无 refused」。
+- 仍未收口：“另有 X 个文件”的 `overflow.press` 没有无人值守路径，必须真人点击；这是本条目唯一还缺的证据。
 ## KI-2026-11-18-01 — `reanalyze` 没有只读状态查询，查询动作等同重排
 
 - 严重性：P3（工具语义；无数据风险）
