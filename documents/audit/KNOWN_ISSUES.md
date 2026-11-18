@@ -53,7 +53,7 @@
 | KI-2026-11-16-08 | 隐藏/关闭启动器后再次唤起仍保留上次查询词与结果列表 | P2 | 已修复（2026-11-16，见同节「实施记录」） |
 | KI-2026-11-17-01 | 重复组批量删除在“空 census 回复”上被当作已枚举，命令被静默丢弃 | P1 | 已修复（2026-11-17，提交 37dd9ee） |
 | KI-2026-11-17-02 | 批量删除确认框弹出时父窗口被失焦隐藏，确认框成为无主模态 | P2 | 已修复（2026-11-17，提交 3056190） |
-| KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复并验证（2026-11-18 干跑证据，见同节「实施记录」；真实鼠标路径仍建议人工点一次） |
+| KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复（2026-11-18 第二轮代码修正 3e40665，见同节「第二轮实施记录」）；真实鼠标复验待人工点击 |
 | KI-2026-11-18-01 | `reanalyze` 没有只读状态查询，查询动作等同重排 | P3 | 已记录（未修改） |
 | KI-2026-11-18-02 | ASR 歌曲切片质量门失败（60s 器乐前奏仅出 4 字符） | P2 | 已澄清并改写为质量基线（2026-11-18，见同节「结论」） |
 | KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | 已记录（未修改） |
@@ -3655,6 +3655,17 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 - 结论：菜单返回的命令确实进入了 census → plan 链，“子菜单无动作”不再成立；干跑不触碰磁盘。
   “另有 X 个文件”点击展开由 `KI-2026-11-14-04` 的 census 全量展开覆盖。
 - 残余风险：诊断模式期间该 GUI 进程的批量删除动词会被闸门拦住；真实鼠标路径仍建议人工点一次。
+
+### 第二轮实施记录（2026-11-18 21:13 CST，真实鼠标路径的代码修正）
+
+- 现场：staging GUI 21:13:57 启动，`OMNIREPERE_GUI_DIAG=_tmp/staging-logs/dupfix-20261118-211357/gui-diag.log`；三个 daemon 自 20:01 运行；索引未动（object_docs=141156 / pending=0 / heavy=0）。
+- 修正 1（“另有 X 个文件”回主列表）：`OnResultPointerPressed` 在 `PinOverflowGroup(slot)` 之后没有 `arguments.Handled(true)`，原生 ListView 把这次 press 交给“不命名任何文件”的行，随后 `OnResultSelectionChanged` → `RepairSelectionAfterNoFileRow` 把 Active Result 拖回 parent 行，列表滚回主列表。现在该分支在 pin 之后消费 press；`PinOverflowGroup` 仍会 pin 住组并 `RequestGroupExpansion` 请求完整 census。提交 `3e40665`。
+- 修正 2（dry-run 闸门泄漏）：`duplicateSelfTestDryRun` 原先只在自测走完时复位，自测被隐藏/退出打断后会残留。窗口析构路径补上复位，避免后续真实菜单动词被静默拦掉。
+- 诊断（仅整数打包，不含路径或文件名）：`overflow.press`（bit0 overflow、bits1.. slot、bits16.. SelectedIndex+1）、`overflow.repair`（from/target 各 16 位）、`dupself.enter`（action / allowed / needsCensus / hasToken / expansionComplete / locations / targets / declaredTotal）、`dupself.refused`（拒绝文案长度）、`dupself.queue`（是否入队）。
+- 人工收口口径（点一次即可）：
+  1. 点“另有 X 个文件” → 组保持展开、副本增多、列表不回到主列表；日志出现 `overflow.press`，且不应出现把 selection 拉回 parent 的 `overflow.repair`（或 `repairedFrom` 为 -1）；
+  2. 右键重复组 → 多文件操作 → 删除其他重复 → 出现确认框（census 未到时先显示“正在展开重复组，随后会请求确认”）；日志出现 `dupself.enter` 且 `dupself.queue=1`，无 `dupself.refused`。
+- 未收口：截至 21:22 CST 日志 643 行只有 `ui.beat`，没有 `overflow.*` / `dupself.*`，即真实鼠标路径尚未执行。因此“多文件删除只有菜单”的根因不能宣布排除：dry-run 闸门只在自测进程里为真，当前实例未设置 `OMNIREPERE_GUI_DUPSELF`，闸门不是本次现象的充分解释。
 
 ## KI-2026-11-18-01 — `reanalyze` 没有只读状态查询，查询动作等同重排
 
