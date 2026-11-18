@@ -3794,3 +3794,42 @@ indexd.log WARN  lopdf,              count=660 ← 日志时间 2026-11-17T19:24
 - 同一份历史日志：修复前 `in_window=660/1`，修复后 `in_window=0/0`；
 - 会话 `asr-ready-final-20261118-131131` 的 `summary.json` 同时给出全量与窗口内计数；
 - 窗口内真实错误仍必须 `in_window_count > 0`（未在当前基线触发，需在故障注入场景复验）。
+
+## KI-2026-11-18-05 — PDF `/ToUnicode` CMap 名称缺少前导 `/` 导致 Identity-H 文本乱码
+
+**严重性**：P2 · **状态**：已修复（2026-11-18）
+
+### 现象
+
+`Applied deep learning with python.pdf` 的文档预览输出偏移式乱码（如 `$SSOLHG’HHS...`），
+文件本身可打开、页数正常。
+
+### 根因
+
+该 PDF 字体为 `/Type0` + `/Encoding /Identity-H` + `/ToUnicode`，但 CMap 写成
+`/CMapName LiberationSerif-Bold-cmap def`，缺少 PDF name 必需的前导 `/`。
+lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败后回退
+`StandardEncoding`，2 字节 CID 被按 1 字节解码，产生逐字符偏移乱码。
+
+### 修复记录
+
+`crates/ps-engine/src/pdf.rs` 增加有界修复 pass `repair_to_unicode_cmaps`：
+
+1. 只处理 `Subtype` 为 Type0/Type1/TrueType/MMType1/Type3 的字体字典的 `/ToUnicode`；
+2. 单流解压上限 4 MiB、全文档 32 MiB、最多 4096 个不同流；
+3. 仅把 `CMapName <bare-name> def` 形态补成 `CMapName /<bare-name> def`；
+4. 已带 `/` 的合规 CMap 与其它 `def` 语句不改写；patch 幂等；
+5. 超预算或解压失败时保持原行为，不引入新的失败模式。
+
+### 测试
+
+- 5 个新增单元测试：裸名/带斜杠/非目标 def/前缀冲突/幂等/预算边界；
+- 真实文件：10/459 页、405 ms，输出恢复为 `Applied Deep Learning with Python`；
+- `cargo fmt`、`cargo clippy -p ps-engine -D warnings`、`cargo test -p ps-engine` 全部通过。
+
+### 验收要点
+
+- 目标文件预览乱码消失，首页标题与作者可读；
+- 合规 ToUnicode 的既有文档输出不变；
+- 预算边界下原行为不变；
+- 重扫后 `Could not parse the encoding` WARN 数量应显著下降。

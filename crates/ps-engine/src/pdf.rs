@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use lopdf::{DecompressError, Dictionary, Document, Error, LoadOptions, Object, ObjectId};
+use lopdf::{DecompressError, Dictionary, Document, Error, LoadOptions, Object, ObjectId, Stream};
 use thiserror::Error;
 
 /// A PDF can legally have more pages than a local search index wants to pay
@@ -24,6 +24,21 @@ pub const PDF_IMAGE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// commonly nest the scan under one Form). Bounded so pathological nesting
 /// cannot recurse away.
 const PDF_XOBJECT_FORM_DEPTH: usize = 3;
+
+/// Font `/ToUnicode` CMaps are a few KiB even for large CJK fonts, so this
+/// repair pass caps one decompressed stream and the total bytes it will
+/// decompress for a whole document. A stream that exceeds either bound is left
+/// untouched and degrades exactly like the unpatched code.
+const PDF_TO_UNICODE_BUDGET: usize = 4 * 1024 * 1024;
+const PDF_TO_UNICODE_TOTAL_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Hard cap on how many distinct `/ToUnicode` streams one document may pull
+/// into the repair pass. A document with more fonts still extracts text; the
+/// surplus keeps the stock lopdf behaviour.
+const PDF_TO_UNICODE_MAX_STREAMS: usize = 4096;
+
+const CMAP_NAME_TAG: &[u8] = b"/CMapName";
+const CMAP_NAME_DEF: &[u8] = b"def";
 
 #[derive(Debug, Error)]
 pub enum PdfError {
@@ -71,7 +86,7 @@ pub fn extract_pdf_text(bytes: &[u8], budget: usize) -> Result<ExtractionOutcome
     if !looks_like_pdf(bytes) {
         return Err(PdfError::Parse("missing %PDF header".into()));
     }
-    let document = Document::load_mem_with_options(
+    let mut document = Document::load_mem_with_options(
         bytes,
         LoadOptions {
             strict: true,
@@ -83,6 +98,7 @@ pub fn extract_pdf_text(bytes: &[u8], budget: usize) -> Result<ExtractionOutcome
     if document.is_encrypted() {
         return Err(PdfError::Parse("encrypted".into()));
     }
+    repair_to_unicode_cmaps(&mut document);
     let pages = document.get_pages();
     let pages_total = pages.len();
     let page_numbers: Vec<u32> = pages
@@ -157,6 +173,189 @@ fn bounded_char_prefix(text: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/// Some PDF writers emit `/CMapName Foo-cmap def` without the `/` that the PDF
+/// name grammar requires, and lopdf's strict CMap parser rejects the whole
+/// ToUnicode stream. Text extraction then falls back to `StandardEncoding`, so
+/// two-byte Identity-H codes are decoded as single bytes and the page text
+/// comes out as shifted garbage (KI-2026-11-18-05).
+///
+/// This pass rewrites only that one token in font `/ToUnicode` streams before
+/// extraction. It never fails the document: anything it cannot safely patch is
+/// left as-is, and both the stream count and the decompressed bytes it looks at
+/// are bounded.
+fn repair_to_unicode_cmaps(document: &mut Document) {
+    let mut referenced: Vec<ObjectId> = Vec::new();
+    let mut inline: Vec<ObjectId> = Vec::new();
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+
+    for (id, object) in document.objects.iter() {
+        let Some(dict) = font_dictionary(object) else {
+            continue;
+        };
+        let Ok(to_unicode) = dict.get(b"ToUnicode") else {
+            continue;
+        };
+        match to_unicode {
+            Object::Reference(target) if referenced.len() < PDF_TO_UNICODE_MAX_STREAMS => {
+                if seen.insert(*target) {
+                    referenced.push(*target);
+                }
+            }
+            Object::Stream(_) if inline.len() < PDF_TO_UNICODE_MAX_STREAMS => inline.push(*id),
+            _ => {}
+        }
+    }
+
+    let mut remaining = PDF_TO_UNICODE_TOTAL_BUDGET;
+    for id in referenced {
+        if remaining == 0 {
+            break;
+        }
+        if let Ok(Object::Stream(stream)) = document.get_object_mut(id) {
+            remaining = remaining.saturating_sub(repair_cmap_stream(stream, remaining));
+        }
+    }
+    for id in inline {
+        if remaining == 0 {
+            break;
+        }
+        let Ok(object) = document.get_object_mut(id) else {
+            continue;
+        };
+        let dict = match object {
+            Object::Dictionary(dict) => dict,
+            Object::Stream(container) => &mut container.dict,
+            _ => continue,
+        };
+        if let Ok(Object::Stream(stream)) = dict.get_mut(b"ToUnicode") {
+            remaining = remaining.saturating_sub(repair_cmap_stream(stream, remaining));
+        }
+    }
+}
+
+/// The font-dictionary view of `object`, limited to subtypes that legally carry
+/// a `/ToUnicode` entry. Anything else (images, pages, embedded files) is left
+/// alone so the repair pass cannot wander into unrelated streams.
+fn font_dictionary(object: &Object) -> Option<&Dictionary> {
+    let dict = match object {
+        Object::Dictionary(dict) => dict,
+        Object::Stream(stream) => &stream.dict,
+        _ => return None,
+    };
+    let Object::Name(subtype) = dict.get(b"Subtype").ok()? else {
+        return None;
+    };
+    match subtype.as_slice() {
+        b"Type0" | b"Type1" | b"TrueType" | b"MMType1" | b"Type3" => Some(dict),
+        _ => None,
+    }
+}
+
+/// Patches one CMap stream in place and returns the number of content bytes
+/// charged against the document-wide budget.
+fn repair_cmap_stream(stream: &mut Stream, budget: usize) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    if stream.dict.get(b"Filter").is_err() {
+        let examined = stream.content.len();
+        if examined > budget {
+            return budget;
+        }
+        if let Some(patched) = patch_unprefixed_cmap_name(&stream.content) {
+            stream.set_plain_content(patched);
+        }
+        return examined;
+    }
+    let limit = budget.min(PDF_TO_UNICODE_BUDGET);
+    let Ok(content) = stream.get_plain_content_with_limit(limit) else {
+        return limit;
+    };
+    let examined = content.len();
+    if let Some(patched) = patch_unprefixed_cmap_name(&content) {
+        stream.set_plain_content(patched);
+    }
+    examined
+}
+
+/// Inserts the missing `/` in `/CMapName <bare-name> def`. Returns `None` when
+/// the content needs no change, so callers can skip a rewrite entirely.
+fn patch_unprefixed_cmap_name(input: &[u8]) -> Option<Vec<u8>> {
+    let mut insertions: Vec<usize> = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(offset) = find_subslice(&input[search_from..], CMAP_NAME_TAG) {
+        let after_tag = search_from + offset + CMAP_NAME_TAG.len();
+        search_from = after_tag;
+
+        let Some(&separator) = input.get(after_tag) else {
+            break;
+        };
+        if !is_pdf_whitespace(separator) {
+            continue;
+        }
+        let mut value_start = after_tag;
+        while matches!(input.get(value_start), Some(&byte) if is_pdf_whitespace(byte)) {
+            value_start += 1;
+        }
+        let Some(&first) = input.get(value_start) else {
+            break;
+        };
+        if first == b'/' || !is_pdf_name_byte(first) {
+            continue;
+        }
+        let mut name_end = value_start;
+        while matches!(input.get(name_end), Some(&byte) if is_pdf_name_byte(byte)) {
+            name_end += 1;
+        }
+        let mut def_cursor = name_end;
+        while matches!(input.get(def_cursor), Some(&byte) if is_pdf_whitespace(byte)) {
+            def_cursor += 1;
+        }
+        if !input[def_cursor..].starts_with(CMAP_NAME_DEF) {
+            continue;
+        }
+        let after_def = def_cursor + CMAP_NAME_DEF.len();
+        if matches!(input.get(after_def), Some(&byte) if is_pdf_name_byte(byte)) {
+            continue;
+        }
+        insertions.push(value_start);
+        search_from = name_end;
+    }
+    if insertions.is_empty() {
+        return None;
+    }
+    let mut patched = Vec::with_capacity(input.len() + insertions.len());
+    let mut previous = 0usize;
+    for position in insertions {
+        patched.extend_from_slice(&input[previous..position]);
+        patched.push(b'/');
+        previous = position;
+    }
+    patched.extend_from_slice(&input[previous..]);
+    Some(patched)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn is_pdf_whitespace(byte: u8) -> bool {
+    matches!(byte, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}
+
+fn is_pdf_name_byte(byte: u8) -> bool {
+    matches!(byte, 0x21..=0x7E)
+        && !matches!(
+            byte,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
 }
 
 /// Per page (document order), the first DCTDecode (JPEG) image found in the
@@ -1036,5 +1235,123 @@ mod tests {
             None,
             "inline non-form and resourceless form degrade"
         );
+    }
+
+    /// Minimal Type0 / Identity-H page whose text decodes only through
+    /// `/ToUnicode`. `cmap_name` is written verbatim after `/CMapName`, so a
+    /// caller can pass a legal `/Name` or the bare name some real writers emit.
+    fn test_type0_pdf(cmap_name: &str) -> Vec<u8> {
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n\
+             12 dict begin\n\
+             begincmap\n\
+             /CMapName {cmap_name} def\n\
+             /CMapType 2 def\n\
+             1 begincodespacerange\n\
+             <0000> <FFFF>\n\
+             endcodespacerange\n\
+             2 beginbfchar\n\
+             <0001> <0041>\n\
+             <0002> <0070>\n\
+             endbfchar\n\
+             endcmap\n\
+             CMapName currentdict /CMap defineresource pop\n\
+             end\n\
+             end\n"
+        );
+        let content = "BT /F1 12 Tf 72 720 Td <00010002> Tj ET";
+        let objects = [
+            b"1 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n".to_vec(),
+            b"2 0 obj\n<< /Type /Catalog /Pages 1 0 R >>\nendobj\n".to_vec(),
+            b"3 0 obj\n<< /Type /Page /Parent 1 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>\nendobj\n".to_vec(),
+            b"4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /ToUnicode 6 0 R >>\nendobj\n".to_vec(),
+            format!(
+                "5 0 obj\n<< /Length {len} >>\nstream\n{content}\nendstream\nendobj\n",
+                len = content.len()
+            )
+            .into_bytes(),
+            format!(
+                "6 0 obj\n<< /Length {len} >>\nstream\n{cmap}\nendstream\nendobj\n",
+                len = cmap.len()
+            )
+            .into_bytes(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize; objects.len() + 1];
+        for (index, object) in objects.iter().enumerate() {
+            offsets[index + 1] = out.len();
+            out.extend_from_slice(object);
+        }
+        let xref_start = out.len();
+        out.extend_from_slice(b"xref\n0 7\n0000000000 65535 f \n");
+        for offset in &offsets[1..] {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 7 /Root 2 0 R >>\nstartxref\n{xref_start}\n%%EOF")
+                .as_bytes(),
+        );
+        out
+    }
+
+    fn alphabetic(text: &str) -> String {
+        text.chars().filter(|c| c.is_ascii_alphabetic()).collect()
+    }
+
+    #[test]
+    fn bare_cmap_name_still_decodes_identity_h_text() {
+        // Real-world CMap written by some producers: no `/` before the name.
+        // Without the repair pass lopdf falls back to StandardEncoding and the
+        // two-byte CIDs decode to control bytes, i.e. no letters at all.
+        let out = extract_pdf_text(&test_type0_pdf("Test-cmap"), 4096).expect("pdf parse");
+        assert_eq!(alphabetic(&out.text), "Ap", "raw text: {:?}", out.text);
+    }
+
+    #[test]
+    fn slashed_cmap_name_is_untouched_and_still_decodes() {
+        let out = extract_pdf_text(&test_type0_pdf("/Test-cmap"), 4096).expect("pdf parse");
+        assert_eq!(alphabetic(&out.text), "Ap", "raw text: {:?}", out.text);
+    }
+
+    #[test]
+    fn patch_inserts_missing_slash_only_before_cmap_name_values() {
+        let clean = b"/CMapName /Foo def\n/WMode 0 def\n".to_vec();
+        assert!(patch_unprefixed_cmap_name(&clean).is_none());
+
+        let bare = b"/CMapName Foo def\nendcmap".to_vec();
+        assert_eq!(
+            patch_unprefixed_cmap_name(&bare).as_deref(),
+            Some(&b"/CMapName /Foo def\nendcmap"[..])
+        );
+
+        let not_a_def = b"/CMapName Foo define".to_vec();
+        assert!(patch_unprefixed_cmap_name(&not_a_def).is_none());
+
+        let longer_tag = b"/CMapNameX Foo def".to_vec();
+        assert!(patch_unprefixed_cmap_name(&longer_tag).is_none());
+
+        let empty = Vec::new();
+        assert!(patch_unprefixed_cmap_name(&empty).is_none());
+    }
+
+    #[test]
+    fn patched_cmap_name_is_idempotent() {
+        let bare = b"/CMapName Foo-cmap def\n".to_vec();
+        let once = patch_unprefixed_cmap_name(&bare).expect("first patch");
+        assert!(patch_unprefixed_cmap_name(&once).is_none());
+    }
+
+    #[test]
+    fn cmap_repair_respects_stream_budget() {
+        let mut stream = Stream::new(Dictionary::new(), b"/CMapName Foo def".to_vec());
+        assert_eq!(repair_cmap_stream(&mut stream, 0), 0);
+        assert_eq!(stream.content, b"/CMapName Foo def");
+        assert_eq!(repair_cmap_stream(&mut stream, 1), 1);
+        assert_eq!(stream.content, b"/CMapName Foo def");
+        assert_eq!(
+            repair_cmap_stream(&mut stream, 1024),
+            b"/CMapName Foo def".len()
+        );
+        assert_eq!(stream.content, b"/CMapName /Foo def");
     }
 }
