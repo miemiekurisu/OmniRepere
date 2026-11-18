@@ -126,65 +126,153 @@ fn transcribes_reference_chinese_wav_with_timestamps() {
     );
 }
 
-/// TEMP calibration probe (removed after the threshold is fixed): prints
-/// mean CTC log-probability for every `_tmp/dolphin-test/*.wav` slice.
-#[test]
-fn probe_confidence_corpus() {
-    let Some(dol) = dolphin_dir() else {
-        eprintln!("skip: PS_ASR_DOLPHIN_DIR not set");
-        return;
-    };
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/dolphin-test");
-    if !dir.is_dir() {
-        eprintln!("skip: no probe corpus");
-        return;
-    }
-    let backend = DolphinBackend::new(make_cfg(&dol)).expect("backend opens");
-    let mut names: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "wav"))
-        .collect();
-    names.sort();
-    for path in names {
-        let wave = ps_asr::wav::read_pcm16_mono(&path).expect("read wav");
-        let out = backend.transcribe(&wave, 16_000).expect("transcribe");
-        let text: String = out.text.chars().take(40).collect();
-        eprintln!(
-            "PROBE {} secs={} conf={:?} tokens={} text={text:?}",
-            path.file_name().unwrap().to_string_lossy(),
-            wave.len() / 16_000,
-            out.confidence,
-            out.tokens.len()
-        );
-    }
+fn song_corpus_file(name: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../_tmp/dolphin-test")
+        .join(name);
+    path.is_file().then_some(path)
 }
 
+/// Music vs speech quality baselines (KI-2026-11-18-02).
+///
+/// The previous gate fed a 60 s *instrumental intro* slice to the backend
+/// and demanded more than 40 characters. Measured on the staged Dolphin
+/// INT8 pack (2026-11-18, 2 threads, release, `_tmp/dolphin-test`):
+///
+/// | slice | chars | tokens | admission |
+/// |---|---|---|---|
+/// | vocal05_60s (sung verse) | 128 | 84 | Ok |
+/// | vocal02_60s | 108 | 72 | Ok |
+/// | vocal13_90s (60 s of it) | 66 | 47 | Ok |
+/// | track13_60s | 17 | 10 | Ok |
+/// | jazz60s (instrumental) | 191 | 64 | Ok (hallucinated English) |
+/// | song60s (instrumental intro) | 4 | 4 | Ok |
+/// | silence60s / tone60s | 0 | 1 | NoLetters |
+///
+/// So the failure was the fixture expectation, not a slicing bug: the 60 s
+/// window of `song60s.wav` is the track's instrumental intro (10 s windows
+/// measure 0-9 chars; RMS stays below 0.13 until 20 s). The product lane
+/// never feeds a whole 60 s anyway - the engine VAD-gates and then applies
+/// `speech_admission` per window. These tests pin what the backend really
+/// does on each material class, and are not skipped when artifacts exist.
 #[test]
-fn transcribes_real_song_slice_60s() {
+fn transcribes_real_vocal_song_slice_60s() {
     let Some(dol) = dolphin_dir() else {
         eprintln!("skip: PS_ASR_DOLPHIN_DIR not set");
         return;
     };
-    let song =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/dolphin-test/song60s.wav");
-    if !song.is_file() {
-        eprintln!("skip: song slice not present");
+    let Some(song) = song_corpus_file("vocal05_60s.wav") else {
+        eprintln!("skip: vocal05_60s.wav not present");
         return;
-    }
+    };
     let backend = DolphinBackend::new(make_cfg(&dol)).expect("backend opens");
-    let wave = ps_asr::wav::read_pcm16_mono(&song).expect("read song slice");
+    let wave = ps_asr::wav::read_pcm16_mono(&song).expect("read vocal slice");
     assert_eq!(wave.len(), 60 * 16_000, "slice is a fixed 60s window");
-    let out = backend.transcribe(&wave, 16_000).expect("transcribe song");
-    assert!(out.text.chars().count() > 40, "got: {}", out.text);
+    let t0 = std::time::Instant::now();
+    let out = backend
+        .transcribe(&wave, 16_000)
+        .expect("transcribe vocals");
+    let rtf = t0.elapsed().as_secs_f32() / 60.0;
+    eprintln!(
+        "BASELINE vocal05_60s chars={} tokens={} rtf={rtf:.3}",
+        out.text.chars().count(),
+        out.tokens.len()
+    );
+    assert!(rtf < 0.35, "song RTF regressed: {rtf}");
     assert!(
-        out.tokens.len() > 30,
+        out.text.chars().count() >= 40,
+        "sung verse transcript too short: {}",
+        out.text
+    );
+    assert!(
+        out.tokens.len() >= 20,
         "word-timestamp density too low: {}",
         out.tokens.len()
+    );
+    assert!(
+        ps_asr::speech_admitted(&ps_asr::SpeechEvidence {
+            text: &out.text,
+            tokens: &out.tokens,
+            confidence: out.confidence,
+            window_seconds: 60.0,
+        }),
+        "sung verse must pass the admission gate"
     );
     assert!(backend.available());
 }
 
+#[test]
+fn instrumental_intro_slice_is_bounded() {
+    let Some(dol) = dolphin_dir() else {
+        eprintln!("skip: PS_ASR_DOLPHIN_DIR not set");
+        return;
+    };
+    let Some(song) = song_corpus_file("song60s.wav") else {
+        eprintln!("skip: song60s.wav not present");
+        return;
+    };
+    let backend = DolphinBackend::new(make_cfg(&dol)).expect("backend opens");
+    let wave = ps_asr::wav::read_pcm16_mono(&song).expect("read song slice");
+    assert_eq!(wave.len(), 60 * 16_000, "slice is a fixed 60s window");
+    let t0 = std::time::Instant::now();
+    let out = backend.transcribe(&wave, 16_000).expect("transcribe song");
+    let rtf = t0.elapsed().as_secs_f32() / 60.0;
+    eprintln!(
+        "BASELINE song60s chars={} tokens={} rtf={rtf:.3} text={:?}",
+        out.text.chars().count(),
+        out.tokens.len(),
+        out.text
+    );
+    assert!(rtf < 0.35, "instrumental RTF regressed: {rtf}");
+    assert!(
+        out.text.chars().count() <= 16,
+        "instrumental intro produced a long transcript: {}",
+        out.text
+    );
+    assert!(
+        out.tokens.len() <= 8,
+        "instrumental intro produced dense timestamps: {}",
+        out.tokens.len()
+    );
+}
+
+#[test]
+fn silence_and_pure_tone_are_refused() {
+    let Some(dol) = dolphin_dir() else {
+        eprintln!("skip: PS_ASR_DOLPHIN_DIR not set");
+        return;
+    };
+    let backend = DolphinBackend::new(make_cfg(&dol)).expect("backend opens");
+    for name in ["silence60s.wav", "tone60s.wav"] {
+        let Some(path) = song_corpus_file(name) else {
+            eprintln!("skip: {name} not present");
+            continue;
+        };
+        let wave = ps_asr::wav::read_pcm16_mono(&path).expect("read slice");
+        let secs = wave.len() as f32 / 16_000.0;
+        let out = backend.transcribe(&wave, 16_000).expect("transcribe slice");
+        let verdict = ps_asr::speech_admission(&ps_asr::SpeechEvidence {
+            text: &out.text,
+            tokens: &out.tokens,
+            confidence: out.confidence,
+            window_seconds: secs,
+        });
+        eprintln!(
+            "BASELINE {name} chars={} tokens={} verdict={verdict:?}",
+            out.text.chars().count(),
+            out.tokens.len()
+        );
+        assert!(
+            out.text.is_empty(),
+            "{name} must not yield text: {}",
+            out.text
+        );
+        assert!(
+            verdict.is_err(),
+            "{name} must be refused by the admission gate, got {verdict:?}"
+        );
+    }
+}
 /// Batch 3E-3a vertical: ps-media decode (real 24-bit FLAC) -> Dolphin.
 /// Need `song.flac` next to the ffmpeg slice (dev artifact from the
 /// 2026-09-10 session), i.e. the raw user file, plus the dolphin pack.

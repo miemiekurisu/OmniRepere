@@ -55,6 +55,8 @@
 | KI-2026-11-17-02 | 批量删除确认框弹出时父窗口被失焦隐藏，确认框成为无主模态 | P2 | 已修复（2026-11-17，提交 3056190） |
 | KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复并验证（2026-11-18 干跑证据，见同节「实施记录」；真实鼠标路径仍建议人工点一次） |
 | KI-2026-11-18-01 | `reanalyze` 没有只读状态查询，查询动作等同重排 | P3 | 已记录（未修改） |
+| KI-2026-11-18-02 | ASR 歌曲切片质量门失败（60s 器乐前奏仅出 4 字符） | P2 | 已澄清并改写为质量基线（2026-11-18，见同节「结论」） |
+| KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | 已记录（未修改） |
 | KI-2026-11-18-03 | staged 监控脚本把日志历史记录计入本次采样窗口 | P2 | 已修复（2026-11-18，`errors.csv` 增加 `in_window_count`，见同节「修复记录」） |
 
 ---
@@ -3659,40 +3661,71 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 
 ## KI-2026-11-18-02 — ASR 歌曲切片质量门测试失败（60s 歌曲仅出 4 个字符）
 
-- 严重性：P2（歌曲/音乐类音频的语义搜索召回可能显著低于语音）
+- 严重性：P2
+- 发现时间：2026-11-18 CST
+- 状态：**已澄清（非切分缺陷），测试改写为音乐类质量基线（2026-11-18）**
+
+### 结论
+
+失败原因是 **fixture 期望错误**，不是 VAD 切分或引擎缺陷。`song60s.wav` 的前 60 s 是曲目
+**器乐前奏**（RMS 到 20 s 仍低于 0.13；逐 10 s 窗口实测 0/0/0/9/0/0/4 字符），本就无可识别唱词。
+产品链路也从不把整段 60 s 直接送入 ASR，而是 VAD 分段后逐窗送入并做 `speech_admission`。
+
+### 实测（Dolphin INT8，2 线程，release，`_tmp/dolphin-test`）
+
+| slice | chars | tokens | admission |
+|---|---|---|---|
+| vocal05_60s（有唱词段落） | 128 | 84 | Ok |
+| vocal02_60s | 108 | 72 | Ok |
+| vocal13_90s（取 60 s） | 66 | 47 | Ok |
+| track13_60s | 17 | 10 | Ok |
+| jazz60s（纯器乐） | 191 | 64 | Ok（幻觉英文） |
+| song60s（器乐前奏） | 4 | 4 | Ok |
+| speech_zh 5 s | 29 | 16 | Ok |
+| silence60s / tone60s | 0 | 1 | NoLetters |
+
+### 修复记录
+
+- 删除临时探针用例；替换为三个不静默 skip 的质量基线：
+  `transcribes_real_vocal_song_slice_60s`（有唱词片段 chars ≥ 40、tokens ≥ 20、RTF < 0.35）、
+  `instrumental_intro_slice_is_bounded`（器乐前奏 chars ≤ 16、tokens ≤ 8）、
+  `silence_and_pure_tone_are_refused`（静音/单音文本为空且 admission 必须 Err）。
+- 实测结果：8 passed，vocal05 chars=128 rtf=0.067；song60s chars=4 rtf=0.067。
+
+### 遗留风险
+
+音乐类 ASR 仍未量化到“可搜索”质量，见 KI-2026-11-18-04。
+
+## KI-2026-11-18-04 — 纯器乐仍可通过 speech_admission，幻觉文本可写入索引
+
+- 严重性：P2（歌曲/器乐文件可能产生无关文本，污染语义检索）
 - 发现时间：2026-11-18 CST
 - 状态：**已记录，未修改**
 
 ### 现象
 
-真实 Dolphin 集成测试 `crates/ps-asr/tests/integration.rs::transcribes_real_song_slice_60s`
-（`PS_ASR_DOLPHIN_DIR=_tmp/models/dolphin`、`SHERPA_ONNX_DLL_DIR=_tmp/runtime/sherpa`、
-`cargo test --release -p ps-asr --test integration`）本次实测：
+`jazz60s.wav`（纯器乐）按 VAD 窗口逐窗送入后，15 个窗口中有 6 个通过 `speech_admission`：
 
-- `song60s.wav` 60 s → `text="静くやつ"`（4 字符），断言要求 `> 40` 字符 → FAILED；
-- 同批 `vocal02/vocal05/vocal13` 60 s 切片分别输出 72 / 84 / 47 字符，`vocal13` 为 47；
-- 语音对照 `speech_zh.wav` 5 s → `"对我做了介绍哈那么我想说的是呢大家如果对我的研究感兴趣呢。"`，
-  `transcribes_reference_chinese_wav_with_timestamps` 通过；
-- `decodes_real_flac_24bit_48k_then_transcribes`、`missing_dll_dir_is_structured_not_found`、
-  `corrupt_onnx_*` 均通过。
+- 11–12 s（4 字符）、17–19 s（5）、28–33 s（9）、38–42 s（27）、44–46 s（9）、55–56 s（4）；
+- 其余被 `NoLetters` / `TooFewLetters` 拒绝；
+- 整段 60 s 直接送入时输出 191 字符英文，明显为幻觉。
+
+Silero VAD 对音乐同样判语音：song60s 15 段共 26.02 s、jazz60s 16 段共 38.30 s。
 
 ### 影响
 
-- 歌曲/音乐类文件的 ASR 文本可能极短，语义搜索与字幕预览对这类媒体基本失效；
-- 该测试为既有 fixture 期望，失败原因（音频段几乎无唱词 / 模型对歌声识别弱 / VAD 窗口切分）
-  尚未区分，不能直接改断言掩盖。
+器乐/歌曲类文件可能写入与内容无关的幻觉文本，导致这些文件被无关查询命中。
 
-### 修复方向
+### 修复方向（未实施）
 
-1. 对该 `song60s.wav` 做人工核对：确认 60 s 窗口内是否真的有可识别唱词；
-2. 若确有唱词，比较“直接 60 s 送入”与“VAD 分段后逐窗送入”的差异，定位是模型能力还是切分问题；
-3. 若确认是模型能力限制，改写断言为可接受的区间并在 UAT 报告标注歌曲检索的实测召回边界；
-4. 歌曲/音乐类媒体的 ASR lane 结果需要与语音类分开报告质量指标。
+1. admission 增加时间一致性/字符密度约束（短窗内极低字符密度视为噪声）；
+2. 引入轻量音乐检测（能量谱/节拍特征）在 ASR 前门控；
+3. 歌曲/器乐结果与语音结果分开标注质量等级，检索时降权。
 
 ### 验收要点
 
-- 歌曲切片测试在固定 fixture 上稳定通过或改为“质量基线”记录（不静默 skip）；
-- 语音类与歌曲类分别给出字符数、耗时与可搜索性结论。
+- 器乐 fixture 上通过 admission 的窗口数为 0（或仅保留白名单）；
+- 真实歌曲 fixture 的唱词召回不因门控收紧而下降超过约定阈值。
 ## KI-2026-11-18-03 — staged 监控脚本把日志历史记录计入本次采样窗口
 
 **严重性**：P2 · **状态**：已修复（2026-11-18）
