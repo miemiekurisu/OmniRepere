@@ -31,6 +31,12 @@ if (-not $GuiBin) {
     # output instead of a one-off tag that silently goes stale.
     $GuiBin = Join-Path $repo "_tmp\build\gui\current\$Configuration\bin"
 }
+# A relative -GuiBin is legal on the command line, but every payload path is
+# derived from $GuiBin.Length against absolute FullName values.  Without this
+# normalisation the relative prefix is stripped from absolute paths and the
+# whole GUI payload lands under a bogus nested tree (observed: staging\...\tmp\
+# build\gui\...\bin) while staging silently ships without OmniRepere.exe.
+$GuiBin = [System.IO.Path]::GetFullPath($GuiBin)
 $tmpRoot = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp'))
 $out = [System.IO.Path]::GetFullPath((Join-Path $repo "_tmp\staging\OmniRepere\$Configuration"))
 if (-not $out.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
