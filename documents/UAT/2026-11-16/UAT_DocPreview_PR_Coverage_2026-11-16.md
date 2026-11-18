@@ -67,3 +67,18 @@ PDF page 1/17/80 真值由 pdfplumber 核对通过；150 s 资源窗口内 `inde
 
 - KI-2026-11-16-02：>25 MiB 容器文档正文此前只回 `NoText`。**已修复（wire v34，提交 `c47fc3f`/`a4ca62c`/`5915bd0`）**：引擎读取持久化 parse-failure 行并返回 `PreviewStatus::ExtractSkipped`（`ps-engine/src/lib.rs:10273`），IPC `messages.rs:1449` 追加枚举值（v34 向后兼容），GUI `Insights.cpp:802/890` 以“提取被跳过”文案呈现。`docpreview` 探针 84/0 覆盖该终态。
 - PR-5 剩余项与 Tier 2 均已在 KNOWN_ISSUES / 方案文档登记为 vNext，不阻塞 RC。
+
+## 附录（2026-11-18）：PR-5 的 XLSX 单元格坐标已交付，本文第 1 节状态已过期
+
+**背景**：本文（2026-11-16）第 1 节把 `Sheet2!B42` 形式的 cell 级坐标列为 PR-5 vNext（随 KI-2026-11-13-03）。
+该项已于 2026-11-18 交付并通过 staging 验收，以本附录为准。
+
+| 项 | 现值 |
+| --- | --- |
+| 实现位置 | `crates/ps-engine/src/office.rs:947` `extract_xlsx_sections`；`:1039-1041` 生成 `Sheet{1-based}!{first-cell}`；`:1680` `record_first_cell` 记录首个带文本单元格；`:1689-1705` 解析 `SheetN!B42` 与旧版 `sheet-N` 两种形式 |
+| 回退策略 | 无法证明工作簿顺序或首个单元格时，退回扁平文本与 `sheet-N`，不伪造 `SheetN!A1`（`office.rs:160-176` 注释与实现一致） |
+| 验收证据 | `documents/UAT/2026-11-18/UAT_KI13_03_XLSX_Cell_Anchor_2026-11-18.md`；`ps.exe doc-preview <xlsx> --locator section:Sheet1!A1` 返回 `status=Ok source=Reparse segments=3`，p95 42.594 ms |
+| 索引影响 | 仅 `PARSER_VERSION` 版本化新增段标签，无需全库重建；旧段仍按 `sheet-N` 解释 |
+
+因此 PR-5 的剩余 vNext 收敛为三项：DOCX 视觉页码、PDF 文本层 bbox（含扫描 OCR bbox 高亮）、PPTX 原版面 / Shell Preview Handler。
+DOCX 标题分节、XLSX sheet+cell、PDF 单页渲染、OCR 文本均已在 2026-11-18 前交付。
