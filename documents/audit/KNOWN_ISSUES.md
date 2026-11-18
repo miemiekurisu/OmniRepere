@@ -32,7 +32,7 @@
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05；2026-11-18 强杀复验通过） |
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
-| KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改） |
+| KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改；正文状态行已于 2026-11-18 校正，见同节） |
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已修复并验证（2026-11-18，标签改为 SheetN!<cell>） |
 | KI-2026-11-13-04 | 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词 | P3 | 已修复并验证（2026-11-15，见同节「实施记录」） |
 | KI-2026-11-13-05 | 文档预览片段定位只认精确词，近似词命中会回退到正文开头 | P3 | 已修复（2026-11-13，见同节「实施记录」） |
@@ -1548,7 +1548,8 @@ no-root mtime-start   avg=18.6ms  min=16.3  max=21.9
 
 - 严重性：P2（可用性与状态可信度，尚未修改）
 - 发现时间：2026-11-02 04:01 CST
-- 状态：**已记录，未修改；重建仍在进行**
+- 状态：**部分修复（2026-11-18）**：backoff 停放风暴与 flag 被吞已修，见本节「实施记录」；
+  `object_docs` 塌陷归因、doctor `files` 口径、分阶段进度仍未关闭
 
 ### 现象
 
@@ -1583,6 +1584,43 @@ no-root mtime-start   avg=18.6ms  min=16.3  max=21.9
 - 恢复后 10 分钟内状态能回到离线前水平，且无重复文档；
 - 进度字段与实际扫描文件数误差可解释，并且每个阶段都有独立进度；
 - `light.reconcile` 恢复期触发频率有硬上限。
+
+### 实施记录（2026-11-18，部分修复）
+
+**根因（代码级确认）**：`reconcile()` 原先在**消费** `reconcile_requested`、清空 `pending.overflow`、
+开启 `light.reconcile` 计时 span **之后**，才读取 source 行判断是否处于 offline backoff 停放窗口。
+停放期间这些 flag 已被清空，但持久 `root.needs_reconcile` 仍为真、`last_reconcile` 不更新，
+于是 90 ms 维护 tick 每次都重新进入 `reconcile()` 并记录一次 span —— 这正是报告里的
+3.4–4.2 次/s 风暴；被吞掉的 request/overflow 也可能丢失 watcher 事件提示。
+
+**修复**：
+
+- 新增 `Indexer::source_parked_offline()`：一次有界 state 读；行损坏/不可读退化为“未停放”，
+  让 `reconcile()` 暴露真实错误，而不是静默跳过。
+- `needs_reconcile()` 在停放窗口内直接返回 `false`，且不消费任何 flag。
+- `reconcile()` 把停放检查移到 timing span 与 flag 消费之前；停放 pass 返回
+  `offline=true, deferred=true`，不扫描、不清 `reconcile_requested` / `pending.overflow`。
+- 窗口到期后由既有 cadence 与持久 root flag 自动重试；完整且非空的扫描仍走既有
+  `source_clear()` 清行逻辑。
+
+**测试（新增 2 例，均通过）**：
+
+- `needs_reconcile_parks_offline_source_until_backoff_elapses`：停放窗口内即使显式 request
+  加 overflow 也不返回 `true`，且不消费 flag；`retry_after_ms` 到期后返回 `true`。
+- `parked_reconcile_keeps_flags_and_reports_deferred`：停放 pass 返回 deferred/offline 且保留两个
+  flag；窗口到期且根目录恢复内容后，pass 正常完成并 `source_clear()`。
+
+**回归**：`cargo test -p ps-engine --lib` 1150 passed / 0 failed；
+`cargo fmt --all -- --check` 通过；`cargo clippy -p ps-engine --all-targets -- -D warnings` 通过。
+
+**仍未关闭（本条目剩余部分）**：
+
+1. `object_docs=2` 塌陷的归因未完成。已确认 `diff_against_state(rows, collect_removes=false)` 不产生任何
+   removals、瞬时错误路径不会删除已提交行，因此塌陷来源只能是提交/发布时序或 doctor 读到的实例与
+   indexd 不一致；需单独排查。
+2. doctor `files=0` 的显示口径：无活跃扫描时应显示 idle/unknown，而不是 0。
+3. 分阶段进度尚未剥离各阶段分子/分母（与 KI-2026-11-01-01 的后续口径改造一并处理）。
+4. staging 二进制尚未重建，尚未在真实 UNC 断连场景复测。
 
 ### 证据来源
 
@@ -2737,7 +2775,8 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P3（测试稳定性；不影响 production 运行时行为）
 - 发现时间：2026-11-13 15:10 CST
-- 状态：**已修复（2026-11-16 04:41 CST）**
+- 状态：**已记录，未修改**（2026-11-18 校正：此前本节状态行误写为“已修复 2026-11-16”，
+  但正文没有对应的修复记录，根因仍标为“待确认”；与汇总表口径不一致，以“未修改”为准）
 - 现象：`cargo test -p ps-engine --lib` 在全量并行执行时，`tests::duplicate_relation_filter_hard_cut` 偶发失败一次；随后整库复跑 1092 passed / 0 failed。
 - 证据：
   - 失败只出现在一次全量并行运行；该次输出的具体断言文本未保留（后续复跑均通过）。
