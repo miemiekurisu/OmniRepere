@@ -63,7 +63,7 @@ function Write-CsvHeader([string]$path, [string]$header) {
 Write-CsvHeader $monitorCsv 'timestamp,process,pid,working_set_mb,private_mb,cpu_seconds,read_bytes,write_bytes,handles,threads,available_phys_mb,available_pagefile_mb'
 Write-CsvHeader $indexCsv 'timestamp,object_docs,content_docs,pending,heavy,heavy_in_flight,heavy_done,parse_failures,census_settled,paused,extract_errors_session'
 Write-CsvHeader $modelsCsv 'timestamp,ready,lanes'
-Write-CsvHeader $errorsCsv 'timestamp,log,level,target,count,message'
+Write-CsvHeader $errorsCsv 'timestamp,log,level,target,count,in_window_count,message'
 Write-CsvHeader $restartCsv 'timestamp,process,pid,start_time'
 Write-CsvHeader $cpuCsv 'sample,timestamp,load_percent'
 
@@ -155,6 +155,7 @@ if ($offsets.Count -eq 0) {
 }
 
 $startedAt = Get-Date
+$startedAtUtc = $startedAt.ToUniversalTime()
 $manifest = [ordered]@{
     label = $Label
     staging_root = $StagingRoot
@@ -182,6 +183,7 @@ $deadline = $startedAt.AddSeconds($DurationSeconds)
 $peakWs = @{}
 $peakPriv = @{}
 $errorCounts = @{}
+$errorInWindowCounts = @{}
 $restartCount = 0
 
 while ($true) {
@@ -268,7 +270,7 @@ while ($true) {
         $maxChunk = 8 * 1024 * 1024
         if (($len - $off) -gt $maxChunk) {
             $off = $len - $maxChunk
-            "$now,$log,WARN,monitor,1,log chunk capped at 8 MiB; older bytes not aggregated" |
+            "$now,$log,WARN,monitor,1,1,log chunk capped at 8 MiB; older bytes not aggregated" |
                 Add-Content $errorsCsv -Encoding utf8
         }
         $stream = [System.IO.File]::Open($path, 'Open', 'Read', 'ReadWrite')
@@ -283,11 +285,23 @@ while ($true) {
             $level = $m.Groups['level'].Value
             if ($level -ne 'WARN' -and $level -ne 'ERROR') { continue }
             $target = $m.Groups['target'].Value
+            $ts = $m.Groups['ts'].Value
             $msg = ($m.Groups['msg'].Value -replace '\s+', ' ').Trim()
             if ($msg.Length -gt 160) { $msg = $msg.Substring(0, 160) }
             $msg = ($msg -replace '"', "'") -replace ',', ';'
+            # Unparseable timestamps stay in-window so a malformed record is still surfaced.
+            $inWindow = $true
+            $tsParsed = [datetimeoffset]::MinValue
+            if ([datetimeoffset]::TryParse($ts, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$tsParsed)) {
+                $inWindow = $tsParsed.UtcDateTime -ge $startedAtUtc
+            }
             $key = "$log|$level|$target|$msg"
-            if ($agg.ContainsKey($key)) { $agg[$key].count++ } else { $agg[$key] = [pscustomobject]@{ log = $log; level = $level; target = $target; msg = $msg; count = 1 } }
+            if ($agg.ContainsKey($key)) {
+                $agg[$key].count++
+                if ($inWindow) { $agg[$key].inWindow++ }
+            } else {
+                $agg[$key] = [pscustomobject]@{ log = $log; level = $level; target = $target; msg = $msg; count = 1; inWindow = $(if ($inWindow) { 1 } else { 0 }) }
+            }
         }
         $offsets[$log] = $len
     }
@@ -297,13 +311,15 @@ while ($true) {
         $emitted = 0
         foreach ($item in $items) {
             if ($emitted -ge 200) {
-                $errorRows.Add("$now,*,WARN,aggregation-truncated,others,remaining unique keys suppressed")
+                $errorRows.Add("$now,*,WARN,aggregation-truncated,others,0,remaining unique keys suppressed")
                 break
             }
             $bucket = "$($item.log) $($item.level) $($item.target)"
             if (-not $errorCounts.ContainsKey($bucket)) { $errorCounts[$bucket] = 0 }
             $errorCounts[$bucket] += $item.count
-            $errorRows.Add("$now,$($item.log),$($item.level),$($item.target),$($item.count),$($item.msg)")
+            if (-not $errorInWindowCounts.ContainsKey($bucket)) { $errorInWindowCounts[$bucket] = 0 }
+            $errorInWindowCounts[$bucket] += $item.inWindow
+            $errorRows.Add("$now,$($item.log),$($item.level),$($item.target),$($item.count),$($item.inWindow),$($item.msg)")
             $emitted++
         }
         $errorRows | Add-Content $errorsCsv -Encoding utf8
@@ -346,6 +362,7 @@ $summary = [ordered]@{
     peak_private_mb = $peakPriv
     restarts = $restartCount
     warn_error_records = $errorCounts
+    warn_error_records_in_window = $errorInWindowCounts
     index_end = $manifest.index_end
     models_end = $manifest.models_end
 }
