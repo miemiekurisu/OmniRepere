@@ -108,6 +108,28 @@ pub fn classify_extract_error(error: &ContentError) -> crate::state::ParseErrorC
     }
 }
 
+/// A container parser handed only the first `limit` bytes cannot call the file corrupt: the bytes
+/// it rejected were never the whole file (KI-2026-11-18-06).  A parse failure raised over a
+/// truncated read is therefore a limit condition -- raising the cap re-plans the file -- while an
+/// I/O failure keeps its retryable class.
+fn map_capped_parse<T, E>(
+    truncated: bool,
+    limit: u64,
+    result: Result<T, E>,
+) -> Result<T, ContentError>
+where
+    ContentError: From<E>,
+    E: std::fmt::Display,
+{
+    match result {
+        Ok(value) => Ok(value),
+        Err(err) if truncated => Err(ContentError::Config(format!(
+            "file exceeds the {limit}-byte content cap; its prefix did not parse: {err}"
+        ))),
+        Err(err) => Err(ContentError::from(err)),
+    }
+}
+
 pub struct Extracted {
     /// Paragraph-coherent chunks, each `<= chunk_chars` chars.
     pub segments: Vec<String>,
@@ -157,19 +179,30 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
         (html_to_text(&text), false, None)
     } else if lowered == "pdf" {
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
-        let extracted = crate::pdf::extract_pdf_text(&bytes, budget)?;
+        let extracted = map_capped_parse(
+            truncated,
+            limits.max_file_bytes,
+            crate::pdf::extract_pdf_text(&bytes, budget),
+        )?;
         let page_starts = (!extracted.page_starts.is_empty()).then_some(extracted.page_starts);
         (extracted.text, extracted.truncated, page_starts)
     } else if lowered == "epub" {
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
-        let extracted = crate::ebook::extract_epub(&bytes, budget)?;
+        let extracted = map_capped_parse(
+            truncated,
+            limits.max_file_bytes,
+            crate::ebook::extract_epub(&bytes, budget),
+        )?;
         (extracted.text, extracted.truncated, None)
     } else if crate::office::format_for(&lowered).is_some() {
         // registry-driven container kinds: budget = the same cap as the
         // container read, chars (not bytes) since output is text
         let budget = usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX);
-        let (sections, truncated) =
-            crate::office::extract_office_sections(&bytes, &lowered, budget)?;
+        let (sections, sections_truncated) = map_capped_parse(
+            truncated,
+            limits.max_file_bytes,
+            crate::office::extract_office_sections(&bytes, &lowered, budget),
+        )?;
         if sections.iter().any(|section| !section.section.is_empty()) {
             // Ordered lanes: each slide/sheet/heading section is chunked on
             // its own so no chunk crosses a boundary, and every chunk carries
@@ -189,13 +222,13 @@ pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extract
                 );
             }
             office_ordered = Some(ordered);
-            (String::new(), truncated, None)
+            (String::new(), sections_truncated, None)
         } else {
             let mut text = String::new();
             for section in &sections {
                 text.push_str(&section.text);
             }
-            (text, truncated, None)
+            (text, sections_truncated, None)
         }
     } else {
         let text = String::from_utf8_lossy(&bytes);
@@ -1511,5 +1544,58 @@ mod tests {
             ))),
             Config
         );
+    });
+
+    // ---- truncation classification (KI-2026-11-18-06) ------------------
+
+    fn truncated_prefix(bytes: &[u8]) -> &[u8] {
+        // Half a container: the central directory is gone, so the zip reader
+        // rejects the prefix rather than the file the person actually has.
+        &bytes[..bytes.len() / 2]
+    }
+
+    timed_test!(
+        truncated_container_prefix_failure_is_a_limit_not_corruption,
+        30,
+        {
+            let full = docx_file(&docx_p("正文"));
+            let cut = truncated_prefix(&full);
+            let file = tmp_file("capped.docx", cut);
+            // One byte under the file size: the read is cut, then the parser sees a prefix.
+            let cap = u64::try_from(cut.len()).unwrap() - 1;
+            let err = match extract(&file, "docx", &limits(cap, 200)) {
+                Ok(got) => panic!("prefix parsed as a whole document: {:?}", got.segments),
+                Err(err) => err,
+            };
+            assert!(matches!(err, ContentError::Config(_)), "got {err:?}");
+            assert_eq!(
+                classify_extract_error(&err),
+                crate::state::ParseErrorClass::Config
+            );
+        }
+    );
+
+    timed_test!(intact_container_corruption_stays_permanent, 30, {
+        let full = docx_file(&docx_p("正文"));
+        let cut = truncated_prefix(&full);
+        let file = tmp_file("corrupt.docx", cut);
+        let err = match extract(&file, "docx", &limits(4096, 200)) {
+            Ok(got) => panic!("corrupt document parsed: {:?}", got.segments),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ContentError::Office(_)), "got {err:?}");
+        assert_eq!(
+            classify_extract_error(&err),
+            crate::state::ParseErrorClass::Permanent
+        );
+    });
+
+    timed_test!(raising_the_cap_reads_the_whole_container, 30, {
+        let full = docx_file(&docx_p("正文"));
+        let file = tmp_file("whole.docx", &full);
+        let cap = u64::try_from(full.len()).unwrap();
+        let got = extract(&file, "docx", &limits(cap, 200)).unwrap();
+        assert!(got.segments.iter().any(|segment| segment.contains("正文")));
+        assert!(!got.truncated);
     });
 }
