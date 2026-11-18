@@ -9175,7 +9175,9 @@ impl Engine {
 
     /// Batch 2C photo-neighbours: shared-root plane scan, pHash hamming
     /// distance at or below PHASH_HAMMING_MAX; identical hit mapping to
-    /// the text neighbour path (kind marks the discriminator).
+    /// the text neighbour path (kind marks the discriminator). Hit score
+    /// carries the admitting pair distance so a caller can rank a weak
+    /// match apart from an identical one.
     fn photo_similar(
         &self,
         root_id: u64,
@@ -9191,7 +9193,7 @@ impl Engine {
         if probe_photo.phash == 0 && probe_photo.pdq.is_none() {
             return Ok((0, Vec::new()));
         }
-        let mut found = Vec::new();
+        let mut found: Vec<(u32, identity::IdentityRecord)> = Vec::new();
         let mut scan =
             identity::IdentityScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS);
         while found.len() < top_k {
@@ -9204,8 +9206,8 @@ impl Engine {
             let Some(photo) = rec.photo else {
                 continue;
             };
-            if Self::photo_pair_distance(&probe_photo, &photo).is_some() {
-                found.push(rec);
+            if let Some(distance) = Self::photo_pair_distance(&probe_photo, &photo) {
+                found.push((distance, rec));
             }
         }
         let generation = self
@@ -9215,14 +9217,14 @@ impl Engine {
             .map_or(0, |stats| stats.generation_id);
         let hits = found
             .into_iter()
-            .map(|rec| {
+            .map(|(distance, rec)| {
                 // SAFETY: bytes stored verbatim from OsStr::as_encoded_bytes
                 // in identity_row; exact round-trip on every platform.
                 let os =
                     Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&rec.path) });
                 SearchHit {
                     object_id: path_object_id(os),
-                    score: 0.0,
+                    score: f64::from(distance),
                     kind: "photo-similar".to_owned(),
                     name: os
                         .file_name()
@@ -9514,6 +9516,7 @@ impl Engine {
 
     /// Batch 2B near-duplicates: same-root identity plane scan by 64-bit
     /// SimHash hamming distance (SIMHASH_HAMMING_MAX), bounded by top_k.
+    /// Hit score carries that distance.
     fn similar_to(
         &self,
         root_id: u64,
@@ -9526,7 +9529,7 @@ impl Engine {
         let Some(mine_hash) = mine.and_then(|rec| rec.sim_hash) else {
             return Ok((0, Vec::new()));
         };
-        let mut found = Vec::new();
+        let mut found: Vec<(u32, identity::IdentityRecord)> = Vec::new();
         let mut scan =
             identity::IdentityScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS);
         while found.len() < top_k {
@@ -9539,10 +9542,11 @@ impl Engine {
             let Some(sim_hash) = rec.sim_hash else {
                 continue;
             };
-            let distance = crate::text_fp::SimHash(Some(mine_hash))
-                .hamming(crate::text_fp::SimHash(Some(sim_hash)));
-            if distance.is_some_and(|d| d <= crate::text_fp::SIMHASH_HAMMING_MAX) {
-                found.push(rec);
+            if let Some(distance) = crate::text_fp::SimHash(Some(mine_hash))
+                .hamming(crate::text_fp::SimHash(Some(sim_hash)))
+                && distance <= crate::text_fp::SIMHASH_HAMMING_MAX
+            {
+                found.push((distance, rec));
             }
         }
         let generation = self
@@ -9552,14 +9556,14 @@ impl Engine {
             .map_or(0, |stats| stats.generation_id);
         let hits = found
             .into_iter()
-            .map(|rec| {
+            .map(|(distance, rec)| {
                 // SAFETY: bytes stored verbatim from OsStr::as_encoded_bytes
                 // in identity_row; exact round-trip on every platform.
                 let os =
                     Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&rec.path) });
                 SearchHit {
                     object_id: path_object_id(os),
-                    score: 0.0,
+                    score: f64::from(distance),
                     kind: "similar".to_owned(),
                     name: os
                         .file_name()
@@ -22955,6 +22959,149 @@ mod tests {
         assert!(empty.is_empty());
     });
 
+    /// Identity-plane rows carrying only a text SimHash (Batch 2B path).
+    fn put_simhash_row(
+        state: &Arc<dyn ps_engine_state::EngineStateStore>,
+        root_id: u64,
+        object_id: u64,
+        name: &[u8],
+        sim_hash: Option<u64>,
+    ) {
+        let record = identity::IdentityRecord {
+            dev: 1,
+            ino: object_id,
+            hash: None,
+            path: name.to_vec(),
+            sim_hash,
+            photo: None,
+            audio: None,
+            video: None,
+            sample: None,
+        };
+        state
+            .put_batch(&[(identity::identity_key(root_id, object_id), record.encode())])
+            .expect("identity row write");
+    }
+
+    #[test]
+    fn similar_to_scores_hamming_distance_and_bounds() {
+        use ps_ipc::{Request, Response};
+        let engine = make_engine("similar-to-score");
+        const H: u64 = 0x0F0F_0F0F_F0F0_F0F0;
+        put_simhash_row(&engine.state, 1, 1, b"probe.txt", Some(H));
+        put_simhash_row(&engine.state, 1, 2, b"twin.txt", Some(H));
+        put_simhash_row(&engine.state, 1, 3, b"near.txt", Some(H ^ 0b111));
+        put_simhash_row(&engine.state, 1, 4, b"far.txt", Some(!H));
+        put_simhash_row(&engine.state, 1, 5, b"nohash.txt", None);
+        put_simhash_row(&engine.state, 2, 6, b"elsewhere.txt", Some(H));
+        let hits = match engine.handle(Request::SimilarTo {
+            root_id: 1,
+            object_id: 1,
+            top_k: 10,
+        }) {
+            Response::SimilarList { hits, .. } => hits,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let mut scored: Vec<(String, f64)> = hits
+            .iter()
+            .map(|hit| (hit.name.clone(), hit.score))
+            .collect();
+        scored.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            scored,
+            vec![("near.txt".to_owned(), 3.0), ("twin.txt".to_owned(), 0.0)]
+        );
+        assert!(hits.iter().all(|hit| hit.kind == "similar"), "{hits:?}");
+        assert_eq!(
+            match engine.handle(Request::SimilarTo {
+                root_id: 1,
+                object_id: 1,
+                top_k: 1,
+            }) {
+                Response::SimilarList { hits, .. } => hits.len(),
+                other => panic!("{other:?}"),
+            },
+            1
+        );
+        let empty = match engine.handle(Request::SimilarTo {
+            root_id: 1,
+            object_id: 5,
+            top_k: 5,
+        }) {
+            Response::SimilarList { hits, .. } => hits,
+            other => panic!("{other:?}"),
+        };
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn photo_similar_scores_pair_distance_and_bounds() {
+        use ps_ipc::{Request, Response};
+        let engine = make_engine("photo-similar-score");
+        const P: u64 = 0x0000_0000_0000_0001;
+        put_photo_row(&engine.state, 1, 1, b"probe.jpg", Some(photo_tail(P)));
+        put_photo_row(&engine.state, 1, 2, b"twin.jpg", Some(photo_tail(P)));
+        put_photo_row(
+            &engine.state,
+            1,
+            3,
+            b"near.jpg",
+            Some(photo_tail(P ^ 0b111)),
+        );
+        put_photo_row(
+            &engine.state,
+            1,
+            4,
+            b"far.jpg",
+            Some(photo_tail(0xFFFF_FFFF_FFFF_FF00)),
+        );
+        put_photo_row(&engine.state, 1, 5, b"nophoto.txt", None);
+        put_photo_row(&engine.state, 1, 6, b"refused.jpg", Some(photo_tail(0)));
+        put_photo_row(&engine.state, 2, 7, b"elsewhere.jpg", Some(photo_tail(P)));
+        let hits = match engine.handle(Request::PhotoSimilar {
+            root_id: 1,
+            object_id: 1,
+            top_k: 10,
+        }) {
+            Response::PhotoSimilarList { hits, .. } => hits,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let mut scored: Vec<(String, f64)> = hits
+            .iter()
+            .map(|hit| (hit.name.clone(), hit.score))
+            .collect();
+        scored.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            scored,
+            vec![("near.jpg".to_owned(), 3.0), ("twin.jpg".to_owned(), 0.0)]
+        );
+        assert!(
+            hits.iter().all(|hit| hit.kind == "photo-similar"),
+            "{hits:?}"
+        );
+        assert_eq!(
+            match engine.handle(Request::PhotoSimilar {
+                root_id: 1,
+                object_id: 1,
+                top_k: 1,
+            }) {
+                Response::PhotoSimilarList { hits, .. } => hits.len(),
+                other => panic!("{other:?}"),
+            },
+            1
+        );
+        let empty = match engine.handle(Request::PhotoSimilar {
+            root_id: 1,
+            object_id: 5,
+            top_k: 5,
+        }) {
+            Response::PhotoSimilarList { hits, .. } => hits,
+            other => panic!("{other:?}"),
+        };
+        assert!(empty.is_empty());
+    }
     // ---- video-lane perf smoke (doc §64: query-side budgets) ----
 
     /// Nearest-rank percentile (mirrors the indexer test helper; duplicated

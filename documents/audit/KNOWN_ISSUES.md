@@ -22,9 +22,9 @@
 | KI-2026-11-01-04 | PhotoAnalyze 且 plane == None 时 durable 行永不结束 | P1 | 已复核并修复（2026-11-05） |
 | KI-2026-11-01-05 | 超过 64 MiB 的媒体文件不参与精确内容去重且用户侧静默 | P1 | 已修复并验证（2026-11-09，a 层筛选 + b 层头/尾 64 KiB XXH3-128；真实 215 MiB 副本折叠 n=1，见 KI-13） |
 | KI-2026-11-01-06 | 视频关键帧 lane 每部视频跑 8 次完整 photo pipeline，VLM 时间约 80% 落在视频上 | P2 | 已记录（未修改） |
-| KI-2026-11-01-07 | `indexd.log` 每 1 MB 轮转，索引累计进度无法回溯 | P2 | 已记录（未修改） |
+| KI-2026-11-01-07 | `indexd.log` 每 1 MB 轮转，索引累计进度无法回溯 | P2 | 已修复（2026-11-18，环形日志 8 MiB × 4，见同节「实施记录」） |
 | KI-2026-11-01-08 | heavy 队列无按对象状态查询，且深度被截断，"该文件是否已分析"不可判定 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
-| KI-2026-11-01-09 | `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出 | P3 | 已记录（未修改） |
+| KI-2026-11-01-09 | `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出 | P3 | 已修复并验证（2026-11-18，引擎携带 hamming 距离 + CLI `format_similar`） |
 | KI-2026-11-01-10 | heavy 队列饱和期间 `refill_heavy_backlog` 永不触发，且丢弃计数不可观测 | P1 | 已修复（2026-11-16，见同节「修复记录」） |
 | KI-2026-11-01-11 | `search` 的尺寸/时间过滤无条件返回空结果 | P1 | 已修复（2026-11-16，见同节「实施记录」） |
 | KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已修复并验证（2026-11-09，采样精确去重通道；UAT 215 MiB 副本折叠 n=1。近似折叠仍见 KI-13 剩余项） |
@@ -54,6 +54,7 @@
 | KI-2026-11-17-01 | 重复组批量删除在“空 census 回复”上被当作已枚举，命令被静默丢弃 | P1 | 已修复（2026-11-17，提交 37dd9ee） |
 | KI-2026-11-17-02 | 批量删除确认框弹出时父窗口被失焦隐藏，确认框成为无主模态 | P2 | 已修复（2026-11-17，提交 3056190） |
 | KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复并验证（2026-11-18 干跑证据，见同节「实施记录」；真实鼠标路径仍建议人工点一次） |
+| KI-2026-11-18-01 | `reanalyze` 没有只读状态查询，查询动作等同重排 | P3 | 已记录（未修改） |
 
 ---
 
@@ -758,7 +759,7 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
 
 - 严重性：P2（可观测性缺陷）
 - 发现时间：2026-11-01 16:18 CST
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-18，见本节「实施记录」）**
 
 ### 现象
 
@@ -789,6 +790,20 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
 1. 提高单文件上限（例如 16 MB）并保留 N 个历史文件；
 2. 在 daemon 内部维护 `heavy_completed_total` / `heavy_pending_real` 计数器并通过 `index-status` 暴露；
 3. 日志改为结构化统计行（每分钟一条汇总），而不是依赖逐对象行回算。
+
+### 实施记录（2026-11-18）
+
+- 代码：`crates/ps-log/src/lib.rs`
+  - `DEFAULT_MAX_FILE_BYTES` 1 MiB → **8 MiB**；新增 `DEFAULT_MAX_BACKUPS = 4` 与
+    `RollingLimits.max_backups`，轮转为 `indexd.log.1`–`.4` 的环形（最旧先删）。
+  - 新增 `open_with_ring` 入口；rename 失败时丢弃该段并对 live 文件原地 truncate，
+    不再出现“重命名失败即覆盖掉上一段”的静默丢日志。
+  - 单条超限记录仍走截断写入路径（`oversize_file_is_truncated_not_failed` 覆盖），不报错、不阻塞写入。
+- 覆盖：`cargo test -p ps-log` 16 passed；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过。
+- 效果：日志回看窗口由约 1 MiB（实测约 50 分钟）扩大到 **8 MiB × 4 = 32 MiB**，
+  单个索引会话的累计进度可完整回溯。
+- 残余：修复方向 2/3（daemon 内 `heavy_completed_total`/`heavy_pending_real` 计数器与每分钟结构化汇总行）
+  未实施；heavy 累计仍按日志行回算。
 
 ## KI-2026-11-01-08 — heavy 队列无按对象状态查询，深度被截断
 
@@ -882,7 +897,7 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
 
 - 严重性：P3（文案与实现不一致）
 - 发现时间：2026-11-01 16:41 CST
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-18，见本节「实施记录」）**
 
 ### 现象
 
@@ -905,6 +920,25 @@ duplicates 通道传 `None`）；或修正 help 文本。**推荐前者**，因�
 
 当 score 上线后，应同时复核 `SIMHASH_HAMMING_MAX=6` 一类阈值是否过松：
 当前 B 的 6 条命中在名称上毫无关联，疑似阈值过松导致的误报（尚未量化验证）。
+
+### 实施记录（2026-11-18）
+
+- 根因在引擎侧而非 CLI：`photo_similar` / `similar_to` 命中时把 `score` 固定填 `0.0`，CLI 无从打印。
+- 代码：`crates/ps-engine/src/lib.rs`
+  - `photo_similar`：命中收集改为 `Vec<(u32, IdentityRecord)>`，携带每对 hamming 距离，
+    `SearchHit.score = f64::from(distance)`。
+  - `similar_to`：同样携带 probe 与候选的 hamming 距离到 `score`。
+  - 新增测试 `similar_to_scores_hamming_distance_and_bounds`、`photo_similar_scores_pair_distance_and_bounds`：
+    同内容 twin=0.0；边界内 near=3.0；超 `SIMHASH_HAMMING_MAX` 的 far 不出现；`top_k=1` 截断；
+    无 probe hash 返回空；`refused`（phash=0）被排除；另一 root 的同名对象不串入。
+- 代码：`apps/ps-cli/src/main.rs`
+  - 新增 `format_similar`（输出 `score={:.0}`），`similar` / `photo-similar` / `video-similar` 改用；
+    `duplicates` / `content-group` 仍用 `format_duplicates`——组语义本身不含距离，不臆造 score。
+  - help 文本与实际输出对齐；新增测试 `format_similar_prints_distance_and_empty_sentence`，
+    并在 `format_duplicates_lists_twin_paths` 中断言不含 `score=`。
+- 验证：`cargo test -p ps-engine` 1146 passed、`cargo test -p ps-cli` 52 passed、clippy 通过。
+- 关于阈值：本次未改 `SIMHASH_HAMMING_MAX = 6`（用户此前要求先不动相似合并规则）。
+  score 列上线后可直接用实测分布量化误报比例，再决定阈值。
 
 ---
 
@@ -3522,3 +3556,34 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 - 结论：菜单返回的命令确实进入了 census → plan 链，“子菜单无动作”不再成立；干跑不触碰磁盘。
   “另有 X 个文件”点击展开由 `KI-2026-11-14-04` 的 census 全量展开覆盖。
 - 残余风险：诊断模式期间该 GUI 进程的批量删除动词会被闸门拦住；真实鼠标路径仍建议人工点一次。
+
+## KI-2026-11-18-01 — `reanalyze` 没有只读状态查询，查询动作等同重排
+
+- 严重性：P3（工具语义；无数据风险）
+- 发现时间：2026-11-18 CST
+- 状态：**已记录，未修改**
+
+### 现象
+
+`ps.exe reanalyze <root> <obj>` 只有一个子命令：它发送 `Request::ReanalyzeObject`，
+该请求**总是**把对象重新入队（幂等，但对已完成对象再次发送等于重新 armed），
+然后把回包里的 `ReanalyzeJobStatus` 打印出来。
+因此不存在“只看该对象 heavy 分析到底做完了没有”的只读路径：
+想读状态必然触发重新分析，观察本身改变被测状态。
+
+### 影响
+
+- 排查“某文件是否已分析”只能靠日志回算（受 KI-2026-11-01-07 的轮转窗口影响）。
+- 自动化脚本无法安全轮询单个对象的分析状态。
+
+### 修复方向
+
+1. 新增 IPC `Request::ReanalyzeStatus`（或给 `ReanalyzeObject` 加 `dry_run: bool`），
+   只读返回 `ReanalyzeJobStatus`，不入队；
+2. CLI 增加 `reanalyze-status <root> <obj>`（或 `reanalyze --status`）；
+3. 为“只读不改变队列”的语义补 IPC 校验测试与引擎侧幂等测试。
+
+### 验收要点
+
+- 对已完成对象连续调用只读查询 N 次，`index-status` 的 `heavy_done` / 队列深度不变化；
+- 只读查询仍能返回 `state=done|failed|absent` 与 `error_code`。

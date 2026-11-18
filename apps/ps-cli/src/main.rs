@@ -160,14 +160,16 @@ enum Command {
     /// lane; it never blocks search or ingest. Repeating it while pending is
     /// idempotent; repeating a finished one re-arms it.
     Reanalyze { root_id: u64, object_id: ObjectKey },
-    /// List near-duplicate texts of one indexed object (SimHash 64-bit).
+    /// List near-duplicate texts of one indexed object (SimHash 64-bit;
+    /// hamming distance as the score column).
     SimilarTo {
         root_id: u64,
         object_id: ObjectKey,
         /// Row cap; defaults to a modest 100.
         top_k: Option<usize>,
     },
-    /// List visually similar photos of one indexed object (pHash 64-bit).
+    /// List visually similar photos of one indexed object (pHash 64-bit;
+    /// pair distance as the score column).
     PhotoSimilar {
         root_id: u64,
         object_id: ObjectKey,
@@ -175,7 +177,7 @@ enum Command {
         top_k: Option<usize>,
     },
     /// List all visually-similar photo pairs of one root plane
-    /// (pHash 64-bit, distance ascending; pair score as [score] column).
+    /// (pHash 64-bit, distance ascending; each pair prints its distance as `d=`).
     PhotoDupes {
         root_id: u64,
         /// Pair cap; defaults to a modest 200.
@@ -773,7 +775,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             object_id: object_id.value(),
             top_k: top_k.unwrap_or(100),
         })? {
-            Response::SimilarList { hits, .. } => Ok(format_duplicates(&hits, "similar")),
+            Response::SimilarList { hits, .. } => Ok(format_similar(&hits, "similar")),
             Response::Error { message } => bail!("similar-to rejected: {message}"),
             _ => bail!("unexpected response to similar-to"),
         },
@@ -786,9 +788,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             object_id: object_id.value(),
             top_k: top_k.unwrap_or(100),
         })? {
-            Response::PhotoSimilarList { hits, .. } => {
-                Ok(format_duplicates(&hits, "photo-similar"))
-            }
+            Response::PhotoSimilarList { hits, .. } => Ok(format_similar(&hits, "photo-similar")),
             Response::Error { message } => bail!("photo-similar rejected: {message}"),
             _ => bail!("unexpected response to photo-similar"),
         },
@@ -811,9 +811,7 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             object_id: object_id.value(),
             top_k: top_k.unwrap_or(100),
         })? {
-            Response::VideoSimilarList { hits, .. } => {
-                Ok(format_duplicates(&hits, "video-similar"))
-            }
+            Response::VideoSimilarList { hits, .. } => Ok(format_similar(&hits, "video-similar")),
             Response::Error { message } => bail!("video-similar rejected: {message}"),
             _ => bail!("unexpected response to video-similar"),
         },
@@ -1441,6 +1439,24 @@ fn format_duplicates(hits: &[ps_ipc::SearchHit], label: &str) -> String {
             hit.name,
             hit.path,
             format_duplicate_suffix(hit)
+        ));
+    }
+    out
+}
+
+/// Similarity channels (`similar`, `photo-similar`, `video-similar`) fill
+/// `score` with the admitting distance, unlike `duplicates`/`content-group`
+/// which leave it at zero. Printing it is the only way a caller can tell an
+/// exact twin (distance 0) from a borderline false positive at the gate.
+fn format_similar(hits: &[ps_ipc::SearchHit], label: &str) -> String {
+    if hits.is_empty() {
+        return format!("no confirmed {label}\n");
+    }
+    let mut out = format!("{label} n={}\n", hits.len());
+    for hit in hits {
+        out.push_str(&format!(
+            "score={:.0} obj={} name={} path={}\n",
+            hit.score, hit.object_id, hit.name, hit.path
         ));
     }
     out
@@ -2978,12 +2994,36 @@ mod tests {
         let text = format_duplicates(&hits, "duplicates");
         assert!(text.contains("duplicates n=1"), "{text}");
         assert!(text.contains("obj=99 name=dup-b.txt"), "{text}");
+        // duplicates carry no distance; a score column there would be noise
+        assert!(!text.contains("score="), "{text}");
         // empty answer is an explicit sentence, not silence
         assert_eq!(
             format_duplicates(&[], "duplicates"),
             "no confirmed duplicates\n"
         );
         assert_eq!(format_duplicates(&[], "similar"), "no confirmed similar\n");
+    }
+
+    #[test]
+    fn format_similar_prints_distance_and_empty_sentence() {
+        let hits = vec![ps_ipc::SearchHit {
+            object_id: 7,
+            score: 2.0,
+            kind: "video-similar".into(),
+            name: "re-encode.mkv".into(),
+            path: "/v/re-encode.mkv".into(),
+            ..ps_ipc::SearchHit::default()
+        }];
+        let text = format_similar(&hits, "video-similar");
+        assert!(text.contains("video-similar n=1"), "{text}");
+        assert!(
+            text.contains("score=2 obj=7 name=re-encode.mkv path=/v/re-encode.mkv"),
+            "{text}"
+        );
+        assert_eq!(
+            format_similar(&[], "video-similar"),
+            "no confirmed video-similar\n"
+        );
     }
 
     #[test]
