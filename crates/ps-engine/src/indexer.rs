@@ -253,6 +253,57 @@ pub const VIDEO_VISUAL_SEG_OFFSET: usize = MAX_SEGMENTS_PER_FILE;
 /// this bound. The updater rewrites the whole block every run, so stale
 /// visual docs can never accumulate beyond `SEGS_MAX` per video.
 pub const VIDEO_VISUAL_SEGS_MAX: usize = 64;
+
+/// KI-2026-11-01-06 caption gate: a keyframe whose 64-bit pHash sits
+/// within this Hamming distance of the last *captioned* frame reuses that
+/// frame's caption instead of paying a second PicoDet + VLM pass. The
+/// 2026-11-01 measured window showed 8 keyframe captions per video at
+/// 2.2-2.8 s each (~80% of all VLM time), while consecutive frames of a
+/// held shot are visually identical. Near-duplicate sampling pairs sit at
+/// 0-6 bits and real scene changes start around 12, so 8 collapses held
+/// shots while keeping every distinct scene. Zero disables the gate.
+pub const KEYFRAME_CAPTION_MIN_HAMMING: u32 = 8;
+
+/// One-pass gate over a video's keyframe pHashes (KI-2026-11-01-06).
+///
+/// `admit` is called once per decoded keyframe in extraction order and
+/// answers "does this frame get the model lane?". State is a single
+/// `Option<u64>`; the first frame is always admitted so a video can never
+/// end up with zero captions, and an unprovable pHash (`0`) is admitted
+/// without displacing the previous reference. Bounded: one XOR + popcount
+/// per frame, no allocation.
+pub(crate) struct KeyframeCaptionGate {
+    min_hamming: u32,
+    last: Option<u64>,
+}
+
+impl KeyframeCaptionGate {
+    /// Clamped to the 64-bit pHash domain so any caller threshold stays a
+    /// meaningful one (a larger value would otherwise reject everything).
+    pub(crate) fn new(min_hamming: u32) -> Self {
+        Self {
+            min_hamming: min_hamming.min(64),
+            last: None,
+        }
+    }
+
+    /// True = run the model lane on this frame; false = near-duplicate of
+    /// the last captioned frame. Only an admitted frame becomes the new
+    /// reference, so after a scene change the comparison starts from the
+    /// newest caption rather than a stale frame.
+    pub(crate) fn admit(&mut self, phash: u64) -> bool {
+        if phash == 0 {
+            return true;
+        }
+        if let Some(last) = self.last
+            && (last ^ phash).count_ones() < self.min_hamming
+        {
+            return false;
+        }
+        self.last = Some(phash);
+        true
+    }
+}
 /// L2 caption input bound (ADR-MODEL-005 §6g elected geometry): long-edge
 /// 384 is the elected default. Same-batch single-variable A/B (114 neutral
 /// queries / 24 photos / i7-11800H / 4 threads) measured 384 vs 336 at 48
@@ -708,6 +759,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     subtitle_errors: AtomicU64,
     /// 4B-2 fault counter (extract/decode/deadline degrades).
     frame_errors: AtomicU64,
+    /// KI-2026-11-01-06 counter: keyframes that skipped the model lane
+    /// because their pHash matched the last captioned frame.
+    frame_skips: AtomicU64,
     /// 4B-2 bounded keyframe extractor, discovered once at construction
     /// (`None` = lane unavailable; videos degrade subtitle/facts-only).
     frames_backend: Option<ps_media::frames::FfmpegFrames>,
@@ -915,6 +969,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // toggle does not require rebuilding every root indexer.
             frames_backend: ps_media::frames::FfmpegFrames::discover(),
             frame_errors: AtomicU64::new(0),
+            frame_skips: AtomicU64::new(0),
             // 4B-4: binary for bounded video-track decodes; a shared
             // discovery with the other ffmpeg lanes keeps cold cost low.
             video_track_binary: if config.speech_index {
@@ -1094,6 +1149,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Batch 4B-2: keyframe lane fault counter (extract/decode degrades).
     pub fn frame_errors(&self) -> u64 {
         self.frame_errors.load(Ordering::Relaxed)
+    }
+    /// KI-2026-11-01-06: keyframes whose model lane was skipped because the
+    /// frame was a near-duplicate of the last captioned frame. Read-only
+    /// observability for the caption-efficiency gate.
+    pub fn frame_skips(&self) -> u64 {
+        self.frame_skips.load(Ordering::Relaxed)
     }
 
     /// Batch 2F: (digest reuses, digest computes) — the CPU-hours-saved
@@ -4961,6 +5022,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut segments: Vec<String> = Vec::new();
         let mut phashes: Vec<u64> =
             Vec::with_capacity(frames.len().min(crate::identity::VIDEO_PHASHES_MAX));
+        // KI-2026-11-01-06: the pHash computed for identity evidence also
+        // gates the model lane, so a held shot costs one caption instead
+        // of one per sampled frame. Every decoded frame is still hashed
+        // (identity evidence is unchanged); only the PicoDet + VLM pass is
+        // gated.
+        let mut gate = KeyframeCaptionGate::new(KEYFRAME_CAPTION_MIN_HAMMING);
         for frame in frames {
             // bounded decode: the caps mirror the photo header guards
             let decoded = match ps_media::frames::decode_rgb_frame(
@@ -4978,13 +5045,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // Identity evidence first, on the SAME decode the model lane
             // below consumes: no second JPEG decode and no PDQ/sharpness/
             // exposure work (that is the photo metrics path, not pHash).
-            if phashes.len() < crate::identity::VIDEO_PHASHES_MAX {
-                let phash = decoded.phash();
-                if phash != 0 {
-                    phashes.push(phash);
-                }
+            // The value is computed once for both the cap-bounded identity
+            // tail and the caption gate.
+            let phash = decoded.phash();
+            if phash != 0 && phashes.len() < crate::identity::VIDEO_PHASHES_MAX {
+                phashes.push(phash);
             }
             if !models_live {
+                continue;
+            }
+            if !gate.admit(phash) {
+                self.frame_skips.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(object_id, "keyframe caption skipped: near duplicate");
                 continue;
             }
             // Ledger scope stays photos (70A §5.1): keyframe concept rows
@@ -15189,5 +15261,89 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             segments.get(ContentId(43)).is_err(),
             "object deletion drops the map so a reused id cannot serve old windows"
         );
+    }
+    // ---- KI-2026-11-01-06 keyframe caption gate ----
+
+    #[test]
+    fn keyframe_caption_gate_collapses_near_duplicates_at_the_boundary() {
+        let mut gate = KeyframeCaptionGate::new(KEYFRAME_CAPTION_MIN_HAMMING);
+        let base = 0x1234_5678_9ABC_DEF0u64;
+        assert!(gate.admit(base), "first frame always captions");
+        assert!(!gate.admit(base), "identical frame reuses the caption");
+
+        // Boundary - 1: below the threshold collapses.
+        let near = base ^ ((1u64 << (KEYFRAME_CAPTION_MIN_HAMMING - 1)) - 1);
+        assert_eq!((base ^ near).count_ones(), KEYFRAME_CAPTION_MIN_HAMMING - 1);
+        assert!(!gate.admit(near), "distance MIN-1 is a near duplicate");
+
+        // Boundary: exactly MIN starts a new caption.
+        let far = base ^ ((1u64 << KEYFRAME_CAPTION_MIN_HAMMING) - 1);
+        assert_eq!((base ^ far).count_ones(), KEYFRAME_CAPTION_MIN_HAMMING);
+        assert!(gate.admit(far), "distance MIN is a distinct scene");
+
+        // Boundary + 1 relative to the current reference stays admitted.
+        let farther = far ^ ((1u64 << (KEYFRAME_CAPTION_MIN_HAMMING + 1)) - 1);
+        assert_eq!(
+            (far ^ farther).count_ones(),
+            KEYFRAME_CAPTION_MIN_HAMMING + 1
+        );
+        assert!(gate.admit(farther));
+
+        // The reference moves to the newest admitted frame: `near` compares
+        // against `farther`, not against the original base.
+        let drifted = farther ^ ((1u64 << (KEYFRAME_CAPTION_MIN_HAMMING - 1)) - 1);
+        assert!(!gate.admit(drifted));
+    }
+
+    #[test]
+    fn keyframe_caption_gate_treats_unprovable_hash_as_admit_without_reference() {
+        let mut gate = KeyframeCaptionGate::new(KEYFRAME_CAPTION_MIN_HAMMING);
+        let base = 0x00FF_00FF_00FF_00FFu64;
+        assert!(gate.admit(base));
+        assert!(
+            gate.admit(0),
+            "unknown hash must never silently drop a caption"
+        );
+        assert!(
+            !gate.admit(base),
+            "the zero hash did not replace the reference"
+        );
+    }
+
+    #[test]
+    fn keyframe_caption_gate_captions_one_frame_per_held_shot() {
+        // KI-2026-11-01-06 acceptance shape: an 8-frame sample where six
+        // frames are near-duplicates of the opening frame and the last
+        // four belong to one new scene must caption twice, not eight times.
+        let mut gate = KeyframeCaptionGate::new(KEYFRAME_CAPTION_MIN_HAMMING);
+        let opening = 0x1091_A3C7_55E0_0B41u64;
+        let scene = 0xF0F0_0F0F_AAAA_5555u64;
+        let near = |base: u64, bits: u32| base ^ ((1u64 << bits) - 1);
+        let frames = [
+            opening,
+            near(opening, 0),
+            near(opening, 2),
+            near(opening, 5),
+            scene,
+            near(scene, 1),
+            near(scene, 6),
+            near(scene, 3),
+        ];
+        let captioned = frames.iter().filter(|hash| gate.admit(**hash)).count();
+        assert_eq!(captioned, 2, "one caption per held shot, one per frame");
+    }
+    #[test]
+    fn keyframe_caption_gate_zero_threshold_disables_and_high_clamps() {
+        let mut disabled = KeyframeCaptionGate::new(0);
+        let base = 0xDEAD_BEEF_1234_5678u64;
+        assert!(disabled.admit(base));
+        assert!(disabled.admit(base), "zero threshold admits everything");
+
+        // Anything above the 64-bit domain clamps to 64: only an exactly
+        // inverted hash (distance 64) still reaches the model lane.
+        let mut clamped = KeyframeCaptionGate::new(u32::MAX);
+        assert!(clamped.admit(base));
+        assert!(!clamped.admit(base));
+        assert!(clamped.admit(!base));
     }
 }

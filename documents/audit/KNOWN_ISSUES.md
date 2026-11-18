@@ -21,7 +21,7 @@
 | KI-2026-11-01-03 | 大写扩展名导致 heavy 误路由为 PhotoAnalyze | P1 | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-04 | PhotoAnalyze 且 plane == None 时 durable 行永不结束 | P1 | 已复核并修复（2026-11-05） |
 | KI-2026-11-01-05 | 超过 64 MiB 的媒体文件不参与精确内容去重且用户侧静默 | P1 | 已修复并验证（2026-11-09，a 层筛选 + b 层头/尾 64 KiB XXH3-128；真实 215 MiB 副本折叠 n=1，见 KI-13） |
-| KI-2026-11-01-06 | 视频关键帧 lane 每部视频跑 8 次完整 photo pipeline，VLM 时间约 80% 落在视频上 | P2 | 已记录（未修改） |
+| KI-2026-11-01-06 | 视频关键帧 lane 每部视频跑 8 次完整 photo pipeline，VLM 时间约 80% 落在视频上 | P2 | 部分修复（2026-11-18，pHASH 近重复门控 + `frame_skips` 观测；帧数按时长自适应未做） |
 | KI-2026-11-01-07 | `indexd.log` 每 1 MB 轮转，索引累计进度无法回溯 | P2 | 已修复（2026-11-18，环形日志 8 MiB × 4，见同节「实施记录」） |
 | KI-2026-11-01-08 | heavy 队列无按对象状态查询，且深度被截断，"该文件是否已分析"不可判定 | P1 | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-09 | `duplicates` / `video-similar` 帮助文本声称输出 score 列，实际未输出 | P3 | 已修复并验证（2026-11-18，引擎携带 hamming 距离 + CLI `format_similar`） |
@@ -686,6 +686,32 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
   `heavy.photo` / `heavy.video` 未见重复入队。
 
 ⇒ 这是同一对象 id 的连续关键帧序列，不是 heavy 队列重复入队；KI-06 的现象与根因结论不变。
+
+### 实施记录（2026-11-18，修复方向 1：pHASH 近重复门控）
+
+- 位置：`crates/ps-engine/src/indexer.rs` -> `video_frame_lanes`。
+- 门控：新增 `KeyframeCaptionGate` 与常量 `KEYFRAME_CAPTION_MIN_HAMMING = 8`。
+  - pHash 每帧只算一次，同时服务 identity tail（仍受 `VIDEO_PHASHES_MAX` 截断）与门控；
+    identity 证据与门控前**完全一致**（`video_keyframe_phashes_lands_on_identity_tail` 回归通过）。
+  - 首帧必定 caption；只有**被 caption 的帧**才成为下一次比较的参考，场景切换后不再与旧帧比较。
+  - Hamming `< 8` 判为近重复，跳过 PicoDet + VLM；`>= 8` 判为新场景。
+  - `phash == 0`（无法证明）一律放行，且不替换参考，宁可多算一次也不静默丢 caption。
+  - 阈值 `0` 关闭门控；`> 64` clamp 到 64（64 位 pHash 域）。
+- 观测：新增 `Indexer::frame_skips()`（`AtomicU64` + `Relaxed`），与相邻 `frame_errors()` 同口径的只读计数。
+- 日志：跳过时写 `tracing::debug!`，不落 INFO 以免刷屏。
+- 测试（4 个，全部通过）：
+  `keyframe_caption_gate_collapses_near_duplicates_at_the_boundary`（MIN-1 / MIN / MIN+1 / 参考帧前移）、
+  `keyframe_caption_gate_treats_unprovable_hash_as_admit_without_reference`、
+  `keyframe_caption_gate_zero_threshold_disables_and_high_clamps`、
+  `keyframe_caption_gate_captions_one_frame_per_held_shot`（验收形状：8 帧两段 held shot -> 2 次 caption）。
+  回归：`frame` 过滤的 16 个测试全绿，含 `frame_lane_real_video_pipeline_structural` 与
+  `video_heavy_async_defers_keyframe_lane_and_enqueues_video_job`。
+- 未做（明确延后）：
+  - 真实媒体库重扫（staging 索引是相对压测基线，用户明确禁止重扫）；
+  - 修复方向 2「帧数按时长自适应」（仍按 8 帧封顶采样）；
+  - 修复方向 3「caption 迁移到 idle backfill」。
+- 预期量级：held shot 上 8 帧收敛为 1 次 caption。真实下降幅度需下一次允许重扫时读取
+  `frame_skips()` 与 `lane.vlm` 计数确认，本条不宣称已实测收益。
 
 ---
 
