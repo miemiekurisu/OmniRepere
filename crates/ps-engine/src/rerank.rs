@@ -57,7 +57,10 @@ const MAX_SUBSTRINGS: usize = 32;
 ///    and must sit below real captions and real body text.
 /// 5. `vector`: semantic recall with no lexical field.
 /// 6. `path`: only the containing folder name matched.
-/// 7. `none`: no comparable evidence.
+/// 7. `body_weak`: the body text matched only inside timed media segments
+///    (ASR windows / subtitle scenes), with no name, caption or path backup.
+/// 8. `noise`: proven alias rows / denylisted compounds only.
+/// 9. `none`: no comparable evidence.
 ///
 /// Inside a tier the row is scaled by a MULTIPLIER, not an additive bonus:
 /// RRF rank steps are ~1e-4, so a small additive term cannot separate rows
@@ -82,6 +85,12 @@ const SINGLE_CJK_SEMANTIC: f64 = 0.85;
 /// Evidence tier: body/OCR/section text matched, but it is not a caption
 /// (document body, ASR, OCR). Real content, weaker than a targeted caption.
 const SINGLE_CJK_BODY: f64 = 0.45;
+/// Within-tier quality for a body match that lives ONLY in timed segments
+/// (ASR windows / subtitle scenes) and has no name, caption or folder
+/// evidence behind it. One hanzi spoken somewhere in a long transcript is
+/// incidental, not a topic label, so the row is damped well below real
+/// prose (OCR, document body) while still beating proven alias noise.
+const SINGLE_CJK_BODY_WEAK: f64 = 0.15;
 /// Within-tier quality for a row whose body/OCR mention is proven noise.
 /// The tier already sinks it; the low multiplier keeps every such row below
 /// any honest row of the same tier if tier assignment ever changes.
@@ -104,12 +113,19 @@ const SINGLE_CJK_TIER_BODY: u8 = 2;
 const SINGLE_CJK_TIER_NAME_WEAK: u8 = 3;
 const SINGLE_CJK_TIER_VECTOR: u8 = 4;
 const SINGLE_CJK_TIER_PATH: u8 = 5;
+/// The body text matched only inside TIMED media segments (ASR windows /
+/// subtitle scenes), with no name, caption or folder evidence. A single
+/// hanzi occurring once in a transcript is not a statement about the file,
+/// and UAT 2026-11-19 showed such rows burying real files on `猫`/`狗`. It
+/// ranks below `path` (a folder name is a deliberate label) and above
+/// proven alias noise.
+const SINGLE_CJK_TIER_BODY_WEAK: u8 = 6;
 /// The body/OCR match is proven noise: a PicoDet alias row
 /// (`cat 猫 0.58`), or the character only occurs inside a denylisted
 /// compound such as 熊猫. Ranked below real evidence, including a bare
 /// folder-name hit, so detector false positives cannot occupy the head.
-const SINGLE_CJK_TIER_NOISE: u8 = 6;
-const SINGLE_CJK_TIER_NONE: u8 = 7;
+const SINGLE_CJK_TIER_NOISE: u8 = 7;
+const SINGLE_CJK_TIER_NONE: u8 = 8;
 
 /// Lowercase tokenization: ASCII alphanumeric runs are words, CJK chars
 /// are single-word units. Deterministic, allocation-bounded via caps.
@@ -226,9 +242,24 @@ const SINGLE_CJK_COMPOUND_DENYLIST: &[(char, &str, &str)] = &[
     ('猫', "", "尾巴"),
     ('猫', "", "头套"),
     ('猫', "", "属性"),
+    // Everyday non-animal compounds. 猫粮/猫砂 are supplies, 猫步 is a
+    // runway walk, 猫科 is a taxonomic label, 猫奴 is owner slang; none of
+    // them states that the file shows a cat. (猫咪 and 猫舍 stay free: both
+    // describe an actual cat or a place full of them.)
+    ('猫', "", "粮"),
+    ('猫', "", "砂"),
+    ('猫', "", "步"),
+    ('猫', "", "科"),
+    ('猫', "", "奴"),
     ('狗', "热", ""),   // 热狗 (hot dog)
     ('狗', "", "仔队"), // 狗仔队 (paparazzi)
+    ('狗', "", "仔"),   // 狗仔 (paparazzi shorthand)
     ('狗', "", "血"),   // 狗血 (idiom)
+    ('狗', "之", ""),   // 丧家之狗 (idiom)
+    ('狗', "丧家", ""), // 丧家狗 (idiom; 家狗 alone stays free)
+    ('狗', "", "粮"),   // 狗粮 (pet food / internet slang)
+    ('狗', "", "带"),   // 狗带 ("go die" slang)
+    ('狗', "", "腿"),   // 狗腿 / 狗腿子 (lackey)
     // Abusive / adult compounds: the person is called a dog, there is no
     // dog in the file. These names filled a `狗` query (UAT 2026-11-19).
     ('狗', "母", ""),   // 母狗 / 小母狗 / 母狗肉便器
@@ -593,6 +624,9 @@ fn single_cjk_evidence_quality(ch: char, name: &str, path: &str, evidence: &HitE
             LexicalField::Body | LexicalField::Ocr | LexicalField::Section
         )
     }) {
+        if evidence.timed_only {
+            return SINGLE_CJK_BODY_WEAK;
+        }
         return SINGLE_CJK_BODY;
     }
     if evidence.fields.contains(&LexicalField::Path) {
@@ -656,6 +690,13 @@ fn single_cjk_tier(
             } else {
                 SINGLE_CJK_TIER_NOISE
             };
+        }
+        // ASR/subtitle-only evidence: the character was spoken or written
+        // somewhere inside a timed transcript. It is not a label for the
+        // file, so it sits below a deliberate folder name and far below a
+        // caption written about the object.
+        if evidence.timed_only && !name_free {
+            return SINGLE_CJK_TIER_BODY_WEAK;
         }
         return SINGLE_CJK_TIER_BODY;
     }
@@ -1305,12 +1346,23 @@ mod tests {
         assert!(!has_free_char_occurrence("狗日的", '狗'));
         assert!(!has_free_char_occurrence("狗男女", '狗'));
         assert!(!has_free_char_occurrence("走狗", '狗'));
+        assert!(!has_free_char_occurrence("猫砂", '猫'));
+        assert!(!has_free_char_occurrence("猫粮", '猫'));
+        assert!(!has_free_char_occurrence("猫步", '猫'));
+        assert!(!has_free_char_occurrence("猫科", '猫'));
+        assert!(!has_free_char_occurrence("猫奴", '猫'));
+        assert!(!has_free_char_occurrence("狗粮", '狗'));
+        assert!(!has_free_char_occurrence("狗腿子", '狗'));
+        assert!(!has_free_char_occurrence("狗带", '狗'));
+        assert!(!has_free_char_occurrence("丧家之狗", '狗'));
+        assert!(!has_free_char_occurrence("丧家狗", '狗'));
         assert!(has_free_char_occurrence("两只猫", '猫'));
         assert!(has_free_char_occurrence("猫猫", '猫'));
         assert!(has_free_char_occurrence("猫咪", '猫'));
         assert!(has_free_char_occurrence("猫和老鼠", '猫'));
-        assert!(has_free_char_occurrence("猫砂", '猫'));
+        assert!(has_free_char_occurrence("猫舍", '猫'));
         assert!(has_free_char_occurrence("大熊猫和猫", '猫'));
+        assert!(has_free_char_occurrence("猫砂和猫", '猫'));
         assert!(has_free_char_occurrence("一只狗", '狗'));
         assert!(has_free_char_occurrence("狗狗", '狗'));
         assert!(has_free_char_occurrence("我家狗子", '狗'));

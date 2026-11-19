@@ -34,6 +34,7 @@ use ps_search::{
     ObjectId, QueryCoordinator, QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
 };
 
+mod captions;
 pub mod content;
 pub mod content_group;
 mod decoded_meta;
@@ -191,6 +192,12 @@ const TIMELINE_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 /// PR-4 segment-map sidecar budget: one small block per text-bearing
 /// object (entry table only, no text), bounded like the timeline band.
 const SEGMENT_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+/// Visual-caption sidecar budget (P1): one compact block per analysed video,
+/// keyed by the parent object id. The block is capped at 128 KiB by the
+/// codec and a real block is a few hundred bytes per keyframe, so this band
+/// covers a multi-thousand-video library on disk; at the cap new caption
+/// writes degrade honestly and the visual row stays searchable.
+const CAPTION_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
 /// Per-root pump batch ceiling (events moved per wakeup).
 const PUMP_BATCH: usize = 256;
 /// Pump flush cadence when the queue is quiet: bounded idle wakeups keep
@@ -1785,6 +1792,11 @@ pub struct Engine {
     /// PR-4: per-object segment offset map, shared with indexers so preview
     /// can read one segment's byte window out of the committed body.
     segments: Arc<dyn TextStore>,
+    /// P1 visual-caption sidecar: parent object id -> the keyframe captions
+    /// the heavy video lane indexed. Those content docs keep `Body`
+    /// index-only (never stored), so this is the only place query-time
+    /// evidence can show *what* matched for a visual-only video.
+    captions: Arc<dyn TextStore>,
     /// Per-root runtime registry; mutated by register/unregister, read by
     /// status handlers and the index-service tick.
     indexers: Mutex<HashMap<u64, RootRuntime>>,
@@ -2838,6 +2850,12 @@ struct HitEvidence {
     /// `best_ts_secs`, the rest the matched-scene list. Empty for
     /// object-plane-only and untimed hits.
     timeline_seg_ids: Vec<u64>,
+    /// UAT 2026-11-19: byte window of the first content segment proven to
+    /// mention the single hanzi (`content_best_segments`). The snippet read
+    /// starts here instead of the body prefix, so a mention deep inside a
+    /// long ASR transcript still renders; `None` keeps the legacy prefix
+    /// scan (fail-open).
+    snippet_range: Option<(u64, u32)>,
     /// UAT 2026-11-19: the object matched the caption-only semantic plane,
     /// i.e. its indexed body segment is a VLM caption. A single hanzi cannot
     /// be a word token, so this is the strongest textual evidence a `猫`
@@ -2850,6 +2868,16 @@ struct HitEvidence {
     /// every honest tier; a real name, path or caption still wins its own
     /// tier first.
     body_noise_only: bool,
+    /// UAT 2026-11-19: every text match folded for this object lives in a
+    /// TIMED content segment (ASR window / subtitle scene) according to the
+    /// timeline sidecar, and no name, caption or folder evidence backs it.
+    /// A single hanzi spoken once inside a transcript is incidental, so the
+    /// rerank sinks such rows below a deliberate folder name
+    /// (`rerank::single_cjk_tier`). Untimed body text (OCR, document prose)
+    /// keeps the stronger body tier; a missing/corrupt sidecar, an exhausted
+    /// probe budget or a single untimed match leaves this `false`
+    /// (fail-open).
+    timed_only: bool,
 }
 
 impl HitEvidence {
@@ -2943,6 +2971,15 @@ struct ContentFoldRow {
     section: Option<String>,
 }
 
+/// One content segment proven to mention the query hanzi, with the byte
+/// window its text occupies inside the parent's joined body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SegmentWindow {
+    seg_id: u64,
+    offset: u64,
+    len: u32,
+}
+
 impl ContentFoldRow {
     /// Folds one sibling hit into the row: matched-field union plus the
     /// text-hit bookkeeping ("另有 N 处匹配", timeline ids, first text
@@ -2979,6 +3016,16 @@ impl ContentFoldRow {
         // capped) so the timeline sidecar can resolve the scene timestamps.
         if self.seg_ids.len() < TIMELINE_SCENE_IDS_MAX {
             self.seg_ids.push(hit.object_id.0);
+        }
+    }
+
+    /// Moves the proven segment to the front of the matched-id list: the
+    /// snippet anchor and the "最佳命中" timestamp both resolve through
+    /// `seg_ids[0]`.
+    fn reorder_segment(&mut self, seg_id: u64) {
+        if let Some(pos) = self.seg_ids.iter().position(|id| *id == seg_id) {
+            let id = self.seg_ids.remove(pos);
+            self.seg_ids.insert(0, id);
         }
     }
 }
@@ -3288,6 +3335,25 @@ fn snippet_window(text: &str, byte_pos: usize, ctx: usize, max_chars: usize) -> 
         }
     }
     text[left..right].to_owned()
+}
+
+/// Centers a snippet on the earliest query-token hit in `text`; `None`
+/// when no token occurs (the caller degrades to an empty snippet).
+fn snippet_from_text(text: &str, query: &str) -> Option<String> {
+    let tokens = evidence_tokens(query);
+    let mut first: Option<usize> = None;
+    for token in &tokens {
+        if let Some(pos) = find_token_ci(text, token) {
+            first = Some(first.map_or(pos, |f| f.min(pos)));
+        }
+    }
+    let pos = first?;
+    Some(snippet_window(
+        text,
+        pos,
+        EVIDENCE_SNIPPET_CTX,
+        EVIDENCE_SNIPPET_CHARS,
+    ))
 }
 
 type MergedHit = (u64, (f64, String, String, bool, HitEvidence));
@@ -3714,6 +3780,12 @@ impl Engine {
             FileTextStore::open(data_dir.join("segments"), SEGMENT_BUDGET_BYTES)
                 .map_err(|e| e.to_string())?,
         );
+        // P1: visual captions ride the same store primitive under their own
+        // bounded band. Written by the heavy video lane, read by evidence.
+        let captions: Arc<dyn TextStore> = Arc::new(
+            FileTextStore::open(data_dir.join("captions"), CAPTION_BUDGET_BYTES)
+                .map_err(|e| e.to_string())?,
+        );
         // Vector plane: model artifacts under $PS_MODEL_DIR or data_dir/model.
         // Any failure here is warn-and-continue (lexical-only semantics).
         let embedder =
@@ -3858,6 +3930,7 @@ impl Engine {
             textstore,
             timeline,
             segments,
+            captions,
             indexers: Mutex::new(HashMap::new()),
             root_maintenance: Mutex::new(()),
             root_registry_cache: Mutex::new(RootRegistryCache {
@@ -4229,6 +4302,15 @@ impl Engine {
                 Ok(store) => Arc::new(store),
                 Err(e) => {
                     eprintln!("warn: segment map open failed: {e}; segment previews unavailable");
+                    Arc::new(ps_search::InMemoryTextStore::new(1))
+                }
+            },
+            captions: match ps_search::FileTextStore::open_read_only(data_dir.join("captions")) {
+                Ok(store) => Arc::new(store),
+                Err(e) => {
+                    eprintln!(
+                        "warn: captions open failed: {e}; visual caption snippets unavailable"
+                    );
                     Arc::new(ps_search::InMemoryTextStore::new(1))
                 }
             },
@@ -6084,6 +6166,164 @@ impl Engine {
             .collect()
     }
 
+    /// First content segment per parent whose text really mentions `ch`
+    /// (`CharMention::Real`), in the plane's rank order.
+    ///
+    /// The content plane folds ASR, captions and OCR into one `body`, so a
+    /// one-hanzi query can match an alias row (`cat 猫 0.52`), a compound
+    /// (熊猫) or a real mention deep inside a long transcript. The snippet
+    /// and timeline anchor must follow real evidence, not the front-most
+    /// row: a video body can exceed [`EVIDENCE_SCAN_BYTES`], and a prefix
+    /// scan then finds nothing while "另有 N 处匹配" still claims a match.
+    ///
+    /// Bounded exactly like [`Self::content_noise_parents`]: at most
+    /// [`MAX_CAPTION_ALIAS_PROBES`] distinct sidecar maps and
+    /// [`MAX_CAPTION_SEGMENT_PROBES`] segment reads per query, each read
+    /// capped at [`MAX_CAPTION_PROSE_BYTES`]. Any missing/corrupt sidecar,
+    /// unknown segment, I/O failure or exhausted budget simply yields no
+    /// entry, and the caller keeps the legacy front-most segment and prefix
+    /// snippet (fail-open).
+    fn content_best_segments(
+        &self,
+        hits: &[ps_search::LexicalHit],
+        ch: char,
+    ) -> HashMap<u64, SegmentWindow> {
+        let mut best: HashMap<u64, SegmentWindow> = HashMap::new();
+        if hits.is_empty() {
+            return best;
+        }
+        let mut maps: HashMap<u64, Option<crate::segmentmap::SegmentMap>> = HashMap::new();
+        let mut parents_probed = 0usize;
+        let mut probes = 0usize;
+        let prose_cap = u32::try_from(MAX_CAPTION_PROSE_BYTES).unwrap_or(u32::MAX);
+        for hit in hits {
+            if !hit.matched.iter().any(|field| {
+                matches!(
+                    field,
+                    LexicalField::Body | LexicalField::Ocr | LexicalField::Section
+                )
+            }) {
+                continue;
+            }
+            let parent = hit.parent.unwrap_or(hit.object_id).0;
+            if best.contains_key(&parent) {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = maps.entry(parent) {
+                if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
+                    continue;
+                }
+                parents_probed += 1;
+                slot.insert(self.caption_segment_map(parent));
+            }
+            let Some(map) = maps.get(&parent).and_then(Option::as_ref) else {
+                continue;
+            };
+            let Some(entry) = map.find(hit.object_id.0) else {
+                continue;
+            };
+            if probes >= MAX_CAPTION_SEGMENT_PROBES {
+                // Budget exhausted: later parents keep the legacy anchor.
+                continue;
+            }
+            probes += 1;
+            let len = entry.len.min(prose_cap);
+            if len == 0 {
+                continue;
+            }
+            let Ok(bytes) =
+                self.textstore
+                    .get_range(ps_search::ContentId(parent), entry.offset, len as usize)
+            else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            if classify_char_mention(&text, ch) == CharMention::Real {
+                best.insert(
+                    parent,
+                    SegmentWindow {
+                        seg_id: hit.object_id.0,
+                        offset: entry.offset,
+                        len,
+                    },
+                );
+            }
+        }
+        best
+    }
+
+    /// Parents whose content-plane text evidence lives ONLY in timed
+    /// segments (ASR windows / subtitle scenes), per the timeline sidecar.
+    ///
+    /// The content plane folds captions, OCR and ASR into one `body` field,
+    /// so the indexed fields cannot distinguish "a document says 猫" from
+    /// "someone said 猫 once in a ten-minute video". For a one-hanzi probe
+    /// that distinction decides whether the row is real evidence or an
+    /// incidental mention, and UAT 2026-11-19 showed ASR rows burying real
+    /// files on `猫`/`狗`. A parent is reported only when EVERY folded text
+    /// hit has a timeline row; a single untimed segment, a missing/corrupt
+    /// sidecar or an exhausted budget keeps the parent out of the set, so
+    /// callers only demote proven timed-only evidence (fail-open).
+    ///
+    /// Cost is one bounded sidecar read per distinct parent, capped by
+    /// [`MAX_CAPTION_ALIAS_PROBES`]; the decoded row set is capped by the
+    /// codec (`timeline::MAX_ROWS`).
+    fn content_timed_only_parents(&self, hits: &[ps_search::LexicalHit]) -> HashSet<u64> {
+        if hits.is_empty() {
+            return HashSet::new();
+        }
+        // parent -> still "every text hit is timed?". Inserted on the first
+        // text hit, so name/path-only rows never enter.
+        let mut timed: HashMap<u64, bool> = HashMap::new();
+        // parent -> decoded timeline seg ids, or None for missing/corrupt
+        // sidecar (the parent then keeps its body tier).
+        let mut timelines: HashMap<u64, Option<HashSet<u64>>> = HashMap::new();
+        let mut parents_probed = 0usize;
+        for hit in hits {
+            if !hit.matched.iter().any(|field| {
+                matches!(
+                    field,
+                    LexicalField::Body | LexicalField::Ocr | LexicalField::Section
+                )
+            }) {
+                continue;
+            }
+            let parent = hit.parent.unwrap_or(hit.object_id).0;
+            let state = timed.entry(parent).or_insert(true);
+            if !*state {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = timelines.entry(parent) {
+                if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
+                    *state = false;
+                    continue;
+                }
+                parents_probed += 1;
+                slot.insert(self.timeline_seg_ids(parent));
+            }
+            let Some(seg_ids) = timelines.get(&parent).and_then(Option::as_ref) else {
+                // Missing or corrupt sidecar: never demote on a guess.
+                *state = false;
+                continue;
+            };
+            if !seg_ids.contains(&hit.object_id.0) {
+                *state = false;
+            }
+        }
+        timed
+            .into_iter()
+            .filter_map(|(parent, all_timed)| all_timed.then_some(parent))
+            .collect()
+    }
+
+    /// One bounded read of a media object's timeline sidecar, reduced to the
+    /// set of timed segment ids. `None` on a missing or corrupt block.
+    fn timeline_seg_ids(&self, parent: u64) -> Option<HashSet<u64>> {
+        let block = self.timeline.get(ContentId(parent)).ok()?;
+        let rows = crate::timeline::decode(&block).ok()?;
+        Some(rows.into_iter().map(|row| row.seg_id).collect())
+    }
+
     /// Optional plane outcome -> hits. Any failure (deadline, cancellation,
     /// backend error) degrades to "no caption evidence" instead of failing
     /// the mandatory planes' result.
@@ -6208,7 +6448,14 @@ impl Engine {
             and_terms: true,
             and_terms_phrase_boost: self.ranking.and_terms_phrase_boost,
             cjk_bigram_bonus: self.ranking.cjk_bigram_bonus,
-            search_fields: None,
+            // One-hanzi probe: every segment document repeats the file's
+            // Name/Path fields, so searching them here would fold the same
+            // object once per segment and inflate "另有 N 处匹配" while
+            // pushing real body hits out of the plane's Top-K (UAT
+            // 2026-11-19). The object plane already owns name/path
+            // evidence, so the content plane restricts itself to text.
+            search_fields: single_cjk
+                .map(|_| vec![LexicalField::Body, LexicalField::Ocr, LexicalField::Section]),
         };
         let semantic_request = semantic_plane.then(|| {
             let mut boosts = HashMap::with_capacity(1);
@@ -6352,11 +6599,32 @@ impl Engine {
         // carries the evidence key the snippet is fetched from.
         let content_noise = single_cjk
             .map(|query_char| self.content_noise_parents(&content_result.hits, query_char));
+        // Parents whose content-plane text evidence lives entirely inside
+        // timed segments (ASR windows / subtitle scenes). Only a one-hanzi
+        // probe needs the distinction; a missing sidecar or an exhausted
+        // budget keeps the parent out of the set (fail-open).
+        let content_timed =
+            single_cjk.map(|_| self.content_timed_only_parents(&content_result.hits));
+        // The segment that really mentions the hanzi anchors the snippet and
+        // the "最佳命中" timestamp; the front-most match may be alias noise or
+        // sit past the body prefix scan.
+        let content_best = single_cjk
+            .map(|query_char| self.content_best_segments(&content_result.hits, query_char));
         let content_fold = Self::fold_segment_hits(&content_result.hits);
-        for (object_id, row) in content_fold {
+        for (object_id, mut row) in content_fold {
             let contrib = rrf_contribution(self.ranking.rrf_k, row.rank)
                 * fusion_weight(fusion_scale, matched_weight(&content_weights, &row.fields))
                 * path_only_scale(&row.fields);
+            // The segment that really mentions the hanzi anchors the snippet
+            // and the "最佳命中" timestamp; reorder BEFORE the `or_insert`
+            // below moves `row.name`/`row.path` out of the row.
+            let best_window = content_best
+                .as_ref()
+                .and_then(|best| best.get(&object_id))
+                .copied();
+            if let Some(window) = best_window {
+                row.reorder_segment(window.seg_id);
+            }
             rrf.entry(object_id)
                 .and_modify(|row| row.0 += contrib)
                 .or_insert((contrib, row.name, row.path));
@@ -6365,6 +6633,19 @@ impl Engine {
             // tag still says `Body`. Name, path and caption tiers are decided
             // independently from the evidence merged below.
             let body_noise_only = content_noise
+                .as_ref()
+                .is_some_and(|set| set.contains(&object_id))
+                && row.fields.iter().any(|field| {
+                    matches!(
+                        field,
+                        LexicalField::Body | LexicalField::Ocr | LexicalField::Section
+                    )
+                });
+            // A parent whose text evidence is proven to be timed-only is an
+            // incidental mention (one spoken word in a transcript), not
+            // deliberate body text: the rerank keeps the row but sinks it
+            // below real body evidence.
+            let timed_only = content_timed
                 .as_ref()
                 .is_some_and(|set| set.contains(&object_id))
                 && row.fields.iter().any(|field| {
@@ -6385,6 +6666,12 @@ impl Engine {
                 row.section,
             );
             evidence.body_noise_only |= body_noise_only;
+            evidence.timed_only |= timed_only;
+            if let Some(window) = best_window {
+                evidence
+                    .snippet_range
+                    .get_or_insert((window.offset, window.len));
+            }
         }
         let mut generation = object_result
             .generation_id
@@ -7076,7 +7363,19 @@ impl Engine {
                 LexicalField::Body | LexicalField::Section | LexicalField::Ocr
             ) {
             *snippet_budget -= 1;
-            self.snippet_for_object(snippet_key, query)
+            // A proven single-hanzi mention anchors the read at its own
+            // segment window; otherwise keep the body-prefix scan.
+            let snippet = match evidence.snippet_range {
+                Some((offset, len)) => self.snippet_for_range(snippet_key, offset, len, query),
+                None => self.snippet_for_object(snippet_key, query),
+            };
+            // P1: a visual-only video keeps its captions in an index-only
+            // field, so the body scan above finds nothing and the row used
+            // to render "另有 N 处匹配" with no text at all. The caption
+            // sidecar is one bounded read under the SAME budget tick: body
+            // and caption are one logical evidence fetch, not two.
+            snippet
+                .or_else(|| self.snippet_for_captions(snippet_key, query))
                 .unwrap_or_default()
         } else {
             String::new()
@@ -7151,20 +7450,46 @@ impl Engine {
             .get_prefix(ps_search::ContentId(object_id), EVIDENCE_SCAN_BYTES)
             .ok()?;
         let text = String::from_utf8_lossy(&body);
-        let tokens = evidence_tokens(query);
-        let mut first: Option<usize> = None;
-        for token in &tokens {
-            if let Some(pos) = find_token_ci(&text, token) {
-                first = Some(first.map_or(pos, |f| f.min(pos)));
-            }
+        snippet_from_text(&text, query)
+    }
+
+    /// P1: one bounded caption-sidecar read for a media object whose body
+    /// has no stored text. The keyframe captions are indexed under visual
+    /// segment docs whose `Body` is index-only, so this is the only copy a
+    /// snippet can quote. Returns the caption that mentions a query token,
+    /// in keyframe order; a missing key, a corrupt block or a caption set
+    /// with no token all degrade to `None` (the row keeps its honest empty
+    /// snippet) and never propagate an error to the query.
+    fn snippet_for_captions(&self, object_id: u64, query: &str) -> Option<String> {
+        let block = self.captions.get(ContentId(object_id)).ok()?;
+        let rows = crate::captions::decode(&block).ok()?;
+        rows.iter()
+            .find_map(|row| snippet_from_text(&row.text, query))
+    }
+
+    /// One bounded snippet read at a caller-supplied body byte window
+    /// (`content_best_segments` proved the hanzi lives there). The window is
+    /// clamped to [`MAX_CAPTION_PROSE_BYTES`]; a zero length, an out-of-range
+    /// read or a window without the query token degrades to `None` — the
+    /// caller falls back to an empty snippet, never a wrong-context guess.
+    fn snippet_for_range(
+        &self,
+        object_id: u64,
+        offset: u64,
+        len: u32,
+        query: &str,
+    ) -> Option<String> {
+        let prose_cap = u32::try_from(MAX_CAPTION_PROSE_BYTES).unwrap_or(u32::MAX);
+        let len = len.min(prose_cap);
+        if len == 0 {
+            return None;
         }
-        let pos = first?;
-        Some(snippet_window(
-            &text,
-            pos,
-            EVIDENCE_SNIPPET_CTX,
-            EVIDENCE_SNIPPET_CHARS,
-        ))
+        let bytes = self
+            .textstore
+            .get_range(ps_search::ContentId(object_id), offset, len as usize)
+            .ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        snippet_from_text(&text, query)
     }
 
     /// Extracts the in-process `SearchHit.evidence` into the wire sidecar,
@@ -13267,20 +13592,23 @@ impl Engine {
                 }
                 (Arc::clone(&existing.indexer), !claim)
             } else {
-                let indexer = Arc::new(Indexer::with_segments(
-                    root_id,
-                    root_path.clone(),
-                    self.object.shared(),
-                    self.content.shared(),
-                    Arc::clone(&self.state),
-                    Arc::clone(&self.textstore),
-                    Arc::clone(&self.timeline),
-                    Arc::clone(&self.segments),
-                    root_config,
-                    self.models.clone(),
-                    self.speech.as_ref().map(std::sync::Arc::clone),
-                    self.concepts.as_ref().map(std::sync::Arc::clone),
-                ));
+                let indexer = Arc::new(
+                    Indexer::with_segments(
+                        root_id,
+                        root_path.clone(),
+                        self.object.shared(),
+                        self.content.shared(),
+                        Arc::clone(&self.state),
+                        Arc::clone(&self.textstore),
+                        Arc::clone(&self.timeline),
+                        Arc::clone(&self.segments),
+                        root_config,
+                        self.models.clone(),
+                        self.speech.as_ref().map(std::sync::Arc::clone),
+                        self.concepts.as_ref().map(std::sync::Arc::clone),
+                    )
+                    .with_captions_store(Arc::clone(&self.captions)),
+                );
                 if let Some(preview) = self.preview.as_ref() {
                     indexer.set_preview_cache(Arc::clone(preview));
                 }
@@ -14137,7 +14465,8 @@ impl Engine {
             None,
             None,
             None,
-        );
+        )
+        .with_captions_store(Arc::clone(&self.captions));
         purger.purge()
     }
 }
@@ -18208,6 +18537,8 @@ mod tests {
             section_label: None,
             semantic_caption: false,
             body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -18240,6 +18571,8 @@ mod tests {
             section_label: None,
             semantic_caption: false,
             body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
         };
         // Budget already spent: kind stays honest, snippet degrades to empty,
         // and the budget is never decremented below zero.
@@ -18634,6 +18967,8 @@ mod tests {
             section_label: None,
             semantic_caption: false,
             body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -18652,12 +18987,186 @@ mod tests {
             section_label: None,
             semantic_caption: false,
             body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
             .evidence_for(&ghost, false, "追回", &mut budget)
             .expect("body evidence present");
         assert!(wire.snippet.is_empty(), "{wire:?}");
+        assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET - 1);
+    }
+
+    #[test]
+    fn evidence_for_falls_back_to_caption_sidecar_for_visual_only_video() {
+        let engine = make_engine("evidence-caption-sidecar");
+        let parent = 0xC31u64;
+        let rows = vec![
+            crate::captions::CaptionRow {
+                seg_id: seg_doc_id(parent, 4_096),
+                text: "一只橘猫趴在窗台上".to_owned(),
+            },
+            crate::captions::CaptionRow {
+                seg_id: seg_doc_id(parent, 4_097),
+                text: "窗外的街道空无一人".to_owned(),
+            },
+        ];
+        engine
+            .captions
+            .put(
+                ps_search::ContentId(parent),
+                &crate::captions::encode(&rows),
+            )
+            .expect("caption put");
+        let evidence = HitEvidence {
+            snippet_key: Some(parent),
+            fields: vec![LexicalField::Body],
+            extra_matches: 6,
+            timeline_seg_ids: Vec::new(),
+            page_no: None,
+            slide_no: None,
+            section_label: None,
+            semantic_caption: false,
+            body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "猫", &mut budget)
+            .expect("visual-only row keeps body evidence");
+        assert_eq!(wire.kind, ps_ipc::evidence_kind::BODY, "{wire:?}");
+        assert!(wire.snippet.contains('猫'), "caption snippet: {wire:?}");
+        assert_eq!(wire.extra_matches, 6, "{wire:?}");
+        assert_eq!(
+            budget,
+            EVIDENCE_SNIPPET_BUDGET - 1,
+            "body and caption share one evidence tick"
+        );
+    }
+
+    #[test]
+    fn evidence_for_missing_or_corrupt_caption_sidecar_yields_empty_snippet() {
+        let engine = make_engine("evidence-caption-corrupt");
+        let parent = 0xC32u64;
+        let evidence = HitEvidence {
+            snippet_key: Some(parent),
+            fields: vec![LexicalField::Body],
+            extra_matches: 6,
+            timeline_seg_ids: Vec::new(),
+            page_no: None,
+            slide_no: None,
+            section_label: None,
+            semantic_caption: false,
+            body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "猫", &mut budget)
+            .expect("row keeps honest body evidence");
+        assert!(wire.snippet.is_empty(), "no body and no caption: {wire:?}");
+        assert_eq!(wire.extra_matches, 6, "{wire:?}");
+        assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET - 1);
+
+        engine
+            .captions
+            .put(ps_search::ContentId(parent), b"\x00\x00\x00\x00\x00\x00")
+            .expect("corrupt block put");
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "猫", &mut budget)
+            .expect("corrupt caption must not fail the query");
+        assert!(wire.snippet.is_empty(), "corrupt block rejected: {wire:?}");
+        assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET - 1);
+    }
+
+    #[test]
+    fn evidence_for_prefers_stored_body_over_caption_sidecar() {
+        let engine = make_engine("evidence-caption-body-priority");
+        let parent = 0xC33u64;
+        engine
+            .textstore
+            .put(
+                ps_search::ContentId(parent),
+                "主人带着狗去公园散步".as_bytes(),
+            )
+            .expect("body put");
+        engine
+            .captions
+            .put(
+                ps_search::ContentId(parent),
+                &crate::captions::encode(&[crate::captions::CaptionRow {
+                    seg_id: seg_doc_id(parent, 4_096),
+                    text: "一只狗在草地上奔跑".to_owned(),
+                }]),
+            )
+            .expect("caption put");
+        let evidence = HitEvidence {
+            snippet_key: Some(parent),
+            fields: vec![LexicalField::Body],
+            extra_matches: 0,
+            timeline_seg_ids: Vec::new(),
+            page_no: None,
+            slide_no: None,
+            section_label: None,
+            semantic_caption: false,
+            body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "狗", &mut budget)
+            .expect("body evidence present");
+        assert!(
+            wire.snippet.contains("公园"),
+            "stored body must win over the sidecar: {wire:?}"
+        );
+        assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET - 1);
+    }
+
+    #[test]
+    fn evidence_for_empty_proven_range_falls_back_to_caption_sidecar() {
+        let engine = make_engine("evidence-caption-range-fallback");
+        let parent = 0xC34u64;
+        engine
+            .textstore
+            .put(ps_search::ContentId(parent), "很短".as_bytes())
+            .expect("body put");
+        engine
+            .captions
+            .put(
+                ps_search::ContentId(parent),
+                &crate::captions::encode(&[crate::captions::CaptionRow {
+                    seg_id: seg_doc_id(parent, 4_096),
+                    text: "一只猫从沙发上跳下来".to_owned(),
+                }]),
+            )
+            .expect("caption put");
+        let evidence = HitEvidence {
+            snippet_key: Some(parent),
+            fields: vec![LexicalField::Body],
+            extra_matches: 1,
+            timeline_seg_ids: Vec::new(),
+            page_no: None,
+            slide_no: None,
+            section_label: None,
+            semantic_caption: false,
+            body_noise_only: false,
+            timed_only: false,
+            snippet_range: Some((0, 0)),
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "猫", &mut budget)
+            .expect("row keeps evidence");
+        assert!(
+            wire.snippet.contains('猫'),
+            "empty range must fail open to captions: {wire:?}"
+        );
         assert_eq!(budget, EVIDENCE_SNIPPET_BUDGET - 1);
     }
 
@@ -18675,6 +19184,8 @@ mod tests {
             section_label: None,
             semantic_caption: false,
             body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
         };
         let wire = engine
             .evidence_for(&saturated, false, "x", &mut budget)
@@ -18764,6 +19275,8 @@ mod tests {
             section_label: None,
             semantic_caption: false,
             body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -18791,6 +19304,8 @@ mod tests {
             section_label: None,
             semantic_caption: false,
             body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -18818,6 +19333,8 @@ mod tests {
             section_label: None,
             semantic_caption: false,
             body_noise_only: false,
+            timed_only: false,
+            snippet_range: None,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -29117,5 +29634,259 @@ mod tests {
             !noise.contains(&last),
             "past the map budget stays fail-open"
         );
+    }
+    #[test]
+    fn content_best_segments_picks_the_first_real_mention() {
+        let engine = make_engine("content-best-segments");
+        let parent = 0x9100u64;
+        let alias = "cat 猫 0.58";
+        let panda = "一只大熊猫坐在竹林里。";
+        let real = "一只猫趴在沙发上。";
+        let later = "窗台上还有一只猫。";
+        let body = format!("{alias}\n{panda}\n{real}\n{later}");
+        let alias_len = u32::try_from(alias.len()).expect("fits");
+        let panda_off = u64::try_from(alias.len() + 1).expect("fits");
+        let panda_len = u32::try_from(panda.len()).expect("fits");
+        let real_off = panda_off + u64::try_from(panda.len() + 1).expect("fits");
+        let real_len = u32::try_from(real.len()).expect("fits");
+        let later_off = real_off + u64::try_from(real.len() + 1).expect("fits");
+        let later_len = u32::try_from(later.len()).expect("fits");
+        let segs = [
+            (indexer::seg_doc_id(parent, 1), 0u64, alias_len),
+            (indexer::seg_doc_id(parent, 2), panda_off, panda_len),
+            (indexer::seg_doc_id(parent, 3), real_off, real_len),
+            (indexer::seg_doc_id(parent, 4), later_off, later_len),
+        ];
+        forge_caption_sidecar(&engine, parent, &body, &segs);
+        // No sidecar: per-segment proof is impossible, so the parent keeps
+        // the legacy prefix anchor.
+        engine
+            .textstore
+            .put(ContentId(0x9101), "一只猫在窗台。".as_bytes())
+            .expect("body put");
+        let hits = vec![
+            segment_fold_hit(segs[0].0, Some(parent), "a.jpg", &[LexicalField::Body]),
+            segment_fold_hit(segs[1].0, Some(parent), "a.jpg", &[LexicalField::Body]),
+            segment_fold_hit(segs[2].0, Some(parent), "a.jpg", &[LexicalField::Body]),
+            segment_fold_hit(segs[3].0, Some(parent), "a.jpg", &[LexicalField::Body]),
+            segment_fold_hit(
+                indexer::seg_doc_id(0x9101, 1),
+                Some(0x9101),
+                "b.jpg",
+                &[LexicalField::Body],
+            ),
+            // NAME-only evidence is never textual proof.
+            segment_fold_hit(0x9102, Some(0x9102), "猫.jpg", &[LexicalField::Name]),
+        ];
+        let best = engine.content_best_segments(&hits, '猫');
+        let window = best.get(&parent).copied().expect("real mention proven");
+        assert_eq!(window.seg_id, segs[2].0, "first Real segment wins");
+        assert_eq!(window.offset, real_off);
+        assert_eq!(window.len, real_len);
+        assert!(!best.contains_key(&0x9101), "missing sidecar is fail-open");
+        assert!(
+            !best.contains_key(&0x9102),
+            "name-only hits never prove text"
+        );
+        assert!(engine.content_best_segments(&[], '猫').is_empty());
+    }
+
+    #[test]
+    fn content_best_segments_skips_empty_and_unknown_segments() {
+        let engine = make_engine("content-best-skip");
+        let real = "一只猫在沙发。";
+        let len = u32::try_from(real.len()).expect("fits");
+        let zero_parent = 0x9200u64;
+        let zero_seg = indexer::seg_doc_id(zero_parent, 1);
+        // A zero-length entry yields no readable window even when the body
+        // itself mentions the hanzi.
+        forge_caption_sidecar(&engine, zero_parent, real, &[(zero_seg, 0, 0)]);
+        let unknown_parent = 0x9202u64;
+        let known_seg = indexer::seg_doc_id(unknown_parent, 1);
+        forge_caption_sidecar(&engine, unknown_parent, real, &[(known_seg, 0, len)]);
+        let hits = vec![
+            segment_fold_hit(zero_seg, Some(zero_parent), "a.jpg", &[LexicalField::Body]),
+            // Hit segment absent from its sidecar map.
+            segment_fold_hit(
+                indexer::seg_doc_id(unknown_parent, 2),
+                Some(unknown_parent),
+                "c.jpg",
+                &[LexicalField::Body],
+            ),
+        ];
+        assert!(engine.content_best_segments(&hits, '猫').is_empty());
+    }
+
+    #[test]
+    fn content_best_segments_fails_open_when_the_map_budget_runs_out() {
+        let engine = make_engine("content-best-map-budget");
+        let real = "一只猫在沙发。";
+        let len = u32::try_from(real.len()).expect("fits");
+        let parents = MAX_CAPTION_ALIAS_PROBES as u64 + 1;
+        let mut hits = Vec::with_capacity(usize::try_from(parents).expect("fits"));
+        for index in 0..parents {
+            let parent = 0x9300 + index;
+            let seg = indexer::seg_doc_id(parent, 1);
+            forge_caption_sidecar(&engine, parent, real, &[(seg, 0, len)]);
+            hits.push(segment_fold_hit(
+                seg,
+                Some(parent),
+                "a.jpg",
+                &[LexicalField::Body],
+            ));
+        }
+        let best = engine.content_best_segments(&hits, '猫');
+        assert_eq!(best.len(), MAX_CAPTION_ALIAS_PROBES);
+        let last = 0x9300 + parents - 1;
+        assert!(
+            !best.contains_key(&last),
+            "past the map budget stays fail-open"
+        );
+    }
+
+    #[test]
+    fn content_best_segments_fails_open_when_the_segment_budget_runs_out() {
+        let engine = make_engine("content-best-seg-budget");
+        let alias = "cat 猫 0.58";
+        let alias_len = u32::try_from(alias.len()).expect("fits");
+        let count = MAX_CAPTION_SEGMENT_PROBES;
+        let alias_parent = 0x9400u64;
+        let mut body = String::new();
+        let mut entries = Vec::with_capacity(count);
+        let mut hits = Vec::with_capacity(count + 1);
+        for index in 0..count {
+            if index > 0 {
+                body.push('\n');
+            }
+            let offset = u64::try_from(body.len()).expect("fits");
+            body.push_str(alias);
+            let seg = indexer::seg_doc_id(alias_parent, u64::try_from(index + 1).expect("fits"));
+            entries.push((seg, offset, alias_len));
+            hits.push(segment_fold_hit(
+                seg,
+                Some(alias_parent),
+                "a.jpg",
+                &[LexicalField::Body],
+            ));
+        }
+        forge_caption_sidecar(&engine, alias_parent, &body, &entries);
+        let real_parent = 0x9401u64;
+        let real = "一只猫在沙发。";
+        let real_len = u32::try_from(real.len()).expect("fits");
+        let real_seg = indexer::seg_doc_id(real_parent, 1);
+        forge_caption_sidecar(&engine, real_parent, real, &[(real_seg, 0, real_len)]);
+        hits.push(segment_fold_hit(
+            real_seg,
+            Some(real_parent),
+            "b.jpg",
+            &[LexicalField::Body],
+        ));
+        let best = engine.content_best_segments(&hits, '猫');
+        assert!(
+            best.is_empty(),
+            "the read budget exhausts before the real parent"
+        );
+    }
+
+    #[test]
+    fn reorder_segment_moves_the_proven_segment_to_the_front() {
+        let row = |seg_ids: Vec<u64>| ContentFoldRow {
+            rank: 1,
+            name: "a.jpg".to_owned(),
+            path: "/p/a.jpg".to_owned(),
+            fields: vec![LexicalField::Body],
+            match_count: u32::try_from(seg_ids.len()).expect("fits"),
+            text_match_count: u32::try_from(seg_ids.len()).expect("fits"),
+            seg_ids,
+            section: None,
+        };
+        let mut middle = row(vec![10, 20, 30]);
+        middle.reorder_segment(20);
+        assert_eq!(middle.seg_ids, vec![20, 10, 30]);
+        let mut front = row(vec![5, 6]);
+        front.reorder_segment(5);
+        assert_eq!(front.seg_ids, vec![5, 6], "already first is a no-op");
+        let mut absent = row(vec![10, 20]);
+        absent.reorder_segment(99);
+        assert_eq!(absent.seg_ids, vec![10, 20]);
+        let mut empty = row(Vec::new());
+        empty.reorder_segment(1);
+        assert!(empty.seg_ids.is_empty());
+    }
+
+    #[test]
+    fn snippet_from_text_centers_on_the_earliest_token() {
+        let text = "the CAT sat down; later cat left";
+        let snippet = snippet_from_text(text, "cat").expect("token present");
+        assert!(snippet.to_lowercase().contains("cat"), "{snippet}");
+        assert!(snippet_from_text("", "cat").is_none());
+        assert!(snippet_from_text("no match here", "cat").is_none());
+        assert!(snippet_from_text(text, "").is_none());
+        assert!(snippet_from_text(text, "left sat").is_some());
+    }
+
+    #[test]
+    fn snippet_for_range_reads_only_the_proven_window() {
+        let engine = make_engine("snippet-range");
+        let parent = 0x9500u64;
+        let pad = "a".repeat(EVIDENCE_SCAN_BYTES + 8);
+        let tail = "那只猫醒了。";
+        let body = format!("{pad}{tail}");
+        engine
+            .textstore
+            .put(ContentId(parent), body.as_bytes())
+            .expect("put");
+        let offset = u64::try_from(pad.len()).expect("fits");
+        let len = u32::try_from(tail.len()).expect("fits");
+        let snippet = engine
+            .snippet_for_range(parent, offset, len, "猫")
+            .expect("window has the hanzi");
+        assert!(snippet.contains('猫'), "{snippet}");
+        assert_eq!(engine.snippet_for_range(parent, offset, 0, "猫"), None);
+        assert!(
+            engine
+                .snippet_for_range(parent, offset, u32::MAX, "猫")
+                .is_some(),
+            "an oversized window is clamped, not rejected"
+        );
+        assert_eq!(engine.snippet_for_range(parent, 0, len, "狗"), None);
+        assert_eq!(engine.snippet_for_range(parent, u64::MAX, len, "猫"), None);
+    }
+
+    #[test]
+    fn evidence_for_starts_the_snippet_at_the_proven_range() {
+        let engine = make_engine("evidence-snippet-range");
+        let parent = 0x9600u64;
+        let pad = "a".repeat(EVIDENCE_SCAN_BYTES + 32);
+        let tail = "那只猫醒了，抬起头。";
+        let body = format!("{pad}{tail}");
+        engine
+            .textstore
+            .put(ContentId(parent), body.as_bytes())
+            .expect("put");
+        let offset = u64::try_from(pad.len()).expect("fits");
+        let len = u32::try_from(tail.len()).expect("fits");
+        // The legacy prefix scan cannot reach the hanzi past its budget.
+        assert!(engine.snippet_for_object(parent, "猫").is_none());
+        let evidence = HitEvidence {
+            snippet_key: Some(parent),
+            fields: vec![LexicalField::Body],
+            extra_matches: 3,
+            timeline_seg_ids: Vec::new(),
+            page_no: None,
+            slide_no: None,
+            section_label: None,
+            semantic_caption: false,
+            body_noise_only: false,
+            timed_only: true,
+            snippet_range: Some((offset, len)),
+        };
+        let mut budget = EVIDENCE_SNIPPET_BUDGET;
+        let wire = engine
+            .evidence_for(&evidence, false, "猫", &mut budget)
+            .expect("body evidence present");
+        assert!(wire.snippet.contains('猫'), "{wire:?}");
+        assert_eq!(wire.extra_matches, 3);
+        assert_eq!(wire.best_ts_secs, None);
     }
 }

@@ -30,7 +30,24 @@
 | KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已修复并验证（2026-11-09，采样精确去重通道；UAT 215 MiB 副本折叠 n=1。近似折叠仍见 KI-13 剩余项） |
 | KI-2026-11-01-13 | 大体积媒体去重修复方案（a 层三要素筛查 + b 层头/尾 64 KiB XXH3-128 判定） | P1 | 已实施并验证（2026-11-09：a/b 双层精确去重落地、新增 production 行覆盖 100%；视频近似折叠按用户指示延后） |
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
+| KI-2026-11-01-15 | 索引期 Tantivy 提交频率过高（每分钟 8–42 次 `save metas`），与查询 p95 抖动同窗 | P3 | 已记录（未修改；性能观察，尚未确认为缺陷） |
+| KI-2026-11-02-16 | 网络盘瞬时离线触发 source offline，doctor 状态塌陷且进度口径与真实扫描不一致 | P2 | 已记录（未修改） |
+| KI-2026-11-02-17 | llama-server 生命周期日志缺失；heavy 累计计数器时间戳停滞 | P3 | 已记录（未修改） |
+| KI-2026-11-02-18 | 视频 fan-out 字幕抽取 100% 产出 cues=0 | P2 | 待复核（2026-11-02 观察项，现行构建未专项验证字幕 lane） |
+| KI-2026-11-02-19 | content 索引平面提交停摆：object 持续增长而 content 冻结 1 小时以上 | P1 | 已复核（2026-11-20 现行构建未复现：content_docs=1,292,976、pending=0、census settled） |
+| KI-2026-11-02-20 | 日志留存脚本在轮转 shrink 时整文件重放，导致测量数据重复与漏行 | P3 | 已记录（开发侧留存脚本，不影响产品；见 KI-2026-11-18-03 的 `in_window_count`） |
+| KI-2026-11-02-21 | `light.reconcile` 单次 24.48 s，且无触发原因日志（观察项） | P3 | 已澄清（每小时一次周期校准，非缺陷；reconcile 状态可程序化观测，见正文结论） |
+| KI-2026-11-02-22 | queryd 常驻 Private 内存在 117–119 MB 区间缓慢波动（观察项） | P3 | 已复核（非泄漏，见 KI-2026-11-16-07 的 CLIP 空闲 TTL 结论） |
+| KI-2026-11-02-23 | 索引尾段单对象耗时持续上升，且与合并频率反向（观察项） | P2 | 待复核（尾段速率波动与大视频成本，见正文取证结论） |
 | KI-2026-11-05-01 | staging 下 GUI 退出后 searchd/indexd/queryd 残留 | P1 | 已修复（2026-11-05；2026-11-18 强杀复验通过） |
+| KI-2026-11-07-01 | 类型页签统计是“当前批次数”，不是全索引数；folder 行计入“其他” | P2 | 已修复（2026-11-08，方案 A+：批次不完整时显示下限，如文档 (12+)） |
+| KI-2026-11-08-01 | 大文件采样回填没有可观测进度，去重结果在回填完成前是“部分生效” | P2 | 已修复并验收（2026-11-18，staging v36 实测输出 `sample_backfill=done`） |
+| KI-2026-11-08-02 | b 层“同一文件”判定不要求文件名/SimHash 一致（语义确认） | P2 | 已定案（2026-11-09，依据本轮目标原文的 b 层条件） |
+| KI-2026-11-08-03 | 第二个 daemon 实例复用首个实例的 indexd 端点，索引会串写 | P2 | 已修复（2026-11-18，双实例隔离 E2E 验证通过） |
+| KI-2026-11-09-04 | 轻任务整轮持有 `upsert_lock`，重任务深度分析永远停在 0% | P1 | 已修复（`crates/ps-engine/src/indexer.rs`，未改索引结构，无需重索引） |
+| KI-2026-11-09-05 | `in_flight_bytes` 从不重置，越过抽取预算后退化为每文件一次提交 | P2 | 已修复（`crates/ps-engine/src/indexer.rs`，未改索引结构，无需重索引） |
+| KI-2026-11-09-06 | Windows 网络路径瞬断被映射为 NotFound，一次 reconcile 清空 root#9 约 12.5 万行 | P0 | 已修复（`crates/ps-fs/src/lib.rs`、`crates/ps-engine/src/state.rs`） |
+| KI-2026-11-09-07 | 语义检索下限高于当前语料相似度分布，语义通道整批被门控（待用户决策） | P2 | 已定位，未修改（`vector_min_similarity=0.6` 门控；等用户决策） |
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
 | KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改；正文状态行已于 2026-11-18 校正，见同节） |
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已修复并验证（2026-11-18，标签改为 SheetN!<cell>） |
@@ -48,6 +65,7 @@
 | KI-2026-11-16-02 | 超过 25 MiB 的容器文档正文索引为空，预览只回 NoText，且无“在原程序打开”降级提示 | P2 | 已修复（2026-11-16，wire v34） |
 | KI-2026-11-16-03 | DocumentPreview 请求帧不含 index_generation；引擎按请求时刻活索引行逐级核验身份（设计确认，非缺陷） | P3 | 设计确认（2026-11-16） |
 | KI-2026-11-16-04 | 文档解析并发闸门 MAX_CONCURRENT_PREVIEW_PARSES = 1 已存在，先前审计遗漏 | P3 | 已实现（提交 60e1bb3） |
+| KI-2026-11-16-05 | `Duplicates` 的 object-only 形式被 IPC 校验一律拒绝（doc-preview 复制组回退永久失败） | P2 | 已修复（2026-11-16；不改 IPC wire，复用既有 `root_id = 0` 语义） |
 | KI-2026-11-16-06 | 空闲时 `personal-indexd` 持续读盘约 1.1 MB/s、约 1.3% 单核 | P3 | 已验收（2026-11-16，提交 3333d80；18:51 重启后 562 s 空闲实测 CPU 0.003% 单核、读 9.3 KB/s） |
 | KI-2026-11-16-07 | queryd 首次查询一次性装载约 +164 MB 且空闲后不回落 | P2 | 已复核（2026-11-18）：非泄漏，CLIP text tower 空闲 TTL 60 s + 5 s tick 后释放，见同节「复核记录」 |
 | KI-2026-11-16-08 | 隐藏/关闭启动器后再次唤起仍保留上次查询词与结果列表 | P2 | 已修复（2026-11-16，见同节「实施记录」） |
@@ -57,9 +75,11 @@
 | KI-2026-11-18-01 | `reanalyze` 没有只读状态查询，查询动作等同重排 | P3 | 已记录（未修改） |
 | KI-2026-11-18-02 | ASR 歌曲切片质量门失败（60s 器乐前奏仅出 4 字符） | P2 | 已澄清并改写为质量基线（2026-11-18，见同节「结论」） |
 | KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | 已记录（未修改） |
+| KI-2026-11-18-05 | PDF `/ToUnicode` CMap 名称缺少前导 `/` 导致 Identity-H 文本乱码 | P2 | 已修复（2026-11-18） |
 | KI-2026-11-18-03 | staged 监控脚本把日志历史记录计入本次采样窗口 | P2 | 已修复（2026-11-18，`errors.csv` 增加 `in_window_count`，见同节「修复记录」） |
 | KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | **已修复**（2026-11-18，采用方案 A，见同节） |
 | KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已记录（未修改） |
+| KI-2026-11-20-01 | 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only，未存储） | P1 | 已修复（2026-11-20，caption sidecar；加性存储，无需重索引） |
 
 ---
 
@@ -3972,3 +3992,22 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
   `Failed(REANALYZE_ERR_EXTRACT_FAILED)` 或新增 `Partial` 终态；涉及
   `resolve_reanalyze_target` / `force_rescan` 返回抽取结果的签名变更，需同步单测与
   `ps.exe reanalyze` 输出文案。
+
+## KI-2026-11-20-01 — 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only）
+
+- 严重性：P1（用户可见结果条目信息缺失：列表出现“另有 N 处匹配”却没有可读摘要）
+- 发现时间：2026-11-20（UAT 复查视频命中行）
+- 状态：**已修复（2026-11-20）**
+- 现象：视频/音频结果行由多个 visual segment doc 聚合，界面显示“另有 N 处匹配”，摘要字段为空。
+- 根因：visual segment doc 的 `Body` 仅用于索引（index-only，未 `set_stored()`），文档存储没有可读正文；结果摘要只能从存储字段拼装，因此这类行没有可展示文本。
+- 修复方案（caption sidecar，加性）：
+  - 新增 `crates/ps-engine/src/captions.rs`：以父 `ContentId` 为键保存分段 caption 文本块，`MAX_ROWS=64`、`MAX_TEXT_BYTES=2048`、`MAX_BLOCK_BYTES=128 KiB`；UTF-8 边界截断，解码损坏返回 None 不 panic。
+  - indexer 在 `video_heavy_rescan` 产出分段后写入 sidecar（`store_caption_block`，`CAPTION_MEMORY_BUDGET=32 MiB`）；非视频早返回与 `apply_removes` 均删除对应键，避免陈旧数据。
+  - 查询侧 `evidence_for` 在存储正文为空时回退到 `snippet_for_captions`（`CAPTION_BUDGET_BYTES=128 MiB`）。
+  - 不改变既有文档 schema，**不需要重索引**；已有索引上，旧视频行在下次 heavy 重扫该文件后自动获得摘要。
+- 测试证据：
+  - `cargo test -p ps-engine --lib captions -- --test-threads=1` → 10 passed；
+  - 新增用例：`evidence_for_falls_back_to_caption_sidecar_for_visual_only_video`、`evidence_for_missing_or_corrupt_caption_sidecar_yields_empty_snippet`、`evidence_for_prefers_stored_body_over_caption_sidecar`、`evidence_for_empty_proven_range_falls_back_to_caption_sidecar`、`store_caption_block` 的容量与边界用例、`video_heavy_rescan` 幂等用例；
+  - `cargo check -p ps-engine --all-targets --all-features` 通过；全量 `ps-engine --lib` 单线程 1241 passed。
+- 已知残余：sidecar 预算饱和时仅有 debug 日志，无用户可见信号（延后）。
+- 代码参考：`crates/ps-engine/src/captions.rs`、`crates/ps-engine/src/indexer.rs:2211`、`crates/ps-engine/src/lib.rs:7463`。

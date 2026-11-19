@@ -254,6 +254,12 @@ pub const VIDEO_VISUAL_SEG_OFFSET: usize = MAX_SEGMENTS_PER_FILE;
 /// visual docs can never accumulate beyond `SEGS_MAX` per video.
 pub const VIDEO_VISUAL_SEGS_MAX: usize = 64;
 
+/// Bound for the caption-sidecar default used by indexers that were built
+/// without an injected engine store (unit tests, tooling). Production always
+/// injects the shared `FileTextStore` via `with_captions_store`, so this
+/// in-memory store never becomes an unbounded cache.
+const CAPTION_MEMORY_BUDGET: u64 = 32 * 1024 * 1024;
+
 /// KI-2026-11-01-06 caption gate: a keyframe whose 64-bit pHash sits
 /// within this Hamming distance of the last *captioned* frame reuses that
 /// frame's caption instead of paying a second PicoDet + VLM pass. The
@@ -653,6 +659,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// window inside the joined TextStore body). Written with the bodies so
     /// query-time preview can read exactly one segment.
     segments: Arc<dyn TextStore>,
+    /// Visual-caption sidecar (segment id → VLM caption). The visual block's
+    /// content docs are index-only, so this is the only place query-time
+    /// evidence can read back "what matched" for a visual-only video.
+    captions: Arc<dyn TextStore>,
     /// Crate-visible for the engine's registry diagnostics and wiring tests
     /// (the daemon reads lane knobs back through the registered runtime).
     pub(crate) config: IndexerConfig,
@@ -834,6 +844,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         )
     }
 
+    /// Injects the visual-caption sidecar (`crate::captions`). Production
+    /// wiring passes the shared engine store; callers that never read
+    /// captions keep the bounded in-memory default below, so the field can
+    /// never be an unbounded cache.
+    pub fn with_captions_store(mut self, captions: Arc<dyn TextStore>) -> Self {
+        self.captions = captions;
+        self
+    }
+
     /// Full wiring: every side plane injected, including the PR-4 segment
     /// offset map. Production callers use this so previews can read byte
     /// windows out of the committed body store.
@@ -864,6 +883,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             textstore,
             timeline,
             segments,
+            captions: Arc::new(ps_search::InMemoryTextStore::new(CAPTION_MEMORY_BUDGET)),
             config: IndexerConfig {
                 scan: config.scan,
                 exclusions: config.exclusions.clone(),
@@ -2183,6 +2203,36 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Ok(())
     }
 
+    /// Persists the caption sidecar block for one video's visual segments.
+    /// `texts` is capped to `VIDEO_VISUAL_SEGS_MAX` here as well, so the
+    /// sidecar can never carry more rows than the visual block itself.
+    /// Empty input deletes the block: the object no longer has a captioned
+    /// visual lane, and a reused object id must not serve stale text.
+    fn store_caption_block(&self, object_id: u64, texts: &[String]) -> Result<(), String> {
+        let take = texts.len().min(VIDEO_VISUAL_SEGS_MAX);
+        if take == 0 {
+            return self
+                .captions
+                .delete(ContentId(object_id))
+                .map_err(|e| format!("caption sidecar delete: {e}"));
+        }
+        let mut rows = Vec::with_capacity(take);
+        for (i, text) in texts.iter().take(take).enumerate() {
+            let offset = VIDEO_VISUAL_SEG_OFFSET
+                .checked_add(i)
+                .ok_or_else(|| format!("visual segment offset overflow at {i}"))?;
+            let seg = u64::try_from(offset)
+                .map_err(|_| format!("visual segment offset {offset} exceeds u64"))?;
+            rows.push(crate::captions::CaptionRow {
+                seg_id: seg_doc_id(object_id, seg),
+                text: text.clone(),
+            });
+        }
+        self.captions
+            .put(ContentId(object_id), &crate::captions::encode(&rows))
+            .map_err(|e| format!("caption sidecar write: {e}"))
+    }
+
     /// B6 specialized keyframe-only updater (ADR-HEAVY-001): completes a
     /// deferred video's visual lane inside the bounded heavy worker WITHOUT
     /// a full rescan — subtitle/ASR (already committed by the light pass)
@@ -2211,6 +2261,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if !ps_media::video::is_video_ext(&ext) {
             // The durable backlog can survive a type swap at the same path
             // (e.g. .mp4 → .srt): the keyframe lane no longer applies.
+            // A caption block describes keyframes this object no longer
+            // has, so drop it rather than leave a stale visual snippet.
+            if let Err(e) = self.captions.delete(ContentId(object_id)) {
+                tracing::debug!(content = %object_id, error = %e, "caption delete skipped");
+            }
             return Ok(());
         }
         // Handoff first: the deferred light pass already sampled these
@@ -2307,6 +2362,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             })],
             "video object projection",
         )?;
+
+        // P1 caption sidecar: the visual segment docs above keep `Body`
+        // index-only, so the query path has nothing to quote for a
+        // visual-only video. Written AFTER the block commits so a failed
+        // apply never leaves captions pointing at docs that were not
+        // written; a reload with no captions deletes the stale block.
+        if let Err(e) = self.store_caption_block(object_id, &caption_texts) {
+            tracing::debug!(content = %object_id, error = %e, "caption sidecar write skipped");
+        }
 
         // Caption vectors: same rule as the synchronous light pass
         // (`segment_docs_tail`'s vector_text slice) — object-level BGE row
@@ -5418,6 +5482,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         content = %plan.object_id,
                         error = %e,
                         "segment map delete skipped"
+                    );
+                }
+                // P1 caption sidecar: the visual block that these captions
+                // quote is gone with the object. A reused object id must not
+                // serve another file's keyframe text as its own snippet.
+                if let Err(e) = self.captions.delete(ContentId(plan.object_id)) {
+                    tracing::debug!(
+                        content = %plan.object_id,
+                        error = %e,
+                        "caption delete skipped"
                     );
                 }
                 // Vector rows share the object lifecycle (BGE text rows
@@ -12461,6 +12535,21 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // Simulate the worker WITHOUT a live plane: the keyframe-only
         // updater must still complete the pHash identity tail (models only
         // gate the visual text lane) and never rerun subtitle/ASR.
+        // Seed a stale block from an earlier visual run: the caption-less
+        // rewrite must clear it, not leave a snippet for docs that are gone.
+        indexer
+            .captions
+            .put(
+                ContentId(object_id),
+                &crate::captions::encode(&[crate::captions::CaptionRow {
+                    seg_id: seg_doc_id(
+                        object_id,
+                        u64::try_from(VIDEO_VISUAL_SEG_OFFSET).unwrap_or(u64::MAX),
+                    ),
+                    text: "旧的关键帧描述".to_owned(),
+                }]),
+            )
+            .expect("seed stale caption block");
         let router = crate::HeavyRouter::new();
         router.register(indexer.root_id, &indexer);
         crate::heavy::HeavySink::apply(&router, &job, None);
@@ -12468,6 +12557,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(
             indexer.take_video_keyframes(object_id).is_none(),
             "the worker must consume its one-pass keyframe handoff"
+        );
+        assert!(
+            indexer.captions.get(ContentId(object_id)).is_err(),
+            "a caption-less video rewrite must delete the stale sidecar block"
         );
 
         let identity = identity_by_id(&indexer, object_id);
@@ -12691,6 +12784,27 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     .expect("visual tail probe")
                     .is_none(),
                 "visual block row {seg_no} survived past the contiguous prefix"
+            );
+        }
+        let captions = crate::captions::decode(
+            &indexer
+                .captions
+                .get(ContentId(object_id))
+                .expect("caption sidecar written with the visual block"),
+        )
+        .expect("caption sidecar decodes");
+        assert_eq!(
+            captions.len(),
+            visual.len(),
+            "one sidecar row per visual doc, so every quoted segment resolves"
+        );
+        for ((seg_no, doc), row) in visual.iter().zip(&captions) {
+            let doc_no = u64::try_from(VIDEO_VISUAL_SEG_OFFSET + seg_no).unwrap_or(u64::MAX);
+            assert_eq!(row.seg_id, seg_doc_id(object_id, doc_no));
+            assert_eq!(
+                Some(&row.text),
+                doc.fields.get(&LexicalField::Body),
+                "the sidecar text must be the exact indexed caption"
             );
         }
         assert_eq!(
@@ -15249,6 +15363,19 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .put(ContentId(43), b"stale")
             .expect("seed removable map");
         indexer
+            .captions
+            .put(
+                ContentId(43),
+                &crate::captions::encode(&[crate::captions::CaptionRow {
+                    seg_id: seg_doc_id(
+                        43,
+                        u64::try_from(VIDEO_VISUAL_SEG_OFFSET).unwrap_or(u64::MAX),
+                    ),
+                    text: "一只黑猫".to_owned(),
+                }]),
+            )
+            .expect("seed removable captions");
+        indexer
             .apply_removes(
                 &[PlanRemove {
                     object_id: 43,
@@ -15260,6 +15387,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(
             segments.get(ContentId(43)).is_err(),
             "object deletion drops the map so a reused id cannot serve old windows"
+        );
+        assert!(
+            indexer.captions.get(ContentId(43)).is_err(),
+            "object deletion drops the caption block so a reused id cannot serve stale snippets"
         );
     }
     // ---- KI-2026-11-01-06 keyframe caption gate ----
@@ -15293,6 +15424,65 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // against `farther`, not against the original base.
         let drifted = farther ^ ((1u64 << (KEYFRAME_CAPTION_MIN_HAMMING - 1)) - 1);
         assert!(!gate.admit(drifted));
+    }
+
+    #[test]
+    fn caption_block_caps_rows_writes_segment_ids_and_clears_on_empty() {
+        let root = tmp_dir("caption-block", "root");
+        let indexer = make_indexer("caption-block", &root);
+        let object_id = 777u64;
+
+        indexer
+            .store_caption_block(object_id, &[])
+            .expect("deleting an absent block is success");
+        assert!(indexer.captions.get(ContentId(object_id)).is_err());
+
+        let texts = vec!["一只橘猫躺在窗台上".to_owned()];
+        indexer
+            .store_caption_block(object_id, &texts)
+            .expect("write");
+        let rows = crate::captions::decode(
+            &indexer
+                .captions
+                .get(ContentId(object_id))
+                .expect("block stored"),
+        )
+        .expect("decode");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].seg_id,
+            seg_doc_id(
+                object_id,
+                u64::try_from(VIDEO_VISUAL_SEG_OFFSET).unwrap_or(u64::MAX)
+            )
+        );
+        assert_eq!(rows[0].text, texts[0]);
+
+        // Boundary + 1: one row past the visual-block cap is dropped from
+        // the tail, never appended.
+        let over: Vec<String> = (0..=VIDEO_VISUAL_SEGS_MAX)
+            .map(|i| format!("cap-{i}"))
+            .collect();
+        indexer
+            .store_caption_block(object_id, &over)
+            .expect("bounded write");
+        let rows = crate::captions::decode(
+            &indexer
+                .captions
+                .get(ContentId(object_id))
+                .expect("block stored"),
+        )
+        .expect("decode");
+        assert_eq!(rows.len(), VIDEO_VISUAL_SEGS_MAX);
+        assert_eq!(rows[0].text, "cap-0");
+        assert_eq!(
+            rows[VIDEO_VISUAL_SEGS_MAX - 1].text,
+            format!("cap-{}", VIDEO_VISUAL_SEGS_MAX - 1)
+        );
+
+        // Empty clears: a reload with no captions must not leave the old block.
+        indexer.store_caption_block(object_id, &[]).expect("clear");
+        assert!(indexer.captions.get(ContentId(object_id)).is_err());
     }
 
     #[test]
