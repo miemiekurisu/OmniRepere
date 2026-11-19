@@ -131,16 +131,42 @@ pub fn run_many_with_deadline_on_cancellable<T>(
 where
     T: Send + 'static,
 {
+    // Degraded planes reuse the shared token for their own slot, so an expiry
+    // keeps the original "flip the cooperative token" contract.
+    let tokens = (0..tasks.len()).map(|_| cancel.clone()).collect();
+    run_many_with_deadline_on_tokens(pool, deadline_ms, cancel, tokens, tasks)
+}
+
+/// Same shared-budget discipline, but every channel owns an optional
+/// deadline token in addition to the shared `cancel`. A channel is skipped
+/// when the shared token is already set or its own token is; on expiry only
+/// THAT channel's token is flipped, so an optional plane (for example the
+/// single-hanzi caption plane) can time out without stopping the mandatory
+/// object/content planes. `tokens` is positional: one entry per task.
+pub fn run_many_with_deadline_on_tokens<T>(
+    pool: &'static ps_exec::BoundedPool,
+    deadline_ms: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    tokens: Vec<Option<Arc<AtomicBool>>>,
+    tasks: Vec<Box<dyn FnOnce() -> T + Send>>,
+) -> Vec<Result<T, DeadlineError>>
+where
+    T: Send + 'static,
+{
+    // Programmer invariant: callers build both vectors from the same channel
+    // list; a mismatch would silently mis-assign deadline tokens.
+    assert_eq!(tokens.len(), tasks.len(), "one deadline token per channel");
     let budget = Duration::from_millis(deadline_ms.max(1));
     let started = Instant::now();
     let deadline = started + budget;
     let total = tasks.len();
     let mut receivers = Vec::with_capacity(total);
-    for task in tasks {
+    for (own_token, task) in tokens.into_iter().zip(tasks) {
         let (tx, rx) = mpsc::channel();
         let task_cancel = cancel.clone();
+        let own_for_task = own_token.clone();
         let submitted = pool.try_submit(move || {
-            if Instant::now() >= deadline || cancelled(&task_cancel) {
+            if Instant::now() >= deadline || cancelled(&task_cancel) || cancelled(&own_for_task) {
                 return;
             }
             let _ignored = tx.send(task());
@@ -150,16 +176,16 @@ where
             // caller's positional channel handling stays intact.
             return (0..total).map(|_| Err(DeadlineError::Overloaded)).collect();
         }
-        receivers.push(rx);
+        receivers.push((rx, own_token));
     }
     receivers
         .into_iter()
-        .map(|rx| {
+        .map(|(rx, own_token)| {
             let remaining = budget.saturating_sub(started.elapsed());
             match rx.recv_timeout(remaining) {
                 Ok(value) => Ok(value),
                 Err(_) => {
-                    if let Some(token) = &cancel {
+                    if let Some(token) = &own_token {
                         token.store(true, Ordering::SeqCst);
                     }
                     Err(DeadlineError::Timeout { deadline_ms })
@@ -429,6 +455,134 @@ mod tests {
             "late-started channels must skip and time out"
         );
         std::thread::sleep(Duration::from_millis(350));
+    }
+
+    #[test]
+    fn token_variant_flips_only_the_expired_channel() {
+        let shared = Arc::new(AtomicBool::new(false));
+        let slow = Arc::new(AtomicBool::new(false));
+        let fast = Arc::new(AtomicBool::new(false));
+        // Fast channel first: receivers are awaited in order under one shared
+        // budget, so the survivor must be read before the slow one eats it.
+        let results = run_many_with_deadline_on_tokens(
+            query_pool(),
+            60,
+            Some(Arc::clone(&shared)),
+            vec![Some(Arc::clone(&fast)), Some(Arc::clone(&slow))],
+            vec![
+                Box::new(|| 2u8),
+                Box::new(|| {
+                    std::thread::sleep(Duration::from_millis(400));
+                    1u8
+                }),
+            ],
+        );
+        assert_eq!(results[0], Ok(2));
+        assert!(matches!(results[1], Err(DeadlineError::Timeout { .. })));
+        assert!(
+            slow.load(Ordering::SeqCst),
+            "expired channel flips its own token"
+        );
+        assert!(
+            !shared.load(Ordering::SeqCst),
+            "optional plane must not cancel the query"
+        );
+        assert!(!fast.load(Ordering::SeqCst));
+        // bounded background finish: the slow task's pool thread is still busy
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    #[test]
+    fn token_variant_skips_pre_cancelled_channel_without_touching_shared() {
+        let shared = Arc::new(AtomicBool::new(false));
+        let own = Arc::new(AtomicBool::new(true));
+        let executed = Arc::new(AtomicUsize::new(0));
+        let mark = Arc::clone(&executed);
+        let results = run_many_with_deadline_on_tokens(
+            query_pool(),
+            200,
+            Some(Arc::clone(&shared)),
+            vec![Some(own), None],
+            vec![
+                Box::new(move || {
+                    mark.fetch_add(1, Ordering::SeqCst);
+                    1u8
+                }),
+                Box::new(|| 2u8),
+            ],
+        );
+        assert_eq!(results[0], Err(DeadlineError::Timeout { deadline_ms: 200 }));
+        assert_eq!(results[1], Ok(2));
+        assert_eq!(executed.load(Ordering::SeqCst), 0);
+        assert!(!shared.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn token_variant_shared_cancel_skips_every_channel() {
+        let shared = Arc::new(AtomicBool::new(true));
+        let executed = Arc::new(AtomicUsize::new(0));
+        let a = Arc::clone(&executed);
+        let b = Arc::clone(&executed);
+        let results = run_many_with_deadline_on_tokens(
+            query_pool(),
+            200,
+            Some(shared),
+            vec![None, None],
+            vec![
+                Box::new(move || {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    1u8
+                }),
+                Box::new(move || {
+                    b.fetch_add(1, Ordering::SeqCst);
+                    2u8
+                }),
+            ],
+        );
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Err(DeadlineError::Timeout { .. })))
+        );
+        assert_eq!(executed.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn token_variant_reports_overloaded_for_every_slot() {
+        let pool = Box::leak(Box::new(
+            ps_exec::BoundedPool::new("deadline-token-overload", 1, 1).unwrap(),
+        ));
+        let (hold_tx, hold_rx): (mpsc::Sender<()>, mpsc::Receiver<()>) = mpsc::channel();
+        pool.try_submit(move || {
+            let _ = hold_rx.recv();
+        })
+        .unwrap();
+        let results = run_many_with_deadline_on_tokens(
+            pool,
+            50,
+            None,
+            vec![None, None],
+            vec![Box::new(|| 1u8), Box::new(|| 2u8)],
+        );
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Err(DeadlineError::Overloaded)))
+        );
+        drop(hold_tx);
+    }
+
+    #[test]
+    #[should_panic(expected = "one deadline token per channel")]
+    fn token_variant_rejects_mismatched_channel_and_token_counts() {
+        let _ = run_many_with_deadline_on_tokens(
+            query_pool(),
+            100,
+            None,
+            vec![None],
+            vec![Box::new(|| 1u8), Box::new(|| 2u8)],
+        );
     }
 
     #[test]

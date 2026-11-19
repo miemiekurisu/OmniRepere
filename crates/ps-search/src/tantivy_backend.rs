@@ -968,8 +968,8 @@ fn field_clause(
 /// The contract fields a lexical query may match, in boost-evaluation order.
 /// Pre-OCR indexes lack the dedicated OCR field (OCR text lives in `body`
 /// there), so adding an `ocr` clause would double-match terms.
-fn search_fields(schema: &SchemaHolder) -> Vec<LexicalField> {
-    let mut fields = vec![
+fn search_fields(schema: &SchemaHolder, request: &LexicalRequest) -> Vec<LexicalField> {
+    let mut default = vec![
         LexicalField::Name,
         LexicalField::Path,
         LexicalField::Extension,
@@ -977,9 +977,22 @@ fn search_fields(schema: &SchemaHolder) -> Vec<LexicalField> {
         LexicalField::Section,
     ];
     if schema.ocr.is_some() {
-        fields.push(LexicalField::Ocr);
+        default.push(LexicalField::Ocr);
     }
-    fields
+    let Some(allow) = &request.search_fields else {
+        return default;
+    };
+    // Filter-only `Source*` tags and fields this index does not carry are not
+    // in `default`, so intersecting with it does both jobs at once. The
+    // caller's order wins, duplicates collapse, and `Some(vec![])` stays
+    // empty so every caller emits no clause (and thus matches nothing).
+    let mut out: Vec<LexicalField> = Vec::with_capacity(allow.len().min(default.len()));
+    for field in allow {
+        if default.contains(field) && !out.contains(field) {
+            out.push(*field);
+        }
+    }
+    out
 }
 
 /// (main OR-clause) AND (filters)
@@ -990,7 +1003,7 @@ fn root_query(
 ) -> LexicalResult<Option<Box<dyn Query>>> {
     let query_lower = request.query.to_lowercase();
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    for field in search_fields(schema) {
+    for field in search_fields(schema, request) {
         if let Some(clause) = field_clause(
             schema,
             request,
@@ -1121,7 +1134,7 @@ fn compile_term(
         return None;
     }
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    for field in search_fields(schema) {
+    for field in search_fields(schema, request) {
         if let Some((occur, query)) = field_clause(schema, request, field, &tokens, &lower, true) {
             clauses.push((occur, query));
         }
@@ -1152,7 +1165,7 @@ fn compile_phrase(
         .iter()
         .any(|tk| !tk.is_ascii())
         .then(|| tokens.concat());
-    for field in search_fields(schema) {
+    for field in search_fields(schema, request) {
         let (word_field, ngram_field) = schema.pair(field);
         let boost = request.boosts.get(&field).copied().unwrap_or(1.0) as f32;
         let inner: Box<dyn Query> = match field {
@@ -1203,7 +1216,7 @@ fn proximity_clause(
         return None;
     }
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    for field in search_fields(schema) {
+    for field in search_fields(schema, request) {
         let (word_field, _) = schema.pair(field);
         match field {
             LexicalField::Extension
@@ -1271,10 +1284,20 @@ fn root_query_fuzzy(
     // pass, so a single surviving token cannot resurrect a multi-token query
     // the user asked to intersect. Each token keeps its Name-OR-Path clause.
     let conjunctive = request.and_terms && eligible.len() > 1;
+    // The fallback may only use the fields the request allows; a plane pinned
+    // to `Body` (semantic captions) must not resurrect name/path typos.
+    let allow = search_fields(schema, request);
+    let fuzzy_fields: Vec<LexicalField> = [LexicalField::Name, LexicalField::Path]
+        .into_iter()
+        .filter(|field| allow.contains(field))
+        .collect();
+    if fuzzy_fields.is_empty() {
+        return Ok(None);
+    }
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(eligible.len());
     for token in eligible.iter().copied() {
-        let mut per_token: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(2);
-        for field in [LexicalField::Name, LexicalField::Path] {
+        let mut per_token: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fuzzy_fields.len());
+        for field in fuzzy_fields.iter().copied() {
             let (field_id, _) = schema.pair(field);
             let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
             let term = Term::from_field_text(field_id, token);
@@ -3811,5 +3834,110 @@ mod point_get_tests {
             assert_eq!(single.parent_object_id, bulk[0].parent_object_id);
             assert_eq!(single.fields, bulk[0].fields);
         }
+    }
+}
+
+#[cfg(test)]
+mod search_fields_tests {
+    use super::*;
+
+    fn req(fields: Option<Vec<LexicalField>>) -> LexicalRequest {
+        LexicalRequest {
+            query: "x".to_owned(),
+            top_k: 10,
+            search_fields: fields,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn none_returns_default_in_evaluation_order() {
+        let (_schema, holder) = build_schema();
+        assert_eq!(
+            search_fields(&holder, &req(None)),
+            vec![
+                LexicalField::Name,
+                LexicalField::Path,
+                LexicalField::Extension,
+                LexicalField::Body,
+                LexicalField::Section,
+                LexicalField::Ocr,
+            ]
+        );
+    }
+
+    #[test]
+    fn caller_order_wins_and_duplicates_and_source_tags_drop() {
+        let (_schema, holder) = build_schema();
+        let out = search_fields(
+            &holder,
+            &req(Some(vec![
+                LexicalField::Body,
+                LexicalField::Name,
+                LexicalField::Body,
+                LexicalField::SourceImageSemantic,
+                LexicalField::Ocr,
+            ])),
+        );
+        assert_eq!(
+            out,
+            vec![LexicalField::Body, LexicalField::Name, LexicalField::Ocr]
+        );
+    }
+
+    #[test]
+    fn empty_allowlist_emits_no_field() {
+        let (_schema, holder) = build_schema();
+        assert!(search_fields(&holder, &req(Some(Vec::new()))).is_empty());
+    }
+
+    #[test]
+    fn fuzzy_fallback_pinned_to_body_never_uses_name_or_path() {
+        let (_schema, holder) = build_schema();
+        let body_only = LexicalRequest {
+            query: "cot".to_owned(),
+            top_k: 10,
+            search_fields: Some(vec![LexicalField::Body]),
+            ..Default::default()
+        };
+        assert!(
+            root_query_fuzzy(&holder, &body_only, &["cot".to_owned()])
+                .expect("fuzzy compile is infallible here")
+                .is_none(),
+            "a Body-pinned plane must not resurrect Name/Path typos"
+        );
+    }
+
+    #[test]
+    fn fuzzy_fallback_empty_allowlist_yields_nothing() {
+        let (_schema, holder) = build_schema();
+        let none_allowed = LexicalRequest {
+            query: "cot".to_owned(),
+            top_k: 10,
+            search_fields: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(
+            root_query_fuzzy(&holder, &none_allowed, &["cot".to_owned()])
+                .expect("fuzzy compile is infallible here")
+                .is_none(),
+            "Some(vec![]) means no field may match, fuzzy included"
+        );
+    }
+
+    #[test]
+    fn fuzzy_fallback_default_fields_still_compile_name_path() {
+        let (_schema, holder) = build_schema();
+        let all_fields = LexicalRequest {
+            query: "cot".to_owned(),
+            top_k: 10,
+            ..Default::default()
+        };
+        assert!(
+            root_query_fuzzy(&holder, &all_fields, &["cot".to_owned()])
+                .expect("fuzzy compile is infallible here")
+                .is_some(),
+            "the default allowlist keeps the Name/Path typo envelope alive"
+        );
     }
 }

@@ -1029,6 +1029,60 @@ fn tantivy_pre_section_schema_open_is_rejected_typed() {
     );
 }
 
+fn search_fields_allowlist_restricts_matching<B: SearchBackend>(
+    open: fn(&Path) -> Result<B, LexicalError>,
+) {
+    let backend = open(&unique_test_dir("s-fields")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(
+                1,
+                &[
+                    (LexicalField::Name, "alpha_one.txt".into()),
+                    (LexicalField::Path, "D:/alpha_dir".into()),
+                    (LexicalField::Body, "gamma".into()),
+                ],
+            )),
+            IndexOp::Upsert(doc(
+                2,
+                &[
+                    (LexicalField::Name, "beta_two.txt".into()),
+                    (LexicalField::Path, "D:/beta_dir".into()),
+                    (LexicalField::Body, "alpha".into()),
+                ],
+            )),
+        ])
+        .unwrap();
+    let ids = |fields: Option<Vec<LexicalField>>| {
+        let mut req = request("alpha", 10);
+        req.search_fields = fields;
+        let mut got: Vec<u64> = backend
+            .search(&req)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| hit.object_id.0)
+            .collect();
+        got.sort_unstable();
+        got
+    };
+    // None is the default set: name, path and body all searchable.
+    assert_eq!(ids(None), vec![1, 2]);
+    // The allowlist picks every field mode: name-only, path-only, body-only.
+    assert_eq!(ids(Some(vec![LexicalField::Name])), vec![1]);
+    assert_eq!(ids(Some(vec![LexicalField::Path])), vec![1]);
+    assert_eq!(ids(Some(vec![LexicalField::Body])), vec![2]);
+    // An empty allowlist searches nothing; duplicates collapse.
+    assert!(ids(Some(Vec::new())).is_empty());
+    assert_eq!(
+        ids(Some(vec![LexicalField::Body, LexicalField::Body])),
+        vec![2]
+    );
+    // Filter-only Source* tags are never searchable fields.
+    assert!(ids(Some(vec![LexicalField::SourceImageSemantic])).is_empty());
+    assert!(ids(Some(vec![LexicalField::SourceOcr])).is_empty());
+    assert!(ids(Some(vec![LexicalField::SourceAsr])).is_empty());
+}
 // ---------- per-backend wrappers (contract macro result) ----------
 
 macro_rules! contract_suite {
@@ -1156,6 +1210,11 @@ macro_rules! contract_suite {
             #[test]
             fn section_field_searchable() {
                 super::section_field_searchable::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn search_fields_allowlist_restricts_matching() {
+                super::search_fields_allowlist_restricts_matching::<$backend>(<$backend>::open);
             }
         }
     };

@@ -36,6 +36,10 @@ pub enum LexicalField {
     SourceImageSemantic,
 }
 
+/// Number of `LexicalField` variants; upper bound for an explicit
+/// `search_fields` allowlist.
+pub const FIELD_VARIANTS: usize = 9;
+
 #[derive(Debug, Error)]
 pub enum LexicalError {
     #[error("query too long: {0} > {MAX_QUERY_LEN}")]
@@ -67,6 +71,8 @@ pub enum LexicalError {
     Backend(String),
     #[error("ranking value {1} for {0} is outside 0..=100 or not finite")]
     RankingValueOutOfRange(String, f64),
+    #[error("search_fields has {0} entries, exceeds FIELD_VARIANTS {FIELD_VARIANTS}")]
+    SearchFieldsTooLarge(usize),
 }
 
 pub type LexicalResult<T> = std::result::Result<T, LexicalError>;
@@ -228,6 +234,11 @@ pub struct LexicalRequest {
     pub top_k: usize,
     /// Field boost map; unlisted fields default to boost 1.0.
     pub boosts: HashMap<LexicalField, f64>,
+    /// Explicit allowlist for the main clause. `None` keeps each backend's
+    /// default field set; `Some(vec![])` matches nothing. An entry the schema
+    /// does not carry is ignored, filter-only `Source*` tags are never
+    /// searched, duplicates collapse, and list order is preserved.
+    pub search_fields: Option<Vec<LexicalField>>,
     /// Boolean filter expression for Advanced Builder. `filters` remains the flat
     /// path; when both are present they are ANDed.
     pub filter_expr: Option<FilterExpr>,
@@ -254,6 +265,7 @@ impl Default for LexicalRequest {
             query: String::new(),
             top_k: 0,
             boosts: HashMap::new(),
+            search_fields: None,
             filter_expr: None,
             filters: Vec::new(),
             and_terms: false,
@@ -314,6 +326,11 @@ impl LexicalRequest {
         }
         for (field, value) in self.boosts.iter() {
             validate_ranking_value(ranking_field_name(*field), *value)?;
+        }
+        if let Some(fields) = &self.search_fields
+            && fields.len() > FIELD_VARIANTS
+        {
+            return Err(LexicalError::SearchFieldsTooLarge(fields.len()));
         }
         validate_ranking_value("and_terms_phrase_boost", self.and_terms_phrase_boost)?;
         validate_ranking_value("cjk_bigram_bonus", self.cjk_bigram_bonus)?;
@@ -753,6 +770,30 @@ mod tests {
             ),
             "top_k above MAX_TOP_K must be rejected"
         );
+
+        let mut oversized = LexicalRequest {
+            top_k: 1,
+            ..Default::default()
+        };
+        oversized.search_fields = Some(vec![LexicalField::Body; FIELD_VARIANTS + 1]);
+        assert!(matches!(
+            oversized.validate(),
+            Err(LexicalError::SearchFieldsTooLarge(count)) if count == FIELD_VARIANTS + 1
+        ));
+
+        let mut at_limit = LexicalRequest {
+            top_k: 1,
+            ..Default::default()
+        };
+        at_limit.search_fields = Some(vec![LexicalField::Body; FIELD_VARIANTS]);
+        assert!(at_limit.validate().is_ok());
+
+        let mut empty_list = LexicalRequest {
+            top_k: 1,
+            ..Default::default()
+        };
+        empty_list.search_fields = Some(Vec::new());
+        assert!(empty_list.validate().is_ok());
     }
 
     #[test]
@@ -787,6 +828,13 @@ mod tests {
         assert_eq!(
             LexicalError::Backend("poisoned".into()).to_string(),
             "backend error: poisoned"
+        );
+        assert_eq!(
+            LexicalError::SearchFieldsTooLarge(FIELD_VARIANTS + 1).to_string(),
+            format!(
+                "search_fields has {} entries, exceeds FIELD_VARIANTS {FIELD_VARIANTS}",
+                FIELD_VARIANTS + 1
+            )
         );
     }
 

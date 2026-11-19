@@ -248,6 +248,101 @@ impl Det {
     }
 }
 
+/// Longest alias [`Det::concept_display`] can mint, in bytes: a two-word
+/// english label, a four-hanzi chinese label, the separating spaces and the
+/// always-four-byte score. 48 leaves slack and still sits far below any real
+/// caption sentence, which lets callers skip the read entirely.
+pub const MAX_CONCEPT_ALIAS_BYTES: usize = 48;
+
+/// Inverse of [`Det::concept_display`]: is `text` nothing but L1 detector
+/// aliases (`cat 猫 0.52`, `traffic light 交通灯 0.87`)?
+///
+/// The photo lane writes these aliases into the same `body` field as the L2
+/// VLM caption and tags both `SourceImageSemantic`, so a one-hanzi query
+/// cannot separate "a detector labelled this" from "a caption describes
+/// this" by the indexed fields alone. Callers use this to demote alias-only
+/// rows: a 0.50-confidence label is real but weak evidence, never the
+/// caption-strength signal that tag claims.
+///
+/// Fails closed to `false` (i.e. "prose") for empty text, for anything longer
+/// than [`MAX_CONCEPT_ALIAS_BYTES`], and for any line that is not exactly
+/// `english-label chinese-label d.dd` -- a VLM caption, mixed text and
+/// garbage can therefore never be demoted by accident.
+#[must_use]
+pub fn is_concept_alias_line(text: &str) -> bool {
+    if text.is_empty() || text.len() > MAX_CONCEPT_ALIAS_BYTES {
+        return false;
+    }
+    let mut saw_line = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        if !is_concept_alias_line_single(line) {
+            return false;
+        }
+    }
+    saw_line
+}
+
+/// Is ONE already-trimmed line exactly a L1 detector alias (`cat 猫 0.52`)?
+///
+/// Same shape test as [`alias_line`], exposed for callers that walk a mixed
+/// segment line by line: the photo lane writes alias rows first and the VLM
+/// caption after them, so a one-hanzi query has to tell the two apart inside
+/// a single body. Empty input and anything longer than
+/// [`MAX_CONCEPT_ALIAS_BYTES`] are `false`, i.e. "prose", so they can never
+/// demote a real caption by themselves.
+#[must_use]
+pub fn is_concept_alias_line_single(line: &str) -> bool {
+    !line.is_empty() && line.len() <= MAX_CONCEPT_ALIAS_BYTES && alias_line(line)
+}
+
+/// One trimmed line of an alias body. `rsplitn` is allocation-free and its
+/// missing tail degrades to `""` (which fails the shape test) instead of an
+/// unreachable arm the coverage gate would have to excuse.
+fn alias_line(line: &str) -> bool {
+    let mut parts = line.rsplitn(3, ' ');
+    if !two_decimal_score(parts.next().unwrap_or_default()) {
+        return false;
+    }
+    if !is_cjk_run(parts.next().unwrap_or_default()) {
+        return false;
+    }
+    let mut label_words = 0usize;
+    let mut label_bytes = 0usize;
+    for word in parts.next().unwrap_or_default().split_whitespace() {
+        label_words += 1;
+        label_bytes = label_bytes.saturating_add(word.len());
+        if !word
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            return false;
+        }
+    }
+    (1..=3).contains(&label_words) && label_bytes <= 24
+}
+
+fn is_cjk_run(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'))
+}
+
+/// `{:.2}` of a confidence in `[0, 1]` renders exactly four bytes: `d.dd`.
+fn two_decimal_score(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 4
+        && bytes[0].is_ascii_digit()
+        && bytes[1] == b'.'
+        && bytes[2].is_ascii_digit()
+        && bytes[3].is_ascii_digit()
+}
+
 /// PicoDet session wrapper (serialized use; open once per engine).
 pub struct PicoDet {
     session: ort::session::Session,
@@ -632,5 +727,84 @@ mod tests {
             assert_eq!(a.class, b.class);
             assert!((a.score - b.score).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn concept_alias_line_round_trips_every_label() {
+        for class in 0..PICO_DET_LABELS.len() {
+            for score in [0.5f32, 0.52, 0.99, 1.0] {
+                let det = Det {
+                    class: u8::try_from(class).unwrap(),
+                    score,
+                    x0: 0.0,
+                    y0: 0.0,
+                    x1: 1.0,
+                    y1: 1.0,
+                };
+                let display = det.concept_display();
+                assert!(
+                    display.len() <= MAX_CONCEPT_ALIAS_BYTES,
+                    "label {class} overflows the alias bound: {display:?}"
+                );
+                assert!(
+                    is_concept_alias_line(&display),
+                    "not recognised as an alias: {display:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn single_alias_line_matches_the_multi_line_predicate() {
+        for alias in [
+            "cat 猫 0.52",
+            "traffic light 交通灯 0.87",
+            "cat-dog 猫 0.52",
+        ] {
+            assert!(is_concept_alias_line_single(alias), "{alias:?}");
+            assert!(is_concept_alias_line(alias), "{alias:?}");
+        }
+        for prose in [
+            "",
+            "   ",
+            "cat",
+            "cat 0.52",
+            "猫 0.52",
+            "Cat 猫 0.52",
+            "两只橘猫趴在窗台上。",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cat 猫 0.52",
+        ] {
+            assert!(!is_concept_alias_line_single(prose), "{prose:?}");
+            assert!(!is_concept_alias_line(prose), "{prose:?}");
+        }
+        // A multi-line body is not a single line: the whole-body predicate
+        // still accepts it because both lines are aliases.
+        assert!(!is_concept_alias_line_single("cat 猫 0.52\ndog 狗 0.57"));
+        assert!(is_concept_alias_line("cat 猫 0.52\ndog 狗 0.57"));
+    }
+
+    #[test]
+    fn concept_alias_line_rejects_prose_and_broken_shapes() {
+        assert!(is_concept_alias_line("cat 猫 0.52"));
+        assert!(is_concept_alias_line("  traffic light 交通灯 0.87  "));
+        assert!(is_concept_alias_line("cat 猫 0.52\ndog 狗 0.57\n"));
+        assert!(is_concept_alias_line("cat-dog 猫 0.52"));
+        // A VLM caption is prose even when it is short.
+        assert!(!is_concept_alias_line("两只橘猫趴在窗台上。"));
+        assert!(!is_concept_alias_line("cat 猫 0.52\n两只橘猫趴在窗台上。"));
+        // Shape and bound failures stay "prose" so callers never over-demote.
+        assert!(!is_concept_alias_line(""));
+        assert!(!is_concept_alias_line("   \n  "));
+        assert!(!is_concept_alias_line("cat"));
+        assert!(!is_concept_alias_line("cat 0.52"));
+        assert!(!is_concept_alias_line("猫 0.52"));
+        assert!(!is_concept_alias_line("cat 猫 52"));
+        assert!(!is_concept_alias_line("cat 猫 0.5"));
+        assert!(!is_concept_alias_line("cat 猫 0.521"));
+        assert!(!is_concept_alias_line("Cat 猫 0.52"));
+        assert!(!is_concept_alias_line("cat cat cat cat 猫 0.52"));
+        assert!(!is_concept_alias_line(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cat 猫 0.52"
+        ));
     }
 }

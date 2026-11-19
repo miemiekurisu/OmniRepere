@@ -30,8 +30,8 @@ use ps_search::backend::{
     normalize_raw_path, path_within_root,
 };
 use ps_search::{
-    ContentId, FileTextStore, IndexOp, LexicalField, LexicalRequest, LexicalTopK, ObjectId,
-    QueryCoordinator, QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
+    ContentId, FileTextStore, IndexOp, LexicalField, LexicalHit, LexicalRequest, LexicalTopK,
+    ObjectId, QueryCoordinator, QueryGovernor, SearchBackend, SearchDoc, TantivyBackend, TextStore,
 };
 
 pub mod content;
@@ -226,6 +226,42 @@ const LANE_RECALL_WINDOW: usize = 256;
 const SEMANTIC_RELATIVE_RATIO: f32 = 0.85;
 /// Weight applied to every semantic RRF contribution (BGE text + CLIP image).
 const SEMANTIC_CHANNEL_WEIGHT: f64 = 0.5;
+/// Weight for the caption-only plane of a single-hanzi query. Above 1.0 on
+/// purpose: that plane answers "which indexed image caption mentions this
+/// character", which is precisely the intent a one-character query cannot
+/// express through tokens. Bounded by the plane's own Top-K, so the term can
+/// never fan out wider than the mandatory planes.
+const SEMANTIC_CAPTION_WEIGHT: f64 = 1.4;
+/// Weight for a caption-plane row PROVEN to be detector-alias noise for the
+/// query character: alias rows whose prose never mentions it. Below the
+/// plain content weight on purpose -- the same segment already scores once
+/// on the content plane, so a duplicate 1.0 let `dog 狗 0.52` double-count
+/// its way up a one-hanzi ranking (UAT 2026-11-19).
+const SEMANTIC_ALIAS_WEIGHT: f64 = 0.3;
+/// Fusion penalty for rows whose ONLY match is the stored path (a folder
+/// name repeating the query character). UAT 2026-11-19: `猫乐多\...jpg`
+/// beat a real `两只猫...` caption on a one-hanzi query; the path is
+/// context, never the user's subject.
+const SINGLE_CJK_PATH_ONLY_FUSION: f64 = 0.5;
+/// Hard bound on the caption-alias probe of a one-hanzi query: at most this
+/// many distinct parents get one segment-map read plus one <=48 byte body
+/// read. Parents past the budget keep the legacy caption weight, so the
+/// probe can slow neither a hot query nor a huge `top_k`.
+const MAX_CAPTION_ALIAS_PROBES: usize = 64;
+/// Largest caption segment body the alias probe will read (4 KiB). A longer
+/// segment keeps the legacy caption tier: the probe must stay bounded, and
+/// an unread caption must never be demoted on a guess.
+const MAX_CAPTION_PROSE_BYTES: usize = 4_096;
+
+/// Whole-body fallback cap for parents whose segment map is missing (an
+/// index built before the segment sidecar existed, or an old file that never
+/// got one). Sized to `ps_search`'s single-read ceiling so the probe is one
+/// bounded read; a larger body keeps its caption tier (fail-open).
+const MAX_CAPTION_BODY_BYTES: usize = 64 * 1024;
+/// Hard bound on segment body reads per one-hanzi query. Distinct parent
+/// maps are bounded by [`MAX_CAPTION_ALIAS_PROBES`]; this caps hits that
+/// share a parent or fan out across many segments of the same file.
+const MAX_CAPTION_SEGMENT_PROBES: usize = 128;
 /// Bounds for the boolean semantic-recall tree. Every leaf costs one text
 /// tower forward pass, so a query may never fan out without a hard cap; the
 /// depth cap keeps the recursive walk finite even on a hostile parse.
@@ -1635,17 +1671,20 @@ const fn kind_of(object_id: u64) -> &'static str {
     }
 }
 
-/// First-screen ordering: a folder row always precedes a file row, then the
-/// existing score/id order applies inside each group. Folded folder rows carry
-/// the best child score, so a directory that only matched by name must not be
-/// pushed below unrelated files by a purely numeric comparison.
+/// First-screen ordering: a folder row always precedes a file row, and the
+/// incoming ranking order is preserved inside each group.
+///
+/// The incoming order IS the ranking (for a one-hanzi query it is the
+/// rerank's evidence tier followed by its score), so comparing `score` here
+/// would re-sort files by the raw fused score and undo that tier order
+/// (UAT 2026-11-19: a `狗` name hit fell below unrelated body rows). This is
+/// a stable partition: `sort_by` keeps the relative order of equal keys, and
+/// a folder row that only matched by name therefore leads in its own rank
+/// position instead of being pushed down by a numeric comparison.
 fn folder_first_order(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
     let a_folder = a.kind == "folder";
     let b_folder = b.kind == "folder";
-    b_folder
-        .cmp(&a_folder)
-        .then_with(|| b.score.total_cmp(&a.score))
-        .then_with(|| a.object_id.cmp(&b.object_id))
+    b_folder.cmp(&a_folder)
 }
 
 /// Rows fed into the directory/entity hierarchy aggregation. A synthetic
@@ -2799,6 +2838,12 @@ struct HitEvidence {
     /// `best_ts_secs`, the rest the matched-scene list. Empty for
     /// object-plane-only and untimed hits.
     timeline_seg_ids: Vec<u64>,
+    /// UAT 2026-11-19: the object matched the caption-only semantic plane,
+    /// i.e. its indexed body segment is a VLM caption. A single hanzi cannot
+    /// be a word token, so this is the strongest textual evidence a `猫`
+    /// query can have; the rerank reads it to lift the caption above
+    /// folder-name debris (`rerank::single_cjk_evidence_quality`).
+    semantic_caption: bool,
 }
 
 impl HitEvidence {
@@ -5719,6 +5764,247 @@ impl Engine {
         Ok(())
     }
 
+    /// UAT 2026-11-19: the caption-only plane exists only for an exact
+    /// single-hanzi query. Fuzzy fallback widens recall and a one-row probe
+    /// has no window to re-rank, so both keep the original two-plane path.
+    fn caption_plane_char(query: &str, fuzzy: bool, top_k: usize) -> Option<char> {
+        rerank::single_cjk_char(query).filter(|_| !fuzzy && top_k >= 2)
+    }
+
+    /// Fold content-segment hits to their owning object, keeping the best
+    /// (front-most) rank plus the display projection. Bounded by the plane's
+    /// own Top-K; iteration order is the backend's rank order.
+    fn fold_segment_hits(hits: &[LexicalHit]) -> HashMap<u64, ContentFoldRow> {
+        let mut fold: HashMap<u64, ContentFoldRow> = HashMap::with_capacity(hits.len());
+        for (rank, hit) in hits.iter().enumerate() {
+            let parent = hit.parent.unwrap_or(hit.object_id).0;
+            let row = fold.entry(parent).or_insert_with(|| ContentFoldRow {
+                rank: rank + 1,
+                name: hit.name.clone(),
+                path: hit.path.clone(),
+                fields: Vec::new(),
+                match_count: 0,
+                text_match_count: 0,
+                seg_ids: Vec::new(),
+                section: None,
+            });
+            row.absorb(hit);
+        }
+        fold
+    }
+
+    /// Segment offset map of one parent, bounded by the sidecar's own block
+    /// ceiling. `None` on a missing or corrupt block: callers then keep the
+    /// legacy caption weight instead of guessing.
+    fn caption_segment_map(&self, parent: u64) -> Option<crate::segmentmap::SegmentMap> {
+        let block = self.segments.get(ps_search::ContentId(parent)).ok()?;
+        crate::segmentmap::decode(&block).ok()
+    }
+
+    /// Demote a caption-plane segment whose only mention of `ch` is a
+    /// PicoDet L1 alias row (`dog 狗 0.52`).
+    ///
+    /// The photo lane writes alias rows into the same `body` field as the
+    /// L2 VLM caption and tags both `SourceImageSemantic`, so the indexed
+    /// fields alone cannot separate "a detector labelled this" from "a
+    /// caption describes this" (UAT 2026-11-19: `dog 狗 0.52` rows outranked
+    /// real captions on a one-hanzi query). The body is the only place the
+    /// distinction survives, so the probe reads at most
+    /// [`MAX_CAPTION_PROSE_BYTES`] bytes and classifies line by line:
+    ///
+    /// - the body never contains `ch` -> keep (nothing proven);
+    /// - alias rows only -> demote;
+    /// - alias rows plus prose that never says `ch` -> demote;
+    /// - prose that says `ch` (with or without alias rows) -> keep;
+    /// - over-long, empty, unreadable or unknown segment -> keep
+    ///   (fail-open): a real caption must never lose its tier to a stale
+    ///   map, a budget or an I/O error.
+    fn caption_segment_demoted(
+        &self,
+        parent: u64,
+        map: &crate::segmentmap::SegmentMap,
+        seg_id: u64,
+        ch: char,
+    ) -> bool {
+        let Some(entry) = map.find(seg_id) else {
+            return false;
+        };
+        // `usize` is at least 32 bits on every supported target, so a
+        // segment length (u32) always widens losslessly; the bound below
+        // keeps the probe cheap and rejects anything caption-sized anyway.
+        let len = entry.len as usize;
+        if len == 0 || len > MAX_CAPTION_PROSE_BYTES {
+            return false;
+        }
+        let Ok(bytes) = self
+            .textstore
+            .get_range(ps_search::ContentId(parent), entry.offset, len)
+        else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.contains(ch) {
+            return false;
+        }
+        let mut saw_alias = false;
+        let mut saw_prose = false;
+        let mut prose_has_char = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if ps_model::det::is_concept_alias_line_single(line) {
+                saw_alias = true;
+            } else {
+                saw_prose = true;
+                prose_has_char |= line.contains(ch);
+            }
+        }
+        saw_alias && (!saw_prose || !prose_has_char)
+    }
+
+    /// Same verdict as [`Self::caption_segment_demoted`], computed over the
+    /// parent's whole body when no segment map exists.
+    ///
+    /// Older indexes predate the segment sidecar: the photo lane still wrote
+    /// alias rows and captions into one `body`, but the offsets are gone, so
+    /// a segment-level probe has nothing to find. Reading the bounded whole
+    /// body keeps the fix effective without a reindex. It is strictly more
+    /// conservative than the segment probe: prose anywhere in the body that
+    /// says `ch` keeps the tier, so a multi-segment file can only lose its
+    /// tier when no non-alias line mentions the character at all.
+    fn caption_body_demoted(&self, parent: u64, ch: char) -> bool {
+        let Ok(len) = self.textstore.len(ps_search::ContentId(parent)) else {
+            return false;
+        };
+        if len == 0 || len > MAX_CAPTION_BODY_BYTES as u64 {
+            return false;
+        }
+        // The bound above keeps the cast lossless on every supported target
+        // (`usize` is at least 32 bits).
+        let len = len as usize;
+        let Ok(bytes) = self
+            .textstore
+            .get_range(ps_search::ContentId(parent), 0, len)
+        else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut saw_alias = false;
+        let mut prose_has_char = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if ps_model::det::is_concept_alias_line_single(line) {
+                saw_alias = true;
+            } else {
+                prose_has_char |= line.contains(ch);
+            }
+        }
+        saw_alias && !prose_has_char
+    }
+
+    /// Parents whose caption-plane evidence includes at least one segment
+    /// that survives [`Self::caption_segment_demoted`] for `ch`, out of
+    /// `hits` (the caption plane's own bounded Top-K).
+    ///
+    /// Parents outside the set are alias noise: they score at
+    /// [`SEMANTIC_ALIAS_WEIGHT`] and never claim
+    /// [`HitEvidence::semantic_caption`]. Distinct-parent map reads are
+    /// bounded by [`MAX_CAPTION_ALIAS_PROBES`] and segment/body probes by
+    /// [`MAX_CAPTION_SEGMENT_PROBES`]; past either budget a parent keeps the
+    /// legacy caption tier (fail-open on budget only -- every decode and I/O
+    /// error keeps the tier too, so only proven alias noise is demoted).
+    fn caption_marks(&self, hits: &[ps_search::LexicalHit], ch: char) -> HashSet<u64> {
+        let mut real: HashSet<u64> =
+            HashSet::with_capacity(hits.len().min(MAX_CAPTION_ALIAS_PROBES));
+        if hits.is_empty() {
+            return real;
+        }
+        let mut maps: HashMap<u64, Option<crate::segmentmap::SegmentMap>> = HashMap::new();
+        // (parent, segment) -> proven alias noise for `ch`. A segment id is
+        // unique per parent in the index, but the pair keeps forged or
+        // stale hits from borrowing another parent's verdict.
+        let mut demoted: HashMap<(u64, u64), bool> = HashMap::new();
+        // Parents whose map is missing are classified once over the body.
+        let mut body_demoted: HashMap<u64, bool> = HashMap::new();
+        let mut parents_probed = 0usize;
+        let mut probes = 0usize;
+        for hit in hits {
+            let parent = hit.parent.unwrap_or(hit.object_id).0;
+            if real.contains(&parent) {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = maps.entry(parent) {
+                if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
+                    // Exhausted map budget: keep the tier without spending a
+                    // body read. This must stay distinct from "no map", which
+                    // still falls through to the bounded body probe.
+                    real.insert(parent);
+                    continue;
+                }
+                parents_probed += 1;
+                slot.insert(self.caption_segment_map(parent));
+            }
+            let seg_id = hit.object_id.0;
+            let Some(map) = maps.get(&parent).and_then(Option::as_ref) else {
+                // No segment map (an index built before the sidecar) or a
+                // decode failure. Classify the bounded whole body instead;
+                // any unreadable/oversized body keeps the caption tier.
+                let is_demoted = *body_demoted.entry(parent).or_insert_with(|| {
+                    if probes >= MAX_CAPTION_SEGMENT_PROBES {
+                        return false;
+                    }
+                    probes += 1;
+                    self.caption_body_demoted(parent, ch)
+                });
+                if !is_demoted {
+                    real.insert(parent);
+                }
+                continue;
+            };
+            let is_demoted = *demoted.entry((parent, seg_id)).or_insert_with(|| {
+                if probes >= MAX_CAPTION_SEGMENT_PROBES {
+                    return false;
+                }
+                probes += 1;
+                self.caption_segment_demoted(parent, map, seg_id, ch)
+            });
+            if !is_demoted {
+                real.insert(parent);
+            }
+        }
+        real
+    }
+
+    /// Optional plane outcome -> hits. Any failure (deadline, cancellation,
+    /// backend error) degrades to "no caption evidence" instead of failing
+    /// the mandatory planes' result.
+    fn unwrap_optional_plane(
+        result: Option<
+            Result<
+                Result<LexicalTopK, ps_search::backend::LexicalError>,
+                ps_search::deadline::DeadlineError,
+            >,
+        >,
+    ) -> Option<LexicalTopK> {
+        match result {
+            Some(Ok(Ok(top))) => Some(top),
+            Some(Ok(Err(error))) => {
+                tracing::debug!(error = %error, "caption plane degraded");
+                None
+            }
+            Some(Err(deadline)) => {
+                tracing::debug!(error = %deadline, "caption plane exceeded deadline");
+                None
+            }
+            None => None,
+        }
+    }
+
     /// 70A §5.1 (w1): lever + store gate around the pure matcher.
     /// Lever off / absent store / no match all degrade to 1.0 (the
     /// unweighted query) — a rank lever, never a correctness dependency.
@@ -5772,6 +6058,26 @@ impl Engine {
         let object_weights = object_boosts.clone();
         let content_weights = content_boosts.clone();
         let cancel_for_plane = cancel.map(Arc::clone);
+        // UAT 2026-11-19: a one-hanzi query is the one shape whose textual
+        // evidence lives in `body` (captions/ASR/document text share the
+        // field), and the folder path repeats the character often enough to
+        // drown the caption. The optional third plane searches the SAME
+        // content index restricted to the semantic-caption tag, so its Top-K
+        // is caption-only. Skipped for fuzzy fallbacks (they exist to widen
+        // recall, not to re-rank) and for one-row probes.
+        let single_cjk = Self::caption_plane_char(query, fuzzy, top_k);
+        let semantic_plane = single_cjk.is_some();
+        let semantic_token = semantic_plane.then(|| Arc::new(AtomicBool::new(false)));
+        let path_only_scale = |matched: &[LexicalField]| {
+            if single_cjk.is_some()
+                && !matched.is_empty()
+                && matched.iter().all(|field| *field == LexicalField::Path)
+            {
+                SINGLE_CJK_PATH_ONLY_FUSION
+            } else {
+                1.0
+            }
+        };
         let object_request = LexicalRequest {
             query: query.to_owned(),
             top_k,
@@ -5787,6 +6093,7 @@ impl Engine {
             and_terms: true,
             and_terms_phrase_boost: self.ranking.and_terms_phrase_boost,
             cjk_bigram_bonus: self.ranking.cjk_bigram_bonus,
+            search_fields: None,
         };
         let content_request = LexicalRequest {
             query: query.to_owned(),
@@ -5797,7 +6104,28 @@ impl Engine {
             and_terms: true,
             and_terms_phrase_boost: self.ranking.and_terms_phrase_boost,
             cjk_bigram_bonus: self.ranking.cjk_bigram_bonus,
+            search_fields: None,
         };
+        let semantic_request = semantic_plane.then(|| {
+            let mut boosts = HashMap::with_capacity(1);
+            boosts.insert(LexicalField::Body, 1.0);
+            let mut plane_filters = filters.to_vec();
+            plane_filters.push(FieldFilter::exact(LexicalField::SourceImageSemantic, "1"));
+            LexicalRequest {
+                query: query.to_owned(),
+                top_k: top_k.saturating_mul(2).min(ps_ipc::MAX_TOP_K),
+                boosts,
+                filter_expr: filter_expr.cloned(),
+                filters: plane_filters,
+                and_terms: true,
+                and_terms_phrase_boost: self.ranking.and_terms_phrase_boost,
+                cjk_bigram_bonus: self.ranking.cjk_bigram_bonus,
+                // Caption text only: the name/path of a caption segment are
+                // copies of the file's own fields and would re-introduce the
+                // debris this plane exists to separate from.
+                search_fields: Some(vec![LexicalField::Body]),
+            }
+        });
         // §38.2: EVERY channel draws a SearchThreadBudget token on the pool
         // worker it will run on (a blocked acquire occupies one bounded pool
         // slot, never an unbounded caller thread); a cancelled wait degrades
@@ -5842,14 +6170,24 @@ impl Engine {
         // §38.1 Level 1: ObjectIndex + ContentIndex run in parallel under a
         // SHARED deadline and the global channel budget (§38.2/§38.3), so
         // latency is max(object, content) instead of the sum.
-        let results = ps_search::deadline::run_many_with_deadline_on_cancellable(
+        let mut tasks = vec![
+            channel("object", &self.object, object_request, fuzzy),
+            channel("content", &self.content, content_request, fuzzy),
+        ];
+        // The caption plane owns its deadline token: a slow optional plane
+        // times out alone instead of flipping the shared token the mandatory
+        // planes share.
+        let mut tokens = vec![cancel_for_plane.clone(), cancel_for_plane.clone()];
+        if let Some(request) = semantic_request {
+            tasks.push(channel("caption", &self.content, request, false));
+            tokens.push(semantic_token.clone());
+        }
+        let results = ps_search::deadline::run_many_with_deadline_on_tokens(
             ps_exec::query_pool(),
             ps_search::deadline::QUERY_DEADLINE_MS,
             cancel_for_plane.clone(),
-            vec![
-                channel("object", &self.object, object_request, fuzzy),
-                channel("content", &self.content, content_request, fuzzy),
-            ],
+            tokens,
+            tasks,
         );
         let mut results = results.into_iter();
         let object_result = results
@@ -5863,6 +6201,13 @@ impl Engine {
             .expect("two channel results")
             .map_err(|e| e.to_string())
             .and_then(|outcome| outcome.map_err(|e| e.to_string()))?;
+        // Optional plane: any failure (deadline, cancellation, backend error)
+        // degrades to "no caption evidence" rather than failing the query.
+        let semantic_result = if semantic_plane {
+            Self::unwrap_optional_plane(results.next())
+        } else {
+            None
+        };
 
         // A.5.2 RRF merge (doc 附录 A.5.2): each plane contributes
         // 1/(RRF_K + rank) by its own ranking, instead of raw BM25 scores
@@ -5888,7 +6233,8 @@ impl Engine {
         );
         for (rank, hit) in object_result.hits.iter().enumerate() {
             let contrib = rrf_contribution(self.ranking.rrf_k, rank + 1)
-                * fusion_weight(fusion_scale, matched_weight(&object_weights, &hit.matched));
+                * fusion_weight(fusion_scale, matched_weight(&object_weights, &hit.matched))
+                * path_only_scale(&hit.matched);
             rrf.entry(hit.object_id.0)
                 .and_modify(|row| row.0 += contrib)
                 .or_insert_with(|| (contrib, hit.name.clone(), hit.path.clone()));
@@ -5900,27 +6246,11 @@ impl Engine {
         // Content plane: fold segments to their owning object; the best
         // (front-most) segment decides the parent's rank and display, and
         // carries the evidence key the snippet is fetched from.
-        let mut content_fold: HashMap<u64, ContentFoldRow> =
-            HashMap::with_capacity(content_result.hits.len());
-        for (rank, hit) in content_result.hits.iter().enumerate() {
-            let parent = hit.parent.unwrap_or(hit.object_id).0;
-            let row = content_fold
-                .entry(parent)
-                .or_insert_with(|| ContentFoldRow {
-                    rank: rank + 1,
-                    name: hit.name.clone(),
-                    path: hit.path.clone(),
-                    fields: Vec::new(),
-                    match_count: 0,
-                    text_match_count: 0,
-                    seg_ids: Vec::new(),
-                    section: None,
-                });
-            row.absorb(hit);
-        }
+        let content_fold = Self::fold_segment_hits(&content_result.hits);
         for (object_id, row) in content_fold {
             let contrib = rrf_contribution(self.ranking.rrf_k, row.rank)
-                * fusion_weight(fusion_scale, matched_weight(&content_weights, &row.fields));
+                * fusion_weight(fusion_scale, matched_weight(&content_weights, &row.fields))
+                * path_only_scale(&row.fields);
             rrf.entry(object_id)
                 .and_modify(|row| row.0 += contrib)
                 .or_insert((contrib, row.name, row.path));
@@ -5934,6 +6264,47 @@ impl Engine {
                 row.seg_ids,
                 row.section,
             );
+        }
+        let mut generation = object_result
+            .generation_id
+            .max(content_result.generation_id);
+        // Caption plane: same parent fold, but the contribution is weighted
+        // as a strong signal and the planar field weights do not apply (this
+        // plane only ever searched `body`).
+        // `semantic_plane` is `single_cjk.is_some()`, so a present plane
+        // result always carries the gating character; matching both at once
+        // keeps the none arm unreachable by construction.
+        if let (Some(result), Some(query_char)) = (semantic_result, single_cjk) {
+            generation = generation.max(result.generation_id);
+            // A caption segment may be a real VLM caption, a bare PicoDet
+            // alias row, or alias rows followed by prose that never mentions
+            // the query character; all carry `SourceImageSemantic` and live
+            // in `body`. Only parents with at least one segment that
+            // survives the per-character probe keep the caption-strength
+            // weight and evidence flag; alias noise still scores, but at
+            // `SEMANTIC_ALIAS_WEIGHT` (below content weight -- the content
+            // plane already counted the same segment once).
+            //
+            let caption_marks = self.caption_marks(&result.hits, query_char);
+            for (object_id, row) in Self::fold_segment_hits(&result.hits) {
+                let real_caption = caption_marks.contains(&object_id);
+                let weight = if real_caption {
+                    SEMANTIC_CAPTION_WEIGHT
+                } else {
+                    SEMANTIC_ALIAS_WEIGHT
+                };
+                let contrib = rrf_contribution(self.ranking.rrf_k, row.rank) * weight;
+                rrf.entry(object_id)
+                    .and_modify(|row| row.0 += contrib)
+                    .or_insert((contrib, row.name, row.path));
+                let evidence = evidence_by_id.entry(object_id).or_default();
+                evidence.semantic_caption = real_caption;
+                // Extras and timeline ids stay owned by the mandatory content
+                // plane: this plane folds the same segments, so counting them
+                // again would double "另有 N 处匹配" and duplicate scene ids.
+                // Fields, section and the snippet key are idempotent.
+                evidence.merge_content(object_id, &row.fields, 0, Vec::new(), row.section);
+            }
         }
         let mut merged: Vec<MergedHit> = rrf
             .into_iter()
@@ -5960,9 +6331,6 @@ impl Engine {
         });
         merged.truncate(top_k);
 
-        let generation = object_result
-            .generation_id
-            .max(content_result.generation_id);
         Ok((merged, generation))
     }
 
@@ -6753,8 +7121,12 @@ impl Engine {
             self.check_cancel(cancel)?;
             let fuzzy = self.lexical_core_filtered(query, fetch, &[], None, cancel, true)?;
             if !fuzzy.0.is_empty() {
+                // The fuzzy fallback is a user-visible ranking too: it must
+                // get the same rerank as the fused path instead of leaking
+                // the raw RRF order.
+                let ranked = rerank::rerank_merged(fuzzy.0, query);
                 let hits = self.fold_hits(
-                    self.hits_from_merged(fuzzy.0.into_iter(), query),
+                    self.hits_from_merged(ranked.into_iter(), query),
                     query,
                     top_k,
                 );
@@ -7671,8 +8043,15 @@ impl Engine {
                 .lexical_core_filtered(query, fetch, &[], None, cancel, true)?
                 .0;
         }
+        // The first (lexical) batch must obey the same ranking contract as
+        // the terminal fused batch. Without this, the GUI's first page is the
+        // raw RRF order and only the later semantic frame carries the rerank
+        // (UAT 2026-11-19: body/ASR noise led the page while name hits sat far
+        // below it). The reranked COPY feeds the batch; the raw window still
+        // feeds `semantic_stage` so the RRF anchor is untouched.
+        let ranked = rerank::rerank_merged(merged.clone(), query);
         let lexical_hits = self.fold_hits(
-            self.hits_from_merged(merged.iter().cloned(), query),
+            self.hits_from_merged(ranked.into_iter(), query),
             query,
             top_k,
         );
@@ -8993,22 +9372,33 @@ impl Engine {
         selected
     }
 
+    /// One row per object, keeping the best-scoring copy AT THE POSITION of
+    /// its first occurrence.
+    ///
+    /// Order is the ranking: the caller's list already carries the rerank
+    /// tier order (`rerank_merged`), and a `HashMap::into_values()` pass
+    /// would hand back an arbitrary hash order that the later folder
+    /// partition then re-sorted by score, silently dropping one-hanzi
+    /// evidence tiers. Replacing in place keeps both the best copy and the
+    /// rank slot the first copy occupied.
     #[must_use]
     fn dedupe_hits_by_object(hits: Vec<SearchHit>) -> Vec<SearchHit> {
-        let mut best: HashMap<u64, SearchHit> = HashMap::with_capacity(hits.len());
+        let mut slots: HashMap<u64, usize> = HashMap::with_capacity(hits.len());
+        let mut out: Vec<SearchHit> = Vec::with_capacity(hits.len());
         for hit in hits {
-            match best.entry(hit.object_id) {
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    if hit.score.total_cmp(&slot.get().score) == std::cmp::Ordering::Greater {
-                        slot.insert(hit);
+            match slots.get(&hit.object_id).copied() {
+                Some(slot) => {
+                    if hit.score.total_cmp(&out[slot].score) == std::cmp::Ordering::Greater {
+                        out[slot] = hit;
                     }
                 }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(hit);
+                None => {
+                    slots.insert(hit.object_id, out.len());
+                    out.push(hit);
                 }
             }
         }
-        best.into_values().collect()
+        out
     }
 
     fn enabled_root_ids(&self) -> Option<HashSet<u64>> {
@@ -15596,7 +15986,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_first_order_groups_folders_then_files() {
+    fn folder_first_order_partitions_stably_and_keeps_incoming_rank() {
         let low_folder = folder_row("/r/low/");
         let high_folder = SearchHit {
             score: 9.0,
@@ -15604,6 +15994,9 @@ mod tests {
         };
         let high_file = fold_hit(1, 10.0, "/r/high.txt");
         let low_file = fold_hit(2, 0.1, "/r/low.txt");
+        // The incoming list is already the ranking. A low-score folder can
+        // sit ahead of a high-score file there (one-hanzi tier order), and
+        // the folder partition must not touch the relative order.
         let mut rows = [
             low_file.clone(),
             high_file.clone(),
@@ -15611,23 +16004,26 @@ mod tests {
             high_folder.clone(),
         ];
         rows.sort_by(folder_first_order);
-        assert_eq!(rows[0].path, high_folder.path, "highest-score folder first");
-        assert_eq!(rows[1].path, low_folder.path, "folder before every file");
-        assert_eq!(rows[2].path, high_file.path, "files keep score order");
-        assert_eq!(rows[3].path, low_file.path);
+        assert_eq!(
+            rows[0].path, low_folder.path,
+            "folders lead in incoming order"
+        );
+        assert_eq!(rows[1].path, high_folder.path);
+        assert_eq!(rows[2].path, low_file.path, "files keep the incoming order");
+        assert_eq!(rows[3].path, high_file.path);
     }
 
     #[test]
-    fn folder_first_order_breaks_score_ties_by_object_id() {
+    fn folder_first_order_is_stable_for_equal_keys() {
         let first = folder_row("/r/a/");
         let second = folder_row("/r/b/");
         let mut rows = [second.clone(), first.clone()];
         rows.sort_by(folder_first_order);
         assert_eq!(
-            rows[0].object_id,
-            first.object_id.min(second.object_id),
-            "equal scores stay deterministic"
+            rows[0].path, second.path,
+            "equal keys keep the incoming order"
         );
+        assert_eq!(rows[1].path, first.path);
     }
 
     #[test]
@@ -16058,6 +16454,12 @@ mod tests {
             .expect("object 10 survives");
         assert!((ten.score - 2.0).abs() < f64::EPSILON);
         assert!(deduped.iter().any(|hit| hit.object_id == 11));
+        assert_eq!(
+            deduped.iter().map(|hit| hit.object_id).collect::<Vec<_>>(),
+            vec![10, 11],
+            "first-seen rank order survives the dedupe"
+        );
+        assert_eq!(deduped[0].path, "/r/b.txt", "best copy replaces in place");
     }
 
     #[test]
@@ -16502,6 +16904,40 @@ mod tests {
             "{rejected:?}"
         );
         assert_eq!(engine.cancel_search(38), 0, "rejected calls own no token");
+    }
+
+    /// UAT 2026-11-19: a single-hanzi query's first (lexical) batch must be
+    /// ranked with the SAME tier contract as the terminal fused batch. Before
+    /// this, the GUI's first page was raw RRF order (body/ASR rows above the
+    /// name rows) and only flipped once the semantic frame arrived.
+    #[test]
+    fn single_cjk_lexical_first_batch_matches_fused_order() {
+        let engine = make_engine("single-cjk-first-batch");
+        engine
+            .put_note("猫的照片.jpg", "风景")
+            .expect("name-tier cat row");
+        engine
+            .put_note("note.txt", "猫")
+            .expect("body-tier cat row");
+        let (_, lexical, fused) = engine
+            .stream_search_with_cancel("猫", 10, None)
+            .expect("single hanzi stream");
+        assert!(!lexical.is_empty(), "lexical batch must ship rows");
+        assert!(!fused.is_empty(), "fused batch must ship rows");
+        let lexical_names: Vec<&str> = lexical.iter().map(|hit| hit.name.as_str()).collect();
+        let fused_names: Vec<&str> = fused.iter().map(|hit| hit.name.as_str()).collect();
+        assert!(
+            lexical_names[0].contains("猫的照片"),
+            "first batch must lead with the name tier: {lexical_names:?}"
+        );
+        assert!(
+            fused_names[0].contains("猫的照片"),
+            "fused batch must keep the same leader: {fused_names:?}"
+        );
+        assert_eq!(
+            lexical_names, fused_names,
+            "first batch and fused batch must share one ranking contract"
+        );
     }
 
     #[test]
@@ -17675,6 +18111,7 @@ mod tests {
             page_no: None,
             slide_no: None,
             section_label: None,
+            semantic_caption: false,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -17705,6 +18142,7 @@ mod tests {
             page_no: None,
             slide_no: None,
             section_label: None,
+            semantic_caption: false,
         };
         // Budget already spent: kind stays honest, snippet degrades to empty,
         // and the budget is never decremented below zero.
@@ -18097,6 +18535,7 @@ mod tests {
             page_no: None,
             slide_no: None,
             section_label: None,
+            semantic_caption: false,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -18113,6 +18552,7 @@ mod tests {
             page_no: None,
             slide_no: None,
             section_label: None,
+            semantic_caption: false,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -18134,6 +18574,7 @@ mod tests {
             page_no: None,
             slide_no: None,
             section_label: None,
+            semantic_caption: false,
         };
         let wire = engine
             .evidence_for(&saturated, false, "x", &mut budget)
@@ -18221,6 +18662,7 @@ mod tests {
             page_no: None,
             slide_no: None,
             section_label: None,
+            semantic_caption: false,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -18246,6 +18688,7 @@ mod tests {
             page_no: None,
             slide_no: None,
             section_label: None,
+            semantic_caption: false,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -18271,6 +18714,7 @@ mod tests {
             page_no: None,
             slide_no: None,
             section_label: None,
+            semantic_caption: false,
         };
         let mut budget = EVIDENCE_SNIPPET_BUDGET;
         let wire = engine
@@ -27635,5 +28079,705 @@ mod tests {
             indexd_endpoint_with("personal-searchd.sock", None),
             INDEXD_ENDPOINT
         );
+    }
+
+    #[test]
+    fn caption_plane_char_only_for_exact_multi_row_queries() {
+        assert_eq!(Engine::caption_plane_char("猫", false, 2), Some('猫'));
+        assert_eq!(Engine::caption_plane_char(" 猫 ", false, 60), Some('猫'));
+        assert_eq!(Engine::caption_plane_char("猫", false, 1), None);
+        assert_eq!(Engine::caption_plane_char("猫", false, 0), None);
+        assert_eq!(Engine::caption_plane_char("猫", true, 60), None);
+        assert_eq!(Engine::caption_plane_char("猫狗", false, 60), None);
+        assert_eq!(Engine::caption_plane_char("quarter", false, 60), None);
+        assert_eq!(Engine::caption_plane_char("", false, 60), None);
+    }
+
+    fn segment_fold_hit(
+        object_id: u64,
+        parent: Option<u64>,
+        name: &str,
+        matched: &[LexicalField],
+    ) -> LexicalHit {
+        LexicalHit {
+            object_id: ObjectId(object_id),
+            parent: parent.map(ObjectId),
+            score: 1.0,
+            matched: matched.to_vec(),
+            section: None,
+            name: name.to_owned(),
+            path: format!("/p/{name}"),
+        }
+    }
+
+    #[test]
+    fn fold_segment_hits_keeps_earliest_rank_and_merges_fields() {
+        assert!(Engine::fold_segment_hits(&[]).is_empty());
+        let hits = vec![
+            segment_fold_hit(100, Some(7), "first.txt", &[LexicalField::Name]),
+            segment_fold_hit(
+                101,
+                Some(7),
+                "second.txt",
+                &[LexicalField::Body, LexicalField::Section],
+            ),
+            segment_fold_hit(200, None, "standalone.txt", &[LexicalField::Path]),
+        ];
+        let fold = Engine::fold_segment_hits(&hits);
+        assert_eq!(fold.len(), 2);
+
+        let row = fold.get(&7).expect("parent 7 folded");
+        assert_eq!(row.rank, 1);
+        assert_eq!(row.name, "first.txt", "front-most segment decides display");
+        assert_eq!(row.match_count, 2);
+        assert_eq!(row.text_match_count, 1, "only the body hit is textual");
+        assert_eq!(row.seg_ids, vec![101]);
+        assert!(row.fields.contains(&LexicalField::Body));
+        assert!(row.fields.contains(&LexicalField::Name));
+
+        let standalone = fold.get(&200).expect("parentless hit folds to its own id");
+        assert_eq!(standalone.rank, 3);
+        assert_eq!(standalone.match_count, 1);
+    }
+
+    #[test]
+    fn unwrap_optional_plane_degrades_every_failure_to_none() {
+        fn top() -> LexicalTopK {
+            LexicalTopK {
+                generation_id: 9,
+                hits: Vec::new(),
+            }
+        }
+        assert!(Engine::unwrap_optional_plane(Some(Ok(Ok(top())))).is_some());
+        assert!(
+            Engine::unwrap_optional_plane(Some(Ok(Err(
+                ps_search::backend::LexicalError::TopKTooLarge(1)
+            ))))
+            .is_none()
+        );
+        assert!(
+            Engine::unwrap_optional_plane(Some(Err(ps_search::deadline::DeadlineError::Timeout {
+                deadline_ms: 5
+            })))
+            .is_none()
+        );
+        assert!(
+            Engine::unwrap_optional_plane(Some(Err(
+                ps_search::deadline::DeadlineError::Overloaded
+            )))
+            .is_none()
+        );
+        assert!(Engine::unwrap_optional_plane(None).is_none());
+    }
+
+    #[test]
+    fn single_cjk_caption_row_survives_folder_fold() {
+        let engine = make_engine("single-cjk-caption");
+        let captured = 0x2000u64;
+        let debris = 0x3000u64;
+        // The caption owner lives in a directory that never mentions the
+        // query character, so the caption plane is its ONLY textual
+        // evidence; nothing on the object plane can rescue it.
+        let trip_dir = "/photos/vacation";
+
+        let mut captured_fields = HashMap::new();
+        captured_fields.insert(LexicalField::Name, "IMG_0421.jpg".to_owned());
+        captured_fields.insert(LexicalField::Path, format!("{trip_dir}/IMG_0421.jpg"));
+        captured_fields.insert(LexicalField::Extension, "jpg".to_owned());
+        apply_chunked(
+            engine.object.backend(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(captured),
+                parent_object_id: None,
+                fields: captured_fields,
+            })],
+            "object doc",
+        )
+        .expect("object upsert");
+
+        // Folder-name debris: a directory named after the character admits
+        // every file below it. Those rows are path-only, so the fold turns
+        // them into one synthetic folder row per directory.
+        let fold_dir = "/photos/猫乐多";
+        let mut debris_fields = HashMap::new();
+        debris_fields.insert(LexicalField::Name, "IMG_7777.jpg".to_owned());
+        debris_fields.insert(LexicalField::Path, format!("{fold_dir}/IMG_7777.jpg"));
+        debris_fields.insert(LexicalField::Extension, "jpg".to_owned());
+        apply_chunked(
+            engine.object.backend(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(debris),
+                parent_object_id: None,
+                fields: debris_fields,
+            })],
+            "object doc",
+        )
+        .expect("object upsert");
+
+        // The caption segment the VLM lane writes: body text plus the
+        // semantic source tag that lets the optional plane find it.
+        let body = "两只猫躺在窗台上晒太阳，旁边有绿植。";
+        let mut seg_fields = HashMap::new();
+        seg_fields.insert(LexicalField::Name, "IMG_0421.jpg".to_owned());
+        seg_fields.insert(LexicalField::Path, format!("{trip_dir}/IMG_0421.jpg"));
+        seg_fields.insert(LexicalField::Extension, "jpg".to_owned());
+        seg_fields.insert(LexicalField::Body, body.to_owned());
+        seg_fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
+        apply_chunked(
+            engine.content.backend(),
+            &[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(indexer::seg_doc_id(captured, 0)),
+                parent_object_id: Some(ObjectId(captured)),
+                fields: seg_fields,
+            })],
+            "content doc",
+        )
+        .expect("content upsert");
+        engine
+            .textstore
+            .put(ContentId(captured), body.as_bytes())
+            .expect("textstore put");
+
+        let Response::SearchFound { hits, evidence, .. } = engine.handle(Request::Search {
+            query: "猫".into(),
+            top_k: 10,
+        }) else {
+            panic!("search must answer SearchFound");
+        };
+        // Folder rows outrank files for every query shape (user
+        // requirement), so the synthetic folder row leads. The point of
+        // this test is that the caption row is not swallowed by the fold:
+        // both the debris folder and the captioned photo surface, once.
+        assert_eq!(hits.len(), 2, "folder row plus caption row: {hits:?}");
+        assert_eq!(hits[0].kind, "folder", "{hits:?}");
+        assert_eq!(hits[0].name, "猫乐多", "{hits:?}");
+        assert_eq!(hits[1].object_id, captured, "{hits:?}");
+        assert_eq!(hits[1].kind, "file", "{hits:?}");
+        assert_eq!(evidence.len(), hits.len(), "sidecar aligned");
+        let caption_evidence = evidence[1].as_ref().expect("caption row carries evidence");
+        assert_eq!(
+            caption_evidence.kind,
+            ps_ipc::evidence_kind::BODY,
+            "a caption match is a body-text match: {caption_evidence:?}"
+        );
+        assert!(
+            caption_evidence.snippet.contains('猫'),
+            "snippet must show the caption: {caption_evidence:?}"
+        );
+        assert_eq!(
+            caption_evidence.extra_matches, 0,
+            "the caption plane must not double-count the same segment: {caption_evidence:?}"
+        );
+
+        // A non-CJK query keeps the unchanged path: one fused row per
+        // object, and no caption-plane evidence is fabricated.
+        let Response::SearchFound { hits, .. } = engine.handle(Request::Search {
+            query: "IMG_0421".into(),
+            top_k: 10,
+        }) else {
+            panic!("search must answer SearchFound");
+        };
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].object_id, captured, "{hits:?}");
+    }
+
+    fn forge_caption_sidecar(
+        engine: &Engine,
+        parent: u64,
+        body: &str,
+        entries: &[(u64, u64, u32)],
+    ) {
+        engine
+            .textstore
+            .put(ContentId(parent), body.as_bytes())
+            .expect("caption body put");
+        let map = crate::segmentmap::SegmentMap {
+            body_len: u64::try_from(body.len()).expect("body fits u64"),
+            entries: entries
+                .iter()
+                .enumerate()
+                .map(
+                    |(index, (seg_id, offset, len))| crate::segmentmap::SegmentEntry {
+                        seg_id: *seg_id,
+                        ordinal: u32::try_from(index).expect("few entries"),
+                        offset: *offset,
+                        len: *len,
+                        label: String::new(),
+                    },
+                )
+                .collect(),
+            geometry: vec![None; entries.len()],
+        };
+        engine
+            .segments
+            .put(
+                ContentId(parent),
+                &crate::segmentmap::encode(&map).expect("parallel geometry"),
+            )
+            .expect("segment map put");
+    }
+
+    #[test]
+    fn caption_segment_map_missing_and_corrupt_blocks_fail_closed() {
+        let engine = make_engine("caption-map-missing");
+        assert!(engine.caption_segment_map(0x5000).is_none(), "no sidecar");
+        engine
+            .segments
+            .put(ContentId(0x5001), b"PSGM")
+            .expect("corrupt map put");
+        assert!(
+            engine.caption_segment_map(0x5001).is_none(),
+            "a corrupt block keeps the legacy weight"
+        );
+        forge_caption_sidecar(&engine, 0x5002, "cat 猫 0.52", &[(1, 0, 12)]);
+        assert!(engine.caption_segment_map(0x5002).is_some());
+    }
+
+    #[test]
+    fn caption_segment_probe_demotes_only_proven_alias_noise() {
+        let engine = make_engine("caption-alias-probe");
+        let parent = 0x4100u64;
+        let caption = "两只橘猫趴在窗台上。";
+        let alias = "dog 狗 0.52";
+        let prose = "一只猫睡在沙发上，旁边有一盏灯。";
+        let mixed = "cat 猫 0.52\n一位男子睡在房间里。";
+        let body = format!("{caption}\n{alias}\n{prose}\n{mixed}\n");
+        let caption_len = u32::try_from(caption.len()).expect("fits");
+        let alias_off = u64::try_from(caption.len() + 1).expect("fits");
+        let alias_len = u32::try_from(alias.len()).expect("fits");
+        let prose_off = alias_off + u64::try_from(alias.len() + 1).expect("fits");
+        let prose_len = u32::try_from(prose.len()).expect("fits");
+        let mixed_off = prose_off + u64::try_from(prose.len() + 1).expect("fits");
+        let mixed_len = u32::try_from(mixed.len()).expect("fits");
+        forge_caption_sidecar(
+            &engine,
+            parent,
+            &body,
+            &[
+                (1, 0, caption_len),
+                (2, alias_off, alias_len),
+                (3, prose_off, prose_len),
+                (4, mixed_off, mixed_len),
+            ],
+        );
+        let map = engine.caption_segment_map(parent).expect("map decodes");
+        assert!(
+            !engine.caption_segment_demoted(parent, &map, 1, '猫'),
+            "a short caption is prose, never alias noise"
+        );
+        assert!(
+            engine.caption_segment_demoted(parent, &map, 2, '狗'),
+            "a bare alias row matched only through its label"
+        );
+        assert!(
+            !engine.caption_segment_demoted(parent, &map, 2, '猫'),
+            "a character the segment never contains cannot be demoted"
+        );
+        assert!(
+            !engine.caption_segment_demoted(parent, &map, 3, '猫'),
+            "prose without an alias row keeps its tier"
+        );
+        assert!(
+            engine.caption_segment_demoted(parent, &map, 4, '猫'),
+            "an alias row plus prose that never says 猫 is alias noise"
+        );
+        assert!(
+            !engine.caption_segment_demoted(parent, &map, 99, '猫'),
+            "an unknown segment id never demotes"
+        );
+        // A stale sidecar (body rewritten shorter) must fail open: the
+        // alias row can never be proven, so the row keeps its weight.
+        engine
+            .textstore
+            .put(ContentId(parent), b"x")
+            .expect("body rewrite");
+        assert!(
+            !engine.caption_segment_demoted(parent, &map, 2, '狗'),
+            "an offset past the body fails open"
+        );
+    }
+
+    #[test]
+    fn caption_marks_demotes_alias_noise_but_keeps_real_captions() {
+        let engine = make_engine("caption-marks");
+        assert!(engine.caption_marks(&[], '猫').is_empty());
+        let real_body = "两只橘猫趴在窗台上。";
+        let alias_body = "cat 猫 0.52";
+        let mixed_body = "cat 猫 0.52\n这张照片捕捉了两位年轻女孩亲密互动，她们拥抱在一起。";
+        let mixed_kept = "cat 猫 0.52\n画面中主要人物为两只猫，趴在沙发上。";
+        let real_seg = indexer::seg_doc_id(0x6000, 1);
+        let alias_seg = indexer::seg_doc_id(0x6001, 1);
+        let mixed_seg = indexer::seg_doc_id(0x6004, 1);
+        let kept_seg = indexer::seg_doc_id(0x6005, 1);
+        for (parent, body, seg) in [
+            (0x6000u64, real_body, real_seg),
+            (0x6001u64, alias_body, alias_seg),
+            (0x6004u64, mixed_body, mixed_seg),
+            (0x6005u64, mixed_kept, kept_seg),
+        ] {
+            forge_caption_sidecar(
+                &engine,
+                parent,
+                body,
+                &[(seg, 0, u32::try_from(body.len()).expect("fits"))],
+            );
+        }
+        let hits = vec![
+            segment_fold_hit(real_seg, Some(0x6000), "a.jpg", &[LexicalField::Body]),
+            segment_fold_hit(real_seg, Some(0x6000), "a.jpg", &[LexicalField::Body]),
+            segment_fold_hit(alias_seg, Some(0x6001), "b.jpg", &[LexicalField::Body]),
+            segment_fold_hit(alias_seg, Some(0x6001), "b.jpg", &[LexicalField::Body]),
+            segment_fold_hit(mixed_seg, Some(0x6004), "c.jpg", &[LexicalField::Body]),
+            segment_fold_hit(kept_seg, Some(0x6005), "e.jpg", &[LexicalField::Body]),
+            segment_fold_hit(0x6003, Some(0x6002), "d.jpg", &[LexicalField::Body]),
+            segment_fold_hit(13, None, "f.jpg", &[LexicalField::Body]),
+        ];
+        let marks = engine.caption_marks(&hits, '猫');
+        assert!(marks.contains(&0x6000), "a real caption keeps its weight");
+        assert!(!marks.contains(&0x6001), "alias-only evidence is demoted");
+        assert!(
+            !marks.contains(&0x6004),
+            "alias rows plus prose that never says 猫 are demoted"
+        );
+        assert!(
+            marks.contains(&0x6005),
+            "prose that names 猫 keeps the caption tier, alias rows or not"
+        );
+        assert!(
+            marks.contains(&0x6002),
+            "a missing sidecar cannot prove alias noise"
+        );
+        assert!(marks.contains(&13), "a parentless hit folds to its own id");
+        assert_eq!(marks.len(), 4);
+    }
+
+    #[test]
+    fn caption_segment_probe_keeps_oversized_empty_and_unproven_bodies() {
+        let engine = make_engine("caption-probe-fail-open");
+        let parent = 0x7200u64;
+        // Past the probe bound: the mixed body is never inspected, so the
+        // segment keeps the caption tier.
+        let mut long = String::from("dog 狗 0.52\n");
+        long.push_str(&"x".repeat(MAX_CAPTION_PROSE_BYTES));
+        long.push('\n');
+        engine
+            .textstore
+            .put(ContentId(parent), long.as_bytes())
+            .expect("long body put");
+        let long_map = crate::segmentmap::SegmentMap {
+            body_len: u64::try_from(long.len()).expect("fits"),
+            entries: vec![crate::segmentmap::SegmentEntry {
+                seg_id: 1,
+                ordinal: 0,
+                offset: 0,
+                len: u32::try_from(long.len()).expect("fits"),
+                label: String::new(),
+            }],
+            geometry: vec![None],
+        };
+        assert!(
+            !engine.caption_segment_demoted(parent, &long_map, 1, '狗'),
+            "an over-long segment fails open"
+        );
+        // A zero-length entry has no body to prove anything from.
+        let empty_map = crate::segmentmap::SegmentMap {
+            body_len: 0,
+            entries: vec![crate::segmentmap::SegmentEntry {
+                seg_id: 2,
+                ordinal: 0,
+                offset: 0,
+                len: 0,
+                label: String::new(),
+            }],
+            geometry: vec![None],
+        };
+        assert!(!engine.caption_segment_demoted(parent, &empty_map, 2, '狗'));
+        // An alias row that does not carry the queried character proves
+        // nothing about it.
+        let alias = "dog 狗 0.52";
+        engine
+            .textstore
+            .put(ContentId(parent), alias.as_bytes())
+            .expect("alias put");
+        let alias_map = crate::segmentmap::SegmentMap {
+            body_len: u64::try_from(alias.len()).expect("fits"),
+            entries: vec![crate::segmentmap::SegmentEntry {
+                seg_id: 3,
+                ordinal: 0,
+                offset: 0,
+                len: u32::try_from(alias.len()).expect("fits"),
+                label: String::new(),
+            }],
+            geometry: vec![None],
+        };
+        assert!(!engine.caption_segment_demoted(parent, &alias_map, 3, '猫'));
+        assert!(engine.caption_segment_demoted(parent, &alias_map, 3, '狗'));
+    }
+
+    #[test]
+    fn caption_body_fallback_demotes_alias_noise_without_a_map() {
+        let engine = make_engine("caption-body-fallback");
+        let alias_body = "cat 猫 0.52";
+        let mixed_body = "cat 猫 0.52\n一位男子睡在房间里。";
+        let real_body = "画面中有一只猫趴在沙发上。";
+        let mut oversized = String::from("cat 猫 0.52\n");
+        oversized.push_str(&"x".repeat(MAX_CAPTION_BODY_BYTES));
+        oversized.push('\n');
+        let alias = 0x8100u64;
+        let mixed = 0x8101u64;
+        let real = 0x8102u64;
+        let big = 0x8103u64;
+        let empty = 0x8105u64;
+        for (parent, body) in [
+            (alias, alias_body.as_bytes()),
+            (mixed, mixed_body.as_bytes()),
+            (real, real_body.as_bytes()),
+            (big, oversized.as_bytes()),
+            (empty, &b""[..]),
+        ] {
+            engine
+                .textstore
+                .put(ContentId(parent), body)
+                .expect("body put");
+        }
+        let hits = vec![
+            segment_fold_hit(
+                indexer::seg_doc_id(alias, 1),
+                Some(alias),
+                "a.jpg",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit(
+                indexer::seg_doc_id(mixed, 1),
+                Some(mixed),
+                "b.jpg",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit(
+                indexer::seg_doc_id(real, 1),
+                Some(real),
+                "c.jpg",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit(
+                indexer::seg_doc_id(big, 1),
+                Some(big),
+                "d.jpg",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit(
+                indexer::seg_doc_id(0x8104, 1),
+                Some(0x8104),
+                "e.jpg",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit(
+                indexer::seg_doc_id(empty, 1),
+                Some(empty),
+                "f.jpg",
+                &[LexicalField::Body],
+            ),
+        ];
+        let marks = engine.caption_marks(&hits, '猫');
+        assert!(!marks.contains(&alias), "a bare alias row is demoted");
+        assert!(marks.contains(&empty), "an empty body fails open");
+        assert!(
+            !marks.contains(&mixed),
+            "an alias row plus prose that never says 猫 is demoted"
+        );
+        assert!(marks.contains(&real), "prose that says 猫 keeps its tier");
+        assert!(marks.contains(&big), "an over-long body fails open");
+        assert!(marks.contains(&0x8104), "a missing body fails open");
+    }
+
+    #[test]
+    fn caption_body_probe_stops_past_the_budget() {
+        let engine = make_engine("caption-body-budget");
+        let alias_body = "cat 猫 0.52";
+        // One body probe per distinct parent, so the parent budget is the
+        // one that binds here; the segment budget is exercised separately.
+        let last = MAX_CAPTION_ALIAS_PROBES as u64;
+        let mut hits = Vec::with_capacity(MAX_CAPTION_ALIAS_PROBES + 1);
+        for index in 0..=last {
+            let parent = 0x8200 + index;
+            engine
+                .textstore
+                .put(ContentId(parent), alias_body.as_bytes())
+                .expect("body put");
+            hits.push(segment_fold_hit(
+                indexer::seg_doc_id(parent, 1),
+                Some(parent),
+                "x.jpg",
+                &[LexicalField::Body],
+            ));
+        }
+        let marks = engine.caption_marks(&hits, '猫');
+        assert!(!marks.contains(&0x8200), "inside the budget is probed");
+        assert!(
+            !marks.contains(&(0x8200 + last - 1)),
+            "the last probed parent is demoted"
+        );
+        assert!(
+            marks.contains(&(0x8200 + last)),
+            "past the budget the caption tier is kept"
+        );
+    }
+
+    #[test]
+    fn caption_marks_stops_probing_past_the_budget() {
+        let engine = make_engine("caption-marks-budget");
+        let alias_body = "cat 猫 0.52";
+        let alias_len = u32::try_from(alias_body.len()).expect("fits");
+        let mut hits = Vec::with_capacity(MAX_CAPTION_ALIAS_PROBES + 1);
+        for index in 0..=(MAX_CAPTION_ALIAS_PROBES as u64) {
+            let parent = 0x7000 + index;
+            let seg = indexer::seg_doc_id(parent, 1);
+            forge_caption_sidecar(&engine, parent, alias_body, &[(seg, 0, alias_len)]);
+            hits.push(segment_fold_hit(
+                seg,
+                Some(parent),
+                "x.jpg",
+                &[LexicalField::Body],
+            ));
+        }
+        let marks = engine.caption_marks(&hits, '猫');
+        assert_eq!(
+            marks.len(),
+            1,
+            "only the parent past the probe budget keeps the caption weight"
+        );
+        assert!(marks.contains(&(0x7000 + MAX_CAPTION_ALIAS_PROBES as u64)));
+    }
+
+    #[test]
+    fn caption_marks_stops_segment_reads_past_the_budget() {
+        let engine = make_engine("caption-marks-segment-budget");
+        let alias = "cat 猫 0.52";
+        let alias_len = u32::try_from(alias.len()).expect("fits");
+        // Three probes per parent keeps the distinct-parent budget (64) out
+        // of the way, so only the segment budget (128) can stop this test.
+        let per_parent = 3usize;
+        let parents = MAX_CAPTION_SEGMENT_PROBES / per_parent + 1;
+        assert!(
+            parents <= MAX_CAPTION_ALIAS_PROBES,
+            "the parent budget must not bind first"
+        );
+        let mut hits = Vec::with_capacity(parents * per_parent + 1);
+        for index in 0..(parents as u64) {
+            let parent = 0x7400 + index;
+            let mut body = String::new();
+            let mut offset = 0u64;
+            let mut entries = Vec::with_capacity(per_parent);
+            for slot in 1..=per_parent as u64 {
+                let seg = indexer::seg_doc_id(parent, slot);
+                if !body.is_empty() {
+                    body.push('\n');
+                    offset += 1;
+                }
+                entries.push((seg, offset, alias_len));
+                body.push_str(alias);
+                offset += u64::from(alias_len);
+                hits.push(segment_fold_hit(
+                    seg,
+                    Some(parent),
+                    "x.jpg",
+                    &[LexicalField::Body],
+                ));
+            }
+            forge_caption_sidecar(&engine, parent, &body, &entries);
+        }
+        let last_parent = 0x7400 + parents as u64 - 1;
+        let marks = engine.caption_marks(&hits, '猫');
+        assert_eq!(
+            marks.len(),
+            1,
+            "only the segment past the read budget keeps the caption tier"
+        );
+        assert!(marks.contains(&last_parent));
+    }
+
+    #[test]
+    fn single_cjk_alias_only_caption_loses_to_a_real_caption() {
+        let engine = make_engine("single-cjk-alias-caption");
+        let real = 0x2100u64;
+        let alias = 0x3100u64;
+        for (object, name) in [(real, "IMG_REAL.jpg"), (alias, "IMG_ALIAS.jpg")] {
+            let mut fields = HashMap::new();
+            fields.insert(LexicalField::Name, name.to_owned());
+            fields.insert(LexicalField::Path, format!("/photos/a/{name}"));
+            fields.insert(LexicalField::Extension, "jpg".to_owned());
+            apply_chunked(
+                engine.object.backend(),
+                &[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(object),
+                    parent_object_id: None,
+                    fields,
+                })],
+                "object doc",
+            )
+            .expect("object upsert");
+        }
+        // The alias body is shorter, so BM25 ranks it first inside the
+        // caption plane; the demotion must still hand the order to the real
+        // caption through the single-hanzi quality rerank.
+        let real_body = "两只猫躺在窗台上晒太阳，旁边有绿植和一只毛线球。";
+        let alias_body = "cat 猫 0.52";
+        forge_caption_sidecar(
+            &engine,
+            real,
+            real_body,
+            &[(
+                indexer::seg_doc_id(real, 1),
+                0,
+                u32::try_from(real_body.len()).expect("fits"),
+            )],
+        );
+        forge_caption_sidecar(
+            &engine,
+            alias,
+            alias_body,
+            &[(
+                indexer::seg_doc_id(alias, 2),
+                0,
+                u32::try_from(alias_body.len()).expect("fits"),
+            )],
+        );
+        for (object, seg_id, body) in [(real, 1u64, real_body), (alias, 2u64, alias_body)] {
+            let mut fields = HashMap::new();
+            fields.insert(LexicalField::Name, String::new());
+            fields.insert(LexicalField::Path, String::new());
+            fields.insert(LexicalField::Body, body.to_owned());
+            fields.insert(LexicalField::SourceImageSemantic, "1".to_owned());
+            apply_chunked(
+                engine.content.backend(),
+                &[IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(indexer::seg_doc_id(object, seg_id)),
+                    parent_object_id: Some(ObjectId(object)),
+                    fields,
+                })],
+                "content doc",
+            )
+            .expect("content upsert");
+        }
+        let Response::SearchFound { hits, evidence, .. } = engine.handle(Request::Search {
+            query: "猫".into(),
+            top_k: 10,
+        }) else {
+            panic!("search must answer SearchFound");
+        };
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(
+            hits[0].object_id, real,
+            "the real caption outranks a detector alias: {hits:?}"
+        );
+        assert_eq!(hits[1].object_id, alias, "{hits:?}");
+        let real_evidence = evidence[0].as_ref().expect("real caption evidence");
+        assert_eq!(real_evidence.kind, ps_ipc::evidence_kind::BODY);
+        assert!(
+            real_evidence.snippet.contains('猫'),
+            "the snippet shows the caption: {real_evidence:?}"
+        );
+        let alias_evidence = evidence[1].as_ref().expect("alias row keeps evidence");
+        assert_eq!(alias_evidence.kind, ps_ipc::evidence_kind::BODY);
     }
 }

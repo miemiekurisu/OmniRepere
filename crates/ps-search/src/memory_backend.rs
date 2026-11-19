@@ -214,6 +214,23 @@ impl MemoryBackend {
                 .unwrap_or_default(),
         )
     }
+    /// Narrows a backend-default field list by `request.search_fields`
+    /// (`None` keeps the default; `Some` is the caller order, deduplicated,
+    /// minus fields this backend does not search). An empty allowlist yields
+    /// no fields and therefore no match. Same rule as the tantivy backend.
+    fn allowed_fields(request: &LexicalRequest, default: &[LexicalField]) -> Vec<LexicalField> {
+        let Some(allow) = &request.search_fields else {
+            return default.to_vec();
+        };
+        let mut out = Vec::with_capacity(allow.len().min(default.len()));
+        for field in allow {
+            if default.contains(field) && !out.contains(field) {
+                out.push(*field);
+            }
+        }
+        out
+    }
+
     /// Doc matches when: (a) the filter list holds (see `field_filters_match`: OR
     /// within a field, AND across fields), and (b) some indexed field contains
     /// the query as: exact token set, prefix, or CJK substring.
@@ -245,14 +262,17 @@ impl MemoryBackend {
         }
         let mut total = 0.0f64;
         let mut matched = Vec::new();
-        for field in [
-            LexicalField::Name,
-            LexicalField::Path,
-            LexicalField::Extension,
-            LexicalField::Body,
-            LexicalField::Section,
-            LexicalField::Ocr,
-        ] {
+        for field in Self::allowed_fields(
+            request,
+            &[
+                LexicalField::Name,
+                LexicalField::Path,
+                LexicalField::Extension,
+                LexicalField::Body,
+                LexicalField::Section,
+                LexicalField::Ocr,
+            ],
+        ) {
             let Some(text) = field_terms(doc, field) else {
                 continue;
             };
@@ -464,14 +484,17 @@ impl MemoryBackend {
         }
         let mut total = 0.0f64;
         let mut matched: Vec<LexicalField> = Vec::new();
-        for field in [
-            LexicalField::Name,
-            LexicalField::Path,
-            LexicalField::Extension,
-            LexicalField::Body,
-            LexicalField::Section,
-            LexicalField::Ocr,
-        ] {
+        for field in Self::allowed_fields(
+            request,
+            &[
+                LexicalField::Name,
+                LexicalField::Path,
+                LexicalField::Extension,
+                LexicalField::Body,
+                LexicalField::Section,
+                LexicalField::Ocr,
+            ],
+        ) {
             if let Some(score) = Self::field_term_score(doc, request, field, &tokens, &query_lower)
             {
                 total += score;
@@ -555,13 +578,16 @@ impl MemoryBackend {
         // Answer it with substring containment on name/path - the same rule
         // as the unquoted single-hanzi arm and tantivy's RegexQuery.
         let single_cjk = tokens.len() == 1 && !tokens[0].is_ascii();
-        for field in [
-            LexicalField::Name,
-            LexicalField::Path,
-            LexicalField::Body,
-            LexicalField::Section,
-            LexicalField::Ocr,
-        ] {
+        for field in Self::allowed_fields(
+            request,
+            &[
+                LexicalField::Name,
+                LexicalField::Path,
+                LexicalField::Body,
+                LexicalField::Section,
+                LexicalField::Ocr,
+            ],
+        ) {
             if single_cjk && matches!(field, LexicalField::Name | LexicalField::Path) {
                 let Some(text) = field_terms(doc, field) else {
                     continue;
@@ -606,13 +632,16 @@ impl MemoryBackend {
             return 0.0;
         }
         let mut total = 0.0f64;
-        for field in [
-            LexicalField::Name,
-            LexicalField::Path,
-            LexicalField::Body,
-            LexicalField::Section,
-            LexicalField::Ocr,
-        ] {
+        for field in Self::allowed_fields(
+            request,
+            &[
+                LexicalField::Name,
+                LexicalField::Path,
+                LexicalField::Body,
+                LexicalField::Section,
+                LexicalField::Ocr,
+            ],
+        ) {
             let Some(text) = field_terms(doc, field) else {
                 continue;
             };
@@ -1242,5 +1271,34 @@ mod tests {
                 .collect::<Vec<_>>(),
             [3]
         );
+    }
+    #[test]
+    fn allowed_fields_none_returns_default_and_some_narrows_in_caller_order() {
+        let default = [LexicalField::Name, LexicalField::Path, LexicalField::Body];
+        let none = LexicalRequest::default();
+        assert_eq!(
+            MemoryBackend::allowed_fields(&none, &default),
+            default.to_vec()
+        );
+        let mut request = LexicalRequest {
+            search_fields: Some(vec![
+                LexicalField::Body,
+                LexicalField::Name,
+                LexicalField::Body,
+                LexicalField::Extension,
+                LexicalField::SourceImageSemantic,
+            ]),
+            ..Default::default()
+        };
+        // Caller order wins, duplicates collapse, and fields outside the
+        // backend default (extension here, Source* always) are dropped.
+        assert_eq!(
+            MemoryBackend::allowed_fields(&request, &default),
+            vec![LexicalField::Body, LexicalField::Name]
+        );
+        request.search_fields = Some(Vec::new());
+        assert!(MemoryBackend::allowed_fields(&request, &default).is_empty());
+        request.search_fields = Some(vec![LexicalField::SourceOcr]);
+        assert!(MemoryBackend::allowed_fields(&request, &default).is_empty());
     }
 }

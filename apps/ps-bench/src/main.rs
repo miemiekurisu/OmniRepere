@@ -86,6 +86,13 @@ enum Command {
         queries: Vec<String>,
         #[arg(long, default_value_t = 10)]
         top_k: usize,
+        /// Open the read-only query mirror instead of the writer engine, so a
+        /// live ingest daemon can keep the index open while this probe runs.
+        #[arg(long)]
+        query_plane: bool,
+        /// Rows printed per query (the response itself keeps `--top-k` rows).
+        #[arg(long, default_value_t = 10)]
+        show: usize,
     },
     /// Retrieval-quality evaluation (doc 附录 B.2 step 2): score the
     /// ps-eval judgment set against an already-indexed data dir. Prints
@@ -658,7 +665,9 @@ fn main() -> anyhow::Result<()> {
             data_dir,
             queries,
             top_k,
-        } => run_search(&data_dir, &queries, top_k),
+            query_plane,
+            show,
+        } => run_search(&data_dir, &queries, top_k, query_plane, show),
         Command::QueryEval {
             data_dir,
             k,
@@ -674,9 +683,19 @@ fn main() -> anyhow::Result<()> {
 // Search scenario: recall probe over an existing indexed data dir
 // ---------------------------------------------------------------------------
 
-fn run_search(data_dir: &std::path::Path, queries: &[String], top_k: usize) -> anyhow::Result<()> {
-    let engine =
-        ps_engine::Engine::open(data_dir).map_err(|e| anyhow::anyhow!("engine open: {e}"))?;
+fn run_search(
+    data_dir: &std::path::Path,
+    queries: &[String],
+    top_k: usize,
+    query_plane: bool,
+    show: usize,
+) -> anyhow::Result<()> {
+    let engine = if query_plane {
+        ps_engine::Engine::open_query_plane_with_wait(data_dir, std::time::Duration::ZERO)
+            .map_err(|e| anyhow::anyhow!("query-plane open: {e}"))?
+    } else {
+        ps_engine::Engine::open(data_dir).map_err(|e| anyhow::anyhow!("engine open: {e}"))?
+    };
     for query in queries {
         let started = std::time::Instant::now();
         let response = engine.handle(ps_ipc::Request::Search {
@@ -684,17 +703,23 @@ fn run_search(data_dir: &std::path::Path, queries: &[String], top_k: usize) -> a
             top_k,
         });
         match response {
-            ps_ipc::Response::SearchFound { hits, .. } => {
+            ps_ipc::Response::SearchFound { hits, evidence, .. } => {
                 println!(
                     "search query={query:?} hits={} ms={:.1}",
                     hits.len(),
                     started.elapsed().as_secs_f64() * 1000.0
                 );
-                for hit in hits.iter().take(5) {
+                for (index, hit) in hits.iter().enumerate().take(show) {
                     println!(
-                        "  hit object_id={} kind={} name={:?} path={:?}",
-                        hit.object_id, hit.kind, hit.name, hit.path
+                        "  hit object_id={} kind={} score={:.4} name={:?} path={:?}",
+                        hit.object_id, hit.kind, hit.score, hit.name, hit.path
                     );
+                    if let Some(Some(ev)) = evidence.get(index) {
+                        println!(
+                            "      evidence kind={} extra={} snippet={:?}",
+                            ev.kind, ev.extra_matches, ev.snippet
+                        );
+                    }
                 }
             }
             ps_ipc::Response::Error { message } => {

@@ -8,9 +8,9 @@
 //! functions; the engine calls this once per fused query on the merged
 //! window (bounded by fetch_k), never on raw corpus data.
 
-#[cfg(test)]
 use super::HitEvidence;
 use super::MergedHit;
+use ps_search::LexicalField;
 
 /// Exact token-in-name bonus, applied as a fraction of the current anchor.
 const BONUS_EXACT: f64 = 0.05;
@@ -37,11 +37,29 @@ const MAX_SUBSTRINGS: usize = 32;
 
 /// Single-hanzi query shaping (UAT 2026-11-19).
 ///
-/// A one-character CJK query is a launcher-style substring probe: the user
-/// expects the files whose NAME is that word first, and every path/body hit
-/// after them. The lexical plane scores every name hit of this shape as one
-/// constant (see `single_cjk_substring_query` in ps-search), so this grader
-/// alone decides the order. Quality is graded from name geometry:
+/// A one-character CJK query is a launcher-style substring probe. The lexical
+/// plane scores every name hit of this shape as one constant (see
+/// `single_cjk_substring_query` in ps-search) and the fused base depends on
+/// which plane matched, so this module alone decides the order. Rows are
+/// sorted by an evidence TIER first, strongest first:
+///
+/// 1. `name`: the display name itself contains the character. A user who
+///    names a file or folder `猫.jpg` / `狗狗~` is stating what it is, and a
+///    one-hanzi query has no BM25 token weighting that could recover that
+///    signal. UAT 2026-11-19: video ASR/concept noise in the caption plane
+///    buried these rows below the first page.
+/// 2. `caption`: a VLM caption written for this character. A single hanzi is
+///    not a word token, so a caption that literally describes `猫` is strong
+///    evidence, but it never outranks a file that NAMES the thing.
+/// 3. `body`: OCR / ASR / document / section text matched.
+/// 4. `vector`: semantic recall with no lexical field.
+/// 5. `path`: only the containing folder name matched.
+/// 6. `none`: no comparable evidence.
+///
+/// Inside a tier the row is scaled by a MULTIPLIER, not an additive bonus:
+/// RRF rank steps are ~1e-4, so a small additive term cannot separate rows
+/// whose fused scores already straddle dozens of rank steps. The name tier is
+/// graded from name geometry:
 ///
 /// - position: a name that opens with the character beats one that mentions
 ///   it halfway through (`中国资本市场...` > `...（中）...`);
@@ -49,16 +67,31 @@ const MAX_SUBSTRINGS: usize = 32;
 /// - repeats: the character twice is stronger evidence than once;
 /// - cleanliness: CJK chars spaced one per token (`國 産 TS系 列 ...`) are
 ///   rename/OCR debris, not a Chinese title.
-///
-/// A hit with no name evidence falls back to `SINGLE_CJK_PATH_ONLY` when the
-/// path contains the character (the file sits in a folder named after the
-/// query) and to 0.0 otherwise. The result is a MULTIPLIER, not an additive
-/// bonus: RRF rank steps are ~1e-4, so a small additive term cannot separate
-/// rows whose fused scores already straddle dozens of rank steps.
 const SINGLE_CJK_SHORT_NAME: f64 = 8.0;
 const SINGLE_CJK_PATH_ONLY: f64 = 0.2;
 const SINGLE_CJK_FLOOR: f64 = 0.55;
 const SINGLE_CJK_SLOPE: f64 = 1.10;
+/// Evidence tier: the hit's indexed body text is an image caption that the
+/// VLM wrote for THIS query character. A single hanzi cannot be a word token,
+/// so a caption body hit is the strongest semantic evidence a `猫` query can
+/// get and must outrank folder-name debris.
+const SINGLE_CJK_SEMANTIC: f64 = 0.85;
+/// Evidence tier: body/OCR/section text matched, but it is not a caption
+/// (document body, ASR, OCR). Real content, weaker than a targeted caption.
+const SINGLE_CJK_BODY: f64 = 0.45;
+/// Single-hanzi evidence tiers, strongest first. A one-hanzi query has no
+/// token weighting that could compare a caption row against a name row, and
+/// the fused base score depends on WHICH plane matched (a body-only row can
+/// carry a larger base than a name-only row), so the multiplier below cannot
+/// keep the promise in the `single_cjk_quality` comment on its own. The tier
+/// is therefore the primary sort key; the fused score only orders rows
+/// inside one tier.
+const SINGLE_CJK_TIER_NAME: u8 = 0;
+const SINGLE_CJK_TIER_CAPTION: u8 = 1;
+const SINGLE_CJK_TIER_BODY: u8 = 2;
+const SINGLE_CJK_TIER_VECTOR: u8 = 3;
+const SINGLE_CJK_TIER_PATH: u8 = 4;
+const SINGLE_CJK_TIER_NONE: u8 = 5;
 
 /// Lowercase tokenization: ASCII alphanumeric runs are words, CJK chars
 /// are single-word units. Deterministic, allocation-bounded via caps.
@@ -256,7 +289,8 @@ fn name_bonus(features: &QueryFeatures, name: &str) -> f64 {
 /// climb above equal-strength lexical rows (VECTOR_FUSE discipline).
 /// Stable ordering: equal scores keep their pre-rerank order.
 pub(crate) fn rerank_merged(merged: Vec<MergedHit>, query: &str) -> Vec<MergedHit> {
-    // One hanzi has its own grader (see `single_cjk_quality`); every other
+    // One hanzi has its own tier grader (see `single_cjk_tier`); every
+    // other
     // shape keeps the v1/v2 token ladder unchanged.
     if let Some(ch) = single_cjk_char(query) {
         return rerank_single_cjk(merged, ch);
@@ -284,23 +318,125 @@ pub(crate) fn rerank_merged(merged: Vec<MergedHit>, query: &str) -> Vec<MergedHi
     merged
 }
 
-/// Single-hanzi ranking: multiplicative quality reweighting (the constants
-/// above explain why additive terms cannot work here).
+/// Within-tier quality for a single-hanzi query. [`single_cjk_tier`]
+/// decides WHICH rows lead; this grader decides how far a row rises inside
+/// its own tier, from name geometry (position, length, repeats, cleanliness),
+/// a fixed caption boost, or a fixed body/path weight. Before this, a caption
+/// row with a clean name had quality 0.0 (no hanzi in the file name) and was
+/// multiplied by the floor, which sank real `两只猫...` captions below
+/// folder-name debris.
+fn single_cjk_evidence_quality(ch: char, name: &str, path: &str, evidence: &HitEvidence) -> f64 {
+    let geometric = single_cjk_quality(ch, name, path);
+    if evidence.semantic_caption {
+        return geometric.max(SINGLE_CJK_SEMANTIC);
+    }
+    if evidence.fields.contains(&LexicalField::Name) {
+        return geometric;
+    }
+    // Keep the same order as `single_cjk_tier`: a row that matched both
+    // body and path text is body-tier and must keep the body weight.
+    if evidence.fields.iter().any(|field| {
+        matches!(
+            field,
+            LexicalField::Body | LexicalField::Ocr | LexicalField::Section
+        )
+    }) {
+        return SINGLE_CJK_BODY;
+    }
+    if evidence.fields.contains(&LexicalField::Path) {
+        return if path.contains(ch) {
+            SINGLE_CJK_PATH_ONLY
+        } else {
+            geometric
+        };
+    }
+    geometric
+}
+
+/// Primary single-hanzi sort key: WHY the row matched, strongest first.
+///
+/// `name` is the display name itself; `caption` is a verified VLM caption for
+/// this character; `body` is OCR/ASR/document text; `vector` is semantic
+/// recall with no lexical field; `path` is only the containing folder name;
+/// `none` is a row with no comparable evidence. A name hit is checked by
+/// containment rather than by the matched-field tag, so a folded folder row
+/// (which carries no field vector) still lands in its honest tier. A row that
+/// matches BOTH a name and a caption stays in the name tier.
+fn single_cjk_tier(
+    ch: char,
+    name: &str,
+    path: &str,
+    vector_only: bool,
+    evidence: &HitEvidence,
+) -> u8 {
+    // A vector-only row carries no lexical evidence at all in production
+    // (`HitEvidence::default()`), so it owns exactly one tier and may never
+    // claim a caption/name/body tier even if a future merge attaches a flag.
+    if vector_only {
+        return SINGLE_CJK_TIER_VECTOR;
+    }
+    // Name before caption: a row that names the character is the strongest
+    // one-hanzi evidence, while the caption plane also carries video ASR and
+    // PicoDet alias noise for the same field (UAT 2026-11-19).
+    if name.contains(ch) {
+        return SINGLE_CJK_TIER_NAME;
+    }
+    if evidence.semantic_caption {
+        return SINGLE_CJK_TIER_CAPTION;
+    }
+    if evidence.fields.iter().any(|field| {
+        matches!(
+            field,
+            LexicalField::Body | LexicalField::Ocr | LexicalField::Section
+        )
+    }) {
+        return SINGLE_CJK_TIER_BODY;
+    }
+    if evidence.fields.contains(&LexicalField::Path) || path.contains(ch) {
+        return SINGLE_CJK_TIER_PATH;
+    }
+    SINGLE_CJK_TIER_NONE
+}
+
+/// Single-hanzi ranking: tier first (see [`single_cjk_tier`]), then the
+/// multiplicative quality reweighting inside the tier (the constants above
+/// explain why additive terms cannot work here).
 fn rerank_single_cjk(merged: Vec<MergedHit>, ch: char) -> Vec<MergedHit> {
     let anchor = merged.iter().map(|h| h.1.0).fold(0.0f64, f64::max);
     if anchor <= 0.0 {
         return merged;
     }
-    let mut merged = merged;
-    for (_, (score, name, path, vector_only, _evidence)) in merged.iter_mut() {
-        if *vector_only {
-            continue;
-        }
-        let quality = single_cjk_quality(ch, name_view(name.as_str()), path.as_str());
-        *score *= SINGLE_CJK_FLOOR + SINGLE_CJK_SLOPE * quality;
+    let mut rows: Vec<(u8, MergedHit)> = Vec::with_capacity(merged.len());
+    for (id, (score, name, path, vector_only, evidence)) in merged {
+        let tier = single_cjk_tier(
+            ch,
+            name_view(name.as_str()),
+            path.as_str(),
+            vector_only,
+            &evidence,
+        );
+        // A vector-only row carries no lexical evidence, so the grader must
+        // neither demote nor boost it with a tier it does not own.
+        let score = if vector_only {
+            score
+        } else {
+            let quality =
+                single_cjk_evidence_quality(ch, name_view(name.as_str()), path.as_str(), &evidence);
+            score * (SINGLE_CJK_FLOOR + SINGLE_CJK_SLOPE * quality)
+        };
+        rows.push((tier, (id, (score, name, path, vector_only, evidence))));
     }
-    sort_merged(&mut merged);
-    merged
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| {
+                b.1.1
+                    .0
+                    .partial_cmp(&a.1.1.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.1.0.cmp(&b.1.0))
+    });
+    rows.into_iter().map(|row| row.1).collect()
 }
 
 /// Display names are projections and can be long; the cap bounds the work
@@ -686,5 +822,178 @@ mod tests {
         };
         // name has both the run and the ext: ladder returns the best (0.08).
         assert_eq!(name_bonus(&features, "斑马.pdf"), BONUS_SUBSTRING);
+    }
+
+    fn evidence(fields: &[LexicalField], caption: bool) -> HitEvidence {
+        HitEvidence {
+            fields: fields.to_vec(),
+            semantic_caption: caption,
+            ..HitEvidence::default()
+        }
+    }
+
+    #[test]
+    fn single_cjk_evidence_quality_caption_weight_is_never_below_semantic() {
+        let ev = evidence(&[LexicalField::Body], true);
+        // A caption row with no name character keeps the semantic weight.
+        assert_eq!(
+            single_cjk_evidence_quality('猫', "report.txt", "/p/report.txt", &ev),
+            SINGLE_CJK_SEMANTIC
+        );
+        // A row with both a name and a caption keeps the better of the two.
+        assert!(
+            single_cjk_evidence_quality('猫', "猫.txt", "/p/猫.txt", &ev) >= SINGLE_CJK_SEMANTIC
+        );
+    }
+
+    #[test]
+    fn single_cjk_evidence_quality_name_tier_uses_name_geometry() {
+        let ev = evidence(&[LexicalField::Name, LexicalField::Body], false);
+        let name = "柚子猫.mp4";
+        let path = "/p/x/柚子猫.mp4";
+        let q = single_cjk_evidence_quality('猫', name, path, &ev);
+        assert_eq!(q, single_cjk_quality('猫', name, path));
+        // The name tier outranks the body tier even when both matched.
+        assert!(q > SINGLE_CJK_BODY);
+    }
+
+    #[test]
+    fn single_cjk_evidence_quality_path_tier_is_fixed_and_falls_back() {
+        let ev = evidence(&[LexicalField::Path], false);
+        assert_eq!(
+            single_cjk_evidence_quality('猫', "report.txt", "/p/猫/report.txt", &ev),
+            SINGLE_CJK_PATH_ONLY
+        );
+        // Path field matched, but the char is absent from the stored
+        // path: geometry is the honest answer, not invented evidence.
+        assert_eq!(
+            single_cjk_evidence_quality('猫', "report.txt", "/p/other/report.txt", &ev),
+            0.0
+        );
+        // Path tier sits between body and no evidence.
+        let body = evidence(&[LexicalField::Body], false);
+        let body_q = single_cjk_evidence_quality('猫', "report.txt", "/p/report.txt", &body);
+        assert!(body_q > SINGLE_CJK_PATH_ONLY);
+    }
+
+    #[test]
+    fn single_cjk_evidence_quality_body_ocr_section_share_the_middle_tier() {
+        for field in [LexicalField::Body, LexicalField::Ocr, LexicalField::Section] {
+            let ev = evidence(&[field], false);
+            assert_eq!(
+                single_cjk_evidence_quality('猫', "report.txt", "/p/report.txt", &ev),
+                SINGLE_CJK_BODY,
+                "{field:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_cjk_evidence_quality_without_text_fields_falls_back_to_geometry() {
+        let ev = HitEvidence::default();
+        assert_eq!(
+            single_cjk_evidence_quality('猫', "report.txt", "/p/report.txt", &ev),
+            0.0
+        );
+        // Filter-only source tags are not lexical text evidence.
+        let ev = evidence(&[LexicalField::SourceImageSemantic], false);
+        assert_eq!(
+            single_cjk_evidence_quality('猫', "report.txt", "/p/report.txt", &ev),
+            0.0
+        );
+        let name = "柚子猫.mp4";
+        let path = "/p/柚子猫.mp4";
+        assert_eq!(
+            single_cjk_evidence_quality('猫', name, path, &ev),
+            single_cjk_quality('猫', name, path)
+        );
+    }
+
+    #[test]
+    fn single_cjk_rerank_orders_name_caption_body_and_path_tiers() {
+        let mut caption = hit(1, 1.0, "report.txt", false);
+        caption.1.4 = evidence(&[LexicalField::Body], true);
+
+        let mut name = hit(4, 1.0, "柚子猫.mp4", false);
+        name.1.2 = "/p/x/柚子猫.mp4".to_owned();
+        name.1.4 = evidence(&[LexicalField::Name], false);
+
+        let mut body = hit(2, 1.0, "report.txt", false);
+        body.1.4 = evidence(&[LexicalField::Ocr], false);
+
+        let mut path = hit(3, 1.0, "unrelated.mp4", false);
+        path.1.2 = "/p/猫乐多/unrelated.mp4".to_owned();
+        path.1.4 = evidence(&[LexicalField::Path], false);
+
+        let ranked = rerank_merged(vec![body, path, name, caption], "猫");
+        // Name leads, then caption, then body, then path. The tier is the
+        // primary sort key, so within-tier multipliers are not compared
+        // across tiers (a clean caption row may outscale a long name).
+        assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [4, 1, 2, 3]);
+    }
+
+    #[test]
+    fn single_cjk_rerank_never_scales_or_promotes_a_vector_only_row() {
+        // A semantic-recall row carries no lexical evidence in production,
+        // so the one-hanzi grader must neither rescale it nor let a stale
+        // evidence flag move it out of the vector tier.
+        let mut vector = hit(9, 0.9, "unrelated.bin", true);
+        vector.1.4 = evidence(&[LexicalField::Body], true);
+        let mut body = hit(1, 1.0, "report.txt", false);
+        body.1.4 = evidence(&[LexicalField::Ocr], false);
+        let ranked = rerank_single_cjk(vec![vector, body], '猫');
+        let vector_score = ranked.iter().find(|h| h.0 == 9).expect("vector row").1.0;
+        assert_eq!(vector_score, 0.9, "the fused score is left untouched");
+        assert_eq!(ranked[0].0, 1, "the lexical body row still leads");
+    }
+    #[test]
+    fn single_cjk_name_tier_beats_caption_tier_with_lower_base_score() {
+        // UAT 2026-11-19: caption-plane rows (video ASR / concept aliases)
+        // arrive with a larger fused base than a file named after the animal.
+        let mut caption = hit(1, 9.0, "clip.mp4", false);
+        caption.1.4 = evidence(&[LexicalField::Body], true);
+        let mut name = hit(2, 0.1, "猫.jpg", false);
+        name.1.2 = "/p/猫.jpg".to_owned();
+        name.1.4 = evidence(&[LexicalField::Name], false);
+        let ranked = rerank_single_cjk(vec![caption, name], '猫');
+        assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn single_cjk_tier_beats_a_larger_base_score_from_a_weaker_plane() {
+        // UAT 2026-11-19: ASR/OCR body rows arrive with a bigger fused base
+        // score than name rows, and a multiplier-only order let them outrank
+        // a file literally named after the character.
+        let mut name = hit(1, 0.2, "柚子猫.mp4", false);
+        name.1.2 = "/p/x/柚子猫.mp4".to_owned();
+        name.1.4 = evidence(&[LexicalField::Name], false);
+        let mut body = hit(2, 9.0, "clip.mp4", false);
+        body.1.4 = evidence(&[LexicalField::Body], false);
+        let ranked = rerank_single_cjk(vec![body, name], '猫');
+        assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn single_cjk_folder_row_without_fields_uses_name_tier() {
+        // Folded folder rows carry no matched-field vector; containment in
+        // the display name is the honest evidence they do have.
+        let mut folder = hit(1, 0.1, "猫乐多", false);
+        folder.1.2 = "/p/猫乐多/".to_owned();
+        let mut body = hit(2, 5.0, "clip.mp4", false);
+        body.1.4 = evidence(&[LexicalField::Body], false);
+        let ranked = rerank_single_cjk(vec![body, folder], '猫');
+        assert_eq!(ranked[0].0, 1);
+    }
+
+    #[test]
+    fn single_cjk_vector_row_outranks_path_only_row() {
+        let mut path = hit(1, 5.0, "unrelated.mp4", false);
+        path.1.2 = "/p/猫乐多/unrelated.mp4".to_owned();
+        path.1.4 = evidence(&[LexicalField::Path], false);
+        let vector = hit(2, 1.0, "photo.jpg", true);
+        let mut body = hit(3, 1.0, "clip.mp4", false);
+        body.1.4 = evidence(&[LexicalField::Body], false);
+        let ranked = rerank_single_cjk(vec![path, vector, body], '猫');
+        assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [3, 2, 1]);
     }
 }
