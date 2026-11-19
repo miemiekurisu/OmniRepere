@@ -80,6 +80,7 @@
 | KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | **已修复**（2026-11-18，采用方案 A，见同节） |
 | KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已记录（未修改） |
 | KI-2026-11-20-01 | 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only，未存储） | P1 | 已修复（2026-11-20，caption sidecar；加性存储，无需重索引） |
+| KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 修复中（2026-11-20，排名层 5 次提交仍未达标；证据归因修复待落地） |
 
 ---
 
@@ -4011,3 +4012,60 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
   - `cargo check -p ps-engine --all-targets --all-features` 通过；全量 `ps-engine --lib` 单线程 1241 passed。
 - 已知残余：sidecar 预算饱和时仅有 debug 日志，无用户可见信号（延后）。
 - 代码参考：`crates/ps-engine/src/captions.rs`、`crates/ps-engine/src/indexer.rs:2211`、`crates/ps-engine/src/lib.rs:7463`。
+
+## KI-2026-11-20-02 — 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中
+
+- 严重性：P1（用户可见的检索质量缺陷：核心查询形态给出明显无关结果）
+- 发现时间：2026-11-20（UAT 手工查询；用户原话「猫、狗，或者只有单个汉字的查询，非常不准确」）
+- 状态：**修复中**。排名层已连续改动 5 次提交（`9ddf031`、`8099d08`、`edbe72a`、`051ac45`、`b12a9f4`），现场复测仍未达标。
+
+### 现象（2026-11-20 03:3x CST，staging `ps.exe` built 03:24，HEAD `b12a9f4`）
+
+`ps.exe config.toml search 狗 --top-k 8`：
+
+```
+[file] #2956bad000b8cd29   0.0441 20240524_095057000_iOS.MOV   [正文] 另有 7 处匹配
+[file] #72bd4f75d344def1   0.0386 国产CD系列漂亮的伪娘...mp4    [正文] 另有 3 处匹配
+[file] #7087ada6dfef7876   0.0361 onlyfans...480p.mp4          [正文] 另有 7 处匹配
+[file] #68ceb50d40c1c135   0.0323 guochan2048.com-张思妮 (53).mp4
+...（其余 4 条同为成人视频 ASR 转录命中）
+```
+
+- 前 8 名全部是 ASR 转录正文命中；`E:\Pictures\上海野生动物园\DSC00910.JPG`（真实狗照）在 `--top-k 300` 才出现，分数 0.0080。
+- 这些视频的文件名/路径里确实含「狗」（如「小母狗」），但结果标注的是 `[正文]` 而非 `[名称]/[路径]`，证据归因本身也是错的。
+
+### 根因（代码证据）
+
+1. **三段来源标签不可读**：`crates/ps-search/src/tantivy_backend.rs:438-441` 的
+   `source_tag` 没有 `set_stored()`；`collect_hits`（`:1627-1683`）只能读到 name/path/extension/parent/ocr。
+   因此 `match_evidence_fields`（`:1496-1531`）在 `matched.is_empty()` 时一律 push `LexicalField::Body`，
+   无法区分 ASR / OCR / 图像语义。
+2. **正文层级高于路径与语义**：`crates/ps-engine/src/rerank.rs` 的 tier 顺序为
+   NAME(0) → CAPTION(1) → BODY(2) → NAME_WEAK(3) → VECTOR(4) → PATH(5) → BODY_WEAK(6)。
+   ASR 正文命中直接落在 BODY(2)，压过 VECTOR(4) 与 PATH(5)，即长视频转录里的任意一个「狗」字都能进前排。
+3. **timed-only 判定 fail-open**：`crates/ps-engine/src/lib.rs:6271-6317`
+   `content_timed_only_parents` 只依赖 timeline sidecar，缺 sidecar 时 `*state=false`；
+   实测 20,557 个已分析视频只有 709 个 segment map（timeline 1.38 MB），绝大多数走 fail-open，ASR 正文不会被降权。
+4. **caption 正文降权 fail-open**：`caption_body_demoted`（`:5990`）对 `len == 0 || len > 64 KiB` 一律返回 `false`，
+   长视频转录永不降权。
+5. **语义通道仍有门控**：`vector_min_similarity = 0.6` 使图像语义通道整批被挡住（见 KI-2026-11-09-07，待用户决策）。
+
+### 修复方向（未落地）
+
+- `source_asr` / `source_ocr` / `source_image_semantic` 增加 `set_stored()`，`collect_hits` 读出标签，
+  `match_evidence_fields` 暴露真实证据类型，再据此分层重排。
+- `content_timed_only_parents` 改为按证据判定（存在 `SourceAsr` 且无 `SourceOcr`/其它正文来源即 timed-only），
+  不再依赖 timeline sidecar。
+- `caption_body_demoted` 对超 64 KiB 正文改为有界首尾窗口探测（各 64 KiB），不再一刀切 fail-open。
+- 语义门控阈值需用户决策（KI-2026-11-09-07）。
+
+### 风险与验收
+
+- 风险：给既有字段加 `set_stored()` 属于 schema 属性变化。`apply_schema` 只校验槽位名、不校验 stored，
+  理论上旧索引可直接打开（旧文档读出的标签为空串），**但必须先实测现有 staging 索引不报 `VersionMismatch`、
+  不触发 `CODEC_VERSION` 升级、不要求重索引**；若必须升级则需用户确认。
+- 验收：`狗` / `猫` 的 top-20 中出现文件名或图像语义命中且排序靠前；真实照片类命中进入前 20；
+  ASR-only 命中不再占据前列；证据标签如实显示 `[名称]` / `[路径]` / `[正文(ASR)]`。
+- 代码参考：`crates/ps-search/src/tantivy_backend.rs:438`、`:1496`、`:1627`；`crates/ps-engine/src/rerank.rs`；
+  `crates/ps-engine/src/lib.rs:5990`、`:6271`。
+
