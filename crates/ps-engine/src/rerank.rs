@@ -52,9 +52,12 @@ const MAX_SUBSTRINGS: usize = 32;
 ///    not a word token, so a caption that literally describes `猫` is strong
 ///    evidence, but it never outranks a file that NAMES the thing.
 /// 3. `body`: OCR / ASR / document / section text matched.
-/// 4. `vector`: semantic recall with no lexical field.
-/// 5. `path`: only the containing folder name matched.
-/// 6. `none`: no comparable evidence.
+/// 4. `name_weak`: the name only contains the hanzi inside a long marketing
+///    or collection title (`麻豆猫爪传媒555...`). It is a title, not a topic,
+///    and must sit below real captions and real body text.
+/// 5. `vector`: semantic recall with no lexical field.
+/// 6. `path`: only the containing folder name matched.
+/// 7. `none`: no comparable evidence.
 ///
 /// Inside a tier the row is scaled by a MULTIPLIER, not an additive bonus:
 /// RRF rank steps are ~1e-4, so a small additive term cannot separate rows
@@ -79,6 +82,10 @@ const SINGLE_CJK_SEMANTIC: f64 = 0.85;
 /// Evidence tier: body/OCR/section text matched, but it is not a caption
 /// (document body, ASR, OCR). Real content, weaker than a targeted caption.
 const SINGLE_CJK_BODY: f64 = 0.45;
+/// Within-tier quality for a row whose body/OCR mention is proven noise.
+/// The tier already sinks it; the low multiplier keeps every such row below
+/// any honest row of the same tier if tier assignment ever changes.
+const SINGLE_CJK_NOISE: f64 = 0.05;
 /// Single-hanzi evidence tiers, strongest first. A one-hanzi query has no
 /// token weighting that could compare a caption row against a name row, and
 /// the fused base score depends on WHICH plane matched (a body-only row can
@@ -89,9 +96,20 @@ const SINGLE_CJK_BODY: f64 = 0.45;
 const SINGLE_CJK_TIER_NAME: u8 = 0;
 const SINGLE_CJK_TIER_CAPTION: u8 = 1;
 const SINGLE_CJK_TIER_BODY: u8 = 2;
-const SINGLE_CJK_TIER_VECTOR: u8 = 3;
-const SINGLE_CJK_TIER_PATH: u8 = 4;
-const SINGLE_CJK_TIER_NONE: u8 = 5;
+/// A name that merely CONTAINS the hanzi inside a long marketing or
+/// collection title (`麻豆猫爪传媒555...`, `国产CD系列...猫儿...`). It is not
+/// evidence about the query topic, so it ranks below a verified caption and
+/// below real body text. UAT 2026-11-19: these titles filled the first page
+/// of a `猫` query while the actual cat photos started at #18.
+const SINGLE_CJK_TIER_NAME_WEAK: u8 = 3;
+const SINGLE_CJK_TIER_VECTOR: u8 = 4;
+const SINGLE_CJK_TIER_PATH: u8 = 5;
+/// The body/OCR match is proven noise: a PicoDet alias row
+/// (`cat 猫 0.58`), or the character only occurs inside a denylisted
+/// compound such as 熊猫. Ranked below real evidence, including a bare
+/// folder-name hit, so detector false positives cannot occupy the head.
+const SINGLE_CJK_TIER_NOISE: u8 = 6;
+const SINGLE_CJK_TIER_NONE: u8 = 7;
 
 /// Lowercase tokenization: ASCII alphanumeric runs are words, CJK chars
 /// are single-word units. Deterministic, allocation-bounded via caps.
@@ -182,6 +200,81 @@ pub(crate) fn single_cjk_char(query: &str) -> Option<char> {
     Some(ch)
 }
 
+/// Compounds whose shared character does not denote the subject the user
+/// typed. A one-hanzi query matches the character anywhere, so 熊猫 (panda)
+/// and 热狗 (hot dog) would otherwise be indistinguishable from 猫 (cat) and
+/// 狗 (dog). The table is deliberately tiny and bounded: it fixes the
+/// high-frequency cases without a Chinese word segmenter, and every entry is
+/// a whole word that never means the animal on its own.
+///
+/// Entries are `(character, required_prefix, required_suffix)`; either side
+/// may be empty. Only the exact adjacency is suppressed, so 熊猫和猫 still
+/// counts through its free-standing 猫.
+const SINGLE_CJK_COMPOUND_DENYLIST: &[(char, &str, &str)] = &[
+    ('猫', "熊", ""),   // 熊猫 / 大熊猫
+    ('猫', "", "熊"),   // 猫熊 (panda's older name)
+    ('猫', "", "头鹰"), // 猫头鹰 (owl)
+    ('猫', "", "腻"),   // 猫腻 (idiom)
+    // Costume / brand / character compounds: 猫耳 and 猫娘 describe a
+    // person wearing cat accessories, 猫爪 and 猫七 are brand or studio
+    // names, 猫属性 is internet slang. None of them is a photograph of a
+    // cat, and UAT 2026-11-19 showed they flood a `猫` query.
+    ('猫', "", "耳"),
+    ('猫', "", "娘"),
+    ('猫', "", "女"),
+    ('猫', "", "爪"),
+    ('猫', "", "尾巴"),
+    ('猫', "", "头套"),
+    ('猫', "", "属性"),
+    ('狗', "热", ""),   // 热狗 (hot dog)
+    ('狗', "", "仔队"), // 狗仔队 (paparazzi)
+    ('狗', "", "血"),   // 狗血 (idiom)
+    // Abusive / adult compounds: the person is called a dog, there is no
+    // dog in the file. These names filled a `狗` query (UAT 2026-11-19).
+    ('狗', "母", ""),   // 母狗 / 小母狗 / 母狗肉便器
+    ('狗', "", "娘"),   // 狗娘养的
+    ('狗', "", "日"),   // 狗日的
+    ('狗', "", "屁"),   // 狗屁
+    ('狗', "", "男女"), // 狗男女
+    ('狗', "", "东西"), // 狗东西
+    ('狗', "", "腿子"), // 狗腿子
+    ('狗', "", "杂种"), // 狗杂种
+    ('狗', "", "崽子"), // 狗崽子
+    ('狗', "走", ""),   // 走狗
+    ('狗', "骚", ""),   // 骚狗 / 大骚狗
+];
+
+/// Is the occurrence of `ch` starting at byte `index` part of a denylisted
+/// compound? `index` must be a char boundary where `ch` starts; callers get
+/// it from `find`/`char_indices`, so the check re-slices only at boundaries.
+fn char_occurrence_suppressed(text: &str, index: usize, ch: char) -> bool {
+    SINGLE_CJK_COMPOUND_DENYLIST
+        .iter()
+        .any(|(entry, prefix, suffix)| {
+            *entry == ch
+                && ((!prefix.is_empty() && text[..index].ends_with(prefix))
+                    || (!suffix.is_empty() && text[index + ch.len_utf8()..].starts_with(suffix)))
+        })
+}
+
+/// Does `text` contain `ch` at least once outside a denylisted compound?
+///
+/// Empty text, a missing character and compound-only text are all `false`.
+/// The scan is linear in `text` and allocation-free; the denylist is a fixed
+/// table, so the work per occurrence is constant.
+#[must_use]
+pub(crate) fn has_free_char_occurrence(text: &str, ch: char) -> bool {
+    let mut from = 0usize;
+    while let Some(relative) = text[from..].find(ch) {
+        let index = from + relative;
+        if !char_occurrence_suppressed(text, index, ch) {
+            return true;
+        }
+        from = index + ch.len_utf8();
+    }
+    false
+}
+
 /// Fraction of CJK chars delimited by a real whitespace neighbour on BOTH
 /// sides. A normal Chinese title has none (`复旦大学 专利...` keeps 学 next
 /// to 大); space-gridded rename/OCR debris (`國 産 TS系 列 高 顔 値 ...`) is
@@ -216,8 +309,8 @@ fn fragmentation_ratio(name: &str) -> f64 {
 fn single_cjk_quality(ch: char, name: &str, path: &str) -> f64 {
     let mut occurrences = 0usize;
     let mut first_index = None;
-    for (index, candidate) in name.chars().enumerate() {
-        if candidate == ch {
+    for (index, (byte_index, candidate)) in name.char_indices().enumerate() {
+        if candidate == ch && !char_occurrence_suppressed(name, byte_index, ch) {
             occurrences += 1;
             if first_index.is_none() {
                 first_index = Some(index);
@@ -225,7 +318,7 @@ fn single_cjk_quality(ch: char, name: &str, path: &str) -> f64 {
         }
     }
     let Some(first) = first_index else {
-        return if path.contains(ch) {
+        return if has_free_char_occurrence(path, ch) {
             SINGLE_CJK_PATH_ONLY
         } else {
             0.0
@@ -237,6 +330,80 @@ fn single_cjk_quality(ch: char, name: &str, path: &str) -> f64 {
     let repeats = (occurrences as f64).min(3.0) / 3.0;
     let cleanliness = 1.0 - fragmentation_ratio(name);
     (0.40 * position + 0.30 * shortness + 0.12 * repeats + 0.18 * cleanliness).clamp(0.0, 1.0)
+}
+
+/// Longest name (in CJK-and-neighbour units) that still reads as a topic
+/// label rather than a marketing sentence. `偶们家可爱的狗狗~` (8) and
+/// `这样坐着猫猫好爽` (8) stay inside; a shelf title with a cast list and a
+/// resolution tag does not.
+const SINGLE_CJK_STRONG_NAME_LIMIT: usize = 12;
+
+/// Marketing / collection / download-site vocabulary. A name that contains
+/// any of these is a title, not a statement that the file is the thing. The
+/// list is deliberately short and high precision: it is checked only for
+/// single-hanzi queries and only to move a row from the name tier to the
+/// weak-name tier, never to drop it.
+const SINGLE_CJK_WEAK_NAME_TOKENS: &[&str] = &[
+    "传媒",
+    "工作室",
+    "出品",
+    "系列",
+    "合集",
+    "合辑",
+    "专辑",
+    "官网",
+    "独家",
+    "精品",
+    "首发",
+    "补发",
+    "高清",
+    "无水印",
+    "原版",
+    "私拍",
+    "写真",
+    "图包",
+    "套图",
+    "福利",
+    "网红",
+    "会员",
+    "完整版",
+    "极品",
+    "直播",
+    "推特",
+    "电报",
+    "俱乐部",
+    ".com",
+    "www.",
+    "http",
+    "2048",
+    "jav",
+    "onlyfans",
+];
+
+/// CJK-and-neighbour character count, matching `tokens_of`'s floor. Full
+/// width punctuation is counted too; it only makes a shelf title longer.
+fn cjk_like_char_count(text: &str) -> usize {
+    text.chars().filter(|ch| (*ch as u32) >= 0x2E80).count()
+}
+
+/// Is a free occurrence of `ch` inside `name` a topic label the user would
+/// recognise? Short names and names without marketing vocabulary qualify.
+/// The check is allocation-free apart from one bounded ASCII lowercase copy.
+pub(crate) fn single_cjk_name_is_strong(name: &str, ch: char) -> bool {
+    if !has_free_char_occurrence(name, ch) {
+        return false;
+    }
+    if cjk_like_char_count(name) > SINGLE_CJK_STRONG_NAME_LIMIT {
+        return false;
+    }
+    let ascii_lower = name.to_ascii_lowercase();
+    !SINGLE_CJK_WEAK_NAME_TOKENS.iter().any(|token| {
+        if token.is_ascii() {
+            ascii_lower.contains(token)
+        } else {
+            name.contains(token)
+        }
+    })
 }
 
 fn query_features(query: &str) -> QueryFeatures {
@@ -318,6 +485,88 @@ pub(crate) fn rerank_merged(merged: Vec<MergedHit>, query: &str) -> Vec<MergedHi
     merged
 }
 
+/// Order a window exactly as [`rerank_merged`] would, WITHOUT rewriting any
+/// score.
+///
+/// Every truncation site (the lexical core head, both semantic fusion legs,
+/// the lane fetch) cuts the window BEFORE the final rerank runs. A plain
+/// score sort there re-derives the raw RRF order and can drop the very rows
+/// the rerank would have promoted (UAT 2026-11-19: a `猫`/`狗` name hit fell
+/// out of the window while body/caption noise stayed). This is the rerank
+/// comparator computed on the fly, so every intermediate cut keeps the same
+/// head; the final `rerank_merged` stays the only score rewrite, which is
+/// what keeps the whole chain free of double-applied bonuses.
+pub(crate) fn sort_window(merged: &mut Vec<MergedHit>, query: &str) {
+    if let Some(ch) = single_cjk_char(query) {
+        sort_window_single_cjk(merged, ch);
+        return;
+    }
+    let anchor = merged.iter().map(|hit| hit.1.0).fold(0.0f64, f64::max);
+    if anchor <= 0.0 {
+        sort_merged(merged);
+        return;
+    }
+    let features = query_features(query);
+    if features.tokens.is_empty() && features.extension.is_none() && features.substrings.is_empty()
+    {
+        sort_merged(merged);
+        return;
+    }
+    let mut keyed: Vec<(f64, u64, MergedHit)> = Vec::with_capacity(merged.len());
+    for hit in merged.drain(..) {
+        let effective = if hit.1.3 {
+            hit.1.0
+        } else {
+            hit.1.0 + name_bonus(&features, name_view(hit.1.1.as_str())) * anchor
+        };
+        keyed.push((effective, hit.0, hit));
+    }
+    keyed.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    *merged = keyed.into_iter().map(|(_, _, hit)| hit).collect();
+}
+
+/// Single-hanzi half of [`sort_window`]: tier first, then the same
+/// floor-plus-slope weighting `rerank_single_cjk` stores, then object id.
+fn sort_window_single_cjk(merged: &mut Vec<MergedHit>, ch: char) {
+    let anchor = merged.iter().map(|hit| hit.1.0).fold(0.0f64, f64::max);
+    if anchor <= 0.0 {
+        sort_merged(merged);
+        return;
+    }
+    let mut keyed: Vec<(u8, f64, u64, MergedHit)> = Vec::with_capacity(merged.len());
+    for hit in merged.drain(..) {
+        let tier = single_cjk_tier(
+            ch,
+            name_view(hit.1.1.as_str()),
+            hit.1.2.as_str(),
+            hit.1.3,
+            &hit.1.4,
+        );
+        let effective = if hit.1.3 {
+            hit.1.0
+        } else {
+            let quality = single_cjk_evidence_quality(
+                ch,
+                name_view(hit.1.1.as_str()),
+                hit.1.2.as_str(),
+                &hit.1.4,
+            );
+            hit.1.0 * (SINGLE_CJK_FLOOR + SINGLE_CJK_SLOPE * quality)
+        };
+        keyed.push((tier, effective, hit.0, hit));
+    }
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    *merged = keyed.into_iter().map(|(_, _, _, hit)| hit).collect();
+}
+
 /// Within-tier quality for a single-hanzi query. [`single_cjk_tier`]
 /// decides WHICH rows lead; this grader decides how far a row rises inside
 /// its own tier, from name geometry (position, length, repeats, cleanliness),
@@ -332,6 +581,9 @@ fn single_cjk_evidence_quality(ch: char, name: &str, path: &str, evidence: &HitE
     }
     if evidence.fields.contains(&LexicalField::Name) {
         return geometric;
+    }
+    if evidence.body_noise_only {
+        return SINGLE_CJK_NOISE;
     }
     // Keep the same order as `single_cjk_tier`: a row that matched both
     // body and path text is body-tier and must keep the body weight.
@@ -355,13 +607,14 @@ fn single_cjk_evidence_quality(ch: char, name: &str, path: &str, evidence: &HitE
 
 /// Primary single-hanzi sort key: WHY the row matched, strongest first.
 ///
-/// `name` is the display name itself; `caption` is a verified VLM caption for
-/// this character; `body` is OCR/ASR/document text; `vector` is semantic
-/// recall with no lexical field; `path` is only the containing folder name;
-/// `none` is a row with no comparable evidence. A name hit is checked by
-/// containment rather than by the matched-field tag, so a folded folder row
-/// (which carries no field vector) still lands in its honest tier. A row that
-/// matches BOTH a name and a caption stays in the name tier.
+/// `name` is a short, topic-like display name; `caption` is a verified VLM
+/// caption for this character; `body` is OCR/ASR/document text; `name_weak`
+/// is a long marketing/collection title that merely contains the hanzi;
+/// `vector` is semantic recall with no lexical field; `path` is only the
+/// containing folder name; `none` is a row with no comparable evidence. A
+/// name hit is checked by containment rather than by the matched-field tag,
+/// so a folded folder row (which carries no field vector) still lands in its
+/// honest tier.
 fn single_cjk_tier(
     ch: char,
     name: &str,
@@ -375,10 +628,12 @@ fn single_cjk_tier(
     if vector_only {
         return SINGLE_CJK_TIER_VECTOR;
     }
-    // Name before caption: a row that names the character is the strongest
-    // one-hanzi evidence, while the caption plane also carries video ASR and
-    // PicoDet alias noise for the same field (UAT 2026-11-19).
-    if name.contains(ch) {
+    let name_free = has_free_char_occurrence(name, ch);
+    // A short name that contains the character is the strongest one-hanzi
+    // evidence. Long marketing titles are not: `麻豆猫爪传媒555...` is a
+    // brand plus a shelf of unrelated words, and treating it as a topic
+    // label buried every real cat photo in UAT 2026-11-19.
+    if name_free && single_cjk_name_is_strong(name, ch) {
         return SINGLE_CJK_TIER_NAME;
     }
     if evidence.semantic_caption {
@@ -390,9 +645,30 @@ fn single_cjk_tier(
             LexicalField::Body | LexicalField::Ocr | LexicalField::Section
         )
     }) {
+        if evidence.body_noise_only {
+            // The text match was an alias row or a compound, but an honest
+            // name still earns its (weak) tier and a folder name keeps PATH.
+            if name_free {
+                return SINGLE_CJK_TIER_NAME_WEAK;
+            }
+            return if has_free_char_occurrence(path, ch) {
+                SINGLE_CJK_TIER_PATH
+            } else {
+                SINGLE_CJK_TIER_NOISE
+            };
+        }
         return SINGLE_CJK_TIER_BODY;
     }
-    if evidence.fields.contains(&LexicalField::Path) || path.contains(ch) {
+    if name_free {
+        return SINGLE_CJK_TIER_NAME_WEAK;
+    }
+    // A `Path` field tag only says the stored path tokenized to the query
+    // character. It does NOT say the folder name mentions the thing: the
+    // UAT `狗` probe surfaced `...肛交土豪调教性奴小母狗` folders whose only
+    // occurrence is the denylisted `母狗` compound, while the real
+    // `偶们家可爱的狗狗~` folder sat below them. Path evidence must be as
+    // honest as name evidence, so the free-occurrence test decides.
+    if has_free_char_occurrence(path, ch) {
         return SINGLE_CJK_TIER_PATH;
     }
     SINGLE_CJK_TIER_NONE
@@ -995,5 +1271,332 @@ mod tests {
         body.1.4 = evidence(&[LexicalField::Body], false);
         let ranked = rerank_single_cjk(vec![path, vector, body], '猫');
         assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [3, 2, 1]);
+    }
+
+    fn noise_evidence(fields: &[LexicalField]) -> HitEvidence {
+        HitEvidence {
+            fields: fields.to_vec(),
+            body_noise_only: true,
+            ..HitEvidence::default()
+        }
+    }
+
+    #[test]
+    fn has_free_char_occurrence_rejects_denylisted_compounds() {
+        assert!(!has_free_char_occurrence("", '猫'));
+        assert!(!has_free_char_occurrence("一只狗", '猫'));
+        assert!(!has_free_char_occurrence("熊猫", '猫'));
+        assert!(!has_free_char_occurrence("大熊猫", '猫'));
+        assert!(!has_free_char_occurrence("猫熊", '猫'));
+        assert!(!has_free_char_occurrence("猫头鹰", '猫'));
+        assert!(!has_free_char_occurrence("猫腻", '猫'));
+        assert!(!has_free_char_occurrence("猫耳", '猫'));
+        assert!(!has_free_char_occurrence("猫娘", '猫'));
+        assert!(!has_free_char_occurrence("猫爪杯", '猫'));
+        assert!(!has_free_char_occurrence("猫尾巴", '猫'));
+        assert!(!has_free_char_occurrence("猫属性", '猫'));
+        assert!(!has_free_char_occurrence("热狗", '狗'));
+        assert!(!has_free_char_occurrence("狗仔队", '狗'));
+        assert!(!has_free_char_occurrence("狗血", '狗'));
+        assert!(!has_free_char_occurrence("母狗", '狗'));
+        assert!(!has_free_char_occurrence("小母狗", '狗'));
+        assert!(!has_free_char_occurrence("大骚狗", '狗'));
+        assert!(!has_free_char_occurrence("狗娘养的", '狗'));
+        assert!(!has_free_char_occurrence("狗日的", '狗'));
+        assert!(!has_free_char_occurrence("狗男女", '狗'));
+        assert!(!has_free_char_occurrence("走狗", '狗'));
+        assert!(has_free_char_occurrence("两只猫", '猫'));
+        assert!(has_free_char_occurrence("猫猫", '猫'));
+        assert!(has_free_char_occurrence("猫咪", '猫'));
+        assert!(has_free_char_occurrence("猫和老鼠", '猫'));
+        assert!(has_free_char_occurrence("猫砂", '猫'));
+        assert!(has_free_char_occurrence("大熊猫和猫", '猫'));
+        assert!(has_free_char_occurrence("一只狗", '狗'));
+        assert!(has_free_char_occurrence("狗狗", '狗'));
+        assert!(has_free_char_occurrence("我家狗子", '狗'));
+        assert!(has_free_char_occurrence("热狗和狗", '狗'));
+    }
+
+    #[test]
+    fn single_cjk_name_strength_boundaries() {
+        // Short topic names are strong.
+        assert!(single_cjk_name_is_strong("猫.jpg", '猫'));
+        assert!(single_cjk_name_is_strong("猫咪.jpg", '猫'));
+        assert!(single_cjk_name_is_strong("偶们家可爱的狗狗~", '狗'));
+        assert!(single_cjk_name_is_strong("两只猫.mp4", '猫'));
+        // Marketing / collection titles are weak even when short.
+        assert!(!single_cjk_name_is_strong("猫系列.jpg", '猫'));
+        assert!(!single_cjk_name_is_strong("柚子猫工作室", '猫'));
+        // A name without a free occurrence is never strong.
+        assert!(!single_cjk_name_is_strong("熊猫.jpg", '猫'));
+        assert!(!single_cjk_name_is_strong("report.txt", '猫'));
+        // Length boundary: 12 CJK units stay strong, 13 do not.
+        let twelve = format!("猫{}", "中".repeat(11));
+        let thirteen = format!("猫{}", "中".repeat(12));
+        assert_eq!(cjk_like_char_count(&twelve), 12);
+        assert!(single_cjk_name_is_strong(&twelve, '猫'));
+        assert_eq!(cjk_like_char_count(&thirteen), 13);
+        assert!(!single_cjk_name_is_strong(&thirteen, '猫'));
+        // ASCII site vocabulary is matched case-insensitively.
+        assert!(!single_cjk_name_is_strong("猫.GC2048.COM.mp4", '猫'));
+    }
+
+    #[test]
+    fn single_cjk_long_marketing_name_is_weak_not_name() {
+        let weak = evidence(&[LexicalField::Name], false);
+        // The only 猫 in this brand title is the suppressed compound 猫爪,
+        // so the row has no free occurrence and no honest tier at all.
+        assert_eq!(
+            single_cjk_tier(
+                '猫',
+                "麻豆猫爪传媒555.【国产 剧情】正宫与小三拉拉游戏2.TS",
+                "/p/麻豆/猫爪传媒555.TS",
+                false,
+                &weak
+            ),
+            SINGLE_CJK_TIER_NONE
+        );
+        // A free occurrence inside a marketing title is a weak name, not a
+        // topic label, even when the name is short.
+        assert_eq!(
+            single_cjk_tier('猫', "柚子猫工作室独家出品", "/p/a.mp4", false, &weak),
+            SINGLE_CJK_TIER_NAME_WEAK
+        );
+        // A long plain name (13 CJK units) is a weak name as well.
+        let long_plain = format!("猫{}", "中".repeat(12));
+        assert_eq!(
+            single_cjk_tier('猫', &long_plain, "/p/a.mp4", false, &weak),
+            SINGLE_CJK_TIER_NAME_WEAK
+        );
+        assert_eq!(
+            single_cjk_tier(
+                '猫',
+                "国产CD系列清纯美娇娘猫儿慰菊飞机杯自慰 双重享受爽的呻吟不断.mp4",
+                "/p/a.mp4",
+                false,
+                &weak
+            ),
+            SINGLE_CJK_TIER_NAME_WEAK
+        );
+        // The real dog folder is a topic label and keeps the strong tier.
+        assert_eq!(
+            single_cjk_tier(
+                '狗',
+                "偶们家可爱的狗狗~",
+                "/p/偶们家可爱的狗狗~/",
+                false,
+                &HitEvidence::default()
+            ),
+            SINGLE_CJK_TIER_NAME
+        );
+    }
+
+    #[test]
+    fn single_cjk_caption_and_body_outrank_a_weak_name() {
+        let mut weak_name = hit(
+            1,
+            9.0,
+            "麻豆猫爪传媒555.【国产 剧情】正宫与小三拉拉游戏2.TS",
+            false,
+        );
+        weak_name.1.2 = "/p/麻豆/x.TS".to_owned();
+        weak_name.1.4 = evidence(&[LexicalField::Name], false);
+
+        let mut caption = hit(2, 0.1, "20240117_003018000_iOS.jpg", false);
+        caption.1.2 = "/p/本机照片/x.jpg".to_owned();
+        caption.1.4 = evidence(&[LexicalField::Body], true);
+
+        let mut body = hit(3, 0.1, "note.txt", false);
+        body.1.2 = "/p/note.txt".to_owned();
+        body.1.4 = evidence(&[LexicalField::Body], false);
+
+        let ranked = rerank_single_cjk(vec![weak_name, caption, body], '猫');
+        assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [2, 3, 1]);
+    }
+
+    #[test]
+    fn single_cjk_compound_only_adult_name_falls_to_none() {
+        // 母狗 is not a dog, and neither the name nor the folder may claim a
+        // name/path tier. The row survives (never dropped) at the bottom.
+        let mut hit_row = hit(1, 9.0, "小母狗 高潮抽搐.mp4", false);
+        hit_row.1.2 = "/p/91先生/小母狗 高潮抽搐/x.mp4".to_owned();
+        hit_row.1.4 = evidence(&[LexicalField::Name, LexicalField::Path], false);
+        let mut dog = hit(2, 0.1, "偶们家可爱的狗狗~", false);
+        dog.1.2 = "/p/偶们家可爱的狗狗~/".to_owned();
+        let ranked = rerank_single_cjk(vec![hit_row, dog], '狗');
+        assert_eq!(ranked[0].0, 2);
+        assert_eq!(ranked.len(), 2);
+    }
+
+    #[test]
+    fn single_cjk_compound_only_name_never_claims_the_name_tier() {
+        // UAT 2026-11-19: a photo literally named 大熊猫.jpg used to lead a
+        // 猫 query by name containment.
+        let mut panda = hit(1, 9.0, "大熊猫.jpg", false);
+        panda.1.2 = "/p/大熊猫.jpg".to_owned();
+        panda.1.4 = evidence(&[LexicalField::Name], false);
+        let mut owl = hit(2, 8.0, "猫头鹰.jpg", false);
+        owl.1.2 = "/p/猫头鹰.jpg".to_owned();
+        owl.1.4 = evidence(&[LexicalField::Name], false);
+        let mut cat = hit(3, 0.1, "猫.jpg", false);
+        cat.1.2 = "/p/猫.jpg".to_owned();
+        cat.1.4 = evidence(&[LexicalField::Name], false);
+        let ranked = rerank_single_cjk(vec![panda, owl, cat], '猫');
+        assert_eq!(ranked[0].0, 3, "only a free 猫 name is the name tier");
+        assert_eq!(
+            single_cjk_tier(
+                '猫',
+                "大熊猫.jpg",
+                "/p/大熊猫.jpg",
+                false,
+                &evidence(&[LexicalField::Name], false)
+            ),
+            SINGLE_CJK_TIER_NONE
+        );
+    }
+
+    #[test]
+    fn single_cjk_tiers_rank_alias_noise_last_but_keep_a_free_path() {
+        let alias = noise_evidence(&[LexicalField::Body]);
+        assert_eq!(
+            single_cjk_tier('猫', "photo.jpg", "/p/a/photo.jpg", false, &alias),
+            SINGLE_CJK_TIER_NOISE
+        );
+        let alias_with_path = noise_evidence(&[LexicalField::Body, LexicalField::Path]);
+        assert_eq!(
+            single_cjk_tier(
+                '猫',
+                "photo.jpg",
+                "/p/猫乐多/photo.jpg",
+                false,
+                &alias_with_path
+            ),
+            SINGLE_CJK_TIER_PATH
+        );
+        let caption = evidence(&[LexicalField::Body], true);
+        assert_eq!(
+            single_cjk_tier('猫', "photo.jpg", "/p/a/photo.jpg", false, &caption),
+            SINGLE_CJK_TIER_CAPTION
+        );
+        let real_body = evidence(&[LexicalField::Body], false);
+        assert_eq!(
+            single_cjk_tier('猫', "photo.jpg", "/p/a/photo.jpg", false, &real_body),
+            SINGLE_CJK_TIER_BODY
+        );
+    }
+
+    #[test]
+    fn single_cjk_path_tier_rejects_a_denylisted_folder_compound() {
+        // UAT 2026-11-19 `狗` probe: `...肛交土豪调教性奴小母狗` folders
+        // ranked above `偶们家可爱的狗狗~`. The Path field tag alone must not
+        // earn PATH when the only occurrence is the `母狗` compound.
+        let path_only = evidence(&[LexicalField::Path], false);
+        assert_eq!(
+            single_cjk_tier(
+                '狗',
+                "a.mp4",
+                "/z/085-推特女神小母狗/a.mp4",
+                false,
+                &path_only
+            ),
+            SINGLE_CJK_TIER_NONE
+        );
+        assert_eq!(
+            single_cjk_tier(
+                '狗',
+                "a.jpg",
+                "/z/偶们家可爱的狗狗~/a.jpg",
+                false,
+                &path_only
+            ),
+            SINGLE_CJK_TIER_PATH
+        );
+    }
+
+    #[test]
+    fn single_cjk_alias_noise_body_falls_below_a_real_folder_path() {
+        let mut noise = hit(1, 9.0, "IMG_20151224.jpg", false);
+        noise.1.2 = "/p/相机/IMG_20151224.jpg".to_owned();
+        noise.1.4 = noise_evidence(&[LexicalField::Body]);
+        let mut path = hit(2, 0.1, "unrelated.mp4", false);
+        path.1.2 = "/p/猫乐多/unrelated.mp4".to_owned();
+        path.1.4 = evidence(&[LexicalField::Path], false);
+        let ranked = rerank_single_cjk(vec![noise, path], '猫');
+        assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn single_cjk_evidence_quality_marks_alias_noise_at_the_floor() {
+        let alias = noise_evidence(&[LexicalField::Body]);
+        assert_eq!(
+            single_cjk_evidence_quality('猫', "photo.jpg", "/p/photo.jpg", &alias),
+            SINGLE_CJK_NOISE
+        );
+        // A stale noise flag must never sink real name evidence.
+        let named = HitEvidence {
+            fields: vec![LexicalField::Name],
+            body_noise_only: true,
+            ..HitEvidence::default()
+        };
+        assert!(
+            single_cjk_evidence_quality('猫', "猫.jpg", "/p/猫.jpg", &named) > SINGLE_CJK_NOISE
+        );
+    }
+
+    #[test]
+    fn sort_window_orders_like_rerank_without_rewriting_scores() {
+        // Every truncation site calls `sort_window` before the final
+        // `rerank_merged`. It must produce the head the rerank would keep
+        // while leaving the fused base untouched (one score rewrite only).
+        let mut merged = vec![
+            hit(1, 9.0, "clip.mp4", false),
+            hit(2, 0.4, "猫.jpg", false),
+            hit(3, 0.5, "unrelated.mp4", false),
+        ];
+        merged[0].1.4 = noise_evidence(&[LexicalField::Body]);
+        merged[1].1.2 = "/p/猫.jpg".to_owned();
+        merged[1].1.4 = evidence(&[LexicalField::Name], false);
+        merged[2].1.2 = "/p/猫乐多/unrelated.mp4".to_owned();
+        merged[2].1.4 = evidence(&[LexicalField::Path], false);
+        let before: std::collections::HashMap<u64, f64> =
+            merged.iter().map(|row| (row.0, row.1.0)).collect();
+
+        sort_window(&mut merged, "猫");
+        let after: std::collections::HashMap<u64, f64> =
+            merged.iter().map(|row| (row.0, row.1.0)).collect();
+        assert_eq!(before, after, "sort_window must not rewrite any score");
+        assert_eq!(
+            merged.iter().map(|row| row.0).collect::<Vec<_>>(),
+            [2, 3, 1],
+            "name tier, then a real folder path, then proven alias noise"
+        );
+    }
+
+    #[test]
+    fn sort_window_multi_word_matches_rerank_merged_order() {
+        let merged = vec![
+            hit(7, 1.0, "report-body", false),
+            hit(4, 0.9, "quarterly-report.docx", false),
+            hit(9, 1.1, "other.docx", true),
+        ];
+        let mut window = merged.clone();
+        sort_window(&mut window, "quarterly report");
+        let reranked = rerank_merged(merged, "quarterly report");
+        assert_eq!(
+            window.iter().map(|row| row.0).collect::<Vec<_>>(),
+            reranked.iter().map(|row| row.0).collect::<Vec<_>>(),
+            "intermediate cuts must keep the final rerank head"
+        );
+    }
+
+    #[test]
+    fn sort_window_zero_anchor_and_empty_query_fall_back_to_plain_sort() {
+        let mut zero = vec![hit(2, 0.0, "猫.jpg", false), hit(1, 0.0, "b.jpg", false)];
+        sort_window(&mut zero, "猫");
+        assert_eq!(zero.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 2]);
+
+        let mut empty = vec![hit(9, 1.0, "x", false), hit(3, 1.0, "x", false)];
+        sort_window(&mut empty, "   ");
+        assert_eq!(empty.iter().map(|row| row.0).collect::<Vec<_>>(), [3, 9]);
     }
 }

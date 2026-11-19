@@ -165,6 +165,16 @@ pub fn fold_path_only_hits(hits: Vec<SearchHit>, query: &str, requested: usize) 
     let Some(leaves) = folder_query_leaves(query) else {
         return hits;
     };
+    // A one-hanzi query folds only folders whose name is a STRONG topic
+    // label. `...小母狗` tokenizes to `狗`, so the lexical plane admits it,
+    // but the occurrence is the denylisted `母狗` compound; folding it would
+    // hand it the folder-first partition and bury the real
+    // `偶们家可爱的狗狗~` directory (UAT 2026-11-19). The same applies to
+    // long marketing titles (`冷艳女友系长腿小猫咪CD「猫乐多」...`,
+    // `猫七工作室`): they are shelf names, not the thing itself. Filtering
+    // here keeps the child file rows, which `rerank` then demotes, instead of
+    // inventing a folder row the rerank never sees.
+    let single_cjk = crate::rerank::single_cjk_char(query);
     let mut out: Vec<SearchHit> = Vec::with_capacity(hits.len());
     let mut slots: HashMap<PathBuf, usize> = HashMap::new();
     for hit in hits {
@@ -182,6 +192,10 @@ pub fn fold_path_only_hits(hits: Vec<SearchHit>, query: &str, requested: usize) 
             out.push(hit);
             continue;
         };
+        if single_cjk.is_some_and(|ch| !crate::rerank::single_cjk_name_is_strong(&name, ch)) {
+            out.push(hit);
+            continue;
+        }
         if let Some(slot) = slots.get(&dir).copied() {
             // The best child score keeps the folder row where the strongest
             // of its files would have ranked.
@@ -516,5 +530,47 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(!component_matches_leaf(&component, &leaf("a")));
+    }
+
+    #[test]
+    fn single_hanzi_fold_skips_a_denylisted_folder_compound() {
+        // `小母狗` satisfies the lexical `狗` token, but the occurrence is the
+        // denylisted adult compound. Folding it would create a folder row the
+        // single-hanzi rerank never sees, and the folder-first partition
+        // would put it above a real dog directory.
+        let out = fold_path_only_hits(hits(&[("/lib/085-推特女神小母狗/a.mp4", 9.0)]), "狗", 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "file", "no folder row for compound debris");
+    }
+
+    #[test]
+    fn single_hanzi_fold_keeps_a_real_dog_folder() {
+        let out = fold_path_only_hits(hits(&[("/lib/偶们家可爱的狗狗~/a.jpg", 1.0)]), "狗", 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "folder");
+        assert_eq!(out[0].name, "偶们家可爱的狗狗~");
+    }
+
+    #[test]
+    fn single_hanzi_fold_skips_a_long_marketing_folder() {
+        // A marketing shelf name mentions the character but is a title, not
+        // the topic. Folded, it would inherit the folder-first partition and
+        // outrank a real cat photo caption (UAT 2026-11-19 `猫` probe).
+        let out = fold_path_only_hits(
+            hits(&[("/lib/冷艳女友系长腿小猫咪CD「猫乐多」精华小合集/a.mp4", 1.0)]),
+            "猫",
+            10,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "file");
+    }
+
+    #[test]
+    fn multi_word_fold_ignores_the_single_hanzi_filter() {
+        // The filter is single-hanzi only: `母狗` as an explicit two-character
+        // query is a real query and must keep folding its folder.
+        let out = fold_path_only_hits(hits(&[("/lib/小母狗/a.mp4", 1.0)]), "母狗", 10);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, "folder");
     }
 }
