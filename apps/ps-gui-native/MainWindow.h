@@ -232,6 +232,14 @@ namespace winrt::OmniRepere::implementation
         // A destructive request is never dropped to make room: a full queue refuses the click.
         bool QueueDuplicateDelete(std::vector<std::wstring> targets, std::uint64_t generation);
         void DuplicateDeleteWorker();
+        // KI-2026-11-21-01: the destructive confirmation is the platform's own ContentDialog
+        // instead of a MessageBox, so the batch the plan produced is handed here and the queue
+        // step runs from the dialog's completion.  Showing a ContentDialog never blocks the UI
+        // thread on a nested modal loop, and the bodies are already bounded by the planner.
+        void ShowDuplicateConfirmDialog(std::vector<std::wstring> targets, std::wstring title,
+            std::wstring text, std::uint64_t generation);
+        // The single queue step both the confirmed and the confirmation-free path reach.
+        void QueueDuplicateTargets(std::vector<std::wstring> targets, std::uint64_t generation);
         // The row the pointer named, with the click point it saw, or the Active Result centre
         // for the keyboard.  Resolved before the popup so the menu cannot drift to another row.
         std::optional<omni::insights::MenuAnchor> MenuAnchorForSlot(int slot,

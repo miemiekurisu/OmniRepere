@@ -1945,6 +1945,10 @@ namespace winrt::OmniRepere::implementation
         // focus loss it causes is the dialog taking the foreground, not the person leaving, so the
         // host must not be hidden while it is up: hiding an owner hides the dialog with it.
         bool duplicateConfirmInFlight{};
+        // KI-2026-11-21-01: the dialog object itself, held for as long as ShowAsync is in flight.
+        // The operation keeps it alive, but this reference is the one cleared from the UI thread
+        // when the answer lands, so a launcher closed mid-dialog releases it exactly once.
+        Microsoft::UI::Xaml::Controls::ContentDialog duplicateConfirmDialog{ nullptr };
         // The tray's "open full search" is a request for the next ShowLauncher rather than a write
         // to expandedBrowse, because ShowLauncher owns the reset that makes a fresh invoke compact.
         bool openExpandedRequested{};
@@ -2019,6 +2023,9 @@ namespace winrt::OmniRepere::implementation
         // term and one repeating timer -- so a launch without the variable pays four fields and no
         // timer.  duplicateSelfTestFired latches the single click the walk is allowed to raise.
         Microsoft::UI::Dispatching::DispatcherQueueTimer duplicateSelfTestTimer{ nullptr };
+        // Fires once in the confirm walk to close the dialog the way a person cancelling it would,
+        // so the async completion path and the in-flight flag are exercised without a mouse.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer duplicateConfirmSelfTestTimer{ nullptr };
         int duplicateSelfTestSteps{};
         std::uint32_t duplicateSelfTestStep{};
         std::wstring duplicateSelfTestTerm;
@@ -2027,6 +2034,10 @@ namespace winrt::OmniRepere::implementation
         // of opening the confirmation and queueing a Recycle, so a destructive path can be verified
         // against a real library without anything leaving the disk.
         bool duplicateSelfTestDryRun{};
+        // The confirm walk narrows the dry run: it stops at the dialog instead of at the plan, and
+        // it refuses to queue.  Without it the flow ends before the dialog exists, so the one thing
+        // KI-2026-11-21-01 changes would stay unverified on every automated run.
+        bool duplicateSelfTestStopAtConfirm{};
         // Diagnostics only: the count-line walk.  Same shape as the duplicate walk above; the two
         // flags latch the one group it expands and the verdict it reached, so the tail of the log
         // carries one number a reader can check without decoding every step.
@@ -2315,11 +2326,13 @@ namespace winrt::OmniRepere::implementation
             beatTimer = nullptr;
             tabSelfTestTimer = nullptr;
             duplicateSelfTestTimer = nullptr;
+            duplicateConfirmSelfTestTimer = nullptr;
             overflowSelfTestTimer = nullptr;
             // A walk that was cut short by a hide, an exit or a crash must never leave the
             // dry-run switch armed: the next real menu verb would then reach the planner and stop
             // silently, which reads exactly like "the menu has no function".
             duplicateSelfTestDryRun = false;
+            duplicateSelfTestStopAtConfirm = false;
             busyTimer = nullptr;
             hoverTimer = nullptr;
             collapseTimer = nullptr;
@@ -10999,7 +11012,8 @@ namespace winrt::OmniRepere::implementation
             return;
         }
 
-        if (implementation->duplicateSelfTestDryRun) {
+        if (implementation->duplicateSelfTestDryRun
+            && !implementation->duplicateSelfTestStopAtConfirm) {
             // The walk stops where the confirmation dialog would begin.  Every path the dialog
             // would name has already been produced by the same planner, and nothing is queued, so
             // a dry run against a real library cannot recycle a file.
@@ -11032,8 +11046,8 @@ namespace winrt::OmniRepere::implementation
         }
         if (filePlan.needsConfirmation) {
             // Doc 66 asks the confirmation to name every physical object, and the planner already
-            // bounded the list.  The message box is bounded too so a corrupt frame cannot make the
-            // dialog allocate without limit.
+            // bounded the list.  The body is bounded too so a corrupt frame cannot make the dialog
+            // allocate without limit.
             constexpr std::size_t kMaxConfirmationChars = 4000;
             std::wstring text = filePlan.primaryLabel;
             text += L"\n\n";
@@ -11047,26 +11061,28 @@ namespace winrt::OmniRepere::implementation
             if (text.size() > kMaxConfirmationChars) {
                 text.resize(kMaxConfirmationChars);
                 // A path may end in an emoji or another astral character.  Cutting between the
-                // two UTF-16 units would leave an unpaired surrogate, which MessageBoxW renders
-                // as a replacement glyph and which is not a truthful description of any file.
+                // two UTF-16 units would leave an unpaired surrogate, which the dialog renders as
+                // a replacement glyph and which is not a truthful description of any file.
                 if (!text.empty() && text.back() >= 0xD800 && text.back() <= 0xDBFF) {
                     text.pop_back();
                 }
             }
-            // KI-2026-11-17-02: the dialog is owned by this window, so a hidden owner would hide
-            // it.  Re-present the host first and mark the modal window as in flight for the whole
-            // call, so the focus loss the dialog causes cannot hide the host that owns it.
+            // KI-2026-11-17-02: the dialog is hosted by this window's XamlRoot, so a hidden host
+            // would leave it nowhere to appear.  Re-present the host first and keep the in-flight
+            // flag set for as long as the dialog is up, so the focus loss the dialog causes cannot
+            // hide the host that owns it.
             if (!IsWindowVisible(implementation->windowHandle)) {
                 ShowWindow(implementation->windowHandle, SW_SHOW);
             }
             SetForegroundWindow(implementation->windowHandle);
-            implementation->duplicateConfirmInFlight = true;
-            const int answer = MessageBoxW(implementation->windowHandle, text.c_str(),
-                filePlan.title.c_str(), MB_OKCANCEL | MB_ICONWARNING | MB_SETFOREGROUND);
-            implementation->duplicateConfirmInFlight = false;
-            if (answer != IDOK) {
-                return;
+            std::vector<std::wstring> targets;
+            targets.reserve(plan.targets.size());
+            for (insights::duplicates::DuplicateLocation const& target : plan.targets) {
+                targets.push_back(target.path);
             }
+            ShowDuplicateConfirmDialog(std::move(targets), filePlan.title, std::move(text),
+                state.generation);
+            return;
         }
 
         std::vector<std::wstring> targets;
@@ -11074,11 +11090,133 @@ namespace winrt::OmniRepere::implementation
         for (insights::duplicates::DuplicateLocation const& target : plan.targets) {
             targets.push_back(target.path);
         }
-        const bool queued = QueueDuplicateDelete(std::move(targets), state.generation);
+        QueueDuplicateTargets(std::move(targets), state.generation);
+    }
+
+    void MainWindow::QueueDuplicateTargets(std::vector<std::wstring> targets,
+        std::uint64_t generation)
+    {
+        if (implementation && implementation->duplicateSelfTestStopAtConfirm) {
+            // The confirm walk proves the dialog and its decision wiring, never the Recycle: it
+            // reports the count it would have queued and leaves the library untouched.
+            omni::diag::LatencyLog::Instance().Phase("dupself.confirm.queue",
+                std::chrono::microseconds{ 0 },
+                static_cast<std::uint64_t>(targets.size()));
+            return;
+        }
+        const bool queued = QueueDuplicateDelete(std::move(targets), generation);
         omni::diag::LatencyLog::Instance().Phase("dupself.queue",
             std::chrono::microseconds{ 0 }, queued ? 1ull : 0ull);
         if (!queued) {
             ShowStatus(L"删除任务繁忙，请稍后重试");
+        }
+    }
+
+    // KI-2026-11-21-01: the destructive confirmation is the platform's ContentDialog rather than a
+    // MessageBox, so the answer arrives through an async operation instead of a nested modal loop.
+    // The body is already bounded by PlanFileOperation (twelve lines, 260 chars each); the scroll
+    // surface bounds the layout, not the data, and the primary button is never the default key.
+    void MainWindow::ShowDuplicateConfirmDialog(std::vector<std::wstring> targets,
+        std::wstring title, std::wstring text, std::uint64_t generation)
+    {
+        if (!implementation || targets.empty()) {
+            return;
+        }
+        // One confirmation at a time: a second ShowAsync while another dialog is up throws, and
+        // either way the person would be answering a dialog they cannot see.
+        if (implementation->duplicateConfirmInFlight) {
+            ShowStatus(L"已有删除确认在进行，请先处理该对话框");
+            return;
+        }
+        const auto root = RootGrid();
+        if (!root) {
+            ShowStatus(L"无法显示删除确认，请稍后重试");
+            return;
+        }
+        const auto xamlRoot = root.XamlRoot();
+        if (!xamlRoot) {
+            ShowStatus(L"无法显示删除确认，请稍后重试");
+            return;
+        }
+        ContentDialog dialog;
+        dialog.XamlRoot(xamlRoot);
+        dialog.Title(box_value(hstring{ title }));
+        TextBlock body;
+        body.Text(hstring{ text });
+        body.TextWrapping(TextWrapping::Wrap);
+        ScrollViewer scroller;
+        scroller.Content(body);
+        scroller.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+        scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+        scroller.MaxHeight(260);
+        dialog.Content(scroller);
+        dialog.PrimaryButtonText(L"移入回收站");
+        dialog.CloseButtonText(L"取消");
+        // A destructive verb is never the default key: Enter closes, it does not delete.
+        dialog.DefaultButton(ContentDialogButton::Close);
+        implementation->duplicateConfirmDialog = dialog;
+        implementation->duplicateConfirmInFlight = true;
+        try {
+            const auto operation = dialog.ShowAsync();
+            // The completion can arrive off the UI thread, and the flag, the dialog reference and
+            // the status bar all belong to the UI thread.  The decision is posted so every XAML
+            // touch stays on the dispatcher; a launcher that died in between drops both.
+            operation.Completed([weak = get_weak(), targets, generation](
+                auto const& sender,
+                winrt::Windows::Foundation::AsyncStatus status)
+            {
+                ContentDialogResult result = ContentDialogResult::None;
+                if (status == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                    result = sender.GetResults();
+                }
+                if (const auto self = weak.get()) {
+                    self->PostToUi([weak, targets, generation,
+                        confirmed = result == ContentDialogResult::Primary]
+                    {
+                        if (const auto inner = weak.get()) {
+                            // The window can outlive its implementation: teardown resets the
+                            // unique_ptr while the dispatcher is still draining posted work.
+                            if (!inner->implementation) {
+                                return;
+                            }
+                            inner->implementation->duplicateConfirmInFlight = false;
+                            inner->implementation->duplicateConfirmDialog = nullptr;
+                            if (inner->implementation->duplicateSelfTestStopAtConfirm) {
+                                omni::diag::LatencyLog::Instance().Phase("dupself.confirm.result",
+                                    std::chrono::microseconds{ 0 }, confirmed ? 1ull : 0ull);
+                            }
+                            if (confirmed) {
+                                inner->QueueDuplicateTargets(targets, generation);
+                            }
+                        }
+                    });
+                }
+            });
+            if (implementation->duplicateSelfTestStopAtConfirm) {
+                // Nobody is holding a mouse in a diagnostic run, so the walk closes its own dialog
+                // through the same Hide a cancel performs: the completion, the flag reset and the
+                // post back to the UI thread all run for real.
+                omni::diag::LatencyLog::Instance().Phase("dupself.confirm.shown",
+                    std::chrono::microseconds{ 0 },
+                    static_cast<std::uint64_t>(targets.size()));
+                implementation->duplicateConfirmSelfTestTimer = CreateTimer(1500, false, [this]
+                {
+                    if (!implementation || !implementation->duplicateConfirmDialog) {
+                        return;
+                    }
+                    implementation->duplicateConfirmDialog.Hide();
+                    omni::diag::LatencyLog::Instance().Phase("dupself.confirm.close",
+                        std::chrono::microseconds{ 0 }, 0);
+                });
+                if (implementation->duplicateConfirmSelfTestTimer != nullptr) {
+                    implementation->duplicateConfirmSelfTestTimer.Start();
+                }
+            }
+        } catch (...) {
+            implementation->duplicateConfirmInFlight = false;
+            implementation->duplicateConfirmDialog = nullptr;
+            omni::diag::RecordBoundaryThrow("duplicate.confirm.show", std::current_exception());
+            ShowStatus(L"无法显示删除确认，请稍后重试");
         }
     }
 
@@ -11850,6 +11988,8 @@ namespace winrt::OmniRepere::implementation
         implementation->duplicateSelfTestSteps = static_cast<int>(polls) + 2;
         implementation->duplicateSelfTestFired = false;
         implementation->duplicateSelfTestDryRun = true;
+        implementation->duplicateSelfTestStopAtConfirm =
+            EnvironmentU32(L"OMNIREPERE_GUI_DUPSELF_CONFIRM", 0, 1) == 1;
         const std::uint32_t intervalMs = EnvironmentU32(L"OMNIREPERE_GUI_DUPSELFMS", 700, 60000);
         implementation->duplicateSelfTestTimer = CreateTimer(static_cast<int>(intervalMs), true,
             [this] { AdvanceDuplicateSelfTest(); });
