@@ -995,6 +995,17 @@ fn search_fields(schema: &SchemaHolder, request: &LexicalRequest) -> Vec<Lexical
     out
 }
 
+/// Fields the §37.3 typo fallback may touch: Name/Path only, intersected
+/// with the request's `search_fields`. Callers must pass the same set here
+/// and into `collect_hits` so evidence attribution matches the query.
+fn fuzzy_fields(schema: &SchemaHolder, request: &LexicalRequest) -> Vec<LexicalField> {
+    let allow = search_fields(schema, request);
+    [LexicalField::Name, LexicalField::Path]
+        .into_iter()
+        .filter(|field| allow.contains(field))
+        .collect()
+}
+
 /// (main OR-clause) AND (filters)
 fn root_query(
     schema: &SchemaHolder,
@@ -1286,18 +1297,14 @@ fn root_query_fuzzy(
     let conjunctive = request.and_terms && eligible.len() > 1;
     // The fallback may only use the fields the request allows; a plane pinned
     // to `Body` (semantic captions) must not resurrect name/path typos.
-    let allow = search_fields(schema, request);
-    let fuzzy_fields: Vec<LexicalField> = [LexicalField::Name, LexicalField::Path]
-        .into_iter()
-        .filter(|field| allow.contains(field))
-        .collect();
-    if fuzzy_fields.is_empty() {
+    let fields = fuzzy_fields(schema, request);
+    if fields.is_empty() {
         return Ok(None);
     }
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(eligible.len());
     for token in eligible.iter().copied() {
-        let mut per_token: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fuzzy_fields.len());
-        for field in fuzzy_fields.iter().copied() {
+        let mut per_token: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fields.len());
+        for field in fields.iter().copied() {
             let (field_id, _) = schema.pair(field);
             let boost = request.boosts.get(&field).copied().unwrap_or(1.0);
             let term = Term::from_field_text(field_id, token);
@@ -1500,19 +1507,36 @@ fn match_evidence_fields(
     ocr: &str,
     is_content_segment: bool,
     tokens: &[String],
+    allowed: &[LexicalField],
 ) -> Vec<LexicalField> {
     let mut matched = Vec::with_capacity(4);
     for token in tokens {
         if token.is_empty() {
             continue;
         }
-        if !matched.contains(&LexicalField::Name) && contains_ci(name, token) {
+        // The evidence label must describe the fields this REQUEST actually
+        // searched. A content-plane request restricted to Body/Ocr/Section
+        // still carries copies of the file's name and path in every segment
+        // document; attributing its body hit to `Name`/`Path` made a spoken
+        // word look like a file-label match and disabled the timed-media
+        // demotion (UAT 2026-11-20, `狗`). `search_fields` already compiled
+        // the authoritative set, so reuse it instead of re-deriving one.
+        if allowed.contains(&LexicalField::Name)
+            && !matched.contains(&LexicalField::Name)
+            && contains_ci(name, token)
+        {
             matched.push(LexicalField::Name);
         }
-        if !matched.contains(&LexicalField::Path) && contains_ci(path, token) {
+        if allowed.contains(&LexicalField::Path)
+            && !matched.contains(&LexicalField::Path)
+            && contains_ci(path, token)
+        {
             matched.push(LexicalField::Path);
         }
-        if !matched.contains(&LexicalField::Extension) && extension.eq_ignore_ascii_case(token) {
+        if allowed.contains(&LexicalField::Extension)
+            && !matched.contains(&LexicalField::Extension)
+            && extension.eq_ignore_ascii_case(token)
+        {
             matched.push(LexicalField::Extension);
         }
     }
@@ -1521,20 +1545,54 @@ fn match_evidence_fields(
         // that matched no stored field matched indexed text. OCR lanes are
         // the more specific label: a photo/scanned-PDF segment whose OCR
         // text holds a query token reports "OCR" (doc §11.2/§32).
-        if tokens.iter().any(|t| !t.is_empty() && contains_ci(ocr, t)) {
+        if allowed.contains(&LexicalField::Ocr)
+            && tokens.iter().any(|t| !t.is_empty() && contains_ci(ocr, t))
+        {
             matched.push(LexicalField::Ocr);
-        } else {
+        } else if allowed.contains(&LexicalField::Body) {
             matched.push(LexicalField::Body);
+        } else if allowed.contains(&LexicalField::Section) {
+            matched.push(LexicalField::Section);
         }
     }
     matched
 }
 
-/// Case-insensitive substring check on a bounded window (names/paths are
-/// capped by the schema's tokenizer limits; a defensive 4KiB guard keeps
-/// the per-hit scan constant-time regardless of stored-string growth).
+#[cfg(test)]
+const ALL_EVIDENCE_FIELDS: [LexicalField; 6] = [
+    LexicalField::Name,
+    LexicalField::Path,
+    LexicalField::Extension,
+    LexicalField::Body,
+    LexicalField::Section,
+    LexicalField::Ocr,
+];
+
+/// Byte cap for the evidence scan. Names, paths and OCR text are capped by
+/// the schema's tokenizer limits; this defensive window keeps the per-hit
+/// scan constant-time regardless of stored-string growth.
+const EVIDENCE_SCAN_BYTES: usize = 4_096;
+
+/// The first [`EVIDENCE_SCAN_BYTES`] bytes of `haystack`, snapped down to a
+/// UTF-8 boundary.
+///
+/// A plain `&haystack[..4096]` panics when a multi-byte character straddles
+/// that offset, and a deep CJK path (3 bytes per character) always does:
+/// byte 4096 is not a boundary for 3-byte sequences.
+fn evidence_scan_window(haystack: &str) -> &str {
+    if haystack.len() <= EVIDENCE_SCAN_BYTES {
+        return haystack;
+    }
+    let mut end = EVIDENCE_SCAN_BYTES;
+    while !haystack.is_char_boundary(end) {
+        end -= 1;
+    }
+    &haystack[..end]
+}
+
+/// Case-insensitive substring check on [`evidence_scan_window`].
 fn contains_ci(haystack: &str, needle: &str) -> bool {
-    let haystack = &haystack[..haystack.len().min(4096)];
+    let haystack = evidence_scan_window(haystack);
     let bytes = haystack.as_bytes();
     let needle_bytes = needle.as_bytes();
     if needle_bytes.is_empty() || needle_bytes.len() > bytes.len() {
@@ -1620,6 +1678,7 @@ impl TantivyBackend {
         root: &dyn tantivy::query::Query,
         top_k: usize,
         tokens: &[String],
+        allowed: &[LexicalField],
     ) -> LexicalResult<Vec<LexicalHit>> {
         let results = searcher
             .search(root, &TopDocs::with_limit(top_k).order_by_score())
@@ -1667,8 +1726,15 @@ impl TantivyBackend {
                     .and_then(|value| value.as_str())
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let matched =
-                    match_evidence_fields(&name, &path, &extension, &ocr, parent.is_some(), tokens);
+                let matched = match_evidence_fields(
+                    &name,
+                    &path,
+                    &extension,
+                    &ocr,
+                    parent.is_some(),
+                    tokens,
+                    allowed,
+                );
                 Ok(LexicalHit {
                     object_id: ObjectId(id),
                     parent,
@@ -2161,7 +2227,9 @@ impl SearchBackend for TantivyBackend {
         };
         self.reload_reader()?;
         let searcher = self.reader.searcher();
-        let hits = self.collect_hits(&searcher, &root, request.top_k, &evidence_tokens)?;
+        let allowed = search_fields(&self.schema, request);
+        let hits =
+            self.collect_hits(&searcher, &root, request.top_k, &evidence_tokens, &allowed)?;
         Ok(LexicalTopK {
             generation_id: self.generation.load(Ordering::Relaxed),
             hits,
@@ -2198,7 +2266,8 @@ impl SearchBackend for TantivyBackend {
         let Some(root) = root_query_fuzzy(&self.schema, request, &tokens)? else {
             return Ok(empty(self));
         };
-        let hits = self.collect_hits(&searcher, &root, request.top_k, &tokens)?;
+        let allowed = fuzzy_fields(&self.schema, request);
+        let hits = self.collect_hits(&searcher, &root, request.top_k, &tokens, &allowed)?;
         Ok(LexicalTopK {
             generation_id: self.generation.load(Ordering::Relaxed),
             hits,
@@ -2621,10 +2690,18 @@ mod schema_guard_tests {
             "月亮很圆",
             true,
             &tokens,
+            &ALL_EVIDENCE_FIELDS,
         );
         assert_eq!(ocr_hit, vec![LexicalField::Ocr], "{ocr_hit:?}");
-        let body_hit =
-            match_evidence_fields("paper.jpg", "D:/p/paper.jpg", "jpg", "", true, &tokens);
+        let body_hit = match_evidence_fields(
+            "paper.jpg",
+            "D:/p/paper.jpg",
+            "jpg",
+            "",
+            true,
+            &tokens,
+            &ALL_EVIDENCE_FIELDS,
+        );
         assert_eq!(
             body_hit,
             vec![LexicalField::Body],
@@ -2638,6 +2715,7 @@ mod schema_guard_tests {
             "月亮很圆",
             false,
             &tokens,
+            &ALL_EVIDENCE_FIELDS,
         );
         assert!(object.is_empty(), "{object:?}");
         // OCR label only fires when the stored text actually holds a token.
@@ -2648,6 +2726,7 @@ mod schema_guard_tests {
             "无关文字",
             true,
             &tokens,
+            &ALL_EVIDENCE_FIELDS,
         );
         assert_eq!(miss, vec![LexicalField::Body], "{miss:?}");
     }
@@ -3519,6 +3598,7 @@ mod evidence_fields_tests {
             "",
             false,
             &tokens(&["annual", "pdf"]),
+            &ALL_EVIDENCE_FIELDS,
         );
         assert!(matched.contains(&LexicalField::Name));
         assert!(matched.contains(&LexicalField::Path));
@@ -3535,6 +3615,7 @@ mod evidence_fields_tests {
             "",
             false,
             &tokens(&["report", "report"]),
+            &ALL_EVIDENCE_FIELDS,
         );
         let name_count = matched.iter().filter(|f| **f == LexicalField::Name).count();
         assert_eq!(name_count, 1);
@@ -3551,6 +3632,7 @@ mod evidence_fields_tests {
             "",
             true,
             &tokens(&["初雪"]),
+            &ALL_EVIDENCE_FIELDS,
         );
         assert!(matched.contains(&LexicalField::Body));
         // Object-plane docs (parent None) never claim body from stored fields.
@@ -3561,18 +3643,75 @@ mod evidence_fields_tests {
             "",
             false,
             &tokens(&["初雪"]),
+            &ALL_EVIDENCE_FIELDS,
         );
         assert!(object.is_empty());
     }
 
+    /// UAT 2026-11-20 (`狗`): a content-plane request restricted to
+    /// Body/Ocr/Section must not attribute a segment hit to Name/Path, even
+    /// though every segment doc carries a copy of the file's name and path.
+    /// The wrong label disabled the timed-media demotion downstream.
+    #[test]
+    fn restricted_content_plane_never_claims_name_or_path() {
+        let allowed = [LexicalField::Body, LexicalField::Ocr, LexicalField::Section];
+        let matched = match_evidence_fields(
+            "狗狗视频.mp4",
+            "Z:/Library/狗狗视频.mp4",
+            "mp4",
+            "",
+            true,
+            &tokens(&["狗"]),
+            &allowed,
+        );
+        assert_eq!(matched, vec![LexicalField::Body], "{matched:?}");
+        // Stored OCR text still reports the more specific OCR label.
+        let ocr = match_evidence_fields(
+            "狗狗视频.mp4",
+            "Z:/Library/狗狗视频.mp4",
+            "mp4",
+            "狗在跑",
+            true,
+            &tokens(&["狗"]),
+            &allowed,
+        );
+        assert_eq!(ocr, vec![LexicalField::Ocr], "{ocr:?}");
+        // The object plane keeps its name/path attribution.
+        let object = match_evidence_fields(
+            "狗狗视频.mp4",
+            "Z:/Library/狗狗视频.mp4",
+            "mp4",
+            "",
+            false,
+            &tokens(&["狗"]),
+            &ALL_EVIDENCE_FIELDS,
+        );
+        assert!(object.contains(&LexicalField::Name), "{object:?}");
+    }
+
     #[test]
     fn empty_or_oversized_tokens_are_ignored() {
-        let matched =
-            match_evidence_fields("a.txt", "D:/a.txt", "txt", "", true, &tokens(&["", "zz"]));
+        let matched = match_evidence_fields(
+            "a.txt",
+            "D:/a.txt",
+            "txt",
+            "",
+            true,
+            &tokens(&["", "zz"]),
+            &ALL_EVIDENCE_FIELDS,
+        );
         // "zz" is not in any stored field; the empty token is skipped, but the
         // segment heuristic still fires because the token list is non-empty.
         assert!(matched.contains(&LexicalField::Body));
-        let no_tokens = match_evidence_fields("a.txt", "D:/a.txt", "txt", "", true, &tokens(&[]));
+        let no_tokens = match_evidence_fields(
+            "a.txt",
+            "D:/a.txt",
+            "txt",
+            "",
+            true,
+            &tokens(&[]),
+            &ALL_EVIDENCE_FIELDS,
+        );
         assert!(no_tokens.is_empty());
     }
 
@@ -3585,6 +3724,7 @@ mod evidence_fields_tests {
             "",
             false,
             &tokens(&["mkv"]),
+            &ALL_EVIDENCE_FIELDS,
         );
         assert!(matched.contains(&LexicalField::Extension));
         // A token that is only a substring of the extension must not match.
@@ -3595,6 +3735,7 @@ mod evidence_fields_tests {
             "",
             false,
             &tokens(&["mk"]),
+            &ALL_EVIDENCE_FIELDS,
         );
         assert!(!partial.contains(&LexicalField::Extension));
     }
@@ -3615,6 +3756,36 @@ mod evidence_fields_tests {
         // Long haystack is scanned only to the 4KiB guard.
         let long = "a".repeat(8192) + "NEEDLE";
         assert!(!contains_ci(&long, "needle"));
+    }
+
+    #[test]
+    fn evidence_scan_window_snaps_down_to_char_boundary() {
+        // 1366 three-byte CJK characters = 4098 bytes, so offset 4096 falls
+        // inside the final character and is not a char boundary.
+        let haystack = "猫".repeat(1366);
+        assert_eq!(haystack.len(), 4098);
+        assert!(!haystack.is_char_boundary(4096));
+        let window = evidence_scan_window(haystack.as_str());
+        assert_eq!(window.len(), 4095);
+        assert!(window.is_char_boundary(window.len()));
+        assert_eq!(window, &haystack[..4095]);
+
+        // Exactly at the cap: returned untouched, no truncation.
+        let exact = format!("{}{}", "猫".repeat(1365), "a");
+        assert_eq!(exact.len(), 4096);
+        assert_eq!(evidence_scan_window(exact.as_str()).len(), 4096);
+
+        // Short and empty haystacks are returned as-is.
+        assert_eq!(evidence_scan_window("猫狗"), "猫狗");
+        assert_eq!(evidence_scan_window(""), "");
+    }
+
+    #[test]
+    fn contains_ci_does_not_panic_on_multibyte_boundary() {
+        let haystack = format!("{}狗", "猫".repeat(1366));
+        // 狗 sits past the 4 KiB window and must not be scanned.
+        assert!(contains_ci(&haystack, "猫"));
+        assert!(!contains_ci(&haystack, "狗"));
     }
 }
 

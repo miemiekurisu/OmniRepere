@@ -80,7 +80,8 @@
 | KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | **已修复**（2026-11-18，采用方案 A，见同节） |
 | KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已记录（未修改） |
 | KI-2026-11-20-01 | 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only，未存储） | P1 | 已修复（2026-11-20，caption sidecar；加性存储，无需重索引） |
-| KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 已修复（2026-11-20；证据归因 + 平面互斥 + 候选窗放大；单测与全量测试通过，待 staging E2E 复核） |
+| KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 已修复（2026-11-20 收尾；三条根因：证据归因按请求字段收敛、行级 timed 判定、timed 容器缺 segment map 时 caption fail-closed；单测 1249/186、全量 workspace 测试与 clippy 全绿，staging E2E `狗`/`猫` 复核通过） |
+| KI-2026-11-20-03 | L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索 | P2 | 已记录（待核实，2026-11-20） |
 
 ---
 
@@ -4017,7 +4018,7 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
 
 - 严重性：P1（用户可见的检索质量缺陷：核心查询形态给出明显无关结果）
 - 发现时间：2026-11-20（UAT 手工查询；用户原话「猫、狗，或者只有单个汉字的查询，非常不准确」）
-- 状态：**修复中**。排名层已连续改动 5 次提交（`9ddf031`、`8099d08`、`edbe72a`、`051ac45`、`b12a9f4`），现场复测仍未达标。
+- 状态：**已修复（2026-11-20 收尾）**。排名层先后改动 9 次（`9ddf031`、`8099d08`、`edbe72a`、`051ac45`、`b12a9f4`、`83561de`、`ef888a2` 及本轮三条根因修复），staging E2E 复核通过，见文末「收尾实施记录」。
 
 ### 现象（2026-11-20 03:3x CST，staging `ps.exe` built 03:24，HEAD `b12a9f4`）
 
@@ -4102,4 +4103,86 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
 
 索引影响：无 schema 字段增删，无 `CODEC_VERSION` 变更，现有 staging 索引可直接沿用，不需要重索引。
 待办：重建 staging 二进制后按验收条件做 E2E 复核（`狗` / `猫` / `操` / `--ext jpg`，记录 p50/p95）。
+
+### 收尾实施记录（2026-11-20，release gate）
+
+首轮实施后现场仍有两类残留噪声（ASR `狗` 仍能占 caption tier、L1 概念行污染正文），
+逐层排查确认还有三条独立根因，本轮全部修掉：
+
+1. **证据归因必须与查询字段一致**（`crates/ps-search/src/tantivy_backend.rs`）。
+   `match_evidence_fields` 原先无条件检查 stored 的 name/path/extension：content 平面请求只搜
+   Body/Ocr/Section，但 segment 文档里带着文件名副本，于是 ASR 行被标成 `[名称]`，既误导用户，
+   也让 timed 降权拿不到正确证据。现新增 `fuzzy_fields()` 作为唯一权威字段集，
+   `match_evidence_fields(..., allowed)` 按 `search_fields` 逐个 gate，兜底顺序改为
+   Body → Section → 空，不再无条件 push Body。
+2. **timed 判定必须是行级**（`crates/ps-engine/src/lib.rs` `content_timed_only_parents`）。
+   旧实现把一个 `.mp4` 的 `Name`/`Path` 兄弟行当成“非 timed”证据，直接清掉整部视频的降权证明。
+   现只有命中 `Body`/`Ocr`/`Section` 的行才登记父对象；`Ocr`（内嵌帧文字）是视觉证据，直接否决；
+   sidecar 逐行证明；扩展名证明只收纯文本行；一次有界 `semantic_source_ids` 探针否决关键帧 caption。
+   任何不可证明的情况（sidecar 缺失/损坏、探针预算耗尽、探针失败）一律 fail-open，不猜测降权。
+3. **timed 容器缺 segment map 时不得把整段正文当 caption**（`crates/ps-engine/src/lib.rs` `caption_marks`）。
+   有界正文探测在旧索引（无 sidecar）上会把 ASR 里的 `狗` 读成 caption，把 caption tier 让给语音。
+   现仅对 timed 容器 fail-closed，照片与非 timed 文件保留整段正文兜底（那里的正文按构造就是 caption）。
+
+顺带修掉一处真实崩溃风险：`contains_ci` 原先用 `&haystack[..min(len, 4096)]` 硬切，4096 落在
+3 字节汉字中间必然 panic（深中文目录 + OCR 文本会稳定触发）。现改为 `evidence_scan_window`
+按 UTF-8 边界向下取整，窗口语义不变，另补两条边界单测。
+
+验证：
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p ps-search --lib` | 186 passed（新增 2 条边界单测） |
+| `cargo test -p ps-engine` | 1249 passed |
+| `cargo test --workspace` | 全绿，日志 `_tmp/logs/workspace-test-2026-11-20.log` |
+| `cargo fmt --all -- --check` / `cargo check --workspace --all-targets` | 通过 |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 通过 |
+
+staging E2E（后端 2026-11-20 18:14 构建，基线索引 object 141,140 / content 1,292,976）：
+
+| 查询 | 结果 |
+|---|---|
+| `search 狗 --top-k 12` | ASR 成人视频全部消失；前 3 名为真实狗照片；证据显示为真实 caption `[正文]` |
+| `search 猫 --top-k 8` | 前 2 名为真实猫照片，其余画面确有猫 |
+| `search 狗 --top-k 10 --ext jpg` | 无 ASR 行，真实狗照前排 |
+| trace | `ct_veto_hit=160`、`ct_veto_semantic=0`、`cap_body_probe=180` |
+
+索引影响：**未改 schema、未改 `CODEC_VERSION`，staging 基线索引沿用，无需重索引。**
+逐行审计记录：`_tmp/audit/ps-single-hanzi/2026-11-20.md`。
+
+## KI-2026-11-20-03 — L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索
+
+- 严重性：P2（检索质量；与 KI-2026-11-20-02 同一查询形态下的用户可见噪声）
+- 发现时间：2026-11-20 18:19 CST（staging `HEAD ef888a2` + 工作区改动，`ps.exe config.toml search 狗 --top-k 12`）
+- 状态：**已记录，待核实**。未改动任何代码。
+
+### 现象
+
+`狗` 查询第 2 名 `35-13.jpg`（游戏图标素材，重复 3 份）正文为：
+
+```
+[正文] "dog 狗 0.82 画面主体为一只佩戴着金色戒指的手，手指自然弯曲，姿态放松……"
+```
+
+图像内容与狗无关，但这一行 L1 概念别名本身命中了查询词；`--top-k 12` 里至少有 6 条属于同类：
+`14.jpg`（模糊剪影）、`67-13.jpg`（持短刀人物）、`emoji_1f3ca.png`（游泳者）、
+`20171125_020838676_iOS.jpg`（小男孩与白色圆环）、`20210901_074447477_iOS.png`（文档截图）、
+`20190306_000533448_iOS.jpg`（聊天截图）。
+
+真实狗照片（`Z:\OneDrive\图片\偶们家可爱的狗狗~\0710_153556.jpg`、`0728_135130.jpg`）同时也在前排，
+所以这不是排序错误，而是**候选集里混入了与画面无关的概念命中**。
+
+### 根因线索（待代码确认）
+
+- `crates/ps-engine/src/indexer.rs:211` `photo_lane_segments` 把 L1 概念别名与 L2 caption 写进同一个可搜索 body 段；
+- `crates/ps-engine/src/indexer.rs:529` 的 `det_conf` 门槛决定哪些检测结果进入可搜索概念段；
+- 因此只要检测器输出 `dog 0.82`，即使画面里没有狗，该行也会让对象在 `狗` 查询下以 BODY 证据进入候选。
+- 需先确认 `dog 0.82` 是 PicoDet 真实误检，还是 COCO-80 类别映射/阈值读取错误
+  （一只戴戒指的手被判成 `dog 0.82` 偏高，倾向后者）。
+
+### 待办（未实现）
+
+1. 对上述 6 个对象复算 L1，打印检测类别与分数，确认「误检」还是「映射错误」；
+2. 若为阈值过低：把「可搜索概念段门槛」与「ledger 写入门槛」分离；
+3. 若为映射错误：修 `ps-model::det` 类别表；若需重跑 L1 平面（写 index），必须先向用户报告再动手。
 

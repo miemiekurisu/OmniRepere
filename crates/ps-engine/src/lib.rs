@@ -6081,6 +6081,17 @@ impl Engine {
             }
             let seg_id = hit.object_id.0;
             let Some(map) = maps.get(&parent).and_then(Option::as_ref) else {
+                // A timed-media parent without a segment map cannot be
+                // proven to hold a real caption: its body holds ASR and
+                // subtitle text as well, so the bounded body probe can read
+                // a spoken `狗` the semantic plane never returned and hand
+                // the caption tier to speech (UAT 2026-11-20). Fail closed
+                // for timed containers only; photos keep the whole-body
+                // fallback, because there the body is caption text by
+                // construction.
+                if Self::is_timed_media_ext(&hit.extension) {
+                    continue;
+                }
                 // No segment map (an index built before the sidecar) or a
                 // decode failure. Classify the bounded whole body instead;
                 // any unreadable/oversized body keeps the caption tier.
@@ -6334,82 +6345,109 @@ impl Engine {
         ps_media::video::is_video_ext(lower) || ps_media::audio::is_audio_ext(lower)
     }
 
+    /// Parents whose every matched content-text row lives inside the timed
+    /// track (ASR windows / subtitle scenes).
+    ///
+    /// The judgment is ROW-level. `Name`, `Path` and `Extension` siblings
+    /// describe the file, not the text lane, so they neither enrol a parent
+    /// nor veto one (UAT 2026-11-20: one `.mp4` row matching
+    /// `[Name, Path]` cleared the proof for the whole video and handed an
+    /// ASR `狗` the full body tier). A parent is returned only when EVERY
+    /// row that matched `Body`/`Ocr`/`Section` is timed:
+    ///
+    /// - the row's segment id is listed by the object's timeline sidecar, or
+    /// - the row is plain `Body`/`Section` text in a timed container (an
+    ///   index built before the sidecar still proves ASR there) and the
+    ///   `source_image_semantic` tag probe does not mark it as a keyframe
+    ///   caption.
+    ///
+    /// `Ocr` (burned-in frame text) is visual evidence and always vetoes.
+    /// A missing/corrupt sidecar, an exhausted map budget or a failed tag
+    /// probe never demotes on a guess (fail-open).
     fn content_timed_only_parents(&self, hits: &[ps_search::LexicalHit]) -> HashSet<u64> {
         if hits.is_empty() {
             return HashSet::new();
         }
-        // parent -> still "every text hit is timed?". Inserted on the first
-        // text hit, so name/path-only rows never enter.
+        // parent -> still "every content-text row is timed?". Inserted on the
+        // first text row only; name/path-only rows never enrol a parent.
         let mut timed: HashMap<u64, bool> = HashMap::new();
-        // parent -> decoded timeline seg ids, or None for missing/corrupt
-        // sidecar (the parent then keeps its body tier).
+        // parent -> decoded timeline seg ids, or None for a missing/corrupt
+        // sidecar (rows then fall back to the extension proof).
         let mut timelines: HashMap<u64, Option<HashSet<u64>>> = HashMap::new();
-        // parent -> "is every hit on it plain timed-media text?". Inserted
-        // on the first hit of ANY kind, so a name/path/OCR hit vetoes.
-        let mut media_text_only: HashMap<u64, bool> = HashMap::new();
-        // parent -> the segment rows currently justifying the extension
-        // proof. Kept so the semantic-source probe below can veto a parent
-        // whose matching row is a keyframe caption, not ASR/subtitle text.
-        let mut media_rows: HashMap<u64, Vec<u64>> = HashMap::new();
+        // parent -> rows proven timed by the container extension alone; the
+        // one bounded tag probe below vetoes the keyframe captions among them.
+        let mut extension_rows: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut parents_probed = 0usize;
         for hit in hits {
-            // The extension proof names a FILE, so a segment hit without a
-            // parent cannot claim it (production content rows always carry
-            // one; the fallback below keeps the sidecar proof unchanged).
-            if let Some(parent) = hit.parent {
-                let media_state = media_text_only.entry(parent.0).or_insert(true);
-                if *media_state {
-                    let plain_text = !hit.matched.is_empty()
-                        && hit.matched.iter().all(|field| {
-                            matches!(field, LexicalField::Body | LexicalField::Section)
-                        });
-                    if !plain_text || !Self::is_timed_media_ext(&hit.extension) {
-                        *media_state = false;
-                        if query_trace::enabled() {
-                            query_trace::mark(
-                                "ct_veto_hit",
-                                &format!(
-                                    "p={} seg={} plain={plain_text} ext={} matched={:?}",
-                                    parent.0, hit.object_id.0, hit.extension, hit.matched
-                                ),
-                            );
-                        }
-                    } else {
-                        media_rows
-                            .entry(parent.0)
-                            .or_default()
-                            .push(hit.object_id.0);
-                    }
-                }
-            }
-            if !hit.matched.iter().any(|field| {
-                matches!(
-                    field,
-                    LexicalField::Body | LexicalField::Ocr | LexicalField::Section
-                )
-            }) {
+            // The proof names a FILE, so a segment row without a parent
+            // cannot claim it (production content rows always carry one).
+            let Some(parent) = hit.parent else {
+                continue;
+            };
+            let has_ocr = hit
+                .matched
+                .iter()
+                .any(|field| matches!(field, LexicalField::Ocr));
+            let has_text = has_ocr
+                || hit
+                    .matched
+                    .iter()
+                    .any(|field| matches!(field, LexicalField::Body | LexicalField::Section));
+            if !has_text {
                 continue;
             }
-            let parent = hit.parent.unwrap_or(hit.object_id).0;
-            let state = timed.entry(parent).or_insert(true);
+            let state = timed.entry(parent.0).or_insert(true);
             if !*state {
                 continue;
             }
-            if let std::collections::hash_map::Entry::Vacant(slot) = timelines.entry(parent) {
+            // Burned-in frame text is visual evidence, not a transcript.
+            if has_ocr {
+                *state = false;
+                if query_trace::enabled() {
+                    query_trace::mark(
+                        "ct_veto_hit",
+                        &format!(
+                            "p={} seg={} reason=ocr ext={} matched={:?}",
+                            parent.0, hit.object_id.0, hit.extension, hit.matched
+                        ),
+                    );
+                }
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = timelines.entry(parent.0) {
                 if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
+                    // Exhausted map budget: never demote on a guess.
                     *state = false;
                     continue;
                 }
                 parents_probed += 1;
-                slot.insert(self.timeline_seg_ids(parent));
+                slot.insert(self.timeline_seg_ids(parent.0));
             }
-            let Some(seg_ids) = timelines.get(&parent).and_then(Option::as_ref) else {
-                // Missing or corrupt sidecar: never demote on a guess.
-                *state = false;
+            let sidecar_proven = timelines
+                .get(&parent.0)
+                .and_then(Option::as_ref)
+                .is_some_and(|seg_ids| seg_ids.contains(&hit.object_id.0));
+            if sidecar_proven {
                 continue;
-            };
-            if !seg_ids.contains(&hit.object_id.0) {
-                *state = false;
+            }
+            // Extension proof: authored prose cannot live in a video/audio
+            // container, so plain body/section text there is ASR or subtitle.
+            if Self::is_timed_media_ext(&hit.extension) {
+                extension_rows
+                    .entry(parent.0)
+                    .or_default()
+                    .push(hit.object_id.0);
+                continue;
+            }
+            *state = false;
+            if query_trace::enabled() {
+                query_trace::mark(
+                    "ct_veto_hit",
+                    &format!(
+                        "p={} seg={} reason=not_timed ext={} matched={:?}",
+                        parent.0, hit.object_id.0, hit.extension, hit.matched
+                    ),
+                );
             }
         }
         // A keyframe caption ("a dog runs through the grass") is visual
@@ -6417,18 +6455,18 @@ impl Engine {
         // the extension proof must not demote it. The `source_image_semantic`
         // tag is indexed but not stored: one bounded probe per query
         // separates the lanes. Any probe failure fails open (no demotion).
-        if !media_rows.is_empty() {
+        if !extension_rows.is_empty() {
             let mut probe_ids: Vec<u64> = Vec::new();
-            for rows in media_rows.values() {
+            for rows in extension_rows.values() {
                 probe_ids.extend(rows.iter().copied());
             }
             match self.content.backend().semantic_source_ids(&probe_ids) {
                 Ok(semantic) => {
-                    for (parent, state) in media_text_only.iter_mut() {
+                    for (parent, state) in timed.iter_mut() {
                         if !*state {
                             continue;
                         }
-                        if media_rows
+                        if extension_rows
                             .get(parent)
                             .is_some_and(|rows| rows.iter().any(|seg| semantic.contains(seg)))
                         {
@@ -6440,8 +6478,10 @@ impl Engine {
                     }
                 }
                 Err(_) => {
-                    for state in media_text_only.values_mut() {
-                        *state = false;
+                    for parent in extension_rows.keys() {
+                        if let Some(state) = timed.get_mut(parent) {
+                            *state = false;
+                        }
                     }
                 }
             }
@@ -6451,9 +6491,8 @@ impl Engine {
                 query_trace::mark(
                     "ct_probe",
                     &format!(
-                        "p={parent} timed={all_timed} text_only={} rows={}",
-                        media_text_only.get(parent).copied().unwrap_or(false),
-                        media_rows.get(parent).map_or(0, Vec::len)
+                        "p={parent} timed={all_timed} rows={}",
+                        extension_rows.get(parent).map_or(0, Vec::len)
                     ),
                 );
             }
@@ -6461,11 +6500,6 @@ impl Engine {
         timed
             .into_iter()
             .filter_map(|(parent, all_timed)| all_timed.then_some(parent))
-            .chain(
-                media_text_only
-                    .into_iter()
-                    .filter_map(|(parent, text_only)| text_only.then_some(parent)),
-            )
             .collect()
     }
 
@@ -29478,6 +29512,57 @@ mod tests {
     }
 
     #[test]
+    fn caption_marks_fails_closed_for_timed_media_without_a_map() {
+        let engine = make_engine("caption-timed-closed");
+        let body = "画面中有一只猫趴在沙发上。";
+        let video = 0x8200u64;
+        let photo = 0x8201u64;
+        let script = 0x8202u64;
+        for parent in [video, photo, script] {
+            engine
+                .textstore
+                .put(ContentId(parent), body.as_bytes())
+                .expect("body put");
+        }
+        let hits = vec![
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(video, 1),
+                Some(video),
+                "a.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(photo, 1),
+                Some(photo),
+                "b.jpg",
+                "jpg",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(script, 1),
+                Some(script),
+                "c.ts",
+                "ts",
+                &[LexicalField::Body],
+            ),
+        ];
+        let marks = engine.caption_marks(&hits, '猫');
+        assert!(
+            !marks.contains(&video),
+            "a timed parent without a segment map cannot prove a real caption"
+        );
+        assert!(
+            marks.contains(&photo),
+            "a photo body is caption text by construction"
+        );
+        assert!(
+            marks.contains(&script),
+            "TypeScript is not a timed container, so the body fallback applies"
+        );
+    }
+
+    #[test]
     fn caption_body_probe_stops_past_the_budget() {
         let engine = make_engine("caption-body-budget");
         let alias_body = "cat 猫 0.52";
@@ -30062,8 +30147,8 @@ mod tests {
         );
         assert!(!timed.contains(&0x7103), "a name match vetoes");
         assert!(
-            !timed.contains(&0x7104),
-            "one name/path sibling row vetoes the parent"
+            timed.contains(&0x7104),
+            "a Name/Path sibling row neither proves nor vetoes a timed line"
         );
         assert!(
             timed.contains(&0x7105),
