@@ -6043,11 +6043,14 @@ impl Engine {
     ///
     /// Parents outside the set carry alias/compound noise only: they score
     /// at [`SEMANTIC_ALIAS_WEIGHT`] and never claim
-    /// [`HitEvidence::semantic_caption`]. Distinct-parent map reads are
-    /// bounded by [`MAX_CAPTION_ALIAS_PROBES`] and segment/body probes by
-    /// [`MAX_CAPTION_SEGMENT_PROBES`]; past either budget a parent keeps the
-    /// legacy caption tier (fail-open on budget only -- every decode and I/O
-    /// error keeps the tier too, so only proven noise is demoted).
+    /// [`HitEvidence::semantic_caption`]. A photo parent is classified from
+    /// its bounded whole body, so it never pays for a segment-map decode; a
+    /// timed container decodes at most [`MAX_CAPTION_ALIAS_PROBES`] distinct
+    /// maps and every parent spends at most one read, all sharing the
+    /// [`MAX_CAPTION_SEGMENT_PROBES`] read budget. Past either budget the
+    /// parent loses the caption tier: an unverified hit is alias noise in
+    /// practice (UAT 2026-11-20). Decode and I/O errors still keep the tier,
+    /// so only proven noise or an exhausted budget demotes.
     fn caption_marks(&self, hits: &[ps_search::LexicalHit], ch: char) -> HashSet<u64> {
         let mut real: HashSet<u64> =
             HashSet::with_capacity(hits.len().min(MAX_CAPTION_ALIAS_PROBES));
@@ -6069,15 +6072,25 @@ impl Engine {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(slot) = maps.entry(parent) {
-                if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
-                    // Exhausted map budget: keep the tier without spending a
-                    // body read. This must stay distinct from "no map", which
-                    // still falls through to the bounded body probe.
-                    real.insert(parent);
+                // Only a timed container needs the segment map: its body also
+                // holds ASR text, so a body-wide verdict cannot tell speech
+                // from a caption. A photo body is alias rows plus caption by
+                // construction, so the bounded body probe answers the same
+                // question without decoding a block of up to ~1.2 MiB (UAT
+                // 2026-11-20: the map budget dominated single-hanzi requests).
+                if !Self::is_timed_media_ext(&hit.extension) {
+                    slot.insert(None);
+                } else if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
+                    // Exhausted map budget: the parent cannot be proven to
+                    // hold caption prose, so it must not claim the caption
+                    // tier. Failing open here is what promoted
+                    // `dog 狗 0.82 <prose>` noise above real captions.
+                    query_trace::mark("cap_budget_map", &format!("p={parent}"));
                     continue;
+                } else {
+                    parents_probed += 1;
+                    slot.insert(self.caption_segment_map(parent));
                 }
-                parents_probed += 1;
-                slot.insert(self.caption_segment_map(parent));
             }
             let seg_id = hit.object_id.0;
             let Some(map) = maps.get(&parent).and_then(Option::as_ref) else {
@@ -6097,7 +6110,8 @@ impl Engine {
                 // any unreadable/oversized body keeps the caption tier.
                 let is_demoted = *body_demoted.entry(parent).or_insert_with(|| {
                     if probes >= MAX_CAPTION_SEGMENT_PROBES {
-                        return false;
+                        query_trace::mark("cap_budget_body", &format!("p={parent}"));
+                        return true;
                     }
                     probes += 1;
                     self.caption_body_demoted(parent, ch)
@@ -6109,7 +6123,8 @@ impl Engine {
             };
             let is_demoted = *demoted.entry((parent, seg_id)).or_insert_with(|| {
                 if probes >= MAX_CAPTION_SEGMENT_PROBES {
-                    return false;
+                    query_trace::mark("cap_budget_seg", &format!("p={parent}"));
+                    return true;
                 }
                 probes += 1;
                 self.caption_segment_demoted(parent, map, seg_id, ch)
@@ -6160,13 +6175,19 @@ impl Engine {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(slot) = maps.entry(parent) {
-                if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
+                // Photos skip the map decode for the same reason as
+                // `caption_marks`: their body is alias rows plus caption.
+                if !Self::is_timed_media_ext(&hit.extension) {
+                    slot.insert(None);
+                } else if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
                     // Past the map budget the parent cannot be proven noise.
+                    query_trace::mark("content_budget_map", &format!("p={parent}"));
                     *state = false;
                     continue;
+                } else {
+                    parents_probed += 1;
+                    slot.insert(self.caption_segment_map(parent));
                 }
-                parents_probed += 1;
-                slot.insert(self.caption_segment_map(parent));
             }
             let seg_id = hit.object_id.0;
             let verdict = if let Some(cached) = demoted.get(&(parent, seg_id)) {
@@ -6251,11 +6272,17 @@ impl Engine {
                 continue;
             }
             if let std::collections::hash_map::Entry::Vacant(slot) = maps.entry(parent) {
-                if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
+                // Photos answer from the body probe below, so only a timed
+                // container pays for the map decode here.
+                if !Self::is_timed_media_ext(&hit.extension) {
+                    slot.insert(None);
+                } else if parents_probed >= MAX_CAPTION_ALIAS_PROBES {
+                    query_trace::mark("content_budget_map", &format!("p={parent}"));
                     continue;
+                } else {
+                    parents_probed += 1;
+                    slot.insert(self.caption_segment_map(parent));
                 }
-                parents_probed += 1;
-                slot.insert(self.caption_segment_map(parent));
             }
             let Some(map) = maps.get(&parent).and_then(Option::as_ref) else {
                 continue;
@@ -29373,6 +29400,36 @@ mod tests {
     }
 
     #[test]
+    fn caption_marks_photo_body_demotes_uat_alias_plus_unrelated_prose() {
+        let engine = make_engine("caption-uat-dog-noise");
+        let noisy = "dog 狗 0.82 画面主体为一只佩戴着金色戒指的手，背景是木质桌面。";
+        let real = "dog 狗 0.82 一只小狗趴在木地板上。";
+        let noisy_seg = indexer::seg_doc_id(0x6010, 1);
+        let real_seg = indexer::seg_doc_id(0x6011, 1);
+        for (parent, body, seg) in [(0x6010u64, noisy, noisy_seg), (0x6011u64, real, real_seg)] {
+            forge_caption_sidecar(
+                &engine,
+                parent,
+                body,
+                &[(seg, 0, u32::try_from(body.len()).expect("fits"))],
+            );
+        }
+        let hits = vec![
+            segment_fold_hit(noisy_seg, Some(0x6010), "noise.jpg", &[LexicalField::Body]),
+            segment_fold_hit(real_seg, Some(0x6011), "real.jpg", &[LexicalField::Body]),
+        ];
+        let marks = engine.caption_marks(&hits, '狗');
+        assert!(
+            !marks.contains(&0x6010),
+            "an alias row plus prose about a ring hand never proves 狗"
+        );
+        assert!(
+            marks.contains(&0x6011),
+            "a caption that says 小狗 keeps the tier"
+        );
+    }
+
+    #[test]
     fn caption_segment_probe_keeps_oversized_empty_and_unproven_bodies() {
         let engine = make_engine("caption-probe-fail-open");
         let parent = 0x7200u64;
@@ -29566,11 +29623,11 @@ mod tests {
     fn caption_body_probe_stops_past_the_budget() {
         let engine = make_engine("caption-body-budget");
         let alias_body = "cat 猫 0.52";
-        // One body probe per distinct parent, so the parent budget is the
-        // one that binds here; the segment budget is exercised separately.
-        let last = MAX_CAPTION_ALIAS_PROBES as u64;
-        let mut hits = Vec::with_capacity(MAX_CAPTION_ALIAS_PROBES + 1);
-        for index in 0..=last {
+        // A photo parent costs exactly one body read and no map decode, so
+        // the read budget is the one that binds here.
+        let parents = MAX_CAPTION_SEGMENT_PROBES as u64 + 1;
+        let mut hits = Vec::with_capacity(MAX_CAPTION_SEGMENT_PROBES + 1);
+        for index in 0..parents {
             let parent = 0x8200 + index;
             engine
                 .textstore
@@ -29586,13 +29643,10 @@ mod tests {
         let marks = engine.caption_marks(&hits, '猫');
         assert!(!marks.contains(&0x8200), "inside the budget is probed");
         assert!(
-            !marks.contains(&(0x8200 + last - 1)),
-            "the last probed parent is demoted"
+            !marks.contains(&(0x8200 + parents - 1)),
+            "past the budget the parent is not proven and keeps no tier"
         );
-        assert!(
-            marks.contains(&(0x8200 + last)),
-            "past the budget the caption tier is kept"
-        );
+        assert!(marks.is_empty(), "alias-only bodies never claim the tier");
     }
 
     #[test]
@@ -29600,6 +29654,8 @@ mod tests {
         let engine = make_engine("caption-marks-budget");
         let alias_body = "cat 猫 0.52";
         let alias_len = u32::try_from(alias_body.len()).expect("fits");
+        // A timed container still needs its segment map, and the distinct-
+        // parent map budget binds before the read budget here.
         let mut hits = Vec::with_capacity(MAX_CAPTION_ALIAS_PROBES + 1);
         for index in 0..=(MAX_CAPTION_ALIAS_PROBES as u64) {
             let parent = 0x7000 + index;
@@ -29608,17 +29664,16 @@ mod tests {
             hits.push(segment_fold_hit(
                 seg,
                 Some(parent),
-                "x.jpg",
+                "x.mp4",
                 &[LexicalField::Body],
             ));
         }
         let marks = engine.caption_marks(&hits, '猫');
-        assert_eq!(
-            marks.len(),
-            1,
-            "only the parent past the probe budget keeps the caption weight"
+        assert!(
+            !marks.contains(&(0x7000 + MAX_CAPTION_ALIAS_PROBES as u64)),
+            "past the map budget the parent cannot prove a real caption"
         );
-        assert!(marks.contains(&(0x7000 + MAX_CAPTION_ALIAS_PROBES as u64)));
+        assert!(marks.is_empty(), "alias-only captions never claim the tier");
     }
 
     #[test]
@@ -29652,20 +29707,17 @@ mod tests {
                 hits.push(segment_fold_hit(
                     seg,
                     Some(parent),
-                    "x.jpg",
+                    "x.mp4",
                     &[LexicalField::Body],
                 ));
             }
             forge_caption_sidecar(&engine, parent, &body, &entries);
         }
-        let last_parent = 0x7400 + parents as u64 - 1;
         let marks = engine.caption_marks(&hits, '猫');
-        assert_eq!(
-            marks.len(),
-            1,
-            "only the segment past the read budget keeps the caption tier"
+        assert!(
+            marks.is_empty(),
+            "a segment past the read budget cannot prove a real caption"
         );
-        assert!(marks.contains(&last_parent));
     }
 
     #[test]
@@ -30029,10 +30081,11 @@ mod tests {
             let parent = 0x8100 + index;
             let seg = indexer::seg_doc_id(parent, 1);
             forge_caption_sidecar(&engine, parent, alias, &[(seg, 0, len)]);
-            hits.push(segment_fold_hit(
+            hits.push(segment_fold_hit_ext(
                 seg,
                 Some(parent),
-                "a.jpg",
+                "a.mp4",
+                "mp4",
                 &[LexicalField::Body],
             ));
         }
@@ -30041,7 +30094,7 @@ mod tests {
         let last = 0x8100 + parents - 1;
         assert!(
             !noise.contains(&last),
-            "past the map budget stays fail-open"
+            "an exhausted map budget never proves noise"
         );
     }
 
@@ -30325,18 +30378,45 @@ mod tests {
             .put(ContentId(0x9101), "一只猫在窗台。".as_bytes())
             .expect("body put");
         let hits = vec![
-            segment_fold_hit(segs[0].0, Some(parent), "a.jpg", &[LexicalField::Body]),
-            segment_fold_hit(segs[1].0, Some(parent), "a.jpg", &[LexicalField::Body]),
-            segment_fold_hit(segs[2].0, Some(parent), "a.jpg", &[LexicalField::Body]),
-            segment_fold_hit(segs[3].0, Some(parent), "a.jpg", &[LexicalField::Body]),
-            segment_fold_hit(
+            // Only a timed container pays for a segment-map decode; the map
+            // is what turns a real mention into a precise window.
+            segment_fold_hit_ext(
+                segs[0].0,
+                Some(parent),
+                "a.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                segs[1].0,
+                Some(parent),
+                "a.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                segs[2].0,
+                Some(parent),
+                "a.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                segs[3].0,
+                Some(parent),
+                "a.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
                 indexer::seg_doc_id(0x9101, 1),
                 Some(0x9101),
-                "b.jpg",
+                "b.mp4",
+                "mp4",
                 &[LexicalField::Body],
             ),
             // NAME-only evidence is never textual proof.
-            segment_fold_hit(0x9102, Some(0x9102), "猫.jpg", &[LexicalField::Name]),
+            segment_fold_hit_ext(0x9102, Some(0x9102), "猫.mp4", "mp4", &[LexicalField::Name]),
         ];
         let best = engine.content_best_segments(&hits, '猫');
         let window = best.get(&parent).copied().expect("real mention proven");
@@ -30388,10 +30468,11 @@ mod tests {
             let parent = 0x9300 + index;
             let seg = indexer::seg_doc_id(parent, 1);
             forge_caption_sidecar(&engine, parent, real, &[(seg, 0, len)]);
-            hits.push(segment_fold_hit(
+            hits.push(segment_fold_hit_ext(
                 seg,
                 Some(parent),
-                "a.jpg",
+                "a.mp4",
+                "mp4",
                 &[LexicalField::Body],
             ));
         }
