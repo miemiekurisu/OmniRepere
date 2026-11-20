@@ -82,6 +82,7 @@
 | KI-2026-11-20-01 | 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only，未存储） | P1 | 已修复（2026-11-20，caption sidecar；加性存储，无需重索引） |
 | KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 已修复（2026-11-20 收尾；三条根因：证据归因按请求字段收敛、行级 timed 判定、timed 容器缺 segment map 时 caption fail-closed；单测 1249/186、全量 workspace 测试与 clippy 全绿，staging E2E `狗`/`猫` 复核通过） |
 | KI-2026-11-20-03 | L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索 | P2 | 已修复（2026-11-20，commit `bfed82d`；照片父对象改走 body 探测、预算耗尽 fail-closed；staging 真实索引 `狗`/`猫` 前 12 名均为实义命中） |
+| KI-2026-11-20-04 | 单汉字查询 top-K 非单调：候选池按 `top_k × 8` 抓取，K 越小返回条数越少 | P2 | 已记录（2026-11-20，待决策；GUI 固定 50 起不影响分页前缀） |
 
 ---
 
@@ -4239,3 +4240,46 @@ staging E2E（后端 2026-11-20 18:14 构建，基线索引 object 141,140 / con
 索引影响：**未改 schema、未改 `CODEC_VERSION`，staging 基线索引沿用，无需重索引。**
 逐行审计记录：`_tmp/audit/ps-single-hanzi/2026-11-20.md`。
 
+## KI-2026-11-20-04 — 单汉字查询 top-K 非单调：候选池按 `top_k × 8` 抓取，K 越小返回条数越少
+
+- 严重性：P2（一致性/可观测；GUI 默认 `topK=50` 起翻页，暂不影响分页前缀）
+- 发现时间：2026-11-20 23:50 CST（staging 当前实例，generation=45417，`ps.exe config.toml search 狗 --top-k N`）
+- 状态：**已记录（未修改）**，需用户决策是否改为固定候选池。
+
+### 现象
+
+同一查询、同一索引，`--top-k` 越小返回条数反而越少：
+
+| `--top-k` | `n=` | 候选池（`top_k × SINGLE_CJK_PLANE_FETCH_FACTOR=8`） |
+|---|---|---|
+| 6 | 4 | 48 |
+| 12 | 12 | 96 |
+| 20 | 20 | 160 |
+
+### 根因
+
+- `crates/ps-engine/src/lib.rs:6674` / `:6700`：单汉字路径的 content 平面与 semantic 平面都把
+  `request.top_k` 放大为 `top_k × SINGLE_CJK_PLANE_FETCH_FACTOR`（常量见 `lib.rs:261`）。
+- rerank 之后再套用绝对 `SINGLE_CJK_FLOOR=0.55`（`rerank.rs:78`）等分档；候选池小的时候，
+  过 floor 的条目不足 K 条，于是 `n < K`。
+- 因此结果集不是「更大的 K 的结果集的前缀」：K=6 的 4 条虽被 K=20 覆盖，但 K=6 本应能给出 6 条。
+
+### 影响
+
+- CLI/脚本按小 K 请求会低估命中文档数；与「提示总数 + 下拉延迟加载」的设计口径不一致。
+- GUI 目前 `DefaultTopK=50`、`MinTopK=50`（`apps/ps-gui-native/MainWindow.cpp:439`），翻页只增大 K，
+  故排序前缀稳定，用户侧暂不可见。
+
+### 修复方向（待决策）
+
+1. 候选池与请求 K 解耦：`fetch = max(top_k, POOL_BASE) × factor`（例如 `POOL_BASE=200`），
+   保证任何 `top_k ≤ POOL_BASE` 的请求都建立在同一候选池上，结果单调。
+2. 或把 floor 改成相对 top-1 的比例，并在返回体中附带 `candidate_total`，让 GUI 的总数提示有确定口径。
+3. 修复后需验证：同一查询对 K∈{6,12,20,50} 返回的集合单调递增，且 p95 延迟不回归。
+
+### 验收要点
+
+```text
+for k1 < k2: results(k1) ⊆ results(k2) 且顺序一致（前缀性质）
+n == min(k, 通过 floor 的候选数)，且该候选数与 k 无关
+```
