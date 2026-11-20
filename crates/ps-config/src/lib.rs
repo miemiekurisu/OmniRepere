@@ -211,9 +211,9 @@ pub struct IndexConfig {
 /// calibrated v1 constants; queryd passes this profile to the engine.
 /// Semantic floors tightened 2026-11-07 after the UAT report that semantic
 /// rows were too numerous: BGE 0.45 -> 0.50 -> 0.60, CLIP 0.25 -> 0.30. The
-/// engine still applies max(floor, 0.85 * best) on top, so the effective
-/// admission interval is `max(floor, 0.85 * top1) ..= 1.0`: a row must clear
-/// the absolute floor AND reach 85% of the best similarity for that query.
+/// engine still applies max(floor, 0.90 * best) on top, so the effective
+/// admission interval is `max(floor, 0.90 * top1) ..= 1.0`: a row must clear
+/// the absolute floor AND reach 90% of the best similarity for that query.
 ///
 /// Measured BGE-small-zh-v1.5 INT8 cosines (2026-11-07, instruction-prefixed
 /// query, document text = `title\nbody`):
@@ -223,8 +223,13 @@ pub struct IndexConfig {
 ///   `旅行日记\n旅行时拍下的黄昏海岸风光照` = 0.6303 — admitted.
 /// - `我想看海边黄昏的风景照` vs the same document = 0.6295 — admitted.
 ///
-/// So 0.60 is a precision-first floor: it keeps rewrites with some lexical
-/// grounding and drops zero-overlap paraphrases. Re-calibrate before changing.
+/// 0.60 was the precision-first floor. 2026-11-21 lowered it to 0.55 because
+/// single-hanzi queries (`猫`, `狗`) were gated wholesale: their captions
+/// score in the 0.52-0.58 band, below 0.60 yet far above an unanchored
+/// term's plateau. The width lost by lowering the floor is taken back by the
+/// tightened 0.90 relative term and the BGE plane's 20-row cap, so precision
+/// is bounded by rows rather than by an absolute cosine. Re-calibrate before
+/// changing again.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SearchConfig {
     /// Reciprocal Rank Fusion rank divisor (doc A.5.2).
@@ -252,7 +257,7 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             rrf_k: 60.0,
-            vector_min_similarity: 0.60,
+            vector_min_similarity: 0.55,
             clip_min_similarity: 0.30,
             object_name_boost: 5.0,
             object_path_boost: 2.0,

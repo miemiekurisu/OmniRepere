@@ -230,7 +230,13 @@ const LANE_RECALL_WINDOW: usize = 256;
 /// field (an out-of-vocabulary term still maps somewhere) must not fill the
 /// window with its nearest neighbours, while a genuine long tail whose scores
 /// track the best hit survives. Calibrated on the 703-generation test index.
-const SEMANTIC_RELATIVE_RATIO: f32 = 0.85;
+const SEMANTIC_RELATIVE_RATIO: f32 = 0.90;
+/// Hard cap on the BGE text-plane rows admitted into fusion. The floor lowered
+/// to 0.55 on 2026-11-21 (single-hanzi recall), so the width discipline has to
+/// come from an explicit row cap as well as the relative term: a flat plateau
+/// must never out-fan the lexical lanes. CLIP has its own plane and is not
+/// capped here.
+const SEMANTIC_HIT_CAP: usize = 20;
 /// Weight applied to every semantic RRF contribution (BGE text + CLIP image).
 const SEMANTIC_CHANNEL_WEIGHT: f64 = 0.5;
 /// Weight for the caption-only plane of a single-hanzi query. Above 1.0 on
@@ -4936,6 +4942,16 @@ impl Engine {
         raw - hits.len()
     }
 
+    /// Row cap for the BGE plane, applied after admission. Returns the number
+    /// of rows the cap removed so `PS_QUERY_TRACE` can report it. The vector
+    /// search returns its hits sorted by similarity, so truncation keeps the
+    /// strongest rows.
+    fn cap_semantic_hits(hits: &mut Vec<ps_vectors::VectorHit>) -> usize {
+        let before = hits.len();
+        hits.truncate(SEMANTIC_HIT_CAP);
+        before - hits.len()
+    }
+
     /// Opt-in (`PS_QUERY_TRACE`) record of what a semantic plane returned
     /// before admission: raw width, best similarity, effective floor. The hot
     /// path skips this entirely when tracing is off.
@@ -5302,10 +5318,11 @@ impl Engine {
             Ok(Ok(mut hits)) => {
                 Self::trace_semantic_gate("bge_gate", &hits, vector_min_similarity);
                 let dropped = Self::admit_semantic_hits(&mut hits, vector_min_similarity);
+                let capped = Self::cap_semantic_hits(&mut hits);
                 if query_trace::enabled() {
                     query_trace::mark(
                         "bge_kept",
-                        &format!("kept={} dropped={dropped}", hits.len()),
+                        &format!("kept={} dropped={dropped} capped={capped}", hits.len()),
                     );
                 }
                 Some(hits)
@@ -15049,7 +15066,8 @@ mod tests {
 
     #[test]
     fn admit_semantic_hits_floor_wins_when_relative_gate_is_lower() {
-        // best * 0.85 is below the floor, so the absolute floor must decide.
+        // best * SEMANTIC_RELATIVE_RATIO is below the floor, so the absolute
+        // floor must decide.
         let mut hits = vector_hits(&[0.65, 0.60, 0.5999]);
         assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 1);
         assert_eq!(hits.len(), 2);
@@ -15071,6 +15089,32 @@ mod tests {
         assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.0), 1);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].similarity, 0.0);
+    }
+
+    #[test]
+    fn cap_semantic_hits_empty_and_below_cap_are_untouched() {
+        let mut empty = Vec::new();
+        assert_eq!(Engine::cap_semantic_hits(&mut empty), 0);
+        let mut hits = vector_hits(&[0.9, 0.8]);
+        assert_eq!(Engine::cap_semantic_hits(&mut hits), 0);
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn cap_semantic_hits_exactly_at_cap_is_untouched() {
+        let mut hits = vector_hits(&[0.5f32; SEMANTIC_HIT_CAP]);
+        assert_eq!(Engine::cap_semantic_hits(&mut hits), 0);
+        assert_eq!(hits.len(), SEMANTIC_HIT_CAP);
+    }
+
+    #[test]
+    fn cap_semantic_hits_one_over_cap_drops_the_tail() {
+        let mut scores = vec![0.9f32; SEMANTIC_HIT_CAP + 1];
+        scores[SEMANTIC_HIT_CAP] = 0.1;
+        let mut hits = vector_hits(&scores);
+        assert_eq!(Engine::cap_semantic_hits(&mut hits), 1);
+        assert_eq!(hits.len(), SEMANTIC_HIT_CAP);
+        assert_eq!(hits.last().map(|hit| hit.similarity), Some(0.9));
     }
 
     #[test]

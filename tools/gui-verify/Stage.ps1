@@ -259,7 +259,7 @@ poll_interval_secs = 300
 # Pinned so a UAT run is judged against one fixed retrieval threshold and a
 # later change to the compiled-in default cannot silently move the goalposts.
 [search]
-vector_min_similarity = 0.6
+vector_min_similarity = 0.55
 clip_min_similarity = 0.3
 "@
 [System.IO.File]::WriteAllText(

@@ -47,7 +47,7 @@
 | KI-2026-11-09-04 | 轻任务整轮持有 `upsert_lock`，重任务深度分析永远停在 0% | P1 | 已修复（`crates/ps-engine/src/indexer.rs`，未改索引结构，无需重索引） |
 | KI-2026-11-09-05 | `in_flight_bytes` 从不重置，越过抽取预算后退化为每文件一次提交 | P2 | 已修复（`crates/ps-engine/src/indexer.rs`，未改索引结构，无需重索引） |
 | KI-2026-11-09-06 | Windows 网络路径瞬断被映射为 NotFound，一次 reconcile 清空 root#9 约 12.5 万行 | P0 | 已修复（`crates/ps-fs/src/lib.rs`、`crates/ps-engine/src/state.rs`） |
-| KI-2026-11-09-07 | 语义检索下限高于当前语料相似度分布，语义通道整批被门控（待用户决策） | P2 | 已定位，未修改（`vector_min_similarity=0.6` 门控；等用户决策） |
+| KI-2026-11-09-07 | 语义检索下限高于当前语料相似度分布，语义通道整批被门控（已修复 2026-11-21） | P2 | 已修复：0.60→0.55，BGE 相对门槛 0.85→0.90，BGE 行上限 20 |
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
 | KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改；正文状态行已于 2026-11-18 校正，见同节） |
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已修复并验证（2026-11-18，标签改为 SheetN!<cell>） |
@@ -2773,12 +2773,13 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 ---
 
-## KI-2026-11-09-07 — 语义检索下限高于当前语料相似度分布，语义通道整批被门控（待用户决策）
+## KI-2026-11-09-07 — 语义检索下限高于当前语料相似度分布，语义通道整批被门控（已修复 2026-11-21）
 
 - 严重性：P2（不是崩溃/错误，但用户侧表现为"语义搜索零命中"）
 - 发现时间：2026-11-09 15:0x CST（staging `9abeceb` 实例，只读 probe + `PS_QUERY_TRACE`）
-- 状态：**已定位，未修改**。objective 明确要求 `vector_min_similarity=0.6`、
-  `clip_min_similarity=0.3` 固定不变，阈值变更需用户决策。
+- 状态：**已修复（2026-11-21 CST）**，按用户拍板的方案 B 实施：
+  `vector_min_similarity` 0.60 → 0.55；BGE 相对门槛 0.85 → 0.90；BGE 语义平面新增
+  20 行硬上限（`SEMANTIC_HIT_CAP`）。`clip_min_similarity` 保持 0.30 不变。
 - 现象：`stream`（Fused 检索）在纯语义查询下返回 0 条，而同样关键词走 `search`
   （纯词法）有命中。
 - 证据（BGE 文本塔，floor=0.600）：
@@ -2801,10 +2802,17 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
   相似度 gate；阈值相对本语料的相似度分布偏高。
 - 影响：图片语义检索（CLIP）与文本语义扩展（BGE）在当前配置下实际不可用，
   只保留词法结果。用户会把"搜不到"理解为功能缺失。
-- 待决策选项（不实施，等用户确认）：
-  1. 保持 0.6 / 0.3 不动，接受词法为主；
-  2. 下调 BGE 至 0.50 / CLIP 至 0.25，观察召回与噪声；
-  3. 改为相对阈值（top1 - k·σ），但会引入跨查询不可比分数，需重新设计。
+- 决策（2026-11-21 CST，用户拍板方案 B）：两个通道不整体下调，只放宽 BGE 绝对
+  下限，并把精度纪律移到相对门槛 + 行上限上：
+  1. `vector_min_similarity` 0.60 → 0.55（单汉字 caption 落在 0.52–0.58 带）；
+  2. `SEMANTIC_RELATIVE_RATIO` 0.85 → 0.90（相对门槛收紧，抑制低分长尾）；
+  3. 新增 `SEMANTIC_HIT_CAP = 20`，BGE 平面 admission 后截断，防止平台期外扩；
+  4. CLIP 保持 0.30，独立平面不受该上限约束。
+- 验证（staging 压测索引，object_docs=141140 / content_docs=1292976）：
+  `猫` 50→50（top1 不变）、`狗` 50→50（top1 换成 detector 命中行）、
+  `海边` 29→31、`猫 视频` 22→22。单汉字召回变宽，未出现结果爆炸。
+- 单测：`cargo test -p ps-engine --release --lib semantic_hits` 9 passed；
+  `cargo test -p ps-config --release` 40 passed。
 - 残余限制：trace 只在 probe 实例上取得，未在生产 pathway 常驻；若需要长期
   可观测，应把 gate 统计做成 `index-status` 之外的独立诊断命令。
 
@@ -4115,7 +4123,7 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
    实测 20,557 个已分析视频只有 709 个 segment map（timeline 1.38 MB），绝大多数走 fail-open，ASR 正文不会被降权。
 4. **caption 正文降权 fail-open**：`caption_body_demoted`（`:5990`）对 `len == 0 || len > 64 KiB` 一律返回 `false`，
    长视频转录永不降权。
-5. **语义通道仍有门控**：`vector_min_similarity = 0.6` 使图像语义通道整批被挡住（见 KI-2026-11-09-07，待用户决策）。
+5. **语义通道门控已放宽**：`vector_min_similarity` 已降至 0.55 并加 20 行上限（见 KI-2026-11-09-07，2026-11-21 已修复）。
 
 ### 修复方向（未落地）
 
@@ -4124,7 +4132,7 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
 - `content_timed_only_parents` 改为按证据判定（存在 `SourceAsr` 且无 `SourceOcr`/其它正文来源即 timed-only），
   不再依赖 timeline sidecar。
 - `caption_body_demoted` 对超 64 KiB 正文改为有界首尾窗口探测（各 64 KiB），不再一刀切 fail-open。
-- 语义门控阈值需用户决策（KI-2026-11-09-07）。
+- 语义门控阈值已于 2026-11-21 拍板并落地（KI-2026-11-09-07）。
 
 ### 风险与验收
 
