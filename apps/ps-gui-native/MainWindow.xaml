@@ -1014,5 +1014,59 @@
         </Grid>
 
         </Grid>
+
+        <!-- A notice an action asked for: a delete that failed, a volume that refused it.  It is
+             an overlay rather than a row: ApplyWindowBounds commits the height from a fixed table,
+             and a notice that grew the surface would move the list under the pointer for a message
+             nobody asked to read twice.  The card ends above it, so the toast floats over the
+             footer for a few seconds and leaves no trace in the layout afterwards.  x:Name values
+             here are read by MainWindow::ShowToast / HideToast. -->
+        <Border
+            x:Name="ToastHost"
+            AutomationProperties.AutomationId="ToastHost"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Bottom"
+            Margin="0,0,0,14"
+            MaxWidth="520"
+            MinHeight="40"
+            Padding="14,0"
+            Visibility="Collapsed"
+            IsHitTestVisible="False"
+            Background="{ThemeResource LauncherStripBrush}"
+            BorderBrush="{ThemeResource LauncherStrokeBrush}"
+            BorderThickness="1"
+            CornerRadius="8">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Border
+                    x:Name="ToastRail"
+                    Width="3"
+                    Margin="0,9"
+                    CornerRadius="2"
+                    Background="{ThemeResource LauncherAccentBrush}" />
+                <FontIcon
+                    x:Name="ToastIcon"
+                    Grid.Column="1"
+                    Margin="10,0,0,0"
+                    FontSize="14"
+                    Glyph="&#xE783;"
+                    VerticalAlignment="Center"
+                    Foreground="{ThemeResource LauncherAccentBrush}" />
+                <TextBlock
+                    x:Name="ToastText"
+                    AutomationProperties.AutomationId="ToastText"
+                    Grid.Column="2"
+                    Margin="10,0,0,0"
+                    FontSize="13"
+                    VerticalAlignment="Center"
+                    TextTrimming="CharacterEllipsis"
+                    MaxLines="2"
+                    Foreground="{ThemeResource LauncherTitleBrush}" />
+            </Grid>
+        </Border>
     </Grid>
 </Window>

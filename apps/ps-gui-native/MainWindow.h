@@ -249,6 +249,13 @@ namespace winrt::OmniRepere::implementation
         bool PinCopyRowForMenu(omni::insights::MenuAnchor const& anchor);
         std::optional<std::wstring> SelectedPath();
         void ShowStatus(winrt::hstring const& text);
+        // An action's own answer -- a delete that failed, a batch that landed in the Recycle Bin.
+        // The status row belongs to the index and is recomputed from daemon state on every refresh,
+        // so an action's notice written there is overwritten by the next status tick; the toast is
+        // the surface that keeps the answer on screen for the person who caused it.
+        void ShowToast(winrt::hstring const& text, bool failure);
+        void HideToast();
+        void EnsureToastBrushes();
         void RefreshStatus();
         void StatusWorker();
         void RenderStatus(std::uint64_t generation, omni::ipc::IndexStatus status, bool unavailable);

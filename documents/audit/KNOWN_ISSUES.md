@@ -84,6 +84,7 @@
 | KI-2026-11-20-03 | L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索 | P2 | 已修复（2026-11-20，commit `bfed82d`；照片父对象改走 body 探测、预算耗尽 fail-closed；staging 真实索引 `狗`/`猫` 前 12 名均为实义命中） |
 | KI-2026-11-20-04 | 单汉字查询 top-K 非单调：候选池按 `top_k × 8` 抓取，K 越小返回条数越少 | P2 | **已修复（2026-11-21，共享 6400 行候选池；见本节实施记录）** |
 | KI-2026-11-21-01 | 重复删除确认使用原生 MessageBox，观感不符且 UI 线程开嵌套模态循环 | P3 | 已修复（2026-11-21，WinUI ContentDialog；OMNIREPERE_GUI_DUPSELF_CONFIRM=1 无人值守 shown→close→result 全绿） |
+| KI-2026-11-21-02 | 展开卡片中删除失败只写状态行，索引状态刷新会覆盖，失败原因看不到 | P2 | 已修复（2026-11-21，新增 ToastHost overlay：5 秒气泡、红/蓝强调色、不改行高与窗口高度） |
 
 ---
 
@@ -4421,3 +4422,27 @@ n == min(k, 通过 floor 的候选数)，且该候选数与 k 无关
 **新增诊断开关**：`OMNIREPERE_GUI_DUPSELF_CONFIRM=1`（配合 `OMNIREPERE_GUI_DUPSELF=<polls>`）。与旧 dry-run 的区别只在停止位置：旧模式停在 planner，新模式停在对话框，且 `QueueDuplicateTargets` 只记 `dupself.confirm.queue`、永不入队。
 
 **代码参考**：`apps/ps-gui-native/MainWindow.cpp`（`ShowDuplicateConfirmDialog`、`QueueDuplicateTargets`、`StartDuplicateSelfTest`）、`apps/ps-gui-native/MainWindow.h`。
+
+---
+
+## KI-2026-11-21-02 — 展开卡片中的删除失败没有可见反馈
+
+- 严重性：P2（用户可见，破坏"操作必有回应"）
+- 发现时间：2026-11-21 CST
+- 状态：**已修复（2026-11-21，新增 ToastHost overlay）**
+
+**现象**：重复文件删除（以及确认框无法显示、队列繁忙、只读卷）的失败原因只写 StatusText。该行位于搜索框下方，由 RenderStatus 按后台索引状态周期性重写，因此提示常在一帧内被覆盖；展开卡片形态下用户看不到删除为什么失败。
+
+**修复**：
+
+- MainWindow.xaml：新增 ToastHost overlay（Border，根 RootGrid 底部居中，MaxWidth=520、Margin=0,0,0,14、CornerRadius=8、IsHitTestVisible=False），内部 ToastRail（3 px 强调条）、ToastIcon（E783 失败 / E73E 成功）、ToastText（13 px，最多 2 行，省略号截断）。不新增任何 RowDefinition，ApplyWindowBounds 的高度表不受影响。
+- MainWindow.cpp：新增 ShowToast / HideToast / EnsureToastBrushes，ToastVisibleMs = 5000；新提示以 Stop()+Start() 重启倒计时（newest wins），不会出现两条重叠提示互相撤销。
+- EnsureToastBrushes 与 EnsureHighlightBrushes 同源配色：红色 = 失败（#C42B1C / 深色 #FF6B6B），蓝色 = 成功（#0078D4 / 深色 #4CC2FF）。
+- pill 形态没有页脚可浮动：ShowToast 回退到原有 ShowStatus（含托盘气泡）；SetLauncherChrome(false) 收起卡片时调用 HideToast()，避免提示压在搜索框上；HideLauncher 收起窗口时同样丢弃提示。
+- 调用点替换：只读卷、队列繁忙、确认框四处失败路径、删除成功与失败；ShellErrorKind::Cancelled 继续静默（用户自己取消不回报为错误）。
+
+**未采用**：把提示写进状态行并延长显示时长。状态行是索引状态的固定投影，与其争夺会让两处信息互相覆盖。
+
+**剩余风险**：高对比度主题下代码设置的强调色不走系统色（与既有 EnsureHighlightBrushes 行为一致，未在本轮扩大改动范围）。
+
+**代码参考**：pps/ps-gui-native/MainWindow.xaml（ToastHost）、pps/ps-gui-native/MainWindow.cpp（ShowToast、HideToast、EnsureToastBrushes、DuplicateDeleteWorker、SetLauncherChrome、HideLauncher）、pps/ps-gui-native/MainWindow.h。

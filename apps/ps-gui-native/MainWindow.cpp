@@ -387,6 +387,10 @@ namespace winrt::OmniRepere::implementation
         constexpr std::uint32_t SlowWindowMessageUs = 2000;
         constexpr std::uint32_t SlowCallbackUs = 2000;
         constexpr int AnnounceDelayMs = 300;
+        // How long an action's own answer stays on the card.  Long enough to read a Chinese
+        // sentence twice, short enough that it never becomes part of the layout the person works
+        // in; a second notice restarts the countdown rather than queueing dismissals.
+        constexpr int ToastVisibleMs = 5000;
         constexpr int RevealDurationMs = 120;
         // 9.2: a later streaming batch may still reorder the visible list during this
         // window after the first batch, and only while the user has not interacted.
@@ -1985,6 +1989,13 @@ namespace winrt::OmniRepere::implementation
         bool marqueeDirty{};
         Microsoft::UI::Dispatching::DispatcherQueueTimer scrollSettleTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer announceTimer{ nullptr };
+        // The toast is transient state, not layout: nothing below reads it when it computes the
+        // window height, so a notice can appear and retire without moving a row.
+        Microsoft::UI::Dispatching::DispatcherQueueTimer toastTimer{ nullptr };
+        Media::SolidColorBrush toastErrorBrush{ nullptr };
+        Media::SolidColorBrush toastInfoBrush{ nullptr };
+        bool toastBrushesDark{ false };
+        bool toastBrushesValid{ false };
         Microsoft::UI::Dispatching::DispatcherQueueTimer revealTimer{ nullptr };
         Microsoft::UI::Dispatching::DispatcherQueueTimer refitTimer{ nullptr };
         // Re-arms the render coalescer when a frame arrives inside RenderCoalesceMs of the last pass.
@@ -2535,6 +2546,7 @@ namespace winrt::OmniRepere::implementation
             RequestPdfPage(generation, hit, *hit.page);
         });
         implementation->announceTimer = CreateTimer(AnnounceDelayMs, false, [this] { FlushAnnouncement(); });
+        implementation->toastTimer = CreateTimer(ToastVisibleMs, false, [this] { HideToast(); });
         implementation->revealTimer = CreateTimer(RevealTickMs, true, [this] { AdvanceReveal(); });
         implementation->refitTimer = CreateTimer(GeometrySettleDelayMs, false,
             [this] { RefitLauncherHeight(); });
@@ -10027,6 +10039,9 @@ namespace winrt::OmniRepere::implementation
         if (!expanded) {
             // The pill never carries the card body, whichever path decided the shape.
             CollapseLauncherSurfacePanels();
+            // A notice is anchored to the bottom of the card.  In the pill that point is the
+            // search box itself, so the shape that has no footer to float over retires it.
+            HideToast();
         }
     }
 
@@ -11108,7 +11123,7 @@ namespace winrt::OmniRepere::implementation
         omni::diag::LatencyLog::Instance().Phase("dupself.queue",
             std::chrono::microseconds{ 0 }, queued ? 1ull : 0ull);
         if (!queued) {
-            ShowStatus(L"删除任务繁忙，请稍后重试");
+            ShowToast(L"删除任务繁忙，请稍后重试", true);
         }
     }
 
@@ -11125,17 +11140,17 @@ namespace winrt::OmniRepere::implementation
         // One confirmation at a time: a second ShowAsync while another dialog is up throws, and
         // either way the person would be answering a dialog they cannot see.
         if (implementation->duplicateConfirmInFlight) {
-            ShowStatus(L"已有删除确认在进行，请先处理该对话框");
+            ShowToast(L"已有删除确认在进行，请先处理该对话框", true);
             return;
         }
         const auto root = RootGrid();
         if (!root) {
-            ShowStatus(L"无法显示删除确认，请稍后重试");
+            ShowToast(L"无法显示删除确认，请稍后重试", true);
             return;
         }
         const auto xamlRoot = root.XamlRoot();
         if (!xamlRoot) {
-            ShowStatus(L"无法显示删除确认，请稍后重试");
+            ShowToast(L"无法显示删除确认，请稍后重试", true);
             return;
         }
         ContentDialog dialog;
@@ -11216,7 +11231,7 @@ namespace winrt::OmniRepere::implementation
             implementation->duplicateConfirmInFlight = false;
             implementation->duplicateConfirmDialog = nullptr;
             omni::diag::RecordBoundaryThrow("duplicate.confirm.show", std::current_exception());
-            ShowStatus(L"无法显示删除确认，请稍后重试");
+            ShowToast(L"无法显示删除确认，请稍后重试", true);
         }
     }
 
@@ -11294,7 +11309,7 @@ namespace winrt::OmniRepere::implementation
                     PostToUi([this]
                     {
                         if (implementation) {
-                            ShowStatus(L"所在卷为只读，未删除任何文件");
+                            ShowToast(L"所在卷为只读，未删除任何文件", true);
                         }
                     });
                     continue;
@@ -11313,7 +11328,9 @@ namespace winrt::OmniRepere::implementation
                         if (!implementation) {
                             return;
                         }
-                        ShowStatus(L"已移入回收站");
+                        // The answer belongs to the click, not to the index: the status row is
+                        // recomputed from daemon state on the next tick and would erase it.
+                        ShowToast(L"已移入回收站", false);
                         if (generation == implementation->candidateGeneration) {
                             // The token describes a group whose members just changed, so a cached
                             // census is stale even when the token matches.
@@ -11327,12 +11344,17 @@ namespace winrt::OmniRepere::implementation
                     });
                 }
                 else {
+                    // Doc 66: a cancelled operation is a decision the person just made, so the
+                    // window stays quiet for it rather than reporting their own cancel back.
+                    if (outcome.kind == omni::platform::ShellErrorKind::Cancelled) {
+                        continue;
+                    }
                     const std::wstring message =
                         omni::platform::ShellService::DescribeFailure(outcome, L"无法删除文件");
                     PostToUi([this, message]
                     {
                         if (implementation) {
-                            ShowStatus(hstring{ message });
+                            ShowToast(hstring{ message }, true);
                         }
                     });
                 }
@@ -11470,6 +11492,78 @@ namespace winrt::OmniRepere::implementation
         tray.uFlags = flagsBefore;
         tray.szInfo[0] = L'\0';
         tray.szInfoTitle[0] = L'\0';
+    }
+
+    void MainWindow::ShowToast(hstring const& text, bool failure)
+    {
+        if (!implementation || text.empty()) {
+            return;
+        }
+        // The card is the only shape with a footer to float over.  In the pill the notice keeps the
+        // surface that already existed for it -- the status row, and the tray balloon ShowStatus
+        // raises when the row would be invisible.
+        const auto host = ToastHost();
+        const auto body = ToastText();
+        if (!host || !body || !implementation->chromeExpanded) {
+            ShowStatus(text);
+            return;
+        }
+        EnsureToastBrushes();
+        const Media::SolidColorBrush accent = failure
+            ? implementation->toastErrorBrush : implementation->toastInfoBrush;
+        // Severity is carried twice -- the rail and the glyph -- because the body text is the one
+        // part that has to stay legible in both themes, and a red-on-white sentence alone would
+        // not survive the dark surface.
+        if (const auto rail = ToastRail()) {
+            rail.Background(accent);
+        }
+        if (const auto icon = ToastIcon()) {
+            icon.Foreground(accent);
+            icon.Glyph(failure ? L"\xE783" : L"\xE73E");
+        }
+        body.Text(text);
+        SetElementVisibility(host, Visibility::Visible);
+        if (implementation->toastTimer) {
+            // Newest wins: a second answer retires the older one now and restarts the countdown,
+            // so two overlapping dismissals can never take down a message that just appeared.
+            implementation->toastTimer.Stop();
+            implementation->toastTimer.Start();
+        }
+
+    }
+
+    void MainWindow::HideToast()
+    {
+        if (!implementation) {
+            return;
+        }
+        if (implementation->toastTimer) {
+            implementation->toastTimer.Stop();
+        }
+        SetElementVisibility(ToastHost(), Visibility::Collapsed);
+    }
+
+    void MainWindow::EnsureToastBrushes()
+    {
+        if (!implementation) {
+            return;
+        }
+        // Same source of truth as EnsureHighlightBrushes: ActualTheme resolves ElementTheme::Default,
+        // which is what the window runs with when the person follows the system theme.  The two hues
+        // are the ones the row highlights already teach -- red is wrong, blue is worth knowing -- so
+        // a notice and a match speak the same colour language.
+        const bool dark = RootGrid().ActualTheme() == ElementTheme::Dark;
+        if (implementation->toastBrushesValid && implementation->toastBrushesDark == dark) {
+            return;
+        }
+        implementation->toastBrushesDark = dark;
+        implementation->toastBrushesValid = true;
+        implementation->toastErrorBrush = Media::SolidColorBrush{
+            dark ? Windows::UI::Color{ 0xFF, 0xFF, 0x6B, 0x6B }
+                 : Windows::UI::Color{ 0xFF, 0xC4, 0x2B, 0x1C } };
+        implementation->toastInfoBrush = Media::SolidColorBrush{
+            dark ? Windows::UI::Color{ 0xFF, 0x4C, 0xC2, 0xFF }
+                 : Windows::UI::Color{ 0xFF, 0x00, 0x78, 0xD4 } };
     }
 
     void MainWindow::RefreshStatus()
@@ -12617,6 +12711,9 @@ namespace winrt::OmniRepere::implementation
         if (implementation->announceTimer) {
             implementation->announceTimer.Stop();
         }
+        // A notice belongs to the session that caused it.  The next invoke is a new question and
+        // must not open with a sentence about a delete nobody can still see.
+        HideToast();
         if (implementation->revealTimer) {
             implementation->revealTimer.Stop();
         }
