@@ -338,7 +338,7 @@ fn main() {
     fn query_of_body(body: &str) -> String {
         let first = body.lines().next().unwrap_or(body);
         let short: String = first.chars().take(12).collect();
-        format!("{BGE_QUERY_PREFIX}帮我找里面有「{short}」的照片")
+        format!("帮我找里面有「{short}」的照片")
     }
     fn ps_model_ocr_body(lines: &[(ps_model::ocr::TextBox, ps_model::ocr::OcrLine)]) -> String {
         lines
@@ -374,14 +374,11 @@ fn main() {
         }
     }
 
-    /// Query prefix mirrors ps-engine VECTOR_QUERY_PREFIX (BGE card
-    /// convention: queries carry it, documents are embedded raw).
-    const BGE_QUERY_PREFIX: &str = "为这个句子生成表示以用于检索相关文章：";
-
     /// Similarity calibration over the sampled photo set (gated at ≥8
-    /// text-bearing photos): positives = natural-language query (with the BGE
-    /// retrieval prefix) vs its own photo body; negatives = same queries vs
-    /// every OTHER photo body. This is the exact band VECTOR_MIN_SIMILARITY
+    /// text-bearing photos): positives = a natural-language phrase lifted from
+    /// the photo’s own body vs that body; negatives = the same phrases vs
+    /// every OTHER photo body. Queries are embedded raw, exactly as ps-engine’s
+    /// `vector_query_text` does, so this is the band VECTOR_MIN_SIMILARITY
     /// gates at search time.
     fn similarity_calibration(
         bodies: &[String],

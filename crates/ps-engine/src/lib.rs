@@ -316,9 +316,16 @@ enum SemanticSetExpr {
     Intersect(Vec<SemanticSetExpr>),
 }
 /// Vector-plane (Batch 3B/3C ADR-MODEL-001/ADR-VECTOR-001):
-/// BGE query side carries the retrieval instruction prefix; document side
-/// is embedded raw. This asymmetry is the model card's trained convention.
-const VECTOR_QUERY_PREFIX: &str = "为这个句子生成表示以用于检索相关文章：";
+/// Query-side text for the BGE dense lane. The document side embeds short raw
+/// spans (captions, OCR text, file names), not long passages, so the query is
+/// embedded raw as well. The BGE v1.5 card's s2p instruction is tuned for
+/// short-query -> long-passage retrieval and measurably hurt this corpus:
+/// measured 2026-11-21 on staging, it cost lexical-agreement overlap@40 of
+/// 24 -> 16 rows and held the best real query at 0.555, while raw text
+/// reaches 0.628. One helper so the two sides cannot drift apart again.
+fn vector_query_text(query: &str) -> String {
+    truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2).to_owned()
+}
 /// Model file candidates, best first (int8 quantized then fp32).
 const MODEL_FILE_CANDIDATES: [&str; 2] = ["onnx_model_quantized.onnx", "onnx_model.onnx"];
 /// Env override for model artifact dir (CLI PoC wiring; tests use the
@@ -5238,11 +5245,7 @@ impl Engine {
         };
         let vectors = Arc::clone(vectors);
         let embedder = Arc::clone(embedder);
-        let text = format!(
-            "{}{}",
-            VECTOR_QUERY_PREFIX,
-            truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2)
-        );
+        let text = vector_query_text(query);
         let top_k = top_k.min(ps_vectors::MAX_TOP_K);
         let vector_min_similarity = self.ranking.vector_min_similarity;
         // Same discipline as the CLIP lane: the encoder is the cost, the scan
@@ -18520,7 +18523,7 @@ mod tests {
         let embedder = engine.embedder.clone().expect("embedder loaded");
         let vector = {
             let mut bge = embedder.lock().expect("embedder lock");
-            let text = format!("{VECTOR_QUERY_PREFIX}{query}");
+            let text = vector_query_text(query);
             bge.embed(&[text.as_str()]).expect("embed query").remove(0)
         };
         let vectors = engine.vectors.clone().expect("vector plane open");
@@ -18603,7 +18606,7 @@ mod tests {
         let embedder = engine.embedder.clone().expect("embedder loaded");
         let vector = {
             let mut bge = embedder.lock().expect("embedder lock");
-            let text = format!("{VECTOR_QUERY_PREFIX}{query}");
+            let text = vector_query_text(query);
             bge.embed(&[text.as_str()]).expect("embed query").remove(0)
         };
         let vectors = engine.vectors.clone().expect("vector plane open");
@@ -18635,7 +18638,7 @@ mod tests {
         // when both objects carry the exact query embedding.
         let or_vector = {
             let mut bge = embedder.lock().expect("embedder lock");
-            let text = format!("{VECTOR_QUERY_PREFIX}zzzznonexistent|qqqqnonexistent");
+            let text = vector_query_text("zzzznonexistent|qqqqnonexistent");
             bge.embed(&[text.as_str()])
                 .expect("embed unknown OR query")
                 .remove(0)
@@ -18658,7 +18661,7 @@ mod tests {
         // top vector-only hit and a missing NOT gate would resurrect it.
         let neg_vector = {
             let mut bge = embedder.lock().expect("embedder lock");
-            let text = format!("{VECTOR_QUERY_PREFIX}paranormal -holiday");
+            let text = vector_query_text("paranormal -holiday");
             bge.embed(&[text.as_str()])
                 .expect("embed negated query")
                 .remove(0)

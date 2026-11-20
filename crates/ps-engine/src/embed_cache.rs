@@ -29,7 +29,8 @@ use std::sync::PoisonError;
 /// Which encoder produced a cached vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Lane {
-    /// BGE dense text plane; the key text carries `VECTOR_QUERY_PREFIX`.
+    /// BGE dense text plane; the key is the raw query text the encoder saw
+    /// (see `vector_query_text` in the engine).
     Text,
     /// L2-CLIP text tower (no retrieval prefix).
     Image,

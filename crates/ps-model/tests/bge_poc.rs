@@ -59,7 +59,7 @@ fn bge_semantic_relevance_ordering() {
     let q = "帮我找一本主角击败恶魔的小说";
     let good = "少年历尽磨难终于打败了魔王拯救了世界";
     let bad = "数据库索引写入放大优化";
-    let query = format!("为这个句子生成表示以用于检索相关文章：{q}");
+    let query = q.to_owned();
     let texts = vec![query.as_str(), good, bad];
     let vecs = bge.embed(&texts).expect("embed");
     let sim_good = cosine(&vecs[0], &vecs[1]);
