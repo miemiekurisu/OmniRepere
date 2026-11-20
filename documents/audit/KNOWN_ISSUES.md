@@ -576,32 +576,6 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
 
 建议：**B 为正式修复路线，C 为必须同期落地的止血项**（杜绝静默），A 仅作为可选的手动暴力开关（并且 >2 GiB 对象需要同时提高 `HASH_CAP_MAX`）。
 
-
-### 实施记录（2026-11-21）
-
-**改动**：`crates/ps-engine/src/lib.rs`
-
-- 新增 `SINGLE_CJK_POOL_BASE = 800`，语义为「默认 `fold_fetch_multiplier = 4` × 200 行用户 K」。
-- 新增 `Engine::single_cjk_plane_fetch(fetch)`：
-  `fetch == 0 -> 0`；否则 `max(fetch, 800) * 8`，饱和后 `.min(ps_ipc::MAX_TOP_K)`。
-- content 平面与 semantic 平面的单汉字抓取都改为调用该 helper；非单汉字查询仍取原 `top_k`。
-- 未修改索引结构、持久化格式与 IPC 协议，**不需要重索引**。
-
-**边界覆盖**：`0 -> 0`；`1 -> 6400`；`800 -> 6400`；`801 -> 6408`；`MAX_TOP_K/8+1 -> MAX_TOP_K`；`usize::MAX -> MAX_TOP_K`。
-
-**测试**：
-
-- `single_cjk_plane_fetch_is_bounded_and_k_independent`
-- `single_cjk_candidate_pool_does_not_scale_with_top_k`：12 父 x 50 段，K=2/6/12 结果必须逐级前缀扩展（旧实现 K=6 只覆盖 4 个父）。
-- `cargo test -p ps-engine --lib -- single_cjk`：38 passed / 0 failed。
-- `cargo test --workspace --no-fail-fast`：exit 0，全部通过。
-- `cargo clippy --workspace --all-targets --all-features -- -D warnings`：clean。
-
-**逐行审计**：`_tmp/audit/engine/ki-04-single-cjk-pool.md`。
-
-**剩余风险**：单汉字候选池从 `50 * 8 = 400` 提升到固定 6400 行，需在 staging 记录 p50/p95；
-按 GUI 默认 K=50 验收，若延迟明显回归再调整 `POOL_BASE`。
-
 ### 验收要点
 
 - 同字节的 225 MiB 文件必须归并为一条（`duplicates >= 1`，搜索结果带 `group=`）。
@@ -4309,3 +4283,52 @@ staging E2E（后端 2026-11-20 18:14 构建，基线索引 object 141,140 / con
 for k1 < k2: results(k1) ⊆ results(k2) 且顺序一致（前缀性质）
 n == min(k, 通过 floor 的候选数)，且该候选数与 k 无关
 ```
+
+### 实施记录（2026-11-21）
+
+**改动**：`crates/ps-engine/src/lib.rs`
+
+- 新增 `SINGLE_CJK_POOL_BASE = 800`，语义为「默认 `fold_fetch_multiplier = 4` × 200 行用户 K」。
+- 新增 `Engine::single_cjk_plane_fetch(fetch)`：
+  `fetch == 0 -> 0`；否则 `max(fetch, 800) * 8`，饱和后 `.min(ps_ipc::MAX_TOP_K)`。
+- content 平面与 semantic 平面的单汉字抓取都改为调用该 helper；非单汉字查询仍取原 `top_k`。
+- 未修改索引结构、持久化格式与 IPC 协议，**不需要重索引**。
+
+**边界覆盖**：`0 -> 0`；`1 -> 6400`；`800 -> 6400`；`801 -> 6408`；`MAX_TOP_K/8+1 -> MAX_TOP_K`；`usize::MAX -> MAX_TOP_K`。
+
+**测试**：
+
+- `single_cjk_plane_fetch_is_bounded_and_k_independent`
+- `single_cjk_candidate_pool_does_not_scale_with_top_k`：12 父 x 50 段，K=2/6/12 结果必须逐级前缀扩展（旧实现 K=6 只覆盖 4 个父）。
+- `cargo test -p ps-engine --lib -- single_cjk`：38 passed / 0 failed。
+- `cargo test --workspace --no-fail-fast`：exit 0，全部通过。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`：clean。
+
+**逐行审计**：`_tmp/audit/engine/ki-04-single-cjk-pool.md`。
+
+### Staging 验收（2026-11-21，generation=45418）
+
+构建 `Build-Staging.ps1 -Configuration Release`，以 `Run-Staging.ps1 -SkipRoots` 启动，
+沿用既有索引（object=141140，content=1292976，pending=0，heavy=0，模型 ready 6/6），**未重索引**。
+
+| `--top-k` | `n=` | 前缀一致 |
+|---|---|---|
+| 6 | 6 | 基准 |
+| 12 | 12 | 是 |
+| 20 | 20 | 是 |
+| 50 | 50 | 是 |
+
+延迟（3 次中位，含 `ps.exe` 进程冷启动 + IPC）：
+
+| 查询 | 中位 | 备注 |
+|---|---|---|
+| 狗 | 182.5 ms | 单汉字，6400 行共享池 |
+| 猫 | 191.2 ms | 单汉字 |
+| 狗狗 | 84.3 ms | 双汉字基准 |
+| dog | 52.3 ms | ASCII 基准 |
+
+单汉字比双汉字多约 100 ms，来自候选池扩大与 caption 探测；GUI 走常驻 `personal-queryd`，
+键入延迟低于该冷启动测量。K=50 的 p95（含冷启动）为 261.6 ms。
+
+**剩余风险**：若后续把 `fold_fetch_multiplier` 调大，`K > 800` 时池会随 K 增长但仍单调；
+需要更宽共享窗口时只调 `SINGLE_CJK_POOL_BASE` 即可，无结构变更。
