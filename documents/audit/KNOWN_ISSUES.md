@@ -74,7 +74,7 @@
 | KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复并收口（2026-11-18 22:14 无人值守 walk 全绿，见同节「第四轮实施记录」）；真实鼠标为可选抽查 |
 | KI-2026-11-18-01 | `reanalyze` 没有只读状态查询，查询动作等同重排 | P3 | 已记录（未修改） |
 | KI-2026-11-18-02 | ASR 歌曲切片质量门失败（60s 器乐前奏仅出 4 字符） | P2 | 已澄清并改写为质量基线（2026-11-18，见同节「结论」） |
-| KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | 已记录（未修改） |
+| KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | **已复核（2026-11-21）：当前门控 `jazz60s` 0/16，现象不复现；剩余边界 `song60s` 1/15、`vocal05` 7/36 均属唱词，保留** |
 | KI-2026-11-18-05 | PDF `/ToUnicode` CMap 名称缺少前导 `/` 导致 Identity-H 文本乱码 | P2 | 已修复（2026-11-18） |
 | KI-2026-11-18-03 | staged 监控脚本把日志历史记录计入本次采样窗口 | P2 | 已修复（2026-11-18，`errors.csv` 增加 `in_window_count`，见同节「修复记录」） |
 | KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | **已修复**（2026-11-18，采用方案 A，见同节） |
@@ -3804,9 +3804,10 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 
 - 严重性：P2（歌曲/器乐文件可能产生无关文本，污染语义检索）
 - 发现时间：2026-11-18 CST
-- 状态：**已记录，未修改**
+- 状态：**已复核（2026-11-21 CST）：当前门控下纯器乐 0/16 通过，原「6/15」现象不复现；代码不再修改，剩余边界见「剩余边界」**
+- 失败测试基线：`crates/ps-asr/tests/integration.rs::instrumental_intro_slice_is_bounded`、`silence_and_pure_tone_are_refused`
 
-### 现象
+### 现象（原始记录，2026-11-18）
 
 `jazz60s.wav`（纯器乐）按 VAD 窗口逐窗送入后，15 个窗口中有 6 个通过 `speech_admission`：
 
@@ -3816,11 +3817,55 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 
 Silero VAD 对音乐同样判语音：song60s 15 段共 26.02 s、jazz60s 16 段共 38.30 s。
 
+### 复核方法与证据（2026-11-21 CST）
+
+复核探针：`_tmp/probe/asr-probe`（独立 workspace，直接依赖 `crates/ps-asr` 与 `ps-model`），
+链路与生产一致：
+
+```
+PCM → Silero VAD（_tmp/models/silero/onnx_model.onnx）
+    → speech_windows_for 同规则切窗（SPEECH_WINDOW_SAMPLES_CAP=958_000 / MIN_SPEECH_WINDOW_SAMPLES=16_000）
+    → Dolphin（_tmp/models/dolphin/model.int8.onnx + tokens.txt）
+    → speech_admission
+```
+
+运行时需要 `SHERPA_ONNX_DLL_DIR=_tmp/runtime/sherpa`。复现命令：
+
+```powershell
+$env:SHERPA_ONNX_DLL_DIR="D:\workspace\github\personal_search\_tmp\runtime\sherpa"
+cargo run --manifest-path _tmp/probe/asr-probe/Cargo.toml --release -- _tmp/dolphin-test/jazz60s.wav
+```
+
+同一探针对照语料实测（当前生产门控，未改代码）：
+
+| 文件 | VAD 段数 / 语音时长 | ADMITTED | 说明 |
+|---|---:|---:|---|
+| `jazz60s.wav`（纯器乐） | 16 / 39.46 s | **0 / 16** | 拒绝分布：`NoLetters` 10、`SparseTimeline` 5、`TooFewLetters` 2（`через` tps=0.46；泰语 4 tok tps=1.18 span=0.39；`беган` 2 tok tps=0.82；`выма` 2 tok tps=0.88；`기`、`へ`） |
+| `song60s.wav`（带唱词） | 15 | **1 / 15** | 仅 win[14] 54.18–60.00 s 通过：`静けさ土やつ` 6 字 6 token span=0.95 tps=1.03；其余全为 `NoLetters`（空文本） |
+| `vocal05_60s.wav` | 36 | **7 / 36** | 唱词窗口，含 `みんな一緒だ`、`you哭`、`かさびしいなぼ` 等，必须保持通过 |
+| `vocal02_60s.wav` | 6 | 0 / 6 | VAD 仅找到 5.76 s；`яса` 被 `TooFewLetters` 拒 |
+| `track13_60s.wav` | 9 | 1 / 9 | `思い出いてでした` 8 字 4 token span=0.78 tps=1.23 |
+| `speech_zh.wav`（真实语音） | 3 | **3 / 3** | `对我做了介绍哎`、`そうだし`、`如果对我的研究感兴趣呢`；真实语音必须全通过 |
+
+### 结论
+
+1. 原始「6/15」读数产生于 `SparseTimeline` 门控加入之前；当前代码（`span_ratio < 0.50` **且** `tps < 1.5`）在 `jazz60s.wav` 上为 **0/16**，KI 描述的具体窗口（38–42 s / 27 字符、28–33 s / 9 字符）已不存在。
+2. 因此本条不再作为「仍在污染索引的缺陷」处理，改写为「已复核：门控生效，剩余边界为 `song60s` 1 条与 `vocal05` 的 `you哭` 类极短混合串」。
+3. 任何进一步收紧都必须先跑上表对照矩阵，满足：`jazz60s` 保持 0 通过；`song60s` ≤ 1；`vocal05` 7 条、`track13` 1 条、`speech_zh` 3 条不得减少。
+
 ### 影响
 
-器乐/歌曲类文件可能写入与内容无关的幻觉文本，导致这些文件被无关查询命中。
+器乐假阳性已收敛到 0；剩余风险是**短唱词/哼唱窗口**仍可能写入少量无关字符（`song60s` 的 `静けさ土やつ`、`vocal05` 的 `you哭`），对检索的污染量级远小于原记录，且这些窗口本身确实是歌声，删掉会损失唱词召回。
 
-### 修复方向（未实施）
+### 剩余边界（未修，有意保留）
+
+| 边界 | 实测值 | 为什么暂不动 |
+|---|---|---|
+| `song60s` win[14] `静けさ土やつ` | 6 字 / 6 token / span=0.95 / tps=1.03 | token 证据无法与真实短唱词区分；加规则会误伤 `track13`、`vocal05` |
+| `vocal05` 的 `you哭` | 4 字 / tps=2.76 | 中英混合极短串；属唱词，删掉损失召回 |
+| Silero VAD 对音乐判语音 | jazz 39.46 s / song 26.02 s | VAD 层误判是上游事实，门控只能在后端做字符证据过滤 |
+
+### 修复方向（仍然有效，但不再是 P2 阻塞项）
 
 1. admission 增加时间一致性/字符密度约束（短窗内极低字符密度视为噪声）；
 2. 引入轻量音乐检测（能量谱/节拍特征）在 ASR 前门控；
@@ -3828,8 +3873,10 @@ Silero VAD 对音乐同样判语音：song60s 15 段共 26.02 s、jazz60s 16 段
 
 ### 验收要点
 
-- 器乐 fixture 上通过 admission 的窗口数为 0（或仅保留白名单）；
-- 真实歌曲 fixture 的唱词召回不因门控收紧而下降超过约定阈值。
+- 器乐 fixture 上通过 admission 的窗口数为 0（或仅保留白名单）——**已达成：`jazz60s` 0/16**；
+- 真实歌曲 fixture 的唱词召回不因门控收紧而下降超过约定阈值——**当前基线：`vocal05` 7/36、`track13` 1/9、`song60s` 1/15**；
+- 真实语音 fixture 全通过——**已达成：`speech_zh` 3/3**。
+
 ## KI-2026-11-18-03 — staged 监控脚本把日志历史记录计入本次采样窗口
 
 **严重性**：P2 · **状态**：已修复（2026-11-18）
