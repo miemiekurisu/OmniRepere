@@ -33,9 +33,9 @@
 | KI-2026-11-01-15 | 索引期 Tantivy 提交频率过高（每分钟 8–42 次 `save metas`），与查询 p95 抖动同窗 | P3 | 已记录（未修改；性能观察，尚未确认为缺陷） |
 | KI-2026-11-02-16 | 网络盘瞬时离线触发 source offline，doctor 状态塌陷且进度口径与真实扫描不一致 | P2 | 已记录（未修改） |
 | KI-2026-11-02-17 | llama-server 生命周期日志缺失；heavy 累计计数器时间戳停滞 | P3 | 已记录（未修改） |
-| KI-2026-11-02-18 | 视频 fan-out 字幕抽取 100% 产出 cues=0 | P2 | 待复核（2026-11-02 观察项，现行构建未专项验证字幕 lane） |
+| KI-2026-11-02-18 | 视频 fan-out 字幕抽取 100% 产出 cues=0 | P2 | 已修复（2026-11-20，见同节「结论」） |
 | KI-2026-11-02-19 | content 索引平面提交停摆：object 持续增长而 content 冻结 1 小时以上 | P1 | 已复核（2026-11-20 现行构建未复现：content_docs=1,292,976、pending=0、census settled） |
-| KI-2026-11-02-20 | 日志留存脚本在轮转 shrink 时整文件重放，导致测量数据重复与漏行 | P3 | 已记录（开发侧留存脚本，不影响产品；见 KI-2026-11-18-03 的 `in_window_count`） |
+| KI-2026-11-02-20 | 日志留存脚本在轮转 shrink 时整文件重放，导致测量数据重复与漏行 | P3 | 已修复（由 KI-2026-11-18-03 的 `in_window_count` 覆盖，2026-11-18） |
 | KI-2026-11-02-21 | `light.reconcile` 单次 24.48 s，且无触发原因日志（观察项） | P3 | 已澄清（每小时一次周期校准，非缺陷；reconcile 状态可程序化观测，见正文结论） |
 | KI-2026-11-02-22 | queryd 常驻 Private 内存在 117–119 MB 区间缓慢波动（观察项） | P3 | 已复核（非泄漏，见 KI-2026-11-16-07 的 CLIP 空闲 TTL 结论） |
 | KI-2026-11-02-23 | 索引尾段单对象耗时持续上升，且与合并频率反向（观察项） | P2 | 待复核（尾段速率波动与大视频成本，见正文取证结论） |
@@ -1792,7 +1792,7 @@ no-root mtime-start   avg=18.6ms  min=16.3  max=21.9
   stderr 均为 `Output file does not contain any stream`（`[out#0/srt]`），
   但 `keyframes=8` 正常、`samples` 为数百万至千万级。关键帧成功、SRT 输出失败，
   需审计 ffmpeg 命令、字幕流选择、编解码器兼容与 cues=0 的成功判定。
-## KI-2026-11-02-18 — 视频 fan-out 字幕抽取 100% 产出 cues=0（候选，只记录未修）
+## KI-2026-11-02-18 — 视频 fan-out 字幕抽取 100% 产出 cues=0（已修复）
 
 - 现场证据（2026-11-02 06:29 CST，只读）：`indexd-history.log` 中
   `single-pass video fan-out partially recovered` 共 **1,550** 条，其中 `cues=0` 同为 **1,550** 条。
@@ -1884,6 +1884,23 @@ no-root mtime-start   avg=18.6ms  min=16.3  max=21.9
   推翻“heavy 随每个对象 1:1 增长”的简单解释；heavy 口径需代码确认。
 - 资源（08:45 CST）：提交后 indexd Private 1,879.0 MB / WS 1,707.6 MB，
   验证 1,904–1,916 MB 峰值为未提交批次缓冲，提交即释放。
+
+### 结论（2026-11-20）
+- 根因：`extract_video_bundle` 的单进程三 lane 命令在容器缺少字幕流时被 ffmpeg 整体拒绝
+  （`[out#0/srt] Output file does not contain any stream`），返回的 `Unreadable` 使
+  keyframes 与音频 lane 一起丢失；`cues=0` 是“整条命令失败”的副产物，不是字幕解析器的问题。
+- 修复：`crates/ps-media/src/pipeline.rs` 新增 `LaneKind` 与 `PipelineOutcome::absent_lanes`；
+  `split_lanes` 在整体命令被拒后逐 lane 重试，缺失流记为 absence 并 `continue`，
+  其余 lane 原样保留；`degraded` 只在真的产出部分字节时置位。
+- 观测：`crates/ps-engine/src/indexer.rs::fanout_verdict` 把三种结果分开——`Degraded` 仍打
+  `warn!`（带 stderr 尾部），`LanesAbsent` 降到 `debug!`（带 lane 名单），`Complete` 静默。
+  缺流不再冒充“部分恢复”。
+- 验收：`embedded_subtitle_stream_yields_cues`（lavfi 合成视频 + 正弦音频 + `mov_text` 字幕）
+  断言 `cues.len()==2`、含“你好世界”、keyframes 与音频均在、`absent_lanes` 为空、`!degraded`；
+  `subtitle_less_container_still_yields_keyframes_and_audio` 断言
+  `absent_lanes == [Subtitles]`、`!degraded`。
+- 2026-11-02 的 1,550 条 `cues=0` 现场读数因此解释为：该批容器无内嵌字幕流 + 旧版整体命令被拒，
+  不涉及数据损坏，也不需要重索引（索引结构未变）。
 ## KI-2026-11-02-19 — content 索引平面提交停摆：object 持续 +1,000/批，content 冻结 1 小时以上
 
 ### 现象

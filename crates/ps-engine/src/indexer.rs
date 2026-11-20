@@ -2490,26 +2490,48 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             want_subtitles,
         ) {
             Ok(outcome) => {
-                // A partially recovered pass is normal (a container without
-                // the optional lane) but it must never be silent: the tail of
-                // the child's stderr is the only record of what was lost.
-                if outcome.degraded {
-                    tracing::warn!(
-                        path = %path.display(),
-                        stderr = outcome.stderr_tail.as_deref().unwrap_or(""),
-                        keyframes = outcome
-                            .bundle
-                            .keyframes
-                            .as_ref()
-                            .map_or(0, |frames| frames.len()),
-                        cues = outcome.bundle.cues.as_ref().map_or(0, |cues| cues.len()),
-                        samples = outcome
-                            .bundle
-                            .track
-                            .as_ref()
-                            .map_or(0, |track| track.samples.len()),
-                        "single-pass video fan-out partially recovered"
-                    );
+                // A degraded pass must never be silent: the tail of the child's
+                // stderr is the only record of what was lost. A lane the
+                // container simply lacks is absence, not damage.
+                match fanout_verdict(outcome.degraded, &outcome.absent_lanes) {
+                    FanoutVerdict::Degraded => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            stderr = outcome.stderr_tail.as_deref().unwrap_or(""),
+                            keyframes = outcome
+                                .bundle
+                                .keyframes
+                                .as_ref()
+                                .map_or(0, |frames| frames.len()),
+                            cues = outcome.bundle.cues.as_ref().map_or(0, |cues| cues.len()),
+                            samples = outcome
+                                .bundle
+                                .track
+                                .as_ref()
+                                .map_or(0, |track| track.samples.len()),
+                            "single-pass video fan-out partially recovered"
+                        );
+                    }
+                    FanoutVerdict::LanesAbsent => {
+                        // KI-2026-11-02-18: a container without a subtitle or
+                        // audio stream is routine (a sidecar-`.srt` library, a
+                        // silent screen recording). The combined pass is still
+                        // rejected, but every lane the container does have came
+                        // back complete, so this is not a warning -- it is the
+                        // reason the split retry happened, worth a debug line.
+                        tracing::debug!(
+                            path = %path.display(),
+                            stderr = outcome.stderr_tail.as_deref().unwrap_or(""),
+                            lanes = %outcome
+                                .absent_lanes
+                                .iter()
+                                .map(|lane| lane.as_str())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                            "video lanes absent from container"
+                        );
+                    }
+                    FanoutVerdict::Complete => {}
                 }
                 Some(outcome.bundle)
             }
@@ -5893,6 +5915,29 @@ impl ps_fs::ScanVisitor for RowVisitor<'_> {
             file.path.clone(),
         ));
         true
+    }
+}
+
+/// How a single-pass video fan-out outcome should be reported to the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FanoutVerdict {
+    /// Every requested lane came back complete.
+    Complete,
+    /// A lane produced partial bytes: the child died, stalled, or timed out.
+    Degraded,
+    /// The container simply has no stream for one or more lanes.
+    LanesAbsent,
+}
+
+/// A container without an optional stream is absence, not damage, so the
+/// absence arm must win only when nothing actually degraded.
+fn fanout_verdict(degraded: bool, absent_lanes: &[ps_media::pipeline::LaneKind]) -> FanoutVerdict {
+    if degraded {
+        FanoutVerdict::Degraded
+    } else if absent_lanes.is_empty() {
+        FanoutVerdict::Complete
+    } else {
+        FanoutVerdict::LanesAbsent
     }
 }
 
@@ -15535,5 +15580,29 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(clamped.admit(base));
         assert!(!clamped.admit(base));
         assert!(clamped.admit(!base));
+    }
+
+    #[test]
+    fn fanout_verdict_prefers_degraded_over_absent_lanes() {
+        use ps_media::pipeline::LaneKind;
+        assert_eq!(fanout_verdict(false, &[]), FanoutVerdict::Complete);
+        assert_eq!(
+            fanout_verdict(false, &[LaneKind::Subtitles]),
+            FanoutVerdict::LanesAbsent
+        );
+        assert_eq!(
+            fanout_verdict(false, &[LaneKind::Subtitles, LaneKind::Audio]),
+            FanoutVerdict::LanesAbsent
+        );
+        assert_eq!(
+            fanout_verdict(true, &[]),
+            FanoutVerdict::Degraded,
+            "a partial pass is degraded even with every lane mapped"
+        );
+        assert_eq!(
+            fanout_verdict(true, &[LaneKind::Frames]),
+            FanoutVerdict::Degraded,
+            "damage outranks absence"
+        );
     }
 }

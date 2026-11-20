@@ -71,6 +71,26 @@ impl std::fmt::Display for PipelineError {
 
 impl std::error::Error for PipelineError {}
 
+/// Which optional feed a fan-out lane carries. Used only for reporting:
+/// a lane the container does not have is absence, not damage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneKind {
+    Frames,
+    Subtitles,
+    Audio,
+}
+
+impl LaneKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Frames => "frames",
+            Self::Subtitles => "subtitles",
+            Self::Audio => "audio",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct VideoBundle {
     pub keyframes: Option<Vec<FrameJpeg>>,
@@ -166,12 +186,16 @@ fn track_from_stream(bytes: Vec<u8>) -> DecodedTrack {
 #[derive(Debug, Default)]
 pub struct PipelineOutcome {
     pub bundle: VideoBundle,
-    /// The child exited non-zero or hit its deadline. Lanes that yielded no
-    /// bytes stay disengaged, so the caller can still fall back to the
-    /// per-lane path for exactly those lanes instead of seeing a false empty.
+    /// Some lane produced partial bytes: the child exited non-zero, hit its
+    /// deadline, or was killed on a stall. A lane the container simply does
+    /// not have is reported through [`Self::absent_lanes`] instead -- that is
+    /// a routine absence, not degraded output.
     pub degraded: bool,
     /// Tail of the child's stderr (bounded, single-lined) for the caller.
     pub stderr_tail: Option<String>,
+    /// Requested lanes the container has no stream for, in request order.
+    /// Bounded to one entry per lane (three at most).
+    pub absent_lanes: Vec<LaneKind>,
 }
 
 /// One bounded ffmpeg process generates all three requested lane feeds.
@@ -367,6 +391,7 @@ fn extract_into_work(
         bundle,
         degraded,
         stderr_tail,
+        absent_lanes: Vec::new(),
     })
 }
 
@@ -382,14 +407,16 @@ fn split_lanes(
     include_subtitles: bool,
 ) -> Result<PipelineOutcome, PipelineError> {
     let plans = [
-        (max_frames, 0_u64, false),
-        (0, max_audio_seconds, false),
-        (0, 0, include_subtitles),
+        (LaneKind::Frames, max_frames, 0_u64, false),
+        (LaneKind::Audio, 0, max_audio_seconds, false),
+        (LaneKind::Subtitles, 0, 0, include_subtitles),
     ];
     let mut merged = VideoBundle::default();
     let mut stderr_tail: Option<String> = None;
+    let mut absent_lanes: Vec<LaneKind> = Vec::new();
+    let mut partial = false;
     let mut produced = false;
-    for (index, (frames, audio, subtitles)) in plans.into_iter().enumerate() {
+    for (index, (kind, frames, audio, subtitles)) in plans.into_iter().enumerate() {
         if frames == 0 && audio == 0 && !subtitles {
             continue;
         }
@@ -408,10 +435,12 @@ fn split_lanes(
                 if stderr_tail.is_none() {
                     stderr_tail = read_stderr_tail(&lane.join(STDERR_NAME));
                 }
+                absent_lanes.push(kind);
                 continue;
             }
             Err(error) => return Err(error),
         };
+        partial = partial || outcome.degraded;
         if stderr_tail.is_none() {
             stderr_tail = outcome.stderr_tail;
         }
@@ -435,8 +464,9 @@ fn split_lanes(
     }
     Ok(PipelineOutcome {
         bundle: merged,
-        degraded: true,
+        degraded: partial,
         stderr_tail,
+        absent_lanes,
     })
 }
 
@@ -735,7 +765,15 @@ mod tests {
         // per-lane fallback re-read the multi-GB file again.
         let outcome = extract_video_bundle(&video, backend.binary(), &scratch, 1, 1, true)
             .expect("a missing optional lane must not cost the other lanes");
-        assert!(outcome.degraded, "a rejected lane must be reported");
+        assert!(
+            !outcome.degraded,
+            "a lane the container never had is absence, not damage"
+        );
+        assert_eq!(
+            outcome.absent_lanes,
+            vec![LaneKind::Subtitles],
+            "the absent lane must still be reportable"
+        );
         assert!(
             outcome
                 .stderr_tail
@@ -758,6 +796,83 @@ mod tests {
                 .expect("scratch exists")
                 .any(|entry| entry.is_ok())
         );
+        let _ = std::fs::remove_dir_all(&input_dir);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Muxes a deterministic video + audio container with a real embedded
+    /// `mov_text` subtitle stream.
+    fn mux_subtitled_video(dir: &Path, ffmpeg: &Path) -> PathBuf {
+        let cues = dir.join("cue.srt");
+        std::fs::write(
+            &cues,
+            "1\n00:00:00,000 --> 00:00:00,400\n\u{4f60}\u{597d}\u{4e16}\u{754c}\n\n2\n00:00:00,500 --> 00:00:00,900\n\u{6d4b}\u{8bd5}\u{5b57}\u{5e55}\n",
+        )
+        .expect("subtitle fixture");
+        let video = dir.join("with-subs.mp4");
+        let mux = std::process::Command::new(ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=64x64:rate=5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-i",
+            ])
+            .arg(&cues)
+            .args([
+                "-map", "0:v:0", "-map", "1:a:0", "-map", "2:0", "-c:v", "libx264", "-c:a", "aac",
+                "-c:s", "mov_text", "-y",
+            ])
+            .arg(&video)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("subtitled fixture mux");
+        assert!(
+            mux.status.success(),
+            "fixture: {}",
+            String::from_utf8_lossy(&mux.stderr)
+        );
+        video
+    }
+
+    #[test]
+    fn embedded_subtitle_stream_yields_cues() {
+        let Some(backend) = crate::frames::FfmpegFrames::discover() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let input_dir = scratch_dir("pipeline-subs-input");
+        std::fs::create_dir_all(&input_dir).expect("input scratch");
+        let video = mux_subtitled_video(&input_dir, backend.binary());
+        let scratch = scratch_dir("pipeline-subs");
+        // KI-2026-11-02-18: the 2026-11-02 run saw `cues=0` on every video.
+        // That was a container without a subtitle stream, not a broken lane;
+        // a container that really carries one must produce real cues.
+        let outcome = extract_video_bundle(&video, backend.binary(), &scratch, 1, 1, true)
+            .expect("subtitle-bearing fan-out");
+        assert!(
+            outcome.absent_lanes.is_empty(),
+            "every requested lane exists: {:?}",
+            outcome.absent_lanes
+        );
+        assert!(!outcome.degraded, "a complete pass is not degraded");
+        let bundle = outcome.bundle;
+        assert!(bundle.subtitle_engaged, "subtitle lane engaged");
+        let cues = bundle.cues.as_ref().expect("cues present");
+        assert_eq!(cues.len(), 2);
+        assert!(
+            cues.iter()
+                .any(|cue| cue.text.contains("\u{4f60}\u{597d}\u{4e16}\u{754c}"))
+        );
+        assert!(cues.iter().all(|cue| !cue.text.is_empty()));
+        assert!(bundle.keyframes.as_ref().is_some_and(|f| !f.is_empty()));
+        assert!(bundle.audio_engaged);
         let _ = std::fs::remove_dir_all(&input_dir);
         let _ = std::fs::remove_dir_all(&scratch);
     }
@@ -910,5 +1025,12 @@ mod tests {
         std::fs::write(dir.join("x"), b"12345").expect("write");
         assert_eq!(file_size(&dir.join("x")), 5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lane_kind_labels_cover_every_variant() {
+        assert_eq!(LaneKind::Frames.as_str(), "frames");
+        assert_eq!(LaneKind::Subtitles.as_str(), "subtitles");
+        assert_eq!(LaneKind::Audio.as_str(), "audio");
     }
 }
