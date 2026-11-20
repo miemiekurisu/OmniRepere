@@ -87,3 +87,9 @@ ps-eval = { path = "crates/ps-eval" }
 tantivy = { path = "third_party/tantivy-0.26.1" }
 [profile.release]
 lto = "thin"
+
+[profile.dev]
+# Line tables only: unit tests and llvm-cov stay fully usable, while the debug
+# artifact set stops growing to tens of GB (27.5 GB measured 2026-11-20
+# before this was set). Release/staging builds are unaffected.
+debug = 1
