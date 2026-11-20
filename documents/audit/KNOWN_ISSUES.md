@@ -83,6 +83,7 @@
 | KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 已修复（2026-11-20 收尾；三条根因：证据归因按请求字段收敛、行级 timed 判定、timed 容器缺 segment map 时 caption fail-closed；单测 1249/186、全量 workspace 测试与 clippy 全绿，staging E2E `狗`/`猫` 复核通过） |
 | KI-2026-11-20-03 | L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索 | P2 | 已修复（2026-11-20，commit `bfed82d`；照片父对象改走 body 探测、预算耗尽 fail-closed；staging 真实索引 `狗`/`猫` 前 12 名均为实义命中） |
 | KI-2026-11-20-04 | 单汉字查询 top-K 非单调：候选池按 `top_k × 8` 抓取，K 越小返回条数越少 | P2 | **已修复（2026-11-21，共享 6400 行候选池；见本节实施记录）** |
+| KI-2026-11-21-01 | 重复删除确认使用原生 MessageBox，观感不符且 UI 线程开嵌套模态循环 | P3 | 已修复（2026-11-21，WinUI ContentDialog；OMNIREPERE_GUI_DUPSELF_CONFIRM=1 无人值守 shown→close→result 全绿） |
 
 ---
 
@@ -4379,3 +4380,36 @@ n == min(k, 通过 floor 的候选数)，且该候选数与 k 无关
 
 **剩余风险**：若后续把 `fold_fetch_multiplier` 调大，`K > 800` 时池会随 K 增长但仍单调；
 需要更宽共享窗口时只调 `SINGLE_CJK_POOL_BASE` 即可，无结构变更。
+## KI-2026-11-21-01 — 重复删除确认框使用原生 MessageBox
+
+- 严重性：P3（观感与 UI 线程占用；动作对象本身正确）
+- 发现时间：2026-11-21 CST
+- 状态：**已修复（2026-11-21，commit a65979e）**
+
+**现象**：重复文件「删除其他副本 / 删除全部（包括当前文件）」的确认是一个原生 `MessageBoxW`。它既不符合 WinUI 视觉，又在 UI 线程上开了一层嵌套模态循环。
+
+**修复**：
+
+- `MainWindow::ShowDuplicateConfirmDialog`：改为 `ContentDialog`（`PrimaryButtonText=移入回收站`、`CloseButtonText=取消`、`DefaultButton=Close`）。正文包在 `ScrollViewer`（`MaxHeight=260`，纵向 Auto、横向 Disabled）；正文长度仍由 `PlanFileOperation` 与 4000 字符上限双重约束，截断时避免切断代理对。
+- `MainWindow::QueueDuplicateTargets`：确认与免确认两条路径汇入唯一入队点，队列繁忙时状态条提示。
+- `duplicateConfirmInFlight`：一次只允许一个确认框；`PostToUi` 回调先判 `implementation` 是否已随宿主析构清空，再复位标志。
+- 确认框显示前 `ShowWindow/SetForegroundWindow` 宿主，避免失焦隐藏导致无主模态。
+
+**无人值守验收（2026-11-21，staging Release，`-SkipRoots` 沿用既有索引，object=141140 / content=1292976）**：
+
+`gui-latency.log` 序列：
+
+| phase | detail | 含义 |
+|---|---:|---|
+| `dupself.fire` | 5 | 第一次走批量动词，census 未到 |
+| `dupself.refused` | 27 | 可恢复的 census 拒绝 |
+| `dupself.confirm.shown` | 4 | census 到后弹出对话框，4 个目标 |
+| `dupself.confirm.close` | 0 | 1500 ms 后 `Hide()`，等价于用户取消 |
+| `dupself.confirm.result` | 0 | 完成回调回到 UI 线程，`confirmed=false`，标志复位 |
+| `dupself.confirm.queue` | — | 未出现：取消不入队 |
+
+同窗口 `daemon.log` 无 `recycle`/`delete` 行，确认未触碰任何文件。
+
+**新增诊断开关**：`OMNIREPERE_GUI_DUPSELF_CONFIRM=1`（配合 `OMNIREPERE_GUI_DUPSELF=<polls>`）。与旧 dry-run 的区别只在停止位置：旧模式停在 planner，新模式停在对话框，且 `QueueDuplicateTargets` 只记 `dupself.confirm.queue`、永不入队。
+
+**代码参考**：`apps/ps-gui-native/MainWindow.cpp`（`ShowDuplicateConfirmDialog`、`QueueDuplicateTargets`、`StartDuplicateSelfTest`）、`apps/ps-gui-native/MainWindow.h`。
