@@ -73,6 +73,28 @@ fn sibling_path(name: &str) -> anyhow::Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// Directory holding the launcher and its sibling planes.
+fn install_dir() -> anyhow::Result<std::path::PathBuf> {
+    let current = std::env::current_exe().context("resolve current executable")?;
+    let parent = current
+        .parent()
+        .with_context(|| format!("resolve parent of {}", current.display()))?;
+    Ok(parent.to_path_buf())
+}
+
+/// A packaged install ships `config.toml` beside the binaries and resolves `data_dir = "data"`
+/// against the application directory.  The GUI always hands the launcher that adjacent config,
+/// so the pair (config path, exe dir) distinguishes install-owned relative data from a
+/// shell-relative path a developer typed on a CLI.
+fn config_owned_by_install(
+    config_path: Option<&std::path::Path>,
+    install: &std::path::Path,
+) -> bool {
+    config_path
+        .and_then(std::path::Path::parent)
+        .is_some_and(|parent| parent == install)
+}
+
 fn spawn_sibling(
     name: &str,
     config_args: &[std::ffi::OsString],
@@ -212,7 +234,17 @@ fn stop_child(pair: &mut ChildPair, kind: ProcessKind) {
 }
 
 fn main() -> anyhow::Result<()> {
+    let config_path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let config = load_config()?;
+    // Resolve `data_dir = "data"` and the rolling log against the install, not against whatever
+    // working directory Explorer, a shortcut or a shell happened to pass down.  Children inherit
+    // this directory, so indexd and queryd agree with the launcher on where `data/` lives.
+    if let Ok(install) = install_dir()
+        && config_owned_by_install(config_path.as_deref(), &install)
+        && let Err(error) = std::env::set_current_dir(&install)
+    {
+        eprintln!("personal-searchd: keeping the inherited working directory: {error}");
+    }
     init_tracing(&config);
     // This process fronts every client request and spawns its siblings,
     // so it pins the OS default instead of trusting what it inherited: a
@@ -360,6 +392,34 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let err = load_config_from(std::iter::once(dir)).unwrap_err();
         assert!(err.to_string().contains("load config"));
+    }
+
+    #[test]
+    fn install_dir_is_the_executable_directory() {
+        let install = install_dir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(install, exe.parent().unwrap());
+    }
+
+    #[test]
+    fn adjacent_config_is_install_owned() {
+        let install = std::path::Path::new("C:/OmniRepere");
+        let config = install.join("config.toml");
+        assert!(config_owned_by_install(Some(config.as_path()), install));
+    }
+
+    #[test]
+    fn foreign_or_absent_config_is_not_install_owned() {
+        let install = std::path::Path::new("C:/OmniRepere");
+        assert!(!config_owned_by_install(
+            Some(std::path::Path::new("D:/work/config.toml")),
+            install
+        ));
+        assert!(!config_owned_by_install(
+            Some(std::path::Path::new("config.toml")),
+            install
+        ));
+        assert!(!config_owned_by_install(None, install));
     }
 
     #[test]

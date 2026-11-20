@@ -74,8 +74,21 @@ OmniRepere/
   README.txt / LICENSE / THIRD_PARTY.md / MODEL_BOM.json
 ```
 
-- 当前 staging 的 `models` 是指向 `_tmp/models` 的符号链接，**不满足 zip 交付**；
-  `Stage.ps1` 需改为复制实体目录（或生成 `models.manifest.json` + 由下载器补齐）。
+- `tools/gui-verify/Package.ps1` 负责把 staging 树实体化为可交付目录：`models`/`runtime`
+  的目录联接（junction）复制为实体目录，排除 `data/`、`staging.env`、`staging-env.ps1`
+  与调试符号，并在包根写入自包含 `config.toml`（`endpoint_name = "personal-searchd.sock"`、
+  `data_dir = "data"`）。GUI 启动时把同目录的 `config.toml` 交给 `personal-searchd.exe`，
+  后者把工作目录固定到安装目录，因此 `data/` 永远落在安装目录内。
+
+  生成命令与产物：
+
+  ```text
+  pwsh -File tools/gui-verify/Package.ps1 -Configuration Release -Version 1.1.0-beta
+    _tmp/artifacts/OmniRepere-1.1.0-beta/OmniRepere/          # 可交付目录树
+    _tmp/artifacts/OmniRepere-1.1.0-beta-win64.zip            # 单 zip
+    _tmp/artifacts/OmniRepere-1.1.0-beta-manifest.json        # 逐文件 bytes + sha256
+  ```
+
 - `data/` 不进入 zip；首次启动创建并写入。
 - 缺失模型时的行为：轻量索引（元数据/文本）照常工作；开启重型分析时提示“缺少模型”，
   引导到“设置 → 模型”tab 下载，不阻塞前台搜索。
@@ -133,6 +146,6 @@ GUI（SettingsWindow 模型 tab）
 1. 仓库整理：README / LICENSE / CHANGELOG / CONTRIBUTING / SECURITY / issue 模板。
 2. 版本号统一到 1.1.0（展示 1.1 Beta）。
 3. 模型下载：IPC 契约 → indexd worker → GUI 模型 tab → 缺失模型提示。
-4. Stage.ps1 自包含打包（models/runtime 实体化）+ zip 生成脚本。
+4. `tools/gui-verify/Package.ps1` 生成自包含交付树与 zip（junction 实体化、排除 `data/` 与 staging 环境、写入包内 `config.toml`、产出 zip + 逐文件 manifest）。
 5. 整体审计（AGENTS.md 逐行审计 + 真实集成/场景），记录 `_tmp/audit/`。
 6. 回归：staging 启动、设置目录即索引、重型缺模型提示、下载/校验/续传链路。
