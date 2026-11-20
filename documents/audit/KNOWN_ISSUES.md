@@ -82,7 +82,7 @@
 | KI-2026-11-20-01 | 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only，未存储） | P1 | 已修复（2026-11-20，caption sidecar；加性存储，无需重索引） |
 | KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 已修复（2026-11-20 收尾；三条根因：证据归因按请求字段收敛、行级 timed 判定、timed 容器缺 segment map 时 caption fail-closed；单测 1249/186、全量 workspace 测试与 clippy 全绿，staging E2E `狗`/`猫` 复核通过） |
 | KI-2026-11-20-03 | L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索 | P2 | 已修复（2026-11-20，commit `bfed82d`；照片父对象改走 body 探测、预算耗尽 fail-closed；staging 真实索引 `狗`/`猫` 前 12 名均为实义命中） |
-| KI-2026-11-20-04 | 单汉字查询 top-K 非单调：候选池按 `top_k × 8` 抓取，K 越小返回条数越少 | P2 | 已记录（2026-11-20，待决策；GUI 固定 50 起不影响分页前缀） |
+| KI-2026-11-20-04 | 单汉字查询 top-K 非单调：候选池按 `top_k × 8` 抓取，K 越小返回条数越少 | P2 | **已修复（2026-11-21，共享 6400 行候选池；见本节实施记录）** |
 
 ---
 
@@ -575,6 +575,32 @@ Z: 是慢速/网络型卷，不能按本地 NVMe 的带宽估算。
 | C | 对 size+mtime 相同但未确认哈希的对象，在 UI 标注"疑似重复（未确认）" | 极低 | 标注为"疑似"，不是断言 | 低 | — |
 
 建议：**B 为正式修复路线，C 为必须同期落地的止血项**（杜绝静默），A 仅作为可选的手动暴力开关（并且 >2 GiB 对象需要同时提高 `HASH_CAP_MAX`）。
+
+
+### 实施记录（2026-11-21）
+
+**改动**：`crates/ps-engine/src/lib.rs`
+
+- 新增 `SINGLE_CJK_POOL_BASE = 800`，语义为「默认 `fold_fetch_multiplier = 4` × 200 行用户 K」。
+- 新增 `Engine::single_cjk_plane_fetch(fetch)`：
+  `fetch == 0 -> 0`；否则 `max(fetch, 800) * 8`，饱和后 `.min(ps_ipc::MAX_TOP_K)`。
+- content 平面与 semantic 平面的单汉字抓取都改为调用该 helper；非单汉字查询仍取原 `top_k`。
+- 未修改索引结构、持久化格式与 IPC 协议，**不需要重索引**。
+
+**边界覆盖**：`0 -> 0`；`1 -> 6400`；`800 -> 6400`；`801 -> 6408`；`MAX_TOP_K/8+1 -> MAX_TOP_K`；`usize::MAX -> MAX_TOP_K`。
+
+**测试**：
+
+- `single_cjk_plane_fetch_is_bounded_and_k_independent`
+- `single_cjk_candidate_pool_does_not_scale_with_top_k`：12 父 x 50 段，K=2/6/12 结果必须逐级前缀扩展（旧实现 K=6 只覆盖 4 个父）。
+- `cargo test -p ps-engine --lib -- single_cjk`：38 passed / 0 failed。
+- `cargo test --workspace --no-fail-fast`：exit 0，全部通过。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`：clean。
+
+**逐行审计**：`_tmp/audit/engine/ki-04-single-cjk-pool.md`。
+
+**剩余风险**：单汉字候选池从 `50 * 8 = 400` 提升到固定 6400 行，需在 staging 记录 p50/p95；
+按 GUI 默认 K=50 验收，若延迟明显回归再调整 `POOL_BASE`。
 
 ### 验收要点
 
@@ -4244,7 +4270,7 @@ staging E2E（后端 2026-11-20 18:14 构建，基线索引 object 141,140 / con
 
 - 严重性：P2（一致性/可观测；GUI 默认 `topK=50` 起翻页，暂不影响分页前缀）
 - 发现时间：2026-11-20 23:50 CST（staging 当前实例，generation=45417，`ps.exe config.toml search 狗 --top-k N`）
-- 状态：**已记录（未修改）**，需用户决策是否改为固定候选池。
+- 状态：**已修复（2026-11-21）**。方案 1（候选池与 K 解耦）已实施。
 
 ### 现象
 

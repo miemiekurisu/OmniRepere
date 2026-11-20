@@ -255,10 +255,14 @@ const SINGLE_CJK_PATH_ONLY_FUSION: f64 = 0.5;
 /// that sits at segment rank 40 (KI-2026-11-20-02: 狗 returned only
 /// adult-video ASR rows while --ext jpg put the dog photo first). The
 /// mandatory content plane and the caption plane therefore fetch
-/// top_k * this rows, capped by the IPC Top-K ceiling, before folding and
-/// reranking back down to top_k. The factor is a compile-time constant:
-/// the window stays bounded even for MAX_TOP_K.
+/// `max(fetch, SINGLE_CJK_POOL_BASE) * this` rows, capped by the IPC Top-K
+/// ceiling, before folding and reranking back down to `top_k`. The factor
+/// is a compile-time constant: the window stays bounded even for MAX_TOP_K.
 const SINGLE_CJK_PLANE_FETCH_FACTOR: usize = 8;
+/// Fetch-space floor for the one-hanzi candidate pool; see
+/// [`Engine::single_cjk_plane_fetch`]. 200 user rows x the default
+/// `fold_fetch_multiplier` of 4.
+const SINGLE_CJK_POOL_BASE: usize = 800;
 /// Hard bound on the caption-alias probe of a one-hanzi query: at most this
 /// many distinct parents get one segment-map read plus one <=48 byte body
 /// read. Parents past the budget keep the legacy caption weight, so the
@@ -6672,11 +6676,7 @@ impl Engine {
         };
         let content_request = LexicalRequest {
             query: query.to_owned(),
-            top_k: single_cjk.map_or(top_k, |_| {
-                top_k
-                    .saturating_mul(SINGLE_CJK_PLANE_FETCH_FACTOR)
-                    .min(ps_ipc::MAX_TOP_K)
-            }),
+            top_k: single_cjk.map_or(top_k, |_| Self::single_cjk_plane_fetch(top_k)),
             boosts: content_boosts,
             filter_expr: content_filter_expr,
             filters: filters.to_vec(),
@@ -6699,9 +6699,7 @@ impl Engine {
             plane_filters.push(FieldFilter::exact(LexicalField::SourceImageSemantic, "1"));
             LexicalRequest {
                 query: query.to_owned(),
-                top_k: top_k
-                    .saturating_mul(SINGLE_CJK_PLANE_FETCH_FACTOR)
-                    .min(ps_ipc::MAX_TOP_K),
+                top_k: Self::single_cjk_plane_fetch(top_k),
                 boosts,
                 filter_expr: filter_expr.cloned(),
                 filters: plane_filters,
@@ -9869,6 +9867,26 @@ impl Engine {
             .saturating_mul(self.ranking.fold_fetch_multiplier)
             .min(ps_ipc::MAX_TOP_K)
             .max(requested)
+    }
+
+    /// Candidate pool of one single-hanzi plane.
+    ///
+    /// The pool must NOT scale with the caller's K, or each K slices a
+    /// different candidate set and `results(k1) subset of results(k2)` breaks
+    /// (KI-2026-11-20-04: `狗` returned 4 rows for K=6, 12 for K=12, 20
+    /// for K=20). Any fetch window up to [`SINGLE_CJK_POOL_BASE`] therefore
+    /// shares ONE pool of `POOL_BASE * FACTOR` rows, so every user K <= 200
+    /// (default `fold_fetch_multiplier = 4`) ranks over the same candidates.
+    /// A zero request stays zero: nothing is returned, so nothing is fetched.
+    #[must_use]
+    fn single_cjk_plane_fetch(fetch: usize) -> usize {
+        if fetch == 0 {
+            return 0;
+        }
+        fetch
+            .max(SINGLE_CJK_POOL_BASE)
+            .saturating_mul(SINGLE_CJK_PLANE_FETCH_FACTOR)
+            .min(ps_ipc::MAX_TOP_K)
     }
 
     /// One fold pass for every first-screen caller: path-only rows collapse
@@ -29014,6 +29032,63 @@ mod tests {
             indexd_endpoint_with("personal-searchd.sock", None),
             INDEXD_ENDPOINT
         );
+    }
+
+    #[test]
+    fn single_cjk_plane_fetch_is_bounded_and_k_independent() {
+        assert_eq!(Engine::single_cjk_plane_fetch(0), 0);
+        assert_eq!(Engine::single_cjk_plane_fetch(1), 6_400);
+        assert_eq!(Engine::single_cjk_plane_fetch(800), 6_400);
+        assert_eq!(Engine::single_cjk_plane_fetch(801), 6_408);
+        let ceiling = ps_ipc::MAX_TOP_K / SINGLE_CJK_PLANE_FETCH_FACTOR + 1;
+        assert_eq!(Engine::single_cjk_plane_fetch(ceiling), ps_ipc::MAX_TOP_K);
+        assert_eq!(
+            Engine::single_cjk_plane_fetch(usize::MAX),
+            ps_ipc::MAX_TOP_K
+        );
+    }
+
+    #[test]
+    fn single_cjk_candidate_pool_does_not_scale_with_top_k() {
+        // KI-2026-11-20-04: a one-hanzi query used to fetch `fetch * 8` rows
+        // per plane, so a small K cut the content plane inside the first few
+        // parents and the folded row count changed with K. 12 parents x 50
+        // segments: the old K=6 window (192 segments) covered only 4 parents;
+        // the fixed 6400-row pool covers all 12.
+        let engine = make_engine("single-cjk-k-monotonic");
+        let parents = 12u64;
+        let segments_per_parent = 50u64;
+        for parent in 0..parents {
+            let name = format!("file{parent:02}.jpg");
+            let path = format!("/p/{name}");
+            // Longer bodies rank lower, so the backend orders parents in
+            // insertion order and the small-K cut is deterministic.
+            let body = format!("狗 {}", "x ".repeat(usize::try_from(parent).expect("fits")));
+            let mut ops = Vec::with_capacity(usize::try_from(segments_per_parent).expect("fits"));
+            for seg_no in 0..segments_per_parent {
+                let mut fields = HashMap::new();
+                fields.insert(LexicalField::Name, name.clone());
+                fields.insert(LexicalField::Path, path.clone());
+                fields.insert(LexicalField::Body, body.clone());
+                ops.push(IndexOp::Upsert(SearchDoc {
+                    object_id: ObjectId(indexer::seg_doc_id(0x8200 + parent, seg_no)),
+                    parent_object_id: Some(ObjectId(0x8200 + parent)),
+                    fields,
+                }));
+            }
+            apply_chunked(engine.content.backend(), &ops, "content doc").expect("content upsert");
+        }
+        let mut previous: Vec<u64> = Vec::new();
+        for k in [2usize, 6, 12] {
+            let (_generation, hits) = engine.search("狗", k).expect("search");
+            assert_eq!(hits.len(), k, "K={k} must fill: {hits:?}");
+            let ids: Vec<u64> = hits.iter().map(|hit| hit.object_id).collect();
+            assert!(
+                ids.starts_with(&previous),
+                "K={k} must extend the previous prefix: {ids:?} vs {previous:?}"
+            );
+            previous = ids;
+        }
     }
 
     #[test]
