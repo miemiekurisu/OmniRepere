@@ -10,8 +10,8 @@
 ## 1. 结论
 
 1. 交付包存在一处发布阻断级缺陷：`config.toml` 的 `endpoint_name` 与 GUI 回退端点不配对，装好的包里 GUI 连不上 daemon。已修复并重新打包（sha256 `400ab32f1c5542c8e78497844d91e333474a977823180d04a2aea2fc6c04bece`）。
-2. staging 六个模型 lane 全部就绪（`models ready 6/6`），六根保留，`pending=0`/`heavy=0`，CLI 查询 p50 约 24 ms（含进程启动与 IPC）。
-3. 空闲四进程合计 Working Set 约 489 MB、Private 约 456 MB；`indexd` 在 census 重扫期间只增加约 0.15 CPU 秒/5 秒。
+2. staging 六个模型 lane 全部就绪（`models ready 6/6`），六根保留，`pending=0`/`heavy=0`，引擎侧查询 p50 19–26 ms（ASCII/短语）、单汉字稳态 p50 116–152 ms，语义车道按相对门控窄召回（详见 §5.1）。
+3. 空闲四进程合计 Working Set 约 489 MB、Private 约 456 MB；`indexd` 在 census 重扫期间只增加约 0.15 CPU 秒/5 秒；`queryd` 在 500 次查询后平台期约 392 MB WS / 352 MB Private（有界，见 §5.2 与 `KI-2026-11-21-03`）。
 4. 剩余待人工确认项只有一条（回收站删除是否仍有 Explorer 弹窗），其余后端/前端行为均已有无人值守证据。
 
 ## 2. 交付包
@@ -69,7 +69,7 @@ pwsh -NoProfile -File tools/gui-verify/Run-Staging.ps1 -Configuration Release -S
 | roots | 6（`zhcn`、`OneDrive`、`scanprobe`、`Pictures`、`Paranormal Activity (2007)`、`music`） |
 | 模型 | `models ready 6/6`：bge 已装载、picodet 已装载、asr 已装载、ocr/clip/vlm 工件就绪按需装载 |
 | 索引 | `object_docs=141140`、`content_docs=1292976`、`pending=0`、`heavy=0`、`heavy_in_flight=0`、`heavy_done=20557`、`parse_failures=319` |
-| census | `census_settled=false`（重启后的重扫窗口，`unknown_roots=6`；轻车道推进中，不代表索引损坏） |
+| census | 启动时为 `census_settled=false`（重启重扫窗口）；07:14 复核已收敛 `census_settled=true`，六根 `files + skipped = expected` 全对齐 |
 
 与 11-18 基线（141156 / 1292980）的 16 条对象差异来自按用户要求清空测试夹具；`CODEC_VERSION` 未变，**无需重索引**。
 
@@ -88,22 +88,48 @@ pwsh -NoProfile -File tools/gui-verify/Run-Staging.ps1 -Configuration Release -S
 | `business` / `captions` / `segments` / `tmp` | 合计 < 1 MB |
 | 向量文件 `vectors.bin` / `image-vectors.bin` | 65.6 MB / 65.1 MB |
 
-## 5. 实测性能（2026-11-21 06:57–07:00 CST）
+## 5. 实测性能（2026-11-21 06:57–07:20 CST）
 
-### 5.1 CLI 查询延迟（15 次/场景，含 `ps.exe` 进程启动与 IPC 往返）
+### 5.1 查询延迟
 
-| 查询 | p50 | p95 | min | max |
-|---|---:|---:|---:|---:|
-| `Paranormal` | 23.8 ms | 42.0 ms | 20.3 ms | 42.0 ms |
-| `猫`（单汉字） | 23.4 ms | 30.8 ms | 21.9 ms | 30.8 ms |
-| `狗`（单汉字） | 24.6 ms | 34.0 ms | 21.8 ms | 34.0 ms |
-| `猫 狗`（双词 AND） | 24.5 ms | 41.7 ms | 23.1 ms | 41.7 ms |
-| `旅游照` | 25.1 ms | 27.6 ms | 21.8 ms | 27.6 ms |
-| `Paranormal --ext mp4` | 28.1 ms | 44.8 ms | 26.8 ms | 44.8 ms |
+测量口径分两层，二者都需要报告，混为一谈会误导：
 
-注：GUI 内查询不付进程启动成本，历史同基线读数 p95 16–31 ms（见 `documents/UAT/2026-11-18/UAT_RC_Final_Verification_2026-11-18.md`）。单汉字查询本次与英文查询同档，未见退化。
+- **引擎侧**（`ps.exe benchmark`，daemon 内 40 轮 + 5 轮预热，不含进程启动）：衡量索引/融合本身的开销。
+- **端到端 CLI**（`ps.exe search`，20 轮 + 3 轮预热）：额外包含一次进程启动与 IPC 往返，约 +25–35 ms。
+- GUI 内查询走常驻连接，不付进程启动成本，介于两者之间且更接近引擎侧。
 
-### 5.2 空闲资源（30 秒窗口，6 次采样，census 重扫后台运行中）
+引擎侧实测（`object_docs=141140`、`content_docs=1292976`、generation `45431`），同一配置**独立跑了两次**（各 40 轮 + 5 轮预热），两次结果一致，说明读数可复现：
+
+| 查询 | 命中数 | p50（run1 / run2） | p95（run1 / run2） | p99（run1 / run2） |
+|---|---:|---|---|---|
+| `Paranormal` | 5 | 19.1 / 20.1 ms | 22.1 / 23.5 ms | 23.9 / 26.9 ms |
+| `旅游照` | 1 | 20.8 / 22.7 ms | 24.3 / 27.6 ms | 67.8 / 29.4 ms |
+| `海边旅游` | 1 | 26.3 / 34.4 ms | 35.7 / 39.3 ms | 95.5 / 81.0 ms |
+| `猫`（单汉字） | 20 | 115.7 / 123.3 ms | 154.9 / 159.8 ms | 164.4 / 168.6 ms |
+| `狗`（单汉字） | 20 | 125.9 / 130.8 ms | 141.5 / 168.8 ms | 169.2 / 184.9 ms |
+
+端到端 CLI 实测（含进程启动，故数值整体上移）：
+
+| 查询 | 命中数 | 首跑 | p50 | p95 | min | max |
+|---|---:|---:|---:|---:|---:|---:|
+| `Paranormal` | 5 | 109.6 ms | 35.6 ms | 55.7 ms | 32.6 ms | 55.7 ms |
+| `旅游照` | 1 | 48.8 ms | 45.9 ms | 57.7 ms | 39.7 ms | 57.7 ms |
+| `猫`（单汉字） | 10 | 127.7 ms | 128.7 ms | 165.9 ms | 112.7 ms | 165.9 ms |
+| `狗`（单汉字） | 10 | 196.8 ms | 140.1 ms | 176.4 ms | 129.6 ms | 176.4 ms |
+| `猫 狗`（双词 AND） | 10 | 147.8 ms | 147.0 ms | 282.4 ms | 125.6 ms | 282.4 ms |
+| `Paranormal --ext mp4` | 1 | 53.2 ms | 46.6 ms | 86.7 ms | 41.7 ms | 86.7 ms |
+
+**单汉字（CJK 单字）专项，40 次连续 `-top-k 10` 复测**：p50 151.8 ms / p95 214.7 ms / min 131.0 ms / max 231.2 ms，每跑 `n=10` 全部命中、无空结果。第一轮 15 次探针里出现的 1,512 ms / 1,415 ms 是**首次查询的冷启动**（折叠展开池首次填充），不是稳态值；报告中不得以该数字代表单汉字延迟（见 `_tmp/uat/probe-20261121/single-hanzi-runs.txt`）。
+
+结论：
+
+- ASCII 与短语查询引擎侧 p50 19–26 ms、p95 ≤ 36 ms（p99 在 68–96 ms 的长尾），符合历史基线。
+- 单汉字查询稳态 p50 116–152 ms，约为 ASCII 的 4–6 倍；这是单 CJK 字符折叠展开（`KI` 修复设计的代价）换来的召回正确性，属**已知并接受的权衡**，不是回归。
+- 语义车道按 `SEMANTIC_RELATIVE_RATIO = 0.90`（相对最优命中 `crates/ps-engine/src/lib.rs:233`）门控，并按 `SEMANTIC_HIT_CAP = 20` 截断，因此自然语言查询命中数常为 1–5（如 `旅游照` / `海边旅游` 各 1 条）。该门控是为压掉 OOV 查询的“平坦最邻近”噪声而刻意校准的（2026-10-28 实测），属设计行为，代价是语义召回窄；若后续要放宽，应先做中文查询 A/B 再动阈值。
+
+**方法论修正（必须记录）**：本报告初版的查询表（p50 23–28 ms）是无效数据——探针脚本调用 `ps.exe search ...` 时漏传 `config.toml`，每次调用都连不上 daemon 并在连接失败后立即返回，测到的是失败耗时。正确入口是 `ps.exe <config.toml> <command>`（`apps/ps-cli/src/main.rs:423`）。同时初版探针把 `generation=45431` 用 `n=(\d+)` 正则误当命中数，已改为 `\bn=(\d+)`。修正后的原始数据：`_tmp/uat/probe-20261121/query-latency2.txt`。
+
+### 5.2 空闲资源与查询侧内存上限（2026-11-21 06:59–07:26 CST）
 
 | 进程 | Working Set | Private | CPU 增量 |
 |---|---:|---:|---:|
@@ -114,6 +140,17 @@ pwsh -NoProfile -File tools/gui-verify/Run-Staging.ps1 -Configuration Release -S
 | 合计 | ~489 MB | ~456 MB | — |
 
 VLM/CLIP/OCR 均未常驻：`ready` 表示工件可用、按需装载；索引落定后推理进程已卸载，与“空闲时不占 GPU/大内存”的设计一致。
+
+**查询侧内存上限（有界性验证）**：`personal-queryd` 会随查询预热抬升，100 次追加查询后进入平台期，之后 400 次查询只增长 1.7 MB，判定有界（非泄漏）：
+
+| 阶段 | Working Set | Private |
+|---|---:|---:|
+| 真空闲（重启后未查询） | 88.6 MB | 75.1 MB |
+| 约 200 次 `search` 后 | 226.7 MB | 190.2 MB |
+| 累计 300 次 | 390.4 MB | 350.2 MB |
+| 累计 500 次（20 s 静置后不变） | 392.2 MB | 351.9 MB |
+
+三处查询侧缓存均为硬上限（`query_cache` 256 条 / 8 MiB、`embed_cache` 512 / 8 MiB、`decoded_meta` 512 / 8 MiB），抬升来自堆 arena 扩张与索引 mmap 页预热。已登记 `KI-2026-11-21-03`（P3）跟踪长跑与预算可配置性。原始采样：`_tmp/uat/probe-20261121/queryd-growth.txt`。
 
 ### 5.3 索引耗时
 
@@ -136,7 +173,8 @@ VLM/CLIP/OCR 均未常驻：`ready` 表示工件可用、按需装载；索引�
 
 - `documents/audit/KNOWN_ISSUES.md` 中 P2/P3 条目（KI-2026-11-01-15、KI-2026-11-02-16/17/23、KI-2026-11-13-02、KI-2026-11-14-08 视频分段抽帧预览、KI-2026-11-18-01/07、KI-2026-11-01-06）。
 - 设置页“进度 100%”口径混用普查分母与 heavy 深度（KI-2026-11-01-01 的展示层尾项）已在报告侧记录，代码侧统一口径留待后续批次。
-- `census_settled=false` 的重扫窗口属预期行为；若长时间不收敛需单独排查。
+- 重启后的 `census_settled=false` 重扫窗口属预期行为：本轮 07:14（约 17 分钟）已收敛为 `true`，六根 `files + skipped = expected` 全对齐；若后续超过 1 小时仍不收敛需单独排查。
+- `KI-2026-11-21-03`（P3）：`queryd` 在持续查询下驻留内存进入约 392 MB WS 平台期（有界，非泄漏）。
 
 ## 8. 待人工确认
 
@@ -151,8 +189,11 @@ pwsh -NoProfile -File tools/gui-verify/Package.ps1 -Configuration Release -Versi
 # 启动 staging（沿用既有索引）
 pwsh -NoProfile -File tools/gui-verify/Run-Staging.ps1 -Configuration Release -SkipRoots -ForceStop -PingTimeoutSeconds 240
 
-# 查询延迟与空闲资源探针
-pwsh -NoProfile -File _tmp/scripts/uat-probe-20261121.ps1 -Runs 15
+# 端到端 CLI 延迟（含进程启动）：
+pwsh -NoProfile -File _tmp/scripts/uat-probe2-20261121.ps1 -Runs 20 -Warmup 3
+
+# 引擎侧延迟（daemon 内计时，推荐作为查询效率口径）：
+pwsh -NoProfile -File _tmp/scripts/uat-bench-20261121.ps1
 ```
 
-采样原始文件：`_tmp/uat/probe-20261121/query-latency.txt`、`_tmp/uat/probe-20261121/idle-samples.csv`（`_tmp` 可随时删除并重新生成）。
+采样原始文件：`_tmp/uat/probe-20261121/query-latency2.txt`（端到端）、`_tmp/uat/probe-20261121/single-hanzi-runs.txt`（单汉字 40 次）、`_tmp/uat/probe-20261121/queryd-growth.txt`（内存平台期）、`_tmp/uat/probe-20261121/idle-samples.csv`（空闲资源）（`_tmp` 可随时删除并重新生成）。

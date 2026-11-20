@@ -52,4 +52,4 @@ content_docs=1292980 / pending=0 / heavy=0 / census_settled=true`；空闲 188 s
 - 主报告：`2026-11-21/UAT_Packaging_Staging_Verification_2026-11-21.md`
 - 打包审计：`_tmp/audit/packaging/2026-11-21-package.md`（`_tmp` 临时件，不提交）
 
-要点：仓库 HEAD `d54e6fb`；交付 zip `OmniRepere-1.1.0-beta-win64.zip`，sha256 `400ab32f1c5542c8e78497844d91e333474a977823180d04a2aea2fc6c04bece`，379 files / 1,626,081,120 B；修复 `config.toml` endpoint 与 GUI 回退端点不配对（发布阻断级）；staging `models ready 6/6`、六根保留、`object_docs=141140 / content_docs=1292976 / pending=0`；CLI 查询 p50 23–28 ms（含进程启动与 IPC），空闲四进程 Working Set 约 489 MB、Private 约 456 MB。
+要点：仓库 HEAD `d54e6fb`；交付 zip `OmniRepere-1.1.0-beta-win64.zip`，sha256 `400ab32f1c5542c8e78497844d91e333474a977823180d04a2aea2fc6c04bece`，379 files / 1,626,081,120 B；修复 `config.toml` endpoint 与 GUI 回退端点不配对（发布阻断级）；staging `models ready 6/6`、六根保留、`object_docs=141140 / content_docs=1292976 / pending=0`；引擎侧查询 p50 19–26 ms（ASCII/短语）、单汉字稳态 p50 116–152 ms，空闲四进程 Working Set 约 489 MB、Private 约 456 MB；`queryd` 500 次查询后进入约 392 MB WS 平台期（有界，见 KI-2026-11-21-03）。

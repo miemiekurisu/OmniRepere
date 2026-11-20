@@ -4446,3 +4446,32 @@ n == min(k, 通过 floor 的候选数)，且该候选数与 k 无关
 **剩余风险**：高对比度主题下代码设置的强调色不走系统色（与既有 EnsureHighlightBrushes 行为一致，未在本轮扩大改动范围）。
 
 **代码参考**：pps/ps-gui-native/MainWindow.xaml（ToastHost）、pps/ps-gui-native/MainWindow.cpp（ShowToast、HideToast、EnsureToastBrushes、DuplicateDeleteWorker、SetLauncherChrome、HideLauncher）、pps/ps-gui-native/MainWindow.h。
+
+---
+
+## KI-2026-11-21-03 — `queryd` 在持续查询负载下驻留内存抬升到 ~390 MB WS（已观测到平台期）
+
+- 严重性：P3（有界，不影响正确性；影响常驻内存预算与审计口径）
+- 发现时间：2026-11-21 07:25 CST，staging Release（`object_docs=141140` / `content_docs=1292976`）
+- 状态：**已记录，未改代码**
+
+**现象**（同一进程 PID 45228，逐段采样）：
+
+| 阶段 | Working Set | Private |
+|---|---:|---:|
+| 真空闲（重启后未查询） | 88.6 MB | 75.1 MB |
+| 约 200 次 `search` 之后 | 226.7 MB | 190.2 MB |
+| 再 100 次（累计 300） | 390.4 MB | 350.2 MB |
+| 再 200 次（累计 500） | 392.2 MB | 351.9 MB |
+
+100 次追加查询后即进入 350.1–351.9 MB 的平台期，之后 400 次查询只增长 1.7 MB，**判定为有界，不是泄漏**。
+
+**排查结论**：三处查询侧缓存均为硬上限，未被突破——`query_cache` 256 条 / 8 MiB（`crates/ps-engine/src/query_cache.rs:22-26`）、`embed_cache` 512 / 8 MiB（`crates/ps-engine/src/embed_cache.rs:40-42`）、`decoded_meta` 512 / 8 MiB（`crates/ps-engine/src/decoded_meta.rs:30-32`）。因此抬升来自堆分配器 arena 扩张与索引 mmap 页预热，而非缓存越界。
+
+**建议（后续批次）**：
+
+1. 长跑 10,000 次查询确认平台期稳定，并记录 `Private` 是否随 `top_k` 上升。
+2. 评估查询侧缓存预算可配置（如 `queryd.cache_mib`），使低配机器能压低驻留。
+3. 若平台期仍高于 400 MB，考虑查询结束后主动归还 arena（Windows 下无 `malloc_trim` 等价物，需评估 `HeapSetInformation` 的适用性）。
+
+**数据**：`_tmp/uat/probe-20261121/queryd-growth.txt`
