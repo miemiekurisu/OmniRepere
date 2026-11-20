@@ -46,3 +46,10 @@ content_docs=1292980 / pending=0 / heavy=0 / census_settled=true`；空闲 188 s
 另记录 `reanalyze` 成功语义不一致（KI-2026-11-18-07）。
 
 **查询负载实测（2026-11-18 19:02）**：索引终态 `object_docs=141156 / content_docs=1292980 / pending=0`；模型通道 6/6；244.5 s 窗口内 indexd 单核 0.17%（CPU 增量 0.42 s）、WS 稳定 310.9–311.0 MB，queryd WS 88.5→359.8 MB 为 bge+picodet+asr 装载、窗口读 476 MB；系统 CPU min 4% / avg 11% / max 20%；窗口内新增 WARN/ERROR 为 0。CLI 直连 p95：`中兴` 30.56 ms、`重型任务` 20.29 ms、`report` 19.32 ms、`风景`（语义）30.58 ms；多词 AND `钱穆 中兴` p95 46.4 ms（含进程冷启动）。
+
+## 2026-11-21 — 自包含交付包与 staging 联调核验
+
+- 主报告：`2026-11-21/UAT_Packaging_Staging_Verification_2026-11-21.md`
+- 打包审计：`_tmp/audit/packaging/2026-11-21-package.md`（`_tmp` 临时件，不提交）
+
+要点：仓库 HEAD `d54e6fb`；交付 zip `OmniRepere-1.1.0-beta-win64.zip`，sha256 `400ab32f1c5542c8e78497844d91e333474a977823180d04a2aea2fc6c04bece`，379 files / 1,626,081,120 B；修复 `config.toml` endpoint 与 GUI 回退端点不配对（发布阻断级）；staging `models ready 6/6`、六根保留、`object_docs=141140 / content_docs=1292976 / pending=0`；CLI 查询 p50 23–28 ms（含进程启动与 IPC），空闲四进程 Working Set 约 489 MB、Private 约 456 MB。
