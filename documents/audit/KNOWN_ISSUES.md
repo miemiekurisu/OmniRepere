@@ -81,7 +81,7 @@
 | KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已记录（未修改） |
 | KI-2026-11-20-01 | 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only，未存储） | P1 | 已修复（2026-11-20，caption sidecar；加性存储，无需重索引） |
 | KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 已修复（2026-11-20 收尾；三条根因：证据归因按请求字段收敛、行级 timed 判定、timed 容器缺 segment map 时 caption fail-closed；单测 1249/186、全量 workspace 测试与 clippy 全绿，staging E2E `狗`/`猫` 复核通过） |
-| KI-2026-11-20-03 | L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索 | P2 | 已记录（待核实，2026-11-20） |
+| KI-2026-11-20-03 | L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索 | P2 | 已修复（2026-11-20，commit `bfed82d`；照片父对象改走 body 探测、预算耗尽 fail-closed；staging 真实索引 `狗`/`猫` 前 12 名均为实义命中） |
 
 ---
 
@@ -4171,7 +4171,7 @@ staging E2E（后端 2026-11-20 18:14 构建，基线索引 object 141,140 / con
 
 - 严重性：P2（检索质量；与 KI-2026-11-20-02 同一查询形态下的用户可见噪声）
 - 发现时间：2026-11-20 18:19 CST（staging `HEAD ef888a2` + 工作区改动，`ps.exe config.toml search 狗 --top-k 12`）
-- 状态：**已记录，待核实**。未改动任何代码。
+- 状态：**已修复（2026-11-20，commit `bfed82d`）**，staging 真实索引复核通过；未改索引结构，无需重索引。
 
 ### 现象
 
@@ -4202,4 +4202,40 @@ staging E2E（后端 2026-11-20 18:14 构建，基线索引 object 141,140 / con
 1. 对上述 6 个对象复算 L1，打印检测类别与分数，确认「误检」还是「映射错误」；
 2. 若为阈值过低：把「可搜索概念段门槛」与「ledger 写入门槛」分离；
 3. 若为映射错误：修 `ps-model::det` 类别表；若需重跑 L1 平面（写 index），必须先向用户报告再动手。
+
+### 修复记录（2026-11-20）
+
+结论：`dog 0.82` 是 PicoDet 真实误检**进入可搜索正文**后的表现，不是查询侧排序错误，也不是类别表映射错误。
+别名行本身无害（权重 `SEMANTIC_ALIAS_WEIGHT=0.3`），真正的问题是**单汉字请求下父对象的 caption 分档判定**：
+照片父对象为了判断「有没有真实 caption」，会解码 segment map（block 上限约 1.2 MiB、4096 条线性 `find`），
+`MAX_CAPTION_ALIAS_PROBES=64` 预算耗尽后采取 fail-open（保留 caption tier）。
+于是 `dog 狗 0.82 <与该图无关的散文>` 这种「别名行 + 别人的 prose」被当成 caption，获得 `SEMANTIC_CAPTION_WEIGHT=1.4`，
+压过真正的小狗照片。
+
+修法（`crates/ps-engine/src/lib.rs`，`caption_marks` / `content_noise_parents` / `content_best_segments` 三处）：
+
+1. 照片（非 timed 扩展名）不再解码 segment map，直接走 `caption_body_demoted`（一次 ≤64 KiB body 读），
+   `maps[parent] = None`；时间容器（mp4/mkv/mp3 等，`.ts` 排除）仍走 map，因为其 body 同时含 ASR 文本。
+2. 预算耗尽改为 **fail-closed**：map 预算耗尽 → 不进入 caption tier；read/segment 预算耗尽 → 视为噪声。
+   解码与 I/O 错误仍 fail-open（保持原有「只降级可证明的噪声」语义）。
+3. 新增 trace 标记 `cap_budget_map` / `cap_budget_body` / `cap_budget_seg` / `content_budget_map`，便于后续归因。
+
+验证：
+
+| 检查 | 结果 |
+|---|---|
+| 新增单测 `caption_marks_photo_body_demotes_uat_alias_plus_unrelated_prose` | 通过（噪声行不得获 caption tier，真实 caption 保留） |
+| `cargo test -p ps-engine --lib -- caption content_best content_noise` | 54 passed / 0 failed |
+| `cargo test -p ps-engine --lib` | 1250 passed（`duplicate_relation_filter_hard_cut` 并行负载下 1 次超时，单独重跑 0.62s 通过，认定并行 flake，另案记录） |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 0 warning |
+| `cargo test --workspace` | 全绿 |
+| `cargo xtask coverage` | 通过，lines 70763/78954 = 89.63% |
+| staging E2E `狗` top-12（generation 45417） | #1 为真实小狗照片（snippet 含「黑色小狗」），#2–#12 全部为真实正文提及；原噪声 `35-13.jpg`、`14.jpg` 已跌出 top-40 |
+| staging E2E `猫` top-12 | 全部实义命中（汤姆猫/橘猫/黑猫等），噪声未出现 |
+
+残留观察（非本 KI 范围）：top-40 内仍有像素风小狗游戏图标，其正文本身即「像素风格小狗」，属真实提及，
+不属别名噪声；若后续需要，可在 rerank 增加素材/图标类降档规则。
+
+索引影响：**未改 schema、未改 `CODEC_VERSION`，staging 基线索引沿用，无需重索引。**
+逐行审计记录：`_tmp/audit/ps-single-hanzi/2026-11-20.md`。
 
