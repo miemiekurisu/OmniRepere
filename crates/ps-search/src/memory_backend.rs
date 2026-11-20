@@ -811,6 +811,11 @@ impl SearchBackend for MemoryBackend {
                         .cloned(),
                     name,
                     path,
+                    extension: doc_data
+                        .fields
+                        .get(&LexicalField::Extension)
+                        .cloned()
+                        .unwrap_or_default(),
                 })
             })
             .collect();
@@ -929,6 +934,11 @@ impl SearchBackend for MemoryBackend {
                         .cloned(),
                     name,
                     path,
+                    extension: doc_data
+                        .fields
+                        .get(&LexicalField::Extension)
+                        .cloned()
+                        .unwrap_or_default(),
                 })
             })
             .collect();

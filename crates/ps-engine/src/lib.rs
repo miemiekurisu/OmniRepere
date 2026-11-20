@@ -240,16 +240,25 @@ const SEMANTIC_CHANNEL_WEIGHT: f64 = 0.5;
 /// never fan out wider than the mandatory planes.
 const SEMANTIC_CAPTION_WEIGHT: f64 = 1.4;
 /// Weight for a caption-plane row PROVEN to be detector-alias noise for the
-/// query character: alias rows whose prose never mentions it. Below the
-/// plain content weight on purpose -- the same segment already scores once
-/// on the content plane, so a duplicate 1.0 let `dog 狗 0.52` double-count
-/// its way up a one-hanzi ranking (UAT 2026-11-19).
+/// query character: alias rows whose prose never mentions it. It stays far
+/// below a real caption because a label proves only that a detector fired,
+/// not that the file's own text is about the character (UAT 2026-11-20).
 const SEMANTIC_ALIAS_WEIGHT: f64 = 0.3;
 /// Fusion penalty for rows whose ONLY match is the stored path (a folder
 /// name repeating the query character). UAT 2026-11-19: `猫乐多\...jpg`
 /// beat a real `两只猫...` caption on a one-hanzi query; the path is
 /// context, never the user's subject.
 const SINGLE_CJK_PATH_ONLY_FUSION: f64 = 0.5;
+/// Candidate-window widening for one-hanzi queries. Segment documents fold
+/// to their parent AFTER the plane's Top-K cut, so one long ASR transcript
+/// can fill the whole window with a handful of videos and hide a real photo
+/// that sits at segment rank 40 (KI-2026-11-20-02: 狗 returned only
+/// adult-video ASR rows while --ext jpg put the dog photo first). The
+/// mandatory content plane and the caption plane therefore fetch
+/// top_k * this rows, capped by the IPC Top-K ceiling, before folding and
+/// reranking back down to top_k. The factor is a compile-time constant:
+/// the window stays bounded even for MAX_TOP_K.
+const SINGLE_CJK_PLANE_FETCH_FACTOR: usize = 8;
 /// Hard bound on the caption-alias probe of a one-hanzi query: at most this
 /// many distinct parents get one segment-map read plus one <=48 byte body
 /// read. Parents past the budget keep the legacy caption weight, so the
@@ -3715,6 +3724,7 @@ fn classify_char_mention(text: &str, ch: char) -> CharMention {
     if !text.contains(ch) {
         return CharMention::Absent;
     }
+    let mut stripped = [0u8; ps_model::det::MAX_ALIAS_SCAN_BYTES];
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -3723,7 +3733,13 @@ fn classify_char_mention(text: &str, ch: char) -> CharMention {
         if ps_model::det::is_concept_alias_line_single(line) {
             continue;
         }
-        if rerank::has_free_char_occurrence(line, ch) {
+        if !line.contains(ch) {
+            continue;
+        }
+        // Older photo rows keep detector aliases and the caption on one
+        // line; the alias part must not count as prose evidence.
+        let prose = ps_model::det::strip_concept_alias_triples(line, &mut stripped).unwrap_or(line);
+        if rerank::has_free_char_occurrence(prose, ch) {
             return CharMention::Real;
         }
     }
@@ -5974,7 +5990,14 @@ impl Engine {
             return false;
         };
         let text = String::from_utf8_lossy(&bytes);
-        matches!(classify_char_mention(&text, ch), CharMention::NoiseOnly)
+        let verdict = classify_char_mention(&text, ch);
+        if query_trace::enabled() {
+            query_trace::mark(
+                "cap_probe",
+                &format!("p={parent} seg={seg_id} len={len} verdict={verdict:?}"),
+            );
+        }
+        matches!(verdict, CharMention::NoiseOnly)
     }
 
     /// Same verdict as [`Self::caption_segment_demoted`], computed over the
@@ -6004,7 +6027,14 @@ impl Engine {
             return false;
         };
         let text = String::from_utf8_lossy(&bytes);
-        matches!(classify_char_mention(&text, ch), CharMention::NoiseOnly)
+        let verdict = classify_char_mention(&text, ch);
+        if query_trace::enabled() {
+            query_trace::mark(
+                "cap_body_probe",
+                &format!("p={parent} len={len} verdict={verdict:?}"),
+            );
+        }
+        matches!(verdict, CharMention::NoiseOnly)
     }
 
     /// Parents whose caption-plane evidence includes at least one segment
@@ -6253,7 +6283,7 @@ impl Engine {
     }
 
     /// Parents whose content-plane text evidence lives ONLY in timed
-    /// segments (ASR windows / subtitle scenes), per the timeline sidecar.
+    /// segments (ASR windows / subtitle scenes).
     ///
     /// The content plane folds captions, OCR and ASR into one `body` field,
     /// so the indexed fields cannot distinguish "a document says 猫" from
@@ -6268,6 +6298,42 @@ impl Engine {
     /// Cost is one bounded sidecar read per distinct parent, capped by
     /// [`MAX_CAPTION_ALIAS_PROBES`]; the decoded row set is capped by the
     /// codec (`timeline::MAX_ROWS`).
+    ///
+    /// The sidecar is written lazily by the heavy lane, so a freshly indexed
+    /// video can own ASR segments while the sidecar is still absent
+    /// (`KI-2026-11-20-02`: 20.5k heavy videos against 2k sidecars). The
+    /// second proof needs no sidecar: a video/audio container has no authored
+    /// body text, so when EVERY hit on the parent is plain `Body`/`Section`
+    /// text and the extension is timed media, the match can only be spoken
+    /// or embedded words. Any OCR tag (frame text is honest visual evidence)
+    /// or name/path/extension match vetoes the demotion, so file-label
+    /// evidence keeps its tier.
+    fn is_timed_media_ext(extension: &str) -> bool {
+        // The ps-media allowlists are lowercase ASCII literals; anything
+        // longer than the stack buffer or non-ASCII cannot be one of them,
+        // so the copy stays bounded and allocation-free.
+        const MAX_EXT_BYTES: usize = 16;
+        let bytes = extension.as_bytes();
+        if bytes.is_empty() || bytes.len() > MAX_EXT_BYTES || !bytes.is_ascii() {
+            return false;
+        }
+        let mut lower = [0u8; MAX_EXT_BYTES];
+        for (slot, byte) in lower.iter_mut().zip(bytes) {
+            *slot = byte.to_ascii_lowercase();
+        }
+        // Programmer invariant: every input byte is ASCII and
+        // `to_ascii_lowercase` keeps ASCII, so the slice is valid UTF-8.
+        let lower =
+            std::str::from_utf8(&lower[..bytes.len()]).expect("ASCII bytes stay valid UTF-8");
+        // `.ts` is MPEG-TS to ps-media but TypeScript to every code
+        // folder, and a source file DOES carry authored body text, so the
+        // "no authored text in this container" proof must not fire for it.
+        if lower == "ts" {
+            return false;
+        }
+        ps_media::video::is_video_ext(lower) || ps_media::audio::is_audio_ext(lower)
+    }
+
     fn content_timed_only_parents(&self, hits: &[ps_search::LexicalHit]) -> HashSet<u64> {
         if hits.is_empty() {
             return HashSet::new();
@@ -6278,8 +6344,44 @@ impl Engine {
         // parent -> decoded timeline seg ids, or None for missing/corrupt
         // sidecar (the parent then keeps its body tier).
         let mut timelines: HashMap<u64, Option<HashSet<u64>>> = HashMap::new();
+        // parent -> "is every hit on it plain timed-media text?". Inserted
+        // on the first hit of ANY kind, so a name/path/OCR hit vetoes.
+        let mut media_text_only: HashMap<u64, bool> = HashMap::new();
+        // parent -> the segment rows currently justifying the extension
+        // proof. Kept so the semantic-source probe below can veto a parent
+        // whose matching row is a keyframe caption, not ASR/subtitle text.
+        let mut media_rows: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut parents_probed = 0usize;
         for hit in hits {
+            // The extension proof names a FILE, so a segment hit without a
+            // parent cannot claim it (production content rows always carry
+            // one; the fallback below keeps the sidecar proof unchanged).
+            if let Some(parent) = hit.parent {
+                let media_state = media_text_only.entry(parent.0).or_insert(true);
+                if *media_state {
+                    let plain_text = !hit.matched.is_empty()
+                        && hit.matched.iter().all(|field| {
+                            matches!(field, LexicalField::Body | LexicalField::Section)
+                        });
+                    if !plain_text || !Self::is_timed_media_ext(&hit.extension) {
+                        *media_state = false;
+                        if query_trace::enabled() {
+                            query_trace::mark(
+                                "ct_veto_hit",
+                                &format!(
+                                    "p={} seg={} plain={plain_text} ext={} matched={:?}",
+                                    parent.0, hit.object_id.0, hit.extension, hit.matched
+                                ),
+                            );
+                        }
+                    } else {
+                        media_rows
+                            .entry(parent.0)
+                            .or_default()
+                            .push(hit.object_id.0);
+                    }
+                }
+            }
             if !hit.matched.iter().any(|field| {
                 matches!(
                     field,
@@ -6310,9 +6412,60 @@ impl Engine {
                 *state = false;
             }
         }
+        // A keyframe caption ("a dog runs through the grass") is visual
+        // evidence and rides the same `body` lane as ASR/subtitle text, so
+        // the extension proof must not demote it. The `source_image_semantic`
+        // tag is indexed but not stored: one bounded probe per query
+        // separates the lanes. Any probe failure fails open (no demotion).
+        if !media_rows.is_empty() {
+            let mut probe_ids: Vec<u64> = Vec::new();
+            for rows in media_rows.values() {
+                probe_ids.extend(rows.iter().copied());
+            }
+            match self.content.backend().semantic_source_ids(&probe_ids) {
+                Ok(semantic) => {
+                    for (parent, state) in media_text_only.iter_mut() {
+                        if !*state {
+                            continue;
+                        }
+                        if media_rows
+                            .get(parent)
+                            .is_some_and(|rows| rows.iter().any(|seg| semantic.contains(seg)))
+                        {
+                            *state = false;
+                            if query_trace::enabled() {
+                                query_trace::mark("ct_veto_semantic", &format!("p={parent}"));
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    for state in media_text_only.values_mut() {
+                        *state = false;
+                    }
+                }
+            }
+        }
+        timed.iter().take(8).for_each(|(parent, all_timed)| {
+            if query_trace::enabled() {
+                query_trace::mark(
+                    "ct_probe",
+                    &format!(
+                        "p={parent} timed={all_timed} text_only={} rows={}",
+                        media_text_only.get(parent).copied().unwrap_or(false),
+                        media_rows.get(parent).map_or(0, Vec::len)
+                    ),
+                );
+            }
+        });
         timed
             .into_iter()
             .filter_map(|(parent, all_timed)| all_timed.then_some(parent))
+            .chain(
+                media_text_only
+                    .into_iter()
+                    .filter_map(|(parent, text_only)| text_only.then_some(parent)),
+            )
             .collect()
     }
 
@@ -6439,11 +6592,32 @@ impl Engine {
             cjk_bigram_bonus: self.ranking.cjk_bigram_bonus,
             search_fields: None,
         };
+        // UAT 2026-11-20: a semantic segment (VLM caption or detector alias
+        // row) is indexed with `SourceImageSemantic=1` and also matched the
+        // unfiltered content plane while the caption plane below counted the
+        // SAME segment a second time. Video frames carry that tag too, so a
+        // one-hanzi probe (`狗`) led with ASR-frame rows and folder debris.
+        // For a one-hanzi query the two planes are made mutually exclusive:
+        // the content plane drops every tagged segment, the caption plane
+        // owns them. A mixed parent keeps its OCR/ASR/document evidence from
+        // the content plane and its caption evidence from the caption plane.
+        // The added two AST nodes stay inside `MAX_FILTER_EXPR_NODES`; a
+        // caller expression too large to extend keeps the caller filter
+        // alone (fail-open on exclusivity, never on the user's filter).
+        let content_filter_expr = if single_cjk.is_some() {
+            Self::single_cjk_content_filter(filter_expr)
+        } else {
+            filter_expr.cloned()
+        };
         let content_request = LexicalRequest {
             query: query.to_owned(),
-            top_k,
+            top_k: single_cjk.map_or(top_k, |_| {
+                top_k
+                    .saturating_mul(SINGLE_CJK_PLANE_FETCH_FACTOR)
+                    .min(ps_ipc::MAX_TOP_K)
+            }),
             boosts: content_boosts,
-            filter_expr: filter_expr.cloned(),
+            filter_expr: content_filter_expr,
             filters: filters.to_vec(),
             and_terms: true,
             and_terms_phrase_boost: self.ranking.and_terms_phrase_boost,
@@ -6464,7 +6638,9 @@ impl Engine {
             plane_filters.push(FieldFilter::exact(LexicalField::SourceImageSemantic, "1"));
             LexicalRequest {
                 query: query.to_owned(),
-                top_k: top_k.saturating_mul(2).min(ps_ipc::MAX_TOP_K),
+                top_k: top_k
+                    .saturating_mul(SINGLE_CJK_PLANE_FETCH_FACTOR)
+                    .min(ps_ipc::MAX_TOP_K),
                 boosts,
                 filter_expr: filter_expr.cloned(),
                 filters: plane_filters,
@@ -6689,9 +6865,8 @@ impl Engine {
             // the query character; all carry `SourceImageSemantic` and live
             // in `body`. Only parents with at least one segment that
             // survives the per-character probe keep the caption-strength
-            // weight and evidence flag; alias noise still scores, but at
-            // `SEMANTIC_ALIAS_WEIGHT` (below content weight -- the content
-            // plane already counted the same segment once).
+            // weight and evidence flag; alias noise still scores once, but
+            // only at `SEMANTIC_ALIAS_WEIGHT`.
             //
             let caption_marks = self.caption_marks(&result.hits, query_char);
             for (object_id, row) in Self::fold_segment_hits(&result.hits) {
@@ -6706,12 +6881,24 @@ impl Engine {
                     .and_modify(|row| row.0 += contrib)
                     .or_insert((contrib, row.name, row.path));
                 let evidence = evidence_by_id.entry(object_id).or_default();
-                evidence.semantic_caption = real_caption;
                 // Extras and timeline ids stay owned by the mandatory content
                 // plane: this plane folds the same segments, so counting them
                 // again would double "另有 N 处匹配" and duplicate scene ids.
                 // Fields, section and the snippet key are idempotent.
-                evidence.merge_content(object_id, &row.fields, 0, Vec::new(), row.section);
+                //
+                // UAT 2026-11-20: `row.fields` is `Body` for BOTH a real
+                // caption and a bare detector alias row (`cat 猫 0.58`). An
+                // alias row proves the label matched, not that the file's own
+                // text talks about the character, and merging its `Body` tag
+                // handed the BODY tier to every image the detector tagged.
+                // Keep the snippet key/section (idempotent; this plane owns
+                // tagged rows now that the content plane excludes them), but
+                // only a real caption contributes body evidence.
+                let fields: &[LexicalField] = if real_caption { &row.fields } else { &[] };
+                evidence.merge_content(object_id, fields, 0, Vec::new(), row.section);
+                if real_caption {
+                    evidence.semantic_caption = true;
+                }
             }
         }
         let mut merged: Vec<MergedHit> = rrf
@@ -6732,9 +6919,75 @@ impl Engine {
             })
             .collect();
         rerank::sort_window(&mut merged, query);
+        // Single-hanzi window diagnostics (opt-in via `PS_QUERY_TRACE`):
+        // the tier histogram says WHY a row leads and the per-row marks say
+        // which evidence class filled the window. Bounded to 200 histogram
+        // rows and 8 detail rows, inert when tracing is off.
+        if let (Some(query_char), true) = (single_cjk, query_trace::enabled()) {
+            let mut counts = [0usize; 9];
+            for hit in merged.iter().take(200) {
+                let tier = rerank::single_cjk_tier(
+                    query_char,
+                    rerank::name_view(hit.1.1.as_str()),
+                    hit.1.2.as_str(),
+                    hit.1.3,
+                    &hit.1.4,
+                );
+                if let Some(slot) = counts.get_mut(tier as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            query_trace::mark("tiers", &format!("{counts:?}"));
+            for (rank, hit) in merged.iter().take(8).enumerate() {
+                let evidence = &hit.1.4;
+                let tier = rerank::single_cjk_tier(
+                    query_char,
+                    rerank::name_view(hit.1.1.as_str()),
+                    hit.1.2.as_str(),
+                    hit.1.3,
+                    evidence,
+                );
+                query_trace::mark(
+                    "row",
+                    &format!(
+                        "r={} tier={} s={:.5} timed={} noise={} cap={} vec={} extras={} fields={:?} name={}",
+                        rank,
+                        tier,
+                        hit.1.0,
+                        evidence.timed_only,
+                        evidence.body_noise_only,
+                        evidence.semantic_caption,
+                        hit.1.3,
+                        evidence.extra_matches,
+                        evidence.fields,
+                        hit.1.1,
+                    ),
+                );
+            }
+        }
         merged.truncate(top_k);
 
         Ok((merged, generation))
+    }
+
+    /// The content plane of a one-hanzi query excludes every semantically
+    /// tagged segment; the caption plane owns those rows instead. Extending
+    /// a caller expression adds two AST nodes, so an expression that cannot
+    /// fit keeps the caller filter alone. That fails open on exclusivity,
+    /// never on the user's filter.
+    #[must_use]
+    fn single_cjk_content_filter(filter_expr: Option<&FilterExpr>) -> Option<FilterExpr> {
+        let exclude_semantic = FilterExpr::Not(Box::new(FilterExpr::Leaf(FieldFilter::exact(
+            LexicalField::SourceImageSemantic,
+            "1",
+        ))));
+        match filter_expr {
+            Some(user) if user.node_count().saturating_add(2) <= MAX_FILTER_EXPR_NODES => {
+                Some(FilterExpr::All(vec![user.clone(), exclude_semantic]))
+            }
+            Some(user) => Some(user.clone()),
+            None => Some(exclude_semantic),
+        }
     }
 
     /// Lane discipline for vector-plane recall. The BGE and M-CLIP planes
@@ -18802,6 +19055,7 @@ mod tests {
             section: section.map(str::to_owned),
             name: "汇报.pptx".to_owned(),
             path: "/docs/汇报.pptx".to_owned(),
+            extension: "pptx".to_owned(),
         }
     }
 
@@ -28719,6 +28973,18 @@ mod tests {
         name: &str,
         matched: &[LexicalField],
     ) -> LexicalHit {
+        segment_fold_hit_ext(object_id, parent, name, "", matched)
+    }
+
+    /// [`segment_fold_hit`] plus the owning file's extension, which the
+    /// timed-media proof in [`Engine::content_timed_only_parents`] reads.
+    fn segment_fold_hit_ext(
+        object_id: u64,
+        parent: Option<u64>,
+        name: &str,
+        extension: &str,
+        matched: &[LexicalField],
+    ) -> LexicalHit {
         LexicalHit {
             object_id: ObjectId(object_id),
             parent: parent.map(ObjectId),
@@ -28727,6 +28993,7 @@ mod tests {
             section: None,
             name: name.to_owned(),
             path: format!("/p/{name}"),
+            extension: extension.to_owned(),
         }
     }
 
@@ -29397,8 +29664,40 @@ mod tests {
             real_evidence.snippet.contains('猫'),
             "the snippet shows the caption: {real_evidence:?}"
         );
-        let alias_evidence = evidence[1].as_ref().expect("alias row keeps evidence");
-        assert_eq!(alias_evidence.kind, ps_ipc::evidence_kind::BODY);
+        assert!(
+            evidence[1].is_none(),
+            "an alias-only row contributes no body evidence"
+        );
+    }
+
+    #[test]
+    fn single_cjk_content_filter_excludes_semantic_segments_without_dropping_user_filter() {
+        let exclude = FilterExpr::Not(Box::new(FilterExpr::Leaf(FieldFilter::exact(
+            LexicalField::SourceImageSemantic,
+            "1",
+        ))));
+        assert_eq!(
+            Engine::single_cjk_content_filter(None),
+            Some(exclude.clone())
+        );
+
+        let user = FilterExpr::Leaf(FieldFilter::exact(LexicalField::Extension, "jpg"));
+        assert_eq!(
+            Engine::single_cjk_content_filter(Some(&user)),
+            Some(FilterExpr::All(vec![user, exclude]))
+        );
+
+        // A caller expression already at the node ceiling cannot absorb the
+        // two-node exclusion. The user's filter must survive unchanged.
+        let oversized = FilterExpr::All(
+            (0..(MAX_FILTER_EXPR_NODES - 1))
+                .map(|_| FilterExpr::Leaf(FieldFilter::exact(LexicalField::Extension, "jpg")))
+                .collect(),
+        );
+        assert_eq!(
+            Engine::single_cjk_content_filter(Some(&oversized)),
+            Some(oversized)
+        );
     }
 
     #[test]
@@ -29424,6 +29723,31 @@ mod tests {
             CharMention::Real
         );
         assert_eq!(classify_char_mention("一只狗", '狗'), CharMention::Real);
+        // Older photo rows put detector aliases and the caption on one line.
+        assert_eq!(
+            classify_char_mention(
+                "person 人 0.95 dog 狗 0.50 照片中，一位女士在室内镜子前自拍",
+                '狗'
+            ),
+            CharMention::NoiseOnly
+        );
+        assert_eq!(
+            classify_char_mention(
+                "5 OnlyFans.com/mintp person 人 0.51 dog 狗 0.50 这是一张展示雕像的照片",
+                '狗'
+            ),
+            CharMention::NoiseOnly
+        );
+        assert_eq!(
+            classify_char_mention("person 人 0.95 dog 狗 0.50 黑色小狗趴在沙发上", '狗'),
+            CharMention::Real
+        );
+        // An over-long line is never scanned; fail-open keeps a real hit.
+        let long = format!(
+            "dog 狗 0.50 {}",
+            "x".repeat(ps_model::det::MAX_ALIAS_SCAN_BYTES)
+        );
+        assert_eq!(classify_char_mention(&long, '狗'), CharMention::Real);
     }
 
     #[test]
@@ -29635,6 +29959,257 @@ mod tests {
             "past the map budget stays fail-open"
         );
     }
+
+    #[test]
+    fn is_timed_media_ext_accepts_media_and_rejects_code_and_junk() {
+        assert!(Engine::is_timed_media_ext("MP4"));
+        assert!(Engine::is_timed_media_ext("mkv"));
+        assert!(Engine::is_timed_media_ext("mp3"));
+        assert!(Engine::is_timed_media_ext("AIFF"));
+        assert!(!Engine::is_timed_media_ext("jpg"));
+        assert!(!Engine::is_timed_media_ext(""));
+        // MPEG-TS to ps-media, but a `.ts` code file carries authored text.
+        assert!(!Engine::is_timed_media_ext("ts"));
+        assert!(!Engine::is_timed_media_ext("TS"));
+        // Boundary: exactly the 16-byte buffer passes the length gate; 17
+        // bytes is rejected outright.
+        assert!(!Engine::is_timed_media_ext("abcdefghijklmnop"));
+        assert!(!Engine::is_timed_media_ext("abcdefghijklmnopq"));
+        assert!(!Engine::is_timed_media_ext("狗"));
+    }
+
+    #[test]
+    fn content_timed_only_parents_needs_plain_body_text_in_timed_media() {
+        let engine = make_engine("content-timed-only-media");
+        let hits = vec![
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7100, 1),
+                Some(0x7100),
+                "a.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7101, 1),
+                Some(0x7101),
+                "b.jpg",
+                "jpg",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7102, 1),
+                Some(0x7102),
+                "c.mp4",
+                "mp4",
+                &[LexicalField::Ocr],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7103, 1),
+                Some(0x7103),
+                "狗.mp4",
+                "mp4",
+                &[LexicalField::Name],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7104, 1),
+                Some(0x7104),
+                "d.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7104, 2),
+                Some(0x7104),
+                "d.mp4",
+                "mp4",
+                &[LexicalField::Body, LexicalField::Path],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7105, 1),
+                Some(0x7105),
+                "e.mp3",
+                "MP3",
+                &[LexicalField::Section],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7106, 1),
+                Some(0x7106),
+                "f.ts",
+                "TS",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7107, 1),
+                Some(0x7107),
+                "g",
+                "",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7108, 1),
+                None,
+                "h.mov",
+                "mov",
+                &[LexicalField::Body],
+            ),
+        ];
+        let timed = engine.content_timed_only_parents(&hits);
+        assert!(timed.contains(&0x7100), "plain body text in an mp4");
+        assert!(!timed.contains(&0x7101), "a photo caption is authored text");
+        assert!(
+            !timed.contains(&0x7102),
+            "frame OCR is honest visual evidence"
+        );
+        assert!(!timed.contains(&0x7103), "a name match vetoes");
+        assert!(
+            !timed.contains(&0x7104),
+            "one name/path sibling row vetoes the parent"
+        );
+        assert!(
+            timed.contains(&0x7105),
+            "section text in an MP3, extension compared case-insensitively"
+        );
+        assert!(
+            !timed.contains(&0x7106),
+            "TypeScript is not a timed container"
+        );
+        assert!(!timed.contains(&0x7107), "unknown extension fails open");
+        assert!(
+            !timed.contains(&0x7108) && !timed.contains(&indexer::seg_doc_id(0x7108, 1)),
+            "a parent-less hit cannot name a file, so it fails open"
+        );
+    }
+
+    #[test]
+    fn content_timed_only_parents_unions_sidecar_and_extension_proofs() {
+        let engine = make_engine("content-timed-only-union");
+        // 0x7200: the timeline sidecar proves the segment; the hit ALSO
+        // carries a timed-media extension, so both proofs name the parent
+        // and the union must yield it exactly once.
+        let parent = 0x7200u64;
+        let seg = indexer::seg_doc_id(parent, 1);
+        let block = crate::timeline::encode(&[crate::timeline::TimelineRow {
+            seg_id: seg,
+            start_s: 12,
+            label: "asr".into(),
+            text: "狗".into(),
+        }]);
+        engine
+            .timeline
+            .put(ps_search::ContentId(parent), &block)
+            .expect("timeline put");
+        // 0x7201: an empty sidecar proves nothing, but the extension proof
+        // still stands on its own.
+        let empty = crate::timeline::encode(&[]);
+        engine
+            .timeline
+            .put(ps_search::ContentId(0x7201), &empty)
+            .expect("timeline put");
+        let hits = vec![
+            segment_fold_hit_ext(seg, Some(parent), "v.mkv", "mkv", &[LexicalField::Body]),
+            segment_fold_hit_ext(
+                indexer::seg_doc_id(0x7201, 1),
+                Some(0x7201),
+                "w.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+        ];
+        let timed = engine.content_timed_only_parents(&hits);
+        assert!(timed.contains(&parent));
+        assert!(timed.contains(&0x7201));
+        assert_eq!(timed.len(), 2, "no duplicate parent from the union");
+    }
+
+    #[test]
+    fn content_timed_only_parents_keeps_keyframe_captions_honest() {
+        let engine = make_engine("content-timed-only-keyframes");
+        // 0x7300: mp4 whose only matching row is a VLM keyframe caption.
+        let caption_seg = indexer::seg_doc_id(0x7300, 1);
+        // 0x7301: same container shape, but the text is spoken (ASR).
+        let asr_seg = indexer::seg_doc_id(0x7301, 1);
+        // 0x7302: one ASR row and one caption row both matched.
+        let mixed_asr = indexer::seg_doc_id(0x7302, 1);
+        let mixed_cap = indexer::seg_doc_id(0x7302, 2);
+        let doc = |seg_id: u64, parent: u64, text: &str, tag: LexicalField| {
+            let mut fields = HashMap::new();
+            fields.insert(LexicalField::Name, "clip.mp4".to_owned());
+            fields.insert(LexicalField::Path, "/media/clip.mp4".to_owned());
+            fields.insert(LexicalField::Extension, "mp4".to_owned());
+            fields.insert(LexicalField::Body, text.to_owned());
+            fields.insert(tag, "1".to_owned());
+            IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(seg_id),
+                parent_object_id: Some(ObjectId(parent)),
+                fields,
+            })
+        };
+        apply_chunked(
+            engine.content.backend(),
+            &[
+                doc(
+                    caption_seg,
+                    0x7300,
+                    "a dog runs through the grass",
+                    LexicalField::SourceImageSemantic,
+                ),
+                doc(asr_seg, 0x7301, "the dog barks", LexicalField::SourceAsr),
+                doc(mixed_asr, 0x7302, "the dog barks", LexicalField::SourceAsr),
+                doc(
+                    mixed_cap,
+                    0x7302,
+                    "a dog sleeps on the sofa",
+                    LexicalField::SourceImageSemantic,
+                ),
+            ],
+            "content docs",
+        )
+        .expect("content upsert");
+        let hits = vec![
+            segment_fold_hit_ext(
+                caption_seg,
+                Some(0x7300),
+                "clip.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                asr_seg,
+                Some(0x7301),
+                "clip.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                mixed_asr,
+                Some(0x7302),
+                "clip.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+            segment_fold_hit_ext(
+                mixed_cap,
+                Some(0x7302),
+                "clip.mp4",
+                "mp4",
+                &[LexicalField::Body],
+            ),
+        ];
+        let timed = engine.content_timed_only_parents(&hits);
+        assert!(
+            !timed.contains(&0x7300),
+            "a keyframe caption is visual evidence, not timed speech"
+        );
+        assert!(
+            timed.contains(&0x7301),
+            "ASR-only video text keeps the demotion"
+        );
+        assert!(
+            !timed.contains(&0x7302),
+            "one caption row keeps the whole parent honest"
+        );
+    }
+
     #[test]
     fn content_best_segments_picks_the_first_real_mention() {
         let engine = make_engine("content-best-segments");

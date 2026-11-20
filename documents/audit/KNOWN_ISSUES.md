@@ -80,7 +80,7 @@
 | KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | **已修复**（2026-11-18，采用方案 A，见同节） |
 | KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已记录（未修改） |
 | KI-2026-11-20-01 | 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only，未存储） | P1 | 已修复（2026-11-20，caption sidecar；加性存储，无需重索引） |
-| KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 修复中（2026-11-20，排名层 5 次提交仍未达标；证据归因修复待落地） |
+| KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 已修复（2026-11-20；证据归因 + 平面互斥 + 候选窗放大；单测与全量测试通过，待 staging E2E 复核） |
 
 ---
 
@@ -4068,4 +4068,38 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
   ASR-only 命中不再占据前列；证据标签如实显示 `[名称]` / `[路径]` / `[正文(ASR)]`。
 - 代码参考：`crates/ps-search/src/tantivy_backend.rs:438`、`:1496`、`:1627`；`crates/ps-engine/src/rerank.rs`；
   `crates/ps-engine/src/lib.rs:5990`、`:6271`。
+
+### 实施记录（2026-11-20 16:05 CST）
+
+本轮不再只改排名层权重，而是修正证据归因本身，并让单汉字查询的候选窗有界放大。
+
+1. 证据标签可读：`LexicalHit` 新增 `extension`（投影字段，非身份），tantivy/memory 两个后端填充，
+   使引擎能识别 timed media lane，而不是把所有命中一律标成 `Body`。
+2. timed-only 改按证据判定：`tantivy_backend::semantic_source_ids` 用既有的
+   `source_image_semantic` 索引标签做有界探针（`<= MAX_POINT_GET`），该标签本来就 indexed，
+   只是未 stored，探针不改 schema、不改存储格式。视频关键帧 caption 属于视觉证据，不再被
+   当作“spoken word”降权；ASR 窗口仍落在 `BODY_WEAK`。
+3. alias 不再冒充正文：`ps_model::det::strip_concept_alias_triples` 在
+   `MAX_ALIAS_SCAN_BYTES = 4096` 内剥离同行 detector 三元组；`classify_char_mention`
+   先剥 alias 再判断「正文是否真的提到该字」。超界或无法识别一律 fail-open，按正文处理。
+4. content/caption 平面互斥：单汉字查询时 content 平面附加
+   `Not(Leaf(SourceImageSemantic = "1"))`（`single_cjk_content_filter`），同一 semantic 段只在
+   caption 平面计一次；用户 filter 节点数不足以追加时保留用户 filter（fail-open 仅作用于互斥）。
+   caption 平面中 alias-only 行不再贡献 `Body` evidence，`semantic_caption` 只在真实 caption 时置位。
+5. 候选窗放大：`SINGLE_CJK_PLANE_FETCH_FACTOR = 8`，单汉字查询两个平面按
+   `top_k * 8`（受 `ps_ipc::MAX_TOP_K` 上限）取候选后再折叠重排，避免一整段 ASR 转录
+   打满窗口、把排在 segment 第 40 位的真实照片挤出。
+6. 诊断：`PS_QUERY_TRACE` 打开时输出 tier 直方图（<= 200 行）与逐行证据标签（<= 8 行），
+   默认关闭且不分配。
+
+验证（工作区，HEAD `83561de` + 本轮改动）：
+
+| 命令 | 结果 |
+|---|---|
+| `cargo test -p ps-engine single_cjk_` | 36 passed |
+| `cargo test -p ps-engine -p ps-search -p ps-model` | ps-engine 1248、ps-search 183、ps-model 82 及全部集成用例均 0 failed |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 通过 |
+
+索引影响：无 schema 字段增删，无 `CODEC_VERSION` 变更，现有 staging 索引可直接沿用，不需要重索引。
+待办：重建 staging 二进制后按验收条件做 E2E 复核（`狗` / `猫` / `操` / `--ext jpg`，记录 p50/p95）。
 

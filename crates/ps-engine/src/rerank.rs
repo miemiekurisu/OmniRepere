@@ -649,7 +649,7 @@ fn single_cjk_evidence_quality(ch: char, name: &str, path: &str, evidence: &HitE
 /// name hit is checked by containment rather than by the matched-field tag,
 /// so a folded folder row (which carries no field vector) still lands in its
 /// honest tier.
-fn single_cjk_tier(
+pub(crate) fn single_cjk_tier(
     ch: char,
     name: &str,
     path: &str,
@@ -758,7 +758,7 @@ fn rerank_single_cjk(merged: Vec<MergedHit>, ch: char) -> Vec<MergedHit> {
 
 /// Display names are projections and can be long; the cap bounds the work
 /// per hit (MAX_NAME_WORDS words, 8 bytes each, as before).
-fn name_view(name: &str) -> &str {
+pub(crate) fn name_view(name: &str) -> &str {
     let cut = name.char_indices().nth(MAX_NAME_WORDS * 8);
     cut.map_or(name, |(i, _)| &name[..i])
 }
@@ -1247,6 +1247,55 @@ mod tests {
         // primary sort key, so within-tier multipliers are not compared
         // across tiers (a clean caption row may outscale a long name).
         assert_eq!(ranked.iter().map(|h| h.0).collect::<Vec<_>>(), [4, 1, 2, 3]);
+    }
+
+    #[test]
+    fn single_cjk_timed_only_body_sinks_below_path_and_body() {
+        let mut timed = evidence(&[LexicalField::Body], false);
+        timed.timed_only = true;
+        assert_eq!(
+            single_cjk_tier('狗', "clip.mp4", "/p/clip.mp4", false, &timed),
+            SINGLE_CJK_TIER_BODY_WEAK
+        );
+        assert_eq!(
+            single_cjk_evidence_quality('狗', "clip.mp4", "/p/clip.mp4", &timed),
+            SINGLE_CJK_BODY_WEAK
+        );
+        // A deliberate folder name still outranks a spoken mention.
+        let path = evidence(&[LexicalField::Path], false);
+        assert!(
+            single_cjk_tier('狗', "clip.mp4", "/p/狗/clip.mp4", false, &path)
+                < SINGLE_CJK_TIER_BODY_WEAK
+        );
+        // So does untimed body text.
+        let body = evidence(&[LexicalField::Body], false);
+        assert!(
+            single_cjk_tier('狗', "notes.txt", "/p/notes.txt", false, &body)
+                < SINGLE_CJK_TIER_BODY_WEAK
+        );
+        // A file name that contains the hanzi keeps its honest name tier.
+        let mut named = evidence(&[LexicalField::Name, LexicalField::Body], false);
+        named.timed_only = true;
+        assert_eq!(
+            single_cjk_tier('狗', "狗狗.mp4", "/p/狗狗.mp4", false, &named),
+            SINGLE_CJK_TIER_NAME
+        );
+    }
+
+    #[test]
+    fn sort_window_single_cjk_keeps_timed_rows_below_honest_body() {
+        let mut timed = hit(1, 1.0, "clip.mp4", false);
+        timed.1.4 = evidence(&[LexicalField::Body], false);
+        timed.1.4.timed_only = true;
+        let mut body = hit(2, 1.0, "notes.txt", false);
+        body.1.4 = evidence(&[LexicalField::Body], false);
+        let mut merged = vec![timed, body];
+        sort_window(&mut merged, "狗");
+        assert_eq!(
+            merged.first().map(|h| h.0),
+            Some(2),
+            "an honest body row outranks a timed mention"
+        );
     }
 
     #[test]

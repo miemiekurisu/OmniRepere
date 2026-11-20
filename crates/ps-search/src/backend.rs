@@ -305,6 +305,10 @@ pub struct LexicalHit {
     /// is `object_id`, these strings are never used as identity, doc §34).
     pub name: String,
     pub path: String,
+    /// Extension of the owning file (`jpg`, `mp4`, empty when the stored
+    /// document carried none). Ranking/display projection only: the engine
+    /// uses it to recognize timed media lanes, never as identity (§34).
+    pub extension: String,
 }
 
 /// Result contract: `hits.len() <= top_k`, weakly descending by score.
@@ -691,6 +695,7 @@ mod tests {
                     section: None,
                     name: request.query.clone(),
                     path: "/default-fuzzy".into(),
+                    extension: "txt".into(),
                 }],
             })
         }

@@ -254,6 +254,11 @@ impl Det {
 /// caption sentence, which lets callers skip the read entirely.
 pub const MAX_CONCEPT_ALIAS_BYTES: usize = 48;
 
+/// Upper bound for one line scanned by [`strip_concept_alias_triples`].
+/// Caption sentences are far shorter; anything longer is returned untouched
+/// (fail-open: callers read it as prose), so the scan stays bounded.
+pub const MAX_ALIAS_SCAN_BYTES: usize = 4096;
+
 /// Inverse of [`Det::concept_display`]: is `text` nothing but L1 detector
 /// aliases (`cat 猫 0.52`, `traffic light 交通灯 0.87`)?
 ///
@@ -298,6 +303,112 @@ pub fn is_concept_alias_line(text: &str) -> bool {
 #[must_use]
 pub fn is_concept_alias_line_single(line: &str) -> bool {
     !line.is_empty() && line.len() <= MAX_CONCEPT_ALIAS_BYTES && alias_line(line)
+}
+
+/// Remove every L1 detector alias triple from one line.
+///
+/// The photo lane writes detector aliases and the VLM caption into the same
+/// `body` (and, in older indexes, into the same line), so a caller that needs
+/// "does the *prose* mention this hanzi?" cannot rely on line boundaries.
+/// This function scans at most [`MAX_ALIAS_SCAN_BYTES`] bytes and removes only
+/// triples whose three parts are exact members of the alias vocabulary:
+/// `PICO_DET_LABELS[i]`, `PICO_DET_LABELS_ZH[i]`, and a `d.dd` score. A
+/// caption fragment such as `3 只猫 0.50` therefore stays untouched.
+///
+/// Returns `Some(cleaned)` only when at least one triple was removed and the
+/// copied line (trimmed at both ends) fits `out`. `None` means "treat the
+/// line as prose": empty input, a line over the scan bound, a too-small
+/// output buffer, or no recognised triple. Fail-open is deliberate -- an
+/// unreadable or oversized caption must never be demoted as alias noise.
+#[must_use]
+pub fn strip_concept_alias_triples<'o>(line: &str, out: &'o mut [u8]) -> Option<&'o str> {
+    if line.is_empty() || line.len() > MAX_ALIAS_SCAN_BYTES || out.len() < line.len() {
+        return None;
+    }
+    // One bit per input byte; bounded by the scan ceiling. Marking whole
+    // token spans keeps every retained byte inside a valid UTF-8 boundary.
+    let mut marked = [0u8; MAX_ALIAS_SCAN_BYTES / 8];
+    let mut window: [(usize, usize); 5] = [(0, 0); 5];
+    let mut count = 0usize;
+    let mut removed = false;
+    let mut token_start: Option<usize> = None;
+    for (index, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                removed |=
+                    push_alias_token(line, (start, index), &mut window, &mut count, &mut marked);
+            }
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    if let Some(start) = token_start {
+        removed |= push_alias_token(
+            line,
+            (start, line.len()),
+            &mut window,
+            &mut count,
+            &mut marked,
+        );
+    }
+    if !removed {
+        return None;
+    }
+    let mut written = 0usize;
+    for (index, byte) in line.bytes().enumerate() {
+        if marked[index / 8] & (1u8 << (index % 8)) == 0 {
+            out[written] = byte;
+            written += 1;
+        }
+    }
+    // The source is valid UTF-8 and only whole tokens were removed, so the
+    // retained sequence is valid too; `ok()?` still fails open by contract.
+    std::str::from_utf8(&out[..written]).ok().map(str::trim)
+}
+
+/// Append one whitespace-delimited token and, if it completes an alias
+/// triple, mark the triple's bytes in `marked`.
+fn push_alias_token(
+    line: &str,
+    token: (usize, usize),
+    window: &mut [(usize, usize); 5],
+    count: &mut usize,
+    marked: &mut [u8],
+) -> bool {
+    if *count < window.len() {
+        window[*count] = token;
+        *count += 1;
+    } else {
+        window.rotate_left(1);
+        window[window.len() - 1] = token;
+    }
+    if *count < 3 {
+        return false;
+    }
+    let score = window[*count - 1];
+    if !two_decimal_score(&line[score.0..score.1]) {
+        return false;
+    }
+    let zh = window[*count - 2];
+    let zh_text = &line[zh.0..zh.1];
+    for (class, zh_label) in PICO_DET_LABELS_ZH.iter().enumerate() {
+        if *zh_label != zh_text {
+            continue;
+        }
+        let words = PICO_DET_LABELS[class].split_whitespace().count();
+        if words == 0 || words > 3 || *count < words + 2 {
+            continue;
+        }
+        let label_start = window[*count - 2 - words].0;
+        if line[label_start..zh.0].trim() != PICO_DET_LABELS[class] {
+            continue;
+        }
+        for position in label_start..score.1 {
+            marked[position / 8] |= 1u8 << (position % 8);
+        }
+        return true;
+    }
+    false
 }
 
 /// One trimmed line of an alias body. `rsplitn` is allocation-free and its
@@ -806,5 +917,60 @@ mod tests {
         assert!(!is_concept_alias_line(
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cat 猫 0.52"
         ));
+    }
+
+    fn stripped(line: &str) -> Option<String> {
+        let mut out = [0u8; MAX_ALIAS_SCAN_BYTES];
+        strip_concept_alias_triples(line, &mut out).map(str::to_owned)
+    }
+
+    #[test]
+    fn strip_alias_triples_removes_table_labels_and_keeps_prose() {
+        assert_eq!(stripped("person 人 0.95"), Some(String::new()));
+        assert_eq!(stripped("person 人 0.95 dog 狗 0.50"), Some(String::new()));
+        assert_eq!(stripped("traffic light 红绿灯 0.87"), Some(String::new()));
+        assert_eq!(
+            stripped("person 人 0.95 黑色小狗趴在沙发上"),
+            Some("黑色小狗趴在沙发上".to_owned())
+        );
+        assert_eq!(
+            stripped("hot dog 热狗 0.60 一只狗在桌边"),
+            Some("一只狗在桌边".to_owned())
+        );
+        let prefixed =
+            stripped("5 OnlyFans.com/mintp person 人 0.51 dog 狗 0.50 这是一张展示雕像的照片")
+                .expect("triples removed");
+        assert!(prefixed.starts_with("5 OnlyFans.com/mintp"), "{prefixed:?}");
+        assert!(prefixed.contains("这是一张展示雕像的照片"), "{prefixed:?}");
+        assert!(
+            !prefixed.contains("0.51") && !prefixed.contains("dog"),
+            "{prefixed:?}"
+        );
+    }
+
+    #[test]
+    fn strip_alias_triples_rejects_prose_shapes_and_bounds() {
+        assert_eq!(stripped(""), None);
+        assert_eq!(stripped("   "), None);
+        assert_eq!(stripped("一只橘猫趴在窗台上"), None);
+        // Shape-valid but not in the detector vocabulary: fail open.
+        assert_eq!(stripped("3 只猫 0.50"), None);
+        assert_eq!(stripped("person 人 0.5"), None);
+        assert_eq!(stripped("person 人 0.521"), None);
+        // Exactly at the scan ceiling still works; one byte past fails open.
+        let base = "person 人 0.95 ";
+        let at_limit = format!("{base}{}", "a".repeat(MAX_ALIAS_SCAN_BYTES - base.len()));
+        assert_eq!(at_limit.len(), MAX_ALIAS_SCAN_BYTES);
+        assert_eq!(
+            stripped(&at_limit),
+            Some("a".repeat(MAX_ALIAS_SCAN_BYTES - base.len()))
+        );
+        let past_limit = format!(
+            "{base}{}",
+            "a".repeat(MAX_ALIAS_SCAN_BYTES - base.len() + 1)
+        );
+        assert_eq!(stripped(&past_limit), None);
+        let mut small = [0u8; 4];
+        assert!(strip_concept_alias_triples("person 人 0.95", &mut small).is_none());
     }
 }

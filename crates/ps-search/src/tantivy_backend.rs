@@ -1677,6 +1677,7 @@ impl TantivyBackend {
                     section,
                     name,
                     path,
+                    extension,
                 })
             })
             .collect::<LexicalResult<Vec<LexicalHit>>>()?;
@@ -1727,6 +1728,77 @@ impl TantivyBackend {
             docs.push(self.project_stored(&stored)?);
         }
         Ok(docs)
+    }
+
+    /// Bounded probe: which of the given content-segment doc ids carry the
+    /// `source_image_semantic` tag (VLM captions / keyframe descriptions)?
+    ///
+    /// The single-hanzi ranking proof demotes `body` text that lives only in
+    /// timed containers (ASR windows, subtitle scenes), because spoken words
+    /// are not visual evidence. A keyframe caption is visual evidence and is
+    /// written to the same `body` field, so the demotion must consult the
+    /// source tag. The tag is indexed but not stored; probing the index costs
+    /// one bounded search and changes no index structure.
+    ///
+    /// Bounded: at most [`MAX_POINT_GET`] distinct ids are probed; ids past
+    /// the cap are ignored, so their parents keep their tier (fail open).
+    pub fn semantic_source_ids(
+        &self,
+        seg_ids: &[u64],
+    ) -> LexicalResult<std::collections::HashSet<u64>> {
+        let mut out = std::collections::HashSet::new();
+        let Some(tag) = self.schema.source_image_semantic else {
+            return Ok(out);
+        };
+        let mut wanted: Vec<u64> = Vec::with_capacity(seg_ids.len().min(MAX_POINT_GET));
+        let mut seen = std::collections::HashSet::new();
+        for &id in seg_ids {
+            if wanted.len() >= MAX_POINT_GET {
+                break;
+            }
+            if seen.insert(id) {
+                wanted.push(id);
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(out);
+        }
+        self.reload_reader()?;
+        let searcher = self.reader.searcher();
+        let id_clauses: Vec<(Occur, Box<dyn Query>)> = wanted
+            .iter()
+            .map(|id| {
+                (
+                    Occur::Should,
+                    Box::new(TermQuery::new(
+                        Term::from_field_u64(self.schema.object_id, *id),
+                        IndexRecordOption::Basic,
+                    )) as Box<dyn Query>,
+                )
+            })
+            .collect();
+        let mut id_union = BooleanQuery::new(id_clauses);
+        id_union.set_minimum_number_should_match(1);
+        let tag_clause: (Occur, Box<dyn Query>) = (Occur::Must, term_query(tag, "1"));
+        let query = BooleanQuery::new(vec![
+            (Occur::Must, Box::new(id_union) as Box<dyn Query>),
+            tag_clause,
+        ]);
+        let results = searcher
+            .search(&query, &TopDocs::with_limit(wanted.len()).order_by_score())
+            .map_err(engine_error)?;
+        for (_, address) in results {
+            let stored = searcher
+                .doc::<tantivy::TantivyDocument>(address)
+                .map_err(engine_error)?;
+            if let Some(id) = stored
+                .get_first(self.schema.object_id)
+                .and_then(|value| value.as_u64())
+            {
+                out.insert(id);
+            }
+        }
+        Ok(out)
     }
 
     /// The point-lookup projection carried by one stored document: name,
