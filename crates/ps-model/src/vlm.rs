@@ -720,6 +720,13 @@ pub fn sanitize_caption(raw: &str, prompt: &str) -> String {
         }
     }
 
+    // The model may echo a *middle* clause of the prompt rather than the
+    // label: "可辨认的主体与动作：<caption>" at the head, or a
+    // truncated "<caption>可辨认的2–4项细节" at the tail. Both are
+    // instruction residue, never description, and must not reach the content
+    // index (KI-2026-11-21-10).
+    rest = strip_prompt_clause_residue(rest, prompt);
+
     // An echo that survives after the preamble (or that alternates with
     // fragments) means the template looped; the text is not a caption.
     if !full_echo.is_empty() && rest.contains(full_echo) {
@@ -767,6 +774,125 @@ fn strip_leading_caption_separators(text: &str) -> &str {
                     | '\u{2014}'
             )
     })
+}
+
+/// Prompt-clause fragment scan bounds. Fragments shorter than
+/// [`MIN_PROMPT_RESIDUE_CHARS`] are ordinary caption vocabulary ("颜色",
+/// "数量"); matching them would delete real description. `RESIDUE_EDGE_CHARS`
+/// bounds the trailing scan so a corrupt or oversized answer cannot make
+/// sanitizing quadratic, and `MAX_TRAILING_RESIDUE_CHARS` refuses to treat a
+/// long interior prompt echo as a tail fragment (that shape stays fail-closed
+/// as an empty caption).
+const MIN_PROMPT_RESIDUE_CHARS: usize = 5;
+const MAX_PROMPT_RESIDUE_CHARS: usize = 24;
+const MAX_PROMPT_CLAUSES: usize = 64;
+const RESIDUE_EDGE_CHARS: usize = 256;
+const MAX_TRAILING_RESIDUE_CHARS: usize = 32;
+
+/// Splits the operator prompt into the fragments a model can echo on its
+/// own. Bounded: an operator prompt is a few sentences, but the cap keeps
+/// sanitizing independent of configuration size.
+fn prompt_clauses(prompt: &str) -> Vec<&str> {
+    prompt
+        .split([
+            ':', '\u{FF1A}', ',', '\u{FF0C}', ';', '\u{FF1B}', '。', '\u{3002}',
+        ])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+        .take(MAX_PROMPT_CLAUSES)
+        .collect()
+}
+
+/// Strips prompt-clause residue from the edges of an answer. Interior
+/// occurrences are left to the caller's runaway-template checks: truncating
+/// there would discard a real description that merely quotes a prompt word.
+fn strip_prompt_clause_residue<'a>(text: &'a str, prompt: &str) -> &'a str {
+    let clauses = prompt_clauses(prompt);
+    let mut rest = text;
+    // Leading ("<fragment>：<caption>"), repeated so clause chains converge.
+    for _ in 0..MAX_ECHO_STRIPS {
+        match clauses
+            .iter()
+            .find_map(|clause| strip_clause_prefix_once(rest, clause))
+        {
+            Some(after) => rest = after,
+            None => break,
+        }
+    }
+    // Trailing ("<caption><fragment>"). Only the last few characters are
+    // inspected; a full prompt echo is not residue and must fail closed.
+    let chars = rest.chars().count();
+    let tail_chars = chars.min(RESIDUE_EDGE_CHARS);
+    if tail_chars == 0 {
+        return rest.trim();
+    }
+    let tail_start = rest
+        .char_indices()
+        .nth(chars - tail_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let tail = &rest[tail_start..];
+    let mut cut = tail.len();
+    for clause in &clauses {
+        let clause_chars: Vec<char> = clause.chars().collect();
+        let max = MAX_PROMPT_RESIDUE_CHARS.min(clause_chars.len());
+        for len in MIN_PROMPT_RESIDUE_CHARS..=max {
+            let fragment: String = clause_chars[clause_chars.len() - len..].iter().collect();
+            if let Some(pos) = tail.find(fragment.as_str()) {
+                if tail[pos..].chars().count() > MAX_TRAILING_RESIDUE_CHARS {
+                    continue;
+                }
+                let boundary = clause_boundary_before(tail, pos);
+                let candidate = if boundary > 0 { boundary } else { pos };
+                if candidate < cut {
+                    cut = candidate;
+                }
+            }
+        }
+    }
+    let trimmed = if cut < tail.len() { &tail[..cut] } else { rest };
+    trimmed.trim()
+}
+
+/// Byte index just after the last sentence/clause separator before `pos`.
+/// Residue usually starts a fresh clause, so cutting here keeps the caption's
+/// own punctuation and drops the partial clause head the suffix match missed.
+fn clause_boundary_before(text: &str, pos: usize) -> usize {
+    let mut cut = 0usize;
+    for (i, ch) in text[..pos].char_indices() {
+        if matches!(
+            ch,
+            '。' | '！' | '？' | '；' | '，' | '.' | '!' | '?' | ';' | ','
+        ) {
+            cut = i + ch.len_utf8();
+        }
+    }
+    cut
+}
+
+/// Matches one prompt clause at the head of `text`, allowing the model to
+/// drop the instruction verb ("先写") or stop mid-clause. Returns the
+/// remainder after the fragment and its separators.
+fn strip_clause_prefix_once<'a>(text: &'a str, clause: &str) -> Option<&'a str> {
+    let clause_chars: Vec<char> = clause.chars().collect();
+    let clause_len = clause_chars.len();
+    if clause_len >= MIN_PROMPT_RESIDUE_CHARS && text.starts_with(clause) {
+        let after = strip_leading_caption_separators(&text[clause.len()..]);
+        if after.len() != text.len() {
+            return Some(after);
+        }
+    }
+    let max = clause_len.min(MAX_PROMPT_RESIDUE_CHARS);
+    for len in (MIN_PROMPT_RESIDUE_CHARS..=max).rev() {
+        let fragment: String = clause_chars[clause_len - len..].iter().collect();
+        if let Some(after) = text.strip_prefix(fragment.as_str()) {
+            let after = strip_leading_caption_separators(after);
+            if after.len() != text.len() {
+                return Some(after);
+            }
+        }
+    }
+    None
 }
 
 /// True when one short unit repeats consecutively at least
@@ -1077,6 +1203,42 @@ mod tests {
         let out = sanitize_caption(text, DEFAULT_CAPTION_PROMPT);
         assert_eq!(out, text);
         assert!(out.len() <= text.len());
+    }
+
+    #[test]
+    fn caption_sanitize_strips_leading_clause_fragment() {
+        let raw = "可辨认的主体与动作：晾衣架上挂着多色衣物。";
+        assert_eq!(
+            sanitize_caption(raw, DEFAULT_CAPTION_PROMPT),
+            "晾衣架上挂着多色衣物。"
+        );
+    }
+
+    #[test]
+    fn caption_sanitize_strips_leading_clause_with_instruction_verb() {
+        let raw = "先写可辨认的主体与动作：一只橘猫趴在窗台上。";
+        assert_eq!(
+            sanitize_caption(raw, DEFAULT_CAPTION_PROMPT),
+            "一只橘猫趴在窗台上。"
+        );
+    }
+
+    #[test]
+    fn caption_sanitize_truncates_trailing_clause_residue() {
+        let raw = "一只橘猫趴在窗台上，窗外正在下雨。可辨认的2–4项细节";
+        assert_eq!(sanitize_caption(raw, DEFAULT_CAPTION_PROMPT), CAPTION_TEXT);
+    }
+
+    #[test]
+    fn caption_sanitize_keeps_short_prompt_words() {
+        let text = "桌上有两只杯子，颜色是蓝色，背景是墙。";
+        assert_eq!(sanitize_caption(text, DEFAULT_CAPTION_PROMPT), text);
+    }
+
+    #[test]
+    fn caption_sanitize_trailing_residue_leaving_too_little_is_empty() {
+        let raw = "猫。可辨认的2–4项细节";
+        assert_eq!(sanitize_caption(raw, DEFAULT_CAPTION_PROMPT), "");
     }
 
     // --- request body shape (§6c hard constraint) ---
