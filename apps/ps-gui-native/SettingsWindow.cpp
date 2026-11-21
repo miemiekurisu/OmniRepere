@@ -303,9 +303,27 @@ namespace winrt::OmniRepere::implementation
                 AppendDiagnosticsLine(text, L"后台没有报告任何模型通道。");
             }
             else {
+                std::size_t readyLanes = 0;
+                std::size_t disabledLanes = 0;
                 for (omni::ipc::ModelLane const& lane : lanes) {
+                    if (lane.ready) {
+                        ++readyLanes;
+                    }
+                    else if (!lane.enabled) {
+                        ++disabledLanes;
+                    }
+                }
+                std::wstring summary = L"  就绪 " + std::to_wstring(readyLanes)
+                    + L"/" + std::to_wstring(lanes.size());
+                if (disabledLanes != 0) {
+                    summary += L"，未启用 " + std::to_wstring(disabledLanes);
+                }
+                AppendDiagnosticsLine(text, summary);
+                for (omni::ipc::ModelLane const& lane : lanes) {
+                    std::wstring state = lane.ready ? L"就绪"
+                        : (lane.enabled ? L"未就绪" : L"未启用");
                     AppendDiagnosticsLine(text, L"  " + lane.name
-                        + (lane.ready ? L" | 就绪" : L" | 未就绪") + L" | " + lane.detail);
+                        + L" | " + state + L" | " + lane.detail);
                 }
             }
 

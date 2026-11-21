@@ -86,6 +86,7 @@
 | KI-2026-11-21-01 | 重复删除确认使用原生 MessageBox，观感不符且 UI 线程开嵌套模态循环 | P3 | 已修复（2026-11-21，WinUI ContentDialog；OMNIREPERE_GUI_DUPSELF_CONFIRM=1 无人值守 shown→close→result 全绿） |
 | KI-2026-11-21-02 | 展开卡片中删除失败只写状态行，索引状态刷新会覆盖，失败原因看不到 | P2 | 已修复（2026-11-21，新增 ToastHost overlay：5 秒气泡、红/蓝强调色、不改行高与窗口高度） |
 | KI-2026-11-21-03 | `queryd` 持续查询负载下驻留内存抬升到 ~390 MB WS（已观测平台期） | P3 | 已记录（未修改；500 次查询后稳定在 350–352 MB Private，判定有界非泄漏，beta 期不动作） |
+| KI-2026-11-21-04 | 未启用（lane 关闭）的模型车道被显示为“未就绪/工件缺失” | P1 | 已修复（2026-11-21，wire minor 38 新增 `ModelLaneStatus.enabled`） |
 
 ---
 
@@ -2916,7 +2917,7 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 - 影响：全量测试偶发变红，降低门禁信号价值；不涉及用户可见功能。
 - 修复方向：下次复现时保留完整失败输出与 `--test-threads` 配置；若确认为收敛 deadline，将断言改为带明确超时错误的轮询，并把该测试标记为需要较低并行度（或延长 deadline，同时保持 watchdog 严格大于 in-body deadline）。
 - 验收要点：并行全量连续运行 10 次无失败；不降低断言强度；失败时能直接看到未收敛的具体 probe 内容。
-- 代码参考：`crates/ps-engine/src/lib.rs:17386`；`crates/ps-engine/src/test_support.rs:223`（`timed_test!`）。
+- 代码参考：`crates/ps-engine/src/lib.rs:20353`；`crates/ps-engine/src/test_support.rs:223`（`timed_test!`）。
 
 ---
 
@@ -4627,3 +4628,21 @@ scan expected_total=141280 skipped_total=144
 
 - `ps-engine` 覆盖率 **92.20% 行 / 92.54% region / 83.03% 函数**，未达 AGENTS §5.1 的 100%；按 beta 豁免决定在 UAT 报告如实披露并列出低覆盖文件。
 - 磁盘：删除 `_tmp/target/debug/incremental`（2.21 GB）与已通过测试的残留 `_tmp/tests/ps-engine`（1.68 GB）+ `ps-engine-dupplane`（0.19 GB）；`target/debug` 本体保留为增量编译缓存。
+---
+
+## KI-2026-11-21-04 — 未启用（lane 关闭）的模型车道被显示为“未就绪/工件缺失”
+
+- 严重性：P1（用户可见状态误导：设置页把“按策略关闭”报成“工件缺失”）
+- 发现时间：2026-11-21 10:20 CST
+- 状态：**已修复（2026-11-21，wire protocol minor 38）**
+- 现象：打包版 `config.toml` 默认 `l2 = false`、`l2_clip = false`；设置页与 `ps models` 把 CLIP/VLM 显示为“未就绪 / 工件缺失”，用户无法区分“模型文件不存在”和“车道按配置未启用”。
+- 根因：`ModelLaneStatus` 只有 `ready: bool` + `detail: String`，协议没有承载“车道是否启用”这一维度；引擎把关闭的车道折叠成 `ready=false`，前端据此渲染成缺失。
+- 影响：发布制品首次启动即显示“模型缺失”，误导读用户重新下载模型；不影响索引与查询本身。
+- 修复方向：`ModelLaneStatus` 新增 `enabled: bool`，wire 顺序固定为 `ready`, `enabled`, `detail`，以 PHASE 38 作为引入版本；解码端按 minor 版本兼容（v37 及以下缺省 `enabled = true`）。
+- 验收要点：
+  - 打包版（`l2=false`、`l2_clip=false`）`ps models` 输出 `models ready 4/6（未启用 2）`，CLIP/VLM 行显示 `disabled … 未启用（可在设置开启）`。
+  - staging 全量开启时输出 `models ready 6/6`，不出现“未启用”行。
+  - v37 客户端解码不 panic，按 `enabled = true` 处理。
+- 代码参考：`crates/ps-ipc/src/messages.rs`（`ModelLaneStatus.enabled`）、`crates/ps-ipc/src/codec.rs`（`PROTOCOL_MINOR = 38`）、`crates/ps-engine/src/lib.rs`（`model_lane_status` / `model_status`）、`apps/ps-cli/src/main.rs`（`format_model_status`）、`apps/ps-gui-native/ipc/SearchClient.cpp`（按 minor 解码）、`apps/ps-gui-native/SettingsWindow.cpp`（汇总行“就绪 N/M，未启用 K”）。
+- 验证记录：`cargo test -p ps-cli` 54 passed；`cargo test -p ps-engine --lib model_lane_status model_status` 2 passed；`cargo test -p ps-ipc --all-targets` 111 + 4 passed（wire golden 已重生成）；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；staging `ps models` → `ready 6/6`；打包版 `ps models` → `ready 4/6（未启用 2）`。
+- 制品说明：该修复不改索引结构，无需重索引；旧索引可直接沿用。

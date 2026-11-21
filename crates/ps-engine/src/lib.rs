@@ -4103,6 +4103,7 @@ impl Engine {
         let asr = if asr_ready {
             ModelLaneStatus {
                 ready: true,
+                enabled: !asr_gate_off,
                 detail: "已装载".to_owned(),
             }
         } else {
@@ -4115,22 +4116,23 @@ impl Engine {
             .unwrap_or("ASR 打开失败");
             ModelLaneStatus {
                 ready: false,
+                enabled: !asr_gate_off,
                 detail: reason.to_owned(),
             }
         };
 
         ModelStatus {
-            bge: Self::model_lane_status(bge_ready, bge_ready, false, true, "BGE"),
-            ocr: Self::model_lane_status(false, ocr_ready, ocr_gate_off, heavy_enabled, "OCR"),
+            bge: Self::model_lane_status(bge_ready, bge_ready, true, true, "BGE"),
+            ocr: Self::model_lane_status(false, ocr_ready, !ocr_gate_off, heavy_enabled, "OCR"),
             det: Self::model_lane_status(
                 det_ready,
                 det_ready || Self::heavy_det_artifacts_present(self.data_dir.as_path()),
-                det_gate_off,
+                !det_gate_off,
                 heavy_enabled,
                 "PicoDet",
             ),
-            clip: Self::model_lane_status(false, clip_ready, clip_gate_off, heavy_enabled, "CLIP"),
-            vlm: Self::model_lane_status(false, vlm_ready, !l2_enabled, true, "VLM"),
+            clip: Self::model_lane_status(false, clip_ready, !clip_gate_off, heavy_enabled, "CLIP"),
+            vlm: Self::model_lane_status(false, vlm_ready, l2_enabled, heavy_enabled, "VLM"),
             asr,
         }
     }
@@ -4139,34 +4141,39 @@ impl Engine {
     fn model_lane_status(
         loaded: bool,
         ready: bool,
-        gate_off: bool,
+        enabled: bool,
         heavy_enabled: bool,
         name: &str,
     ) -> ModelLaneStatus {
         if loaded {
             ModelLaneStatus {
                 ready: true,
+                enabled,
                 detail: "已装载".to_owned(),
             }
-        } else if gate_off {
+        } else if !enabled {
             ModelLaneStatus {
                 ready: false,
-                detail: "已关闭".to_owned(),
+                enabled: false,
+                detail: "未启用（可在设置开启）".to_owned(),
             }
         } else if ready && !heavy_enabled {
             ModelLaneStatus {
                 ready: false,
-                detail: "重型车道已关闭".to_owned(),
+                enabled: true,
+                detail: "重型车道未运行（后台服务未启用）".to_owned(),
             }
         } else if ready {
             ModelLaneStatus {
                 ready: true,
+                enabled: true,
                 detail: "工件就绪，按需装载".to_owned(),
             }
         } else {
             ModelLaneStatus {
                 ready: false,
-                detail: format!("{name}未配置"),
+                enabled: true,
+                detail: format!("{name}工件缺失"),
             }
         }
     }
@@ -16035,19 +16042,27 @@ mod tests {
 
     #[test]
     fn model_lane_status_reports_loaded_gate_disabled_and_lazy_states() {
-        let lane = |loaded, ready, gate_off, heavy| {
-            Engine::model_lane_status(loaded, ready, gate_off, heavy, "Lane")
+        let lane = |loaded, ready, enabled, heavy| {
+            Engine::model_lane_status(loaded, ready, enabled, heavy, "Lane")
         };
-        assert_eq!(lane(true, false, false, false).detail, "已装载");
-        assert!(lane(true, false, false, false).ready);
-        assert_eq!(lane(false, true, true, true).detail, "已关闭");
-        assert!(!lane(false, true, true, true).ready);
-        assert_eq!(lane(false, true, false, false).detail, "重型车道已关闭");
-        assert!(!lane(false, true, false, false).ready);
-        assert_eq!(lane(false, true, false, true).detail, "工件就绪，按需装载");
-        assert!(lane(false, true, false, true).ready);
-        assert_eq!(lane(false, false, false, true).detail, "Lane未配置");
-        assert!(!lane(false, false, false, true).ready);
+        assert_eq!(lane(true, false, true, false).detail, "已装载");
+        assert!(lane(true, false, true, false).ready);
+        assert_eq!(
+            lane(false, true, false, true).detail,
+            "未启用（可在设置开启）"
+        );
+        assert!(!lane(false, true, false, true).ready);
+        assert!(!lane(false, true, false, true).enabled);
+        assert_eq!(
+            lane(false, true, true, false).detail,
+            "重型车道未运行（后台服务未启用）"
+        );
+        assert!(!lane(false, true, true, false).ready);
+        assert!(lane(false, true, true, false).enabled);
+        assert_eq!(lane(false, true, true, true).detail, "工件就绪，按需装载");
+        assert!(lane(false, true, true, true).ready);
+        assert_eq!(lane(false, false, true, true).detail, "Lane工件缺失");
+        assert!(!lane(false, false, true, true).ready);
     }
 
     #[test]

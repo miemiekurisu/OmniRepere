@@ -3063,6 +3063,11 @@ namespace omni::ipc
                 ModelLane lane;
                 lane.name = name;
                 lane.ready = reader.Byte() != 0;
+                // v38 inserts `enabled` here. A v37 daemon has no such byte,
+                // so it is read as "enabled" and the old payload stays legible.
+                lane.enabled = reply.protocolMinor >= ModelLaneEnabledMinor
+                    ? reader.Byte() != 0
+                    : true;
                 lane.detail = reader.String();
                 lanes.push_back(std::move(lane));
             }

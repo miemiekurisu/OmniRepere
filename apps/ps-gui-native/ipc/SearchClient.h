@@ -320,6 +320,9 @@ namespace omni::ipc
     {
         std::wstring name;
         bool ready{};
+        // False when the user switched the lane off; such a lane is
+        // intentionally absent, not a missing artifact.
+        bool enabled{ true };
         std::wstring detail;
     };
 

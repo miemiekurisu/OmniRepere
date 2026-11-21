@@ -635,16 +635,26 @@ mod tests {
                 query,
                 dirs: vec![],
             },
-            Request::ModelStatus => Response::ModelStatus {
-                status: crate::messages::ModelStatus {
-                    bge: crate::messages::ModelLaneStatus::default(),
-                    ocr: crate::messages::ModelLaneStatus::default(),
-                    det: crate::messages::ModelLaneStatus::default(),
-                    clip: crate::messages::ModelLaneStatus::default(),
-                    vlm: crate::messages::ModelLaneStatus::default(),
-                    asr: crate::messages::ModelLaneStatus::default(),
-                },
-            },
+            Request::ModelStatus => {
+                // The contract stub answers "enabled but not loaded" rather
+                // than `Default` (which is `enabled: false` and would read as
+                // "the user switched every lane off").
+                let lane = || crate::messages::ModelLaneStatus {
+                    ready: false,
+                    enabled: true,
+                    detail: "契约桩：模型状态未接入".into(),
+                };
+                Response::ModelStatus {
+                    status: crate::messages::ModelStatus {
+                        bge: lane(),
+                        ocr: lane(),
+                        det: lane(),
+                        clip: lane(),
+                        vlm: lane(),
+                        asr: lane(),
+                    },
+                }
+            }
         }
     }
 

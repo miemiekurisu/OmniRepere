@@ -244,3 +244,57 @@ pwsh -NoProfile -File _tmp/scripts/uat-bench-20261121.ps1
 结论：绿色安装、进程自拉起、数据自建、索引、中文正文/图像语义查询、模型生命周期六项全部通过。同目录 `data/captions` 未生成是图片 caption 走 content plane 正文路径所致，不是缺失；该图片的 caption 确实可被检索。
 
 已知观察（不阻塞）：包默认 `config.toml` 为 `l2=false`、`l2_clip=false`，因此未开 lane 时 `ps models` 显示 4/6 且 CLIP/VLM 标“已关闭”。这是默认关闭而非模型缺失，后续可把计数文案拆成“就绪/未启用”两档。
+
+
+## 11. 第二轮（2026-11-21 12:05 CST）：模型启用状态修复 + 重打包
+
+### 11.1 修复内容（wire minor 38）
+
+`ModelLaneStatus` 新增 `enabled: bool`（wire 顺序 `ready`, `enabled`, `detail`），`PROTOCOL_MINOR` 37 → 38。
+关闭的车道不再折叠成“工件缺失”：CLI 输出 `disabled … 未启用（可在设置开启）`，GUI 设置页新增汇总行“就绪 N/M，未启用 K”。
+索引结构与持久化格式未改动，旧索引可直接沿用，无需重索引。
+
+### 11.2 验证
+
+| 项 | 结果 |
+|---|---|
+| `cargo fmt --all` | 通过 |
+| `cargo test -p ps-cli` | 54 passed |
+| `cargo test -p ps-engine --lib model_lane_status model_status` | 2 passed |
+| `cargo test -p ps-ipc --all-targets` | 111 + 4 passed（wire golden 重生成） |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 通过 |
+| staging `ps models`（l2 全开） | `models ready 6/6` |
+| 打包版 `ps models`（`l2=false`, `l2_clip=false`） | `models ready 4/6（未启用 2）`，CLIP/VLM 为 `disabled` |
+
+打包版冒烟方式：在解包目录直接 `personal-searchd.exe config.toml` 启动，`ps.exe config.toml models` 查询，随后 `ps.exe config.toml stop` 优雅停机并删除冒烟产生的 `data/`。
+
+### 11.3 制品体积构成（回答“为什么 zip 有 1.9 GB”）
+
+实测（`_tmp/staging/OmniRepere/Release` 树）：
+
+| 部分 | 解包大小 | 占比 |
+|---|---|---|
+| `models/` | 1,288.9 MB | 83.3% |
+| 顶层 exe/dll（5 个 exe + DirectML/WinUI 等） | 239.7 MB | 15.5% |
+| `runtime/`（sherpa 等） | 18.7 MB | 1.2% |
+
+zip 为 1,192,251,387 B（1.11 GiB），并非 1.9 GB；模型随包分发是当前默认策略（离线可用），
+其中 `Qwen3.5-0.8B-Q4_K_M.gguf` 507.8 MB、`clip/vision_tower.onnx` 335.2 MB、`clip/text_tower.onnx` 131.0 MB。
+
+### 11.4 新增可选 slim 制品（`Package.ps1 -WithoutModels`）
+
+默认打包行为不变（含模型）。新增 opt-in 开关仅用于对比/评审：
+
+| 制品 | zip 字节 | zip sha256 | 解包文件数 | 解包字节 |
+|---|---|---|---|---|
+| `OmniRepere-1.1.0-beta-win64.zip`（全量） | 1,192,251,387 | `9fa79b5053781f0d28787e59f140d5d845b613b69e02699eb91147153f763133` | 379 | 1,626,096,480 |
+| `OmniRepere-1.1.0-beta-nomodels-win64.zip` | 103,528,024 | `0351a91c5ee37e81d1fb088f140f3737e582ad00c47e674ceffd44613b75f192` | 311 | 274,591,658 |
+
+slim 包内含 `MODELS-NOT-INCLUDED.txt`，说明需按 `MODEL_BOM.json` 把 `models/` 放到 exe 同级目录。
+slim 包不含模型时模型车道按“工件缺失”报告，属预期行为。
+
+### 11.5 本轮附带修复
+
+- `Stage.ps1` 在目标二进制被运行中实例占用时的失败路径：会先删除部分 staging 文件再抛错，留下半成品树。
+  本轮以“优雅停机（`ps.exe <config> stop`）→ 重建 staging”恢复；`data/` 索引未受影响（保留用于压测对比）。
+  该失败路径未在 production code 中修改，仅记录为构建脚本健壮性待改进项。

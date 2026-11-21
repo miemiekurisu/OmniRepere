@@ -2,7 +2,11 @@
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
     [string]$Version = '1.1.0-beta',
-    [string]$OutRoot
+    [string]$OutRoot,
+    # Ship the application tree without models/.  The default package carries
+    # models/ so an offline install works out of the box; this switch exists
+    # only to produce a small artifact for review/comparison.
+    [switch]$WithoutModels
 )
 
 Set-StrictMode -Version Latest
@@ -31,7 +35,8 @@ foreach ($name in @('OmniRepere.exe', 'personal-searchd.exe', 'personal-indexd.e
     }
 }
 
-$packageName = "OmniRepere-$Version"
+$variantSuffix = if ($WithoutModels) { '-nomodels' } else { '' }
+$packageName = "OmniRepere-$Version$variantSuffix"
 $packageRoot = Join-Path $OutRoot $packageName
 $appDir = Join-Path $packageRoot 'OmniRepere'
 $zipPath = Join-Path $OutRoot ($packageName + '-win64.zip')
@@ -57,6 +62,9 @@ $skipPatterns = @('*.pdb', '*.ilk', '*.exp', '*.lib', '*.log', '*.dmp')
 
 foreach ($entry in Get-ChildItem -LiteralPath $source -Force) {
     if ($skipNames -contains $entry.Name) {
+        continue
+    }
+    if ($WithoutModels -and $entry.PSIsContainer -and $entry.Name -eq 'models') {
         continue
     }
     $skipped = $false
@@ -93,10 +101,26 @@ foreach ($entry in Get-ChildItem -LiteralPath $source -Force) {
 if (Test-Path -LiteralPath (Join-Path $appDir 'data')) {
     throw "package must not carry an index: $((Join-Path $appDir 'data'))"
 }
-foreach ($required in @('models', 'runtime', 'OmniRepere.exe')) {
+$requiredNames = if ($WithoutModels) { @('runtime', 'OmniRepere.exe') } else { @('models', 'runtime', 'OmniRepere.exe') }
+foreach ($required in $requiredNames) {
     if (-not (Test-Path -LiteralPath (Join-Path $appDir $required))) {
         throw "package is missing $required"
     }
+}
+
+if ($WithoutModels) {
+    $note = @"
+OmniRepere $Version (no models)
+
+This package intentionally omits models/.  Place the model tree described by
+MODEL_BOM.json into a sibling directory named models/ next to OmniRepere.exe
+before launching; the supervisor resolves models/ relative to its own
+executable.
+"@
+    [System.IO.File]::WriteAllText(
+        (Join-Path $appDir 'MODELS-NOT-INCLUDED.txt'),
+        $note,
+        [System.Text.UTF8Encoding]::new($false))
 }
 
 $config = @"

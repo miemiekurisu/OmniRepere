@@ -910,11 +910,15 @@ impl Default for IndexStatus {
 }
 
 /// One model lane's honest availability. `ready` means the daemon can use
-/// it now or open it on demand; `detail` stays display-only and bounded by
-/// the small fixed vocabulary produced by the engine.
+/// it now or open it on demand; `enabled` records whether the lane is
+/// switched on at all, so an intentionally disabled lane (for example VLM
+/// with LLM analysis off) is never mistaken for a missing artifact.
+/// `detail` stays display-only and bounded by the small fixed vocabulary
+/// produced by the engine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelLaneStatus {
     pub ready: bool,
+    pub enabled: bool,
     pub detail: String,
 }
 
@@ -3181,18 +3185,19 @@ mod tests {
             Request::ModelStatus
         );
 
-        let lane = |ready: bool, detail: &str| ModelLaneStatus {
+        let lane = |ready: bool, enabled: bool, detail: &str| ModelLaneStatus {
             ready,
+            enabled,
             detail: detail.into(),
         };
         let resp = Response::ModelStatus {
             status: ModelStatus {
-                bge: lane(true, "已装载"),
-                ocr: lane(false, "已关闭"),
-                det: lane(true, "工件就绪，按需装载"),
-                clip: lane(false, "重型车道已关闭"),
-                vlm: lane(false, "VLM未配置"),
-                asr: lane(true, "已装载"),
+                bge: lane(true, true, "已装载"),
+                ocr: lane(false, false, "未启用"),
+                det: lane(true, true, "工件就绪，按需装载"),
+                clip: lane(false, true, "CLIP工件缺失"),
+                vlm: lane(false, true, "VLM工件缺失"),
+                asr: lane(true, true, "已装载"),
             },
         };
         assert_eq!(message_type_of_response(&resp), MSG_MODEL_STATUS_REPLY);

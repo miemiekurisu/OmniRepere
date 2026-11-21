@@ -1347,10 +1347,26 @@ fn format_model_status(status: &ps_ipc::ModelStatus) -> String {
         ("asr", &status.asr),
     ];
     let ready = lanes.iter().filter(|(_, lane)| lane.ready).count();
-    let mut out = format!("models ready {ready}/{}\n", lanes.len());
+    let disabled = lanes.iter().filter(|(_, lane)| !lane.enabled).count();
+    // "未启用" is a policy choice, not a missing artifact; spelling it out
+    // keeps `models ready 4/6` from reading like two broken lanes.
+    let mut out = if disabled == 0 {
+        format!("models ready {ready}/{}\n", lanes.len())
+    } else {
+        format!(
+            "models ready {ready}/{}（未启用 {disabled}）\n",
+            lanes.len()
+        )
+    };
     for (name, lane) in lanes {
-        let state = if lane.ready { "READY" } else { "off  " };
-        out.push_str(&format!("{state} {name:<8} {}\n", lane.detail));
+        let state = if lane.ready {
+            "READY"
+        } else if lane.enabled {
+            "off"
+        } else {
+            "disabled"
+        };
+        out.push_str(&format!("{state:<8} {name:<8} {}\n", lane.detail));
     }
     out
 }
@@ -3094,6 +3110,7 @@ mod tests {
     fn format_model_status_lists_every_lane() {
         let lane = |detail: &str| ps_ipc::ModelLaneStatus {
             ready: true,
+            enabled: true,
             detail: detail.into(),
         };
         let status = ps_ipc::ModelStatus {
@@ -3111,14 +3128,46 @@ mod tests {
         }
         assert_eq!(text.matches("READY").count(), 6, "{text}");
         assert!(text.contains("loaded"), "{text}");
+        assert!(!text.contains("未启用"), "{text}");
     }
 
     #[test]
     fn format_model_status_default_reports_no_lanes_ready() {
         let text = format_model_status(&ps_ipc::ModelStatus::default());
-        assert!(text.starts_with("models ready 0/6"), "{text}");
-        assert_eq!(text.matches("off  ").count(), 6, "{text}");
+        assert!(text.starts_with("models ready 0/6（未启用 6）"), "{text}");
+        assert_eq!(text.matches("disabled").count(), 6, "{text}");
+        assert!(!text.contains("off"), "{text}");
         assert!(!text.contains("READY"), "{text}");
+    }
+
+    #[test]
+    fn format_model_status_separates_disabled_from_not_ready() {
+        let ready = |enabled: bool, detail: &str| ps_ipc::ModelLaneStatus {
+            ready: false,
+            enabled,
+            detail: detail.into(),
+        };
+        let status = ps_ipc::ModelStatus {
+            bge: ps_ipc::ModelLaneStatus {
+                ready: true,
+                enabled: true,
+                detail: "已装载".into(),
+            },
+            ocr: ready(false, "未启用（可在设置开启）"),
+            det: ready(true, "工件就绪，按需装载"),
+            clip: ready(true, "CLIP工件缺失"),
+            vlm: ready(false, "未启用（可在设置开启）"),
+            asr: ps_ipc::ModelLaneStatus {
+                ready: true,
+                enabled: true,
+                detail: "已装载".into(),
+            },
+        };
+        let text = format_model_status(&status);
+        assert!(text.starts_with("models ready 2/6（未启用 2）"), "{text}");
+        assert_eq!(text.matches("READY").count(), 2, "{text}");
+        assert_eq!(text.matches("disabled").count(), 2, "{text}");
+        assert!(text.contains("CLIP工件缺失"), "{text}");
     }
 
     #[test]

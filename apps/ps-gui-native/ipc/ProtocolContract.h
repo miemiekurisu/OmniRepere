@@ -515,7 +515,11 @@ namespace omni::ipc::wire
     // (KI-2026-11-08-01); a v35 daemon ends the frame before those bytes.
     // v37 appends the CLI-only observation pair (ReanalyzeStatusQuery /
     // ParseFailures); the GUI decodes neither, so no tail gate is needed.
-    inline constexpr std::uint16_t ProtocolMinor = 37;
+    // v38 inserts `ModelLaneStatus.enabled` between `ready` and `detail`.
+    // The model-status decoder gates that byte on this floor and reads a v37
+    // daemon's lane as enabled, so an older ingest plane still parses.
+    inline constexpr std::uint16_t ProtocolMinor = 38;
+    inline constexpr std::uint16_t ModelLaneEnabledMinor = 38;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not
