@@ -10,7 +10,11 @@ param(
     # Legacy switch from the first beta packaging: emit only the application
     # archive.  That is the default now, so this switch changes nothing; it is
     # accepted so older scripts keep working.
-    [switch]$WithoutModels
+    [switch]$WithoutModels,
+    # Runs the archive guards against synthetic zips and exits.  This is the
+    # regression check for the 1.9 GB archive: it proves both the layout and
+    # the size guard actually fire.
+    [switch]$SelfCheck
 )
 
 Set-StrictMode -Version Latest
@@ -52,6 +56,15 @@ if (-not (Test-Path -LiteralPath $modelsSource)) {
 # GUI endpoint \\.\pipe\personal-searchd.sock, daemon + config beside the exe.
 $skipNames = @('data', 'staging.env', 'staging-env.ps1')
 $skipPatterns = @('*.pdb', '*.ilk', '*.exp', '*.lib', '*.log', '*.dmp')
+
+# Size ceilings for the application archive.  The application tree is a fixed
+# set of binaries plus runtime DLLs; the beta measured 261.9 MB extracted and
+# 98.7 MB compressed.  A blown copy (for example walking a junction into the
+# 1.3 GB model store) lands far above these numbers, so the ceilings catch it
+# before anyone downloads the result.  Generous headroom keeps normal binary
+# growth from tripping them.
+$MaxApplicationTreeMb = 700
+$MaxApplicationZipMb = 300
 
 # Copies a staged tree, materialising junctions so a shipped tree owns real
 # directories.  Never walks a junction without first resolving its target: a
@@ -208,7 +221,10 @@ function Assert-ZipLayout {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
-        $names = @($zip.Entries | ForEach-Object { $_.FullName })
+        # Compress-Archive on Windows writes backslash separators.  Normalising
+        # here is what makes the checks below actually fire: without it every
+        # pattern misses and the guard silently accepts a wrong payload.
+        $names = @($zip.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
     }
     finally {
         $zip.Dispose()
@@ -238,6 +254,45 @@ function Assert-ZipLayout {
             throw "unknown archive variant: $Variant"
         }
     }
+}
+
+# Refuses to emit an application archive past a fixed size ceiling.  Layout
+# checks already reject a stray models/ or data/ entry, but only a size bound
+# catches a payload that grew without adding an unexpected top-level folder
+# (duplicated runtime trees, stray crash dumps, a copy that followed a link
+# into a shared cache).  Models and full bundles are exempt: their payload is
+# legitimately large and covered by MODEL_BOM.json.
+function Assert-ZipSize {
+    param(
+        [Parameter(Mandatory)][string]$ZipPath,
+        [Parameter(Mandatory)][string]$Variant,
+        [double]$MaxTreeMb = $MaxApplicationTreeMb,
+        [double]$MaxZipMb = $MaxApplicationZipMb
+    )
+    if ($Variant -ne 'application') {
+        return
+    }
+    $zipBytes = (Get-Item -LiteralPath $ZipPath).Length
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $treeBytes = 0L
+        foreach ($entry in $zip.Entries) {
+            $treeBytes += $entry.Length
+        }
+    }
+    finally {
+        $zip.Dispose()
+    }
+    $treeMb = [math]::Round($treeBytes / 1MB, 2)
+    $zipMb = [math]::Round($zipBytes / 1MB, 2)
+    if ($treeBytes -gt $MaxTreeMb * 1MB) {
+        throw "application archive unpacks to $treeMb MB, above the ${MaxTreeMb} MB ceiling: $ZipPath"
+    }
+    if ($zipBytes -gt $MaxZipMb * 1MB) {
+        throw "application archive is $zipMb MB, above the ${MaxZipMb} MB ceiling: $ZipPath"
+    }
+    Write-Host "application archive: $zipMb MB compressed, $treeMb MB unpacked"
 }
 
 function Reset-PackageDir {
@@ -329,6 +384,111 @@ are documented in THIRD_PARTY.md of the application archive.
     return $PackageRoot
 }
 
+# Creates a zip from "name::content" pairs without shelling out, so the guard
+# test can control entry separators exactly.
+function New-CheckZip {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][object[]]$Entries
+    )
+    if (Test-Path -LiteralPath $Path) {
+        [System.IO.File]::Delete([System.IO.Path]::GetFullPath($Path))
+    }
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::Open(
+        $Path, [System.IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($pair in $Entries) {
+            $parts = $pair.Split('::')
+            $entry = $archive.CreateEntry($parts[0])
+            $writer = [System.IO.StreamWriter]::new($entry.Open())
+            try {
+                $writer.Write($parts[1])
+            }
+            finally {
+                $writer.Dispose()
+            }
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+}
+
+function Expect-GuardThrow {
+    param(
+        [Parameter(Mandatory)][scriptblock]$Action,
+        [Parameter(Mandatory)][string]$Because
+    )
+    try {
+        & $Action
+    }
+    catch {
+        Write-Host "selftest ok: $Because"
+        return
+    }
+    throw "selftest failed: guard accepted a payload it must reject ($Because)"
+}
+
+# Exercises the guards with synthetic archives.  Entry names carry both
+# separators on purpose: Compress-Archive writes backslashes on Windows, and a
+# guard that only understands forward slashes is vacuous.
+function Assert-PackageSelfCheck {
+    $dir = Join-Path $tmpRoot 'package-selftest'
+    if (Test-Path -LiteralPath $dir) {
+        [System.IO.Directory]::Delete($dir, $true)
+    }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+    $app = Join-Path $dir 'app-good.zip'
+    New-CheckZip -Path $app -Entries @(
+        'OmniRepere/OmniRepere.exe::x',
+        'OmniRepere/runtime/onnxruntime.dll::x')
+    Assert-ZipLayout -ZipPath $app -Variant 'application'
+    Assert-ZipSize -ZipPath $app -Variant 'application'
+    Write-Host 'selftest ok: application archive without models/ is accepted'
+
+    $appModels = Join-Path $dir 'app-with-models.zip'
+    New-CheckZip -Path $appModels -Entries @(
+        'OmniRepere/OmniRepere.exe::x',
+        'OmniRepere\models\clip\text_tower.onnx::x')
+    Expect-GuardThrow -Because 'application archive carrying models/' -Action {
+        Assert-ZipLayout -ZipPath $appModels -Variant 'application'
+    }
+
+    $appData = Join-Path $dir 'app-with-data.zip'
+    New-CheckZip -Path $appData -Entries @(
+        'OmniRepere/OmniRepere.exe::x',
+        'OmniRepere\data\index.db::x')
+    Expect-GuardThrow -Because 'archive carrying a user index under data/' -Action {
+        Assert-ZipLayout -ZipPath $appData -Variant 'application'
+    }
+
+    $models = Join-Path $dir 'models-good.zip'
+    New-CheckZip -Path $models -Entries @('models\clip\text_tower.onnx::x')
+    Assert-ZipLayout -ZipPath $models -Variant 'models'
+    Write-Host 'selftest ok: models pack exposing models/ at its root is accepted'
+
+    $modelsFlat = Join-Path $dir 'models-flat.zip'
+    New-CheckZip -Path $modelsFlat -Entries @('clip\text_tower.onnx::x')
+    Expect-GuardThrow -Because 'models pack without a models/ root' -Action {
+        Assert-ZipLayout -ZipPath $modelsFlat -Variant 'models'
+    }
+
+    Expect-GuardThrow -Because 'application archive above the size ceiling' -Action {
+        Assert-ZipSize -ZipPath $app -Variant 'application' -MaxTreeMb 0.0001 -MaxZipMb 0.0001
+    }
+
+    [System.IO.Directory]::Delete($dir, $true)
+    Write-Host 'package selftest: 6 checks passed'
+}
+
+if ($SelfCheck) {
+    Assert-PackageSelfCheck
+    exit 0
+}
+
 $results = @()
 
 function Emit-PackageResult {
@@ -344,6 +504,7 @@ function Emit-PackageResult {
     New-Manifest -RootDir $RepoRootDir -ManifestPath $manifestPath -Variant $Variant
     New-Zip -Source $RootDir -ZipPath $zipPath -ContentsAtRoot $ContentsAtRoot
     Assert-ZipLayout -ZipPath $zipPath -Variant $Variant
+    Assert-ZipSize -ZipPath $zipPath -Variant $Variant
     $zip = Get-Item -LiteralPath $zipPath
     $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $files = Get-ChildItem -LiteralPath $RepoRootDir -Recurse -File -Force
@@ -357,6 +518,7 @@ function Emit-PackageResult {
         root_dir = $RootDir
         zip = $zipPath
         zip_bytes = $zip.Length
+        zip_mb = [math]::Round($zip.Length / 1MB, 2)
         zip_sha256 = $zipHash
         files = $files.Count
         bytes = $bytes
