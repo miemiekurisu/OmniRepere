@@ -91,6 +91,7 @@
 | KI-2026-11-21-06 | 查询缓存签名不含 duplicate plane revision，折叠结果可能返回陈旧列表 | P2 | 已修复（2026-11-21，签名扩为五元组含 `dup_published`） |
 | KI-2026-11-21-07 | 打包布局守卫因 zip 条目反斜杠分隔符而空转，1.9 GB 错误归档未被拦截 | P2 | 已修复（2026-11-21，分隔符归一化 + 体积天花板 + `-SelfCheck` 回归，见本节实施记录） |
 | KI-2026-11-21-08 | launcher 子进程死亡后不收敛：索引平面死、查询平面仍在服务 socket，GUI 绿灯但索引不动 | P2 | 已修复（2026-11-21，单一监督循环保留两个 `Child` 句柄，见本节实施记录） |
+| KI-2026-11-21-09 | 应用内模型下载未实现：README 曾承诺“设置 → 模型”tab，beta 实际以独立模型包分发 | P2 | 已记录（未修改；README/发布方案已按实际行为修正，下载 UI 延后到 1.1.1） |
 
 ---
 
@@ -4777,3 +4778,26 @@ scan expected_total=141280 skipped_total=144
   （`object_docs=3 content_docs=3 pending=0 census_settled=true parse_failures=0`），检索 `测试`/`猫`/`冒烟` 命中 3/3。
 - `Stop-Process -Force` 杀 `personal-indexd.exe` 后 0.6 s 内 launcher 与 queryd 一并退出，无残留进程；
   `data/logs/daemon.log` 记录 `background plane exited; launcher stopping the pair error=personal-indexd exited with exit code: 0xffffffff`。
+
+---
+
+## KI-2026-11-21-09 — 应用内模型下载未实现，文档曾承诺“设置 → 模型”tab
+
+- 严重性：P2（文档与产品不一致；不影响已装模型包的用户）
+- 发现时间：2026-11-21 19:40 CST
+- 状态：**已记录（未修改）**；README 与发布方案已按 beta 实际交付形态修正，下载 UI 延后到 1.1.1。
+- 现象：`README.md` 的「安装」「模型」两节原写“模型也可稍后从「设置 → 模型」按需下载，两种来源等价”
+  以及“下载端点默认 hf-mirror.com，可在同一 tab 修改、支持断点续传与 SHA-256 校验”。
+  实际 GUI 的 `SettingsWindow.xaml` 只有「扫描位置 / 排除位置 / 偏好 / 快捷键 / 高级」五个 PivotItem，
+  没有模型 tab；代码中也不存在 `ModelDownload` IPC、`download-state.json` 或 `HF_ENDPOINT` 读取。
+  模型状态只在「高级 → 诊断输出」里以六车道就绪文本出现。
+- 影响：用户若只下载应用包，按 README 指引找不到下载入口；属于发布文档阻断项，已在 beta 发布前修正。
+- 根因：发布方案 §5 的下载设计（IPC 契约 → indexd worker → GUI tab）未进入本轮实现，
+  但 README 提前按设计稿描述了最终形态。
+- 修复方向（1.1.1）：按发布方案实现 `ModelCatalog / ModelStatus / ModelDownload(Start|Cancel|Verify)`
+  IPC 与 indexd 下载 worker（Range 续传、SHA-256 校验、原子 rename、bounded 单并发），
+  再补 GUI 模型 tab；在此之前文档只承诺模型包。
+- 验收要点：断点续传、校验失败不静默放行、并发上限 1、GUI 不持有下载 authority、
+  缺失工件不影响文件名/全文检索。
+- 本次文档变更：`README.md` 安装段改为“当前 beta 只通过模型包提供权重；应用内下载计划在 1.1.1 提供”；
+  「模型」节改为模型包 + 诊断状态说明；删除 `HF_ENDPOINT` 等价说法（代码未读取该变量）。

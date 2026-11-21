@@ -47,7 +47,7 @@ personal-searchd.exe  兼容 launcher，仅监督 split 进程
 
 启动 `OmniRepere.exe` 即同时拉起索引与查询后端；`data/`（索引、状态、日志）在程序目录下
 首次启动时自动创建。仅解压应用包时，文件名 / 全文检索可用，分析车道显示「未就绪」，
-不会启动缺失的模型。模型也可稍后从「设置 → 模型」按需下载，两种来源等价。
+不会启动缺失的模型。当前 beta 只通过模型包提供权重；应用内下载计划在 1.1.1 提供。
 
 应用包与模型包各自附带逐文件 SHA-256 manifest（`*-manifest.json`），
 `MODEL_BOM.json` 记录模型文件与许可证。
@@ -82,7 +82,7 @@ pwsh tools/gui-verify/Unit.ps1
 
 ## 模型
 
-模型不随源码仓库分发。启动后在“设置 → 模型”tab 选择需要的分析能力下载：
+模型不随源码仓库分发。当前 beta 通过 `OmniRepere-1.1.0-beta-models-win64.zip` 提供全部六个车道；下表为解压后的体积参考：
 
 | 模型 | 分析能力 | 体积 |
 |---|---|---|
@@ -94,14 +94,13 @@ pwsh tools/gui-verify/Unit.ps1
 | CLIP text + vision | 图片跨模态检索 | 850.8 MB |
 | Qwen3.5-0.8B Q8 | 图片描述（重型） | ~970 MB |
 
-下载端点默认 `https://hf-mirror.com`，可在同一 tab 改为 `https://huggingface.co` 或自建镜像。
-下载支持断点续传，并按 `MODEL_BOM.json` 的 SHA-256 校验。
+状态查看：设置 → 高级 → 诊断输出会实时列出 bge / OCR / PicoDet / CLIP / VLM / ASR 六个车道的就绪状态；缺失工件只影响对应车道，不影响文件名与全文检索。模型文件的 SHA-256 与许可证见 `MODEL_BOM.json`。
 
 ## 配置与数据
 
 - 配置：`config.toml`（位于程序目录或 `PS_CONFIG` 指定路径）
 - 数据：`data/`（索引、状态、日志），首次启动自动创建
-- 环境变量：`PS_MODEL_DIR` 覆盖模型目录；`HF_ENDPOINT` 等价于设置中的镜像端点
+- 环境变量：`PS_MODEL_DIR` 覆盖模型目录
 
 ## 开发规范
 
