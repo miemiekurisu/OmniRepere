@@ -89,6 +89,7 @@
 | KI-2026-11-21-04 | 未启用（lane 关闭）的模型车道被显示为“未就绪/工件缺失” | P1 | 已修复（2026-11-21，wire minor 38 新增 `ModelLaneStatus.enabled`） |
 | KI-2026-11-21-05 | dup plane 发布使用固定 `*.tmp` 名，并发发布时 `rename` 报 `os error 2`，指针翻转被静默丢弃 | P2 | 已修复（2026-11-21，进程唯一 temp 名 + 10 分钟 age-gated 残留回收） |
 | KI-2026-11-21-06 | 查询缓存签名不含 duplicate plane revision，折叠结果可能返回陈旧列表 | P2 | 已修复（2026-11-21，签名扩为五元组含 `dup_published`） |
+| KI-2026-11-21-07 | 打包布局守卫因 zip 条目反斜杠分隔符而空转，1.9 GB 错误归档未被拦截 | P2 | 已修复（2026-11-21，分隔符归一化 + 体积天花板 + `-SelfCheck` 回归，见本节实施记录） |
 
 ---
 
@@ -4708,3 +4709,29 @@ scan expected_total=141280 skipped_total=144
 - 代码参考：`crates/ps-engine/src/query_cache.rs`（`Signature`）、`crates/ps-engine/src/lib.rs:7962`
   （`plane_signature`）。
 - 制品说明：不改索引结构，不需要重索引。
+
+---
+
+## KI-2026-11-21-07 — 打包布局守卫空转导致超大错误归档未拦截
+
+- 严重性：P2（构建工具缺陷：可产出把 `data/` 索引与 `models/` 一并装入的 1.9 GB 应用包，且无人察觉）
+- 发现时间：2026-11-21 17:20 CST
+- 状态：**已修复（2026-11-21，commit `6908e23`）**
+- 现象：用户收到 `1.9 GB` 的应用 zip，质疑模型是否被打进制品。复核后确认该体积来自旧打包方式：
+  整个 staging `Release` 目录被压缩，含 `data/`（2.23 GB 压测索引）与 `models/`（junction 到 1.3 GB 模型库）。
+- 根因（两个叠加）：
+  1. `Assert-ZipLayout` 用 `$_ -match '(^|/)models/'` 等正斜杠模式匹配条目名，但 `Compress-Archive`
+     在 Windows 上写出的是反斜杠分隔符（`OmniRepere\models\...`）。所有模式都不命中，守卫在
+     每一次打包中都是空转，任何意外载荷都会被静默接受。
+  2. 没有体积上限。即便布局检查修复，一个没有新增顶层目录但体积膨胀的载荷（重复 runtime 树、
+     误跟 junction、混入崩溃转储）也无人拦截。
+- 修复：
+  - `Assert-ZipLayout` 先把条目名 `.Replace('\', '/')` 归一化，使正斜杠匹配真正生效（`Package.ps1:227`）。
+  - 新增 `Assert-ZipSize`：application 变体解压上限 700 MB、压缩上限 300 MB（beta 实测 261.86 MB /
+    96.21 MB）；models 与全量包豁免，其载荷以 `MODEL_BOM.json` 为准。
+  - 新增 `-SelfCheck` 模式（`Assert-PackageSelfCheck`），用合成 zip 跑 6 项守卫回归：app 不含 models、
+    app 含 models 被拒、app 含 data 被拒、models 根正确、models 无根被拒、超体积被拒。
+- 测试：`Package.ps1 -SelfCheck` → `package selftest: 6 checks passed`（`_tmp/uat/package_selfcheck.log`）；
+  完整打包 `EXIT=0`，application 96.21 MB / 261.86 MB、models 1043.77 MB / 1288.9 MB 两变体均通过
+  （`_tmp/uat/package_2026-11-21.log`）。
+- 制品说明：纯构建工具改动，不影响二进制与索引结构，无需重索引。
