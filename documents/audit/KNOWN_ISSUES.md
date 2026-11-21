@@ -92,6 +92,7 @@
 | KI-2026-11-21-07 | 打包布局守卫因 zip 条目反斜杠分隔符而空转，1.9 GB 错误归档未被拦截 | P2 | 已修复（2026-11-21，分隔符归一化 + 体积天花板 + `-SelfCheck` 回归，见本节实施记录） |
 | KI-2026-11-21-08 | launcher 子进程死亡后不收敛：索引平面死、查询平面仍在服务 socket，GUI 绿灯但索引不动 | P2 | 已修复（2026-11-21，单一监督循环保留两个 `Child` 句柄，见本节实施记录） |
 | KI-2026-11-21-09 | 应用内模型下载未实现：README 曾承诺“设置 → 模型”tab，beta 实际以独立模型包分发 | P2 | 已记录（未修改；README/发布方案已按实际行为修正，下载 UI 延后到 1.1.1） |
+| KI-2026-11-21-10 | VLM caption 回显操作提示词的中段片段（`可辨认的主体与动作：` 等），污染内容索引 | P2 | 已修复（2026-11-21，`sanitize_caption` 边缘片段剥离 + 5 个单测） |
 
 ---
 
@@ -4738,6 +4739,11 @@ scan expected_total=141280 skipped_total=144
   （`_tmp/uat/package_2026-11-21.log`）。
 - 制品说明：纯构建工具改动，不影响二进制与索引结构，无需重索引。
 
+- 追加修复（2026-11-21 20:10 CST）：模型包曾把 `MODEL_BOM.json` 一并复制到 zip 根，覆盖到已有安装目录时会与其他发布文档冲突。
+  现在 BOM 只随应用包发布；`Assert-ZipLayout` 的 models 变体除 `MODELS-README.txt` 外拒绝任何根级文档，
+  `-SelfCheck` 增加第 7 项（模型包重复 BOM 必须被拒绝）。当前制品：
+  应用包 311 文件 / 274,569,304 B（zip 103,518,382 B），模型包 70 文件 / 1,351,505,755 B（zip 1,088,722,697 B），
+  逐文件 `bytes + sha256` 校验通过。
 ---
 
 ## KI-2026-11-21-08 — launcher 子进程死亡后不收敛，绿灯但索引已死
@@ -4801,3 +4807,31 @@ scan expected_total=141280 skipped_total=144
   缺失工件不影响文件名/全文检索。
 - 本次文档变更：`README.md` 安装段改为“当前 beta 只通过模型包提供权重；应用内下载计划在 1.1.1 提供”；
   「模型」节改为模型包 + 诊断状态说明；删除 `HF_ENDPOINT` 等价说法（代码未读取该变量）。
+
+
+---
+
+## KI-2026-11-21-10 — VLM caption 回显操作提示词中段片段
+
+- 严重性：P2（检索质量：提示词文本被当作画面描述写入 content body，既产生噪声，也会让「可辨认」这类提示词词命中无关图片）
+- 发现时间：2026-11-21 20:05 CST
+- 状态：**已修复（2026-11-21，`crates/ps-model/src/vlm.rs`）**
+- 现象：真实照片的 caption 以 `可辨认的主体与动作：晾衣架上挂着多色衣物。` 开头；提示词尾部片段也会出现在描述末尾。
+  已有的 `full_echo` / `label_echo` 检查只覆盖「整段提示词回显」与「标签回显」，中段短片段会穿过。
+- 根因：`sanitize_caption` 只做整段/标签比对，没有把提示词按分句切分后按边缘片段匹配；
+  小模型（Qwen3.5-0.8B / 450M 级）在受约束解码时倾向复述当前分句而不是完整模板。
+- 修复：
+  - 新增 `prompt_clauses`：按 `: ：, ，; ；。` 切分并 `trim`，上限 `MAX_PROMPT_CLAUSES = 64`。
+  - 新增 `strip_prompt_clause_residue`：头部循环剥离（最多 `MAX_ECHO_STRIPS` 次，允许模型丢掉「先写」这类指令动词），
+    尾部只检查最后 `RESIDUE_EDGE_CHARS = 256` 字符，片段长度 `MIN_PROMPT_RESIDUE_CHARS = 5 .. MAX_PROMPT_RESIDUE_CHARS = 24`，
+    且残片超过 `MAX_TRAILING_RESIDUE_CHARS = 32` 时不当作尾部残留（保持 fail-closed 为空）。
+  - `clause_boundary_before` 回退到最近分句分隔符，保留 caption 自身标点；`strip_clause_prefix_once` 负责单次匹配。
+  - 5 个单测：`strips_leading_clause_fragment`、`strips_leading_clause_with_instruction_verb`、
+    `truncates_trailing_clause_residue`、`keeps_short_prompt_words`、`trailing_residue_leaving_too_little_is_empty`。
+- 边界设计：短于 5 字的片段（`颜色`、`数量`）视为普通描述词汇，不剥离；片段只处理文本边缘，内部出现留给既有的
+  模板跑飞检查，避免误删真实描述中引用的提示词词。
+- 验证：`cargo test -p ps-model --lib` = 87 passed；`cargo fmt --all -- --check` 与
+  `cargo clippy -p ps-model --all-targets --all-features -- -D warnings` 干净。
+- 影响：纯 caption 后处理，不改索引结构，无需重索引；已索引的旧 caption 若含片段，可在重分析该条目时自愈。
+- 已 port 与实测（2026-11-21 20:37 CST）：`_tmp\staging\OmniRepere\Release` 二进制重建后，真实照片 `ps.exe reanalyze`
+  产出的 caption 不再以 `可辨认的主体与动作：` 开头；staging 旧索引中仍含历史片段的 caption 属旧数据，重分析后自愈。

@@ -270,6 +270,8 @@ pwsh -NoProfile -File _tmp/scripts/uat-bench-20261121.ps1
 
 ### 11.3 制品体积构成（回答“为什么 zip 有 1.9 GB”）
 
+> **历史快照**：本节与 11.4 记录的是拆包前的单包方案，已被 §11.6 的「应用包 + 模型包」取代；数值保留用于追溯。
+
 实测（`_tmp/staging/OmniRepere/Release` 树）：
 
 | 部分 | 解包大小 | 占比 |
@@ -304,13 +306,16 @@ slim 包不含模型时模型车道按“工件缺失”报告，属预期行为
 用户反馈制品体积异常，核对后确认：`models/` 占交付体积 83%，而应用本体只有约 262 MiB。
 把 1.3 GB 权重塞进应用 zip 会让「改一个 exe」和「换一个权重」都变成 1 GB 级重下，因此打包默认行为改为拆包：
 
-| 制品 | zip 字节 | zip sha256 | zip 条目 | 解包字节 |
-|---|---|---|---|---|
-| `OmniRepere-1.1.0-beta-win64.zip`（应用） | 103,518,389 | `7de506c77009eea7d7408d8d9d6d2b871b92693c1ddd72074e5a01b7b76c0e33` | 313 | 274,569,221 |
-| `OmniRepere-1.1.0-beta-models-win64.zip`（模型） | 1,088,732,463 | `1498ad41b60b4a4d6c5daef3b64bea3f8136981c6402a189ebaff27e511377a4` | 71 | 1,351,536,605 |
+| 制品 | zip 字节 | zip sha256 | zip 条目 | 解包文件数 | 解包字节 |
+|---|---|---|---|---|---|
+| `OmniRepere-1.1.0-beta-win64.zip`（应用） | 103,518,382 | `cbcbe0f0f4abbcbc28b092ea5960185d4935c1ec6d29483cafe4f54f773cc881` | 312 | 311 | 274,569,304 |
+| `OmniRepere-1.1.0-beta-models-win64.zip`（模型） | 1,088,722,697 | `72610bb536eb5138afa54a080e5b815a62349ce51b9cdc27537405a5123e1cc0` | 71 | 70 | 1,351,505,755 |
+
+（「zip 条目」含根目录 `OmniRepere/` 或 `models/` 目录条目，因此比解包文件数多 1。）
 
 - 应用包不含 `models/`，含 `MODELS-NOT-INCLUDED.txt` 指向模型包；轻量索引与搜索照常工作，重型车道报「工件缺失」。
-- 模型包 zip 根即 `models/`（外加 `MODEL_BOM.json` 与 `MODELS-README.txt`），解压到 exe 同目录即可。
+- 模型包 zip 根即 `models/`，外加 `MODELS-README.txt`。**模型包刻意不含 `MODEL_BOM.json`**：
+  BOM 只随应用包发布，否则把它解压到已有安装目录时会覆盖同名发布文档。
 - 两包各自带逐文件 `bytes + sha256` manifest（`*-manifest.json`）。上表为当前 `_tmp/artifacts` 的最终复核值；zip 元数据含构建时间戳，重跑打包会得到不同的 zip sha256，发布校验以随包 manifest 的逐文件哈希为准。
 - `-WithoutModels` 现为兼容性别名（输出与默认的应用包一致）；`-WithModels` 仍可产出旧的单 zip 自包含整包（`-full-win64.zip`）。
 - 模型包解压后的目录副本在打包成功后自动删除，避免 `_tmp` 每次多占 1.3 GB。
@@ -318,7 +323,8 @@ slim 包不含模型时模型车道按“工件缺失”报告，属预期行为
 
 ### 11.7 复核：约 1.9 GB 的 zip 是怎么来的
 
-结论：**模型没有被放进应用包**。1.9 GB 来自早期打包流程按“整棵 staging `Release` 目录”压缩，该目录同时挂着模型与压测索引：
+结论：**模型与索引都没有被放进应用包**。1.9 GB 来自早期打包流程按「整棵 staging `Release` 目录」压缩，
+该目录同时挂着模型与压测索引：
 
 | 部分 | 磁盘大小 | 压缩后的贡献 |
 |---|---|---|
@@ -329,14 +335,58 @@ slim 包不含模型时模型车道按“工件缺失”报告，属预期行为
 
 合计压缩后约 1.8–1.9 GB，与观察到的 1.9 GB 吻合。当前 `_tmp/artifacts` 只保留两个包：
 
-- 应用包 103,518,389 B（98.72 MB），313 条目，`models/` 与 `data/` 条目数均为 0，唯一根目录 `OmniRepere/`，解包 274.6 MB。
-- 模型包 1,088,732,463 B（1,038.30 MB），71 条目，根为 `models/` + `MODEL_BOM.json` + `MODELS-README.txt`，解包 1,351.5 MB。
+- 应用包 103,518,382 B（98.72 MB），311 个文件 / 274,569,304 B，`models/` 与 `data/` 条目数均为 0，唯一根目录 `OmniRepere/`。
+- 模型包 1,088,722,697 B（1,038.30 MB），70 个文件 / 1,351,505,755 B，根为 `models/` + `MODELS-README.txt`。
 
 防复发守卫（`tools/gui-verify/Package.ps1`）：
 
-- `Assert-ZipLayout`：应用包出现 `models/` 或 `data/` 条目即抛错；模型包必须暴露 `models/` 根。
+- `Assert-ZipLayout`：应用包出现 `models/` 或 `data/` 条目即抛错；模型包必须暴露 `models/` 根，
+  且除 `MODELS-README.txt` 外不允许根级发布文档（`MODEL_BOM.json` 重复即抛错）。
 - `Assert-ZipSize`：应用包解包 ≤ 700 MB、zip ≤ 300 MB。
 - 构建树生成时 `$skipNames` 已包含 `data`、`staging.env`、`staging-env.ps1`。
-- `Package.ps1 -SelfCheck`：6/6 通过（2026-11-21 复核）。任何 1 GB 级应用包都会在体积上限处被拒绝，无需人工核对。
+- `Package.ps1 -SelfCheck`：7/7 通过（2026-11-21 复核，新增“模型包重复 BOM 必须被拒绝”一例）。
+  任何 1 GB 级应用包都会在体积上限处被拒绝，无需人工核对。
 
 若需要更小的模型分发粒度，模型包可按车道拆分为「核心包」（bge 22.9 + PP-OCR 15.7 + PicoDet 4.6 + Silero 2.1 + Dolphin ASR 99.6 + tokenizer 0.4 ≈ 145.3 MB 解包，约 111 MB zip）与「视觉包」（CLIP 468.1 + VLM 675.4 ≈ 1,143.5 MB 解包，约 928 MB zip）。是否拆分待定，默认不拆分。
+
+---
+
+## 13. 两包绿色安装冒烟（2026-11-21 20:00–21:20 CST，新制品）
+
+在干净目录 `_tmp\uat\greeninstall-2zip\OmniRepere` 解包两个 zip，按 Windows 绿色软件习惯验证「解包即用」。
+
+### 13.1 解包完整性与启动
+
+- 应用包 311/311 文件按 manifest 的 `bytes` 与 `sha256` 全部一致；根目录唯一 `OmniRepere/`。
+- `ps.exe config.toml ping` → `pong server=1.1.0 protocol=0.38`；`doctor` 返回 `ok`。
+- 4 个 fixture 文件完成索引；`search 雨伞`、`搜索 蓝色` 均命中预期文件。
+
+### 13.2 模型包叠加与车道状态
+
+- 把模型包解到同一目录后：`ps.exe config.toml lanes --l2 on --clip on` → `models ready 6/6`。
+- `l2 off` 时报告 `models ready 5/6（未启用 1）`、`disabled vlm 未启用（可在设置开启）`：
+  关闭的车道不再被误报为「工件缺失」（KI-2026-11-21-04 的回归面）。
+- 车道开关持久化验证（本轮新增）：`lanes --l2 off` → `stop` → 重启 → `lanes` 仍为 `l2=off`，
+  持久化落在 `data/engine-state/engine.redb`；再 `--l2 on` 恢复。
+
+### 13.3 VLM 按需加载与释放
+
+- `reanalyze` 一张图片时 `llama-server` 按需拉起，工作集约 1,024 MB。
+- 空闲 60 s TTL 到期后进程卸载，回到无 VLM 常驻状态。
+
+### 13.4 Caption 写入与检索
+
+- Caption 写入 content body，`小猫` / `站立` / `椭圆形` 均可命中对应媒体条目。
+- 真实照片（`E:\Pictures\.dtrash\files\DSC00896-8d57fef9.JPG` 拷入测试目录）描述内容准确
+  （晾衣架、多色衣物、窗台），但曾残留前缀 `可辨认的主体与动作：`——该提示词片段回显已由
+  KI-2026-11-21-10 修复（`sanitize_caption` 边缘片段剥离 + 5 个单测），修复后的二进制需重新 port 到 staging 复核。
+- 已知限制：合成纯色 PNG 会被小模型幻觉成「白色小猫 … 站立」。属 450M/0.8B 级模型能力上限，
+  不在 beta 强行修正；真实照片与截图场景不受影响。
+
+### 13.5 已知操作坑（供后续自动化引用）
+
+- 直接启动 `personal-indexd.exe config.toml` **不会**创建 `personal-searchd.sock`；
+  必须以 `personal-searchd.exe config.toml`（兼容 launcher）启动，并先结束残留 indexd 实例。
+- `Stage.ps1` 在目标二进制被运行中实例占用时会删除部分 staging 文件后抛错；
+  重建前应先 `ps.exe <config> stop`。
+
