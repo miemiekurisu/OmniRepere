@@ -30,9 +30,9 @@
 | KI-2026-11-01-12 | 大体积视频永不参与任何内容级去重，"同一视频合并"不可达 | P1 | 已修复并验证（2026-11-09，采样精确去重通道；UAT 215 MiB 副本折叠 n=1。近似折叠仍见 KI-13 剩余项） |
 | KI-2026-11-01-13 | 大体积媒体去重修复方案（a 层三要素筛查 + b 层头/尾 64 KiB XXH3-128 判定） | P1 | 已实施并验证（2026-11-09：a/b 双层精确去重落地、新增 production 行覆盖 100%；视频近似折叠按用户指示延后） |
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
-| KI-2026-11-01-15 | 索引期 Tantivy 提交频率过高（每分钟 8–42 次 `save metas`），与查询 p95 抖动同窗 | P3 | 已记录（未修改；性能观察，尚未确认为缺陷） |
-| KI-2026-11-02-16 | 网络盘瞬时离线触发 source offline，doctor 状态塌陷且进度口径与真实扫描不一致 | P2 | 已记录（未修改） |
-| KI-2026-11-02-17 | llama-server 生命周期日志缺失；heavy 累计计数器时间戳停滞 | P3 | 部分修复（生命周期日志已落地 2026-11-21） |
+| KI-2026-11-01-15 | 索引期 Tantivy 提交频率过高（每分钟 8–42 次 `save metas`），与查询 p95 抖动同窗 | P3 | 已结案（2026-11-21 实测 188 次 commit / 75.94 h、峰值 18 次/min → 前提不成立，无行动） |
+| KI-2026-11-02-16 | 网络盘瞬时离线触发 source offline，doctor 状态塌陷且进度口径与真实扫描不一致 | P2 | 已结案（2026-11-21：归因为 rescan_all 清窗 + 双实例串写，均已消除；真实 UNC 断连复测单列） |
+| KI-2026-11-02-17 | llama-server 生命周期日志缺失；heavy 累计计数器时间戳停滞 | P3 | 已结案（2026-11-21：生命周期日志全链路落盘验证，69.7 s TTL；剩余为脚本口径） |
 | KI-2026-11-02-18 | 视频 fan-out 字幕抽取 100% 产出 cues=0 | P2 | 已修复（2026-11-20，见同节「结论」） |
 | KI-2026-11-02-19 | content 索引平面提交停摆：object 持续增长而 content 冻结 1 小时以上 | P1 | 已复核（2026-11-20 现行构建未复现：content_docs=1,292,976、pending=0、census settled） |
 | KI-2026-11-02-20 | 日志留存脚本在轮转 shrink 时整文件重放，导致测量数据重复与漏行 | P3 | 已修复（由 KI-2026-11-18-03 的 `in_window_count` 覆盖，2026-11-18） |
@@ -4554,3 +4554,75 @@ n == min(k, 通过 floor 的候选数)，且该候选数与 k 无关
 3. 若平台期仍高于 400 MB，考虑查询结束后主动归还 arena（Windows 下无 `malloc_trim` 等价物，需评估 `HeapSetInformation` 的适用性）。
 
 **数据**：`_tmp/uat/probe-20261121/queryd-growth.txt`
+
+---
+
+## 2026-11-21 结案复核 — KI-2026-11-01-15 / KI-2026-11-02-16 / KI-2026-11-02-17
+
+复核时间：2026-11-21 CST。方式：现行 staging 构建（commit `6ebcaa2`）落盘日志 + `ps.exe config.toml doctor` 只读查询；未改 production code。
+
+### KI-2026-11-01-15 — 结案：前提不成立，无行动
+
+实测（`data/logs/indexd.log` 全量 UTF-8 解析）：
+
+- `save metas` 共 **188** 次，时间跨度 `2026-11-17T21:38:44Z → 2026-11-21T01:35:02Z` = **75.94 h**。
+- 平均 **0.041 次/min**；按分钟聚合的峰值是 `2026-11-17T23:24` 的 **18 次**，其后 `23:19=16`、`2026-11-18T08:03=14`、`23:20=10`、`2026-11-18T10:09=7`。
+- 原始记录的 8–42 次/min 只出现在 2026-11-01 首轮索引的极短窗口（23:15 / 23:40 等少数分钟），不是持续态；此后 76 小时内没有任何一分钟超过 18 次。
+
+结论：**“索引期提交频率持续过高”的前提不成立，条目关闭，不做时间窗节流。** 实施节流只会拉长提交间隔、放大崩溃回放窗口，且无证据表明能改善 p95。若再次出现 p95 抖动，应以“当分钟提交数 + merge/GC”作为独立观察项重新取证。
+
+### KI-2026-11-02-16 — 结案：`object_docs` 塌陷归因为 rescan 清窗 + 双实例串写（均已消除）
+
+代码级归因：
+
+- `crates/ps-engine/src/lib.rs:5757` `rescan_all()` 重建开始时先调用 `coordinator.backend().delete_all_documents()`（`:5764`），对 object 与 content 两个平面**原子清空**，再逐 root 清 state 行并 arm reconcile。
+- 该窗口内 `doctor` / `stats()` 采样读到清空后的近 0 值（历史记录 `object_docs=2`、`files=0`），而 content 平面因批次到达先后仍保留旧值 —— 与 2026-11-02 04:01–06:08 的观测形态一致。
+- 第二条同样成立的路径是 `KI-2026-11-08-03` 的**双 daemon 实例串写**（第二实例复用首实例 indexd 端点），已于 2026-11-18 修复并复验隔离。
+
+已修项：
+
+1. `source_parked_offline()` 停放窗口：瞬时离线不再消费 `reconcile_requested` / `pending.overflow`。
+2. `needs_reconcile()` 停放期间返回 `false` 且不消费 flag；`reconcile()` 停放检查前置。
+3. doctor `files` 口径：未完成普查显示 `expected=unknown`，不再打印 `files=0 / expected=0`。
+4. 分阶段进度：`heavy_done` / `heavy_pending` / `heavy_in_flight` 独立分母（本条原第 3 项关闭）。
+
+现行 staging 复核（2026-11-21，commit `6ebcaa2`）：
+
+```
+roots n=6 ... 全部 offline=no
+index paused=false object_docs=141141 content_docs=1292978 pending=0 heavy=0 heavy_in_flight=0
+heavy_done=20558 census_settled=true parse_failures=319 extract_errors_session=0 sample_backfill=done
+scan expected_total=141280 skipped_total=144
+#6 files=15500 expected=15636 | #9 124906/124906 | #10 13/13 | #11 687/695 | #12 5/5 | #13 25/25
+```
+
+状态自洽：无塌陷、无 offline、无未结 reconcile。
+
+**仍未验证的一项**：真实 UNC 物理断连（拔线/NAS 掉电）下的停放与恢复复测未做。当前只在“路径不可访问”的既有日志形态与代码路径上完成归因；为避免破坏压测索引不做真实断连实验。该项作为独立实验单列，不计入本条缺陷。
+
+### KI-2026-11-02-17 — 结案：生命周期日志已全链路落盘验证
+
+原始缺口是“llama-server 进程消失但日志无 unload/exit 记录”。现行构建实测（`data/logs/indexd.log`，2026-11-21 UTC；触发：向 scanprobe 根复制一张 2,393,766 B JPG）：
+
+```
+2026-11-21T01:34:53.136380Z  INFO ps_engine: heavy model plane opened l2_clip=true
+2026-11-21T01:34:59.441498Z  INFO ps_engine: vlm session spawned engine="llama-server" data_dir=.../Release/data
+2026-11-21T01:36:02.831163Z  INFO ps_engine: heavy model plane unloaded; releasing shared vlm session had_plane=true
+2026-11-21T01:36:02.990202Z  INFO ps_engine: vlm session stop requested (idempotent) had_session=true
+2026-11-21T01:36:02.990454Z  INFO ps_engine::heavy: heavy sessions unloaded after idle ttl (queue empty)
+```
+
+- 开面 → 卸载 = **69.7 s**，与 `unload_idle_seconds=60` + tick 粒度一致；`llama-server` 子进程已退出。
+- 作业落盘：`object_docs 141140→141141`、`content_docs 1292976→1292978`、`heavy_done 20557→20558`、`generations object=45436 content=44814`。
+- 去重生效：`search ki17-probe` 返回 `duplicates=1 group=d9be679b…819f1f`，`also=IMG_20160404_105058337.jpg@E:\Pictures\...`。
+
+剩余三项均为**测量口径**，不是 production code 缺口，随本条一并关闭：
+
+1. `heavy-cumulative.csv` 时间戳停滞来自外部采样脚本只写累计起点；引擎侧 `heavy_done` 走 `DurableCountSnapshot`（TTL 10 s），口径是“最多滞后 10 s”。
+2. 资源采样对消失 PID 标注 `exited` 属脚本口径。
+3. indexd 全模型退出后空闲 Private ≈1.37 GB 属独立分配器级审计，见 KI-2026-11-16-06 / KI-2026-11-02-22。
+
+### 本轮复核附带动作
+
+- `ps-engine` 覆盖率 **92.20% 行 / 92.54% region / 83.03% 函数**，未达 AGENTS §5.1 的 100%；按 beta 豁免决定在 UAT 报告如实披露并列出低覆盖文件。
+- 磁盘：删除 `_tmp/target/debug/incremental`（2.21 GB）与已通过测试的残留 `_tmp/tests/ps-engine`（1.68 GB）+ `ps-engine-dupplane`（0.19 GB）；`target/debug` 本体保留为增量编译缓存。
