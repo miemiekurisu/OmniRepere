@@ -34,7 +34,7 @@
 - 需同步的位置：
   - `Cargo.toml` `[workspace.package].version`
   - GUI 资源版本（`app.rc` / About）
-  - staging manifest 与 zip 文件名：`OmniRepere-1.1.0-beta-win64.zip`
+  - staging manifest 与 zip 文件名：`OmniRepere-1.1.0-beta-win64.zip`（应用包）与 `OmniRepere-1.1.0-beta-models-win64.zip`（模型包）
   - `CHANGELOG.md` 新增 `1.1.0-beta` 段
 
 ## 3. 仓库整理目标（GitHub 开源）
@@ -53,7 +53,7 @@
 
 注意：本仓库当前托管在自建 Gitea；`.github/` 模板对 GitHub 镜像生效，不影响 Gitea CI（`.gitea/workflows`）。
 
-## 4. 交付物：单 zip 自包含
+## 4. 交付物：应用包 + 模型包（默认拆包）
 
 目标：解压 → 双击 `OmniRepere.exe` → indexd/queryd/searchd 自动拉起 → 设置目录后立即索引。
 
@@ -68,7 +68,7 @@ OmniRepere/
   ps.exe                    # CLI（可选，便于诊断）
   onnxruntime.dll
   runtime/                  # ffmpeg 等外部组件（按 ADR-DIST-001）
-  models/                   # 模型（可缺省；缺失走下载 tab）
+  models/                   # 由模型包提供（可缺省；缺失走下载 tab）
     bge/ silero/ dolphin/ ppocr/ picodet/ clip/ vlm/
   data/                     # 首次运行生成（索引、状态）
   README.txt / LICENSE / THIRD_PARTY.md / MODEL_BOM.json
@@ -80,13 +80,26 @@ OmniRepere/
   `data_dir = "data"`）。GUI 启动时把同目录的 `config.toml` 交给 `personal-searchd.exe`，
   后者把工作目录固定到安装目录，因此 `data/` 永远落在安装目录内。
 
-  生成命令与产物：
+  生成命令与产物（默认拆包）：
 
   ```text
   pwsh -File tools/gui-verify/Package.ps1 -Configuration Release -Version 1.1.0-beta
-    _tmp/artifacts/OmniRepere-1.1.0-beta/OmniRepere/          # 可交付目录树
-    _tmp/artifacts/OmniRepere-1.1.0-beta-win64.zip            # 单 zip
-    _tmp/artifacts/OmniRepere-1.1.0-beta-manifest.json        # 逐文件 bytes + sha256
+    _tmp/artifacts/OmniRepere-1.1.0-beta/OmniRepere/          # 应用可交付目录树
+    _tmp/artifacts/OmniRepere-1.1.0-beta-win64.zip            # 应用包（不含 models/，约 99 MB）
+    _tmp/artifacts/OmniRepere-1.1.0-beta-manifest.json        # 应用包逐文件 bytes + sha256
+    _tmp/artifacts/OmniRepere-1.1.0-beta-models-win64.zip     # 模型包（zip 根为 models/，约 1.04 GB）
+    _tmp/artifacts/OmniRepere-1.1.0-beta-models-manifest.json # 模型包逐文件 bytes + sha256
+  ```
+
+  模型包解压到 `OmniRepere.exe` 所在目录即得到 `OmniRepere\models\...`，supervisor 按自身可执行文件
+  解析 `models/`，无需改配置。`models/` 占交付体积 83%，拆包后模型与二进制可以各自独立升级：
+  换一个权重重下 1 GB，换一个二进制不用重下 1 GB。
+
+  需要单文件离线整包（U 盘分发）时用：
+
+  ```text
+  pwsh -File tools/gui-verify/Package.ps1 -Configuration Release -Version 1.1.0-beta -WithModels
+    _tmp/artifacts/OmniRepere-1.1.0-beta-full-win64.zip       # 应用 + models 单包（约 1.11 GB）
   ```
 
 - `data/` 不进入 zip；首次启动创建并写入。

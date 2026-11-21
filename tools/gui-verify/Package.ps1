@@ -3,14 +3,22 @@ param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
     [string]$Version = '1.1.0-beta',
     [string]$OutRoot,
-    # Ship the application tree without models/.  The default package carries
-    # models/ so an offline install works out of the box; this switch exists
-    # only to produce a small artifact for review/comparison.
+    # Emit the all-in-one bundle (application + models in one archive).  The
+    # default emits an application archive plus a separate models pack, so a
+    # 1.3 GB model payload is not re-shipped with every binary change.
+    [switch]$WithModels,
+    # Legacy switch from the first beta packaging: emit only the application
+    # archive.  That is the default now, so this switch changes nothing; it is
+    # accepted so older scripts keep working.
     [switch]$WithoutModels
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($WithModels -and $WithoutModels) {
+    throw '-WithModels and -WithoutModels are mutually exclusive'
+}
 
 $repo = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $tmpRoot = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp'))
@@ -34,25 +42,10 @@ foreach ($name in @('OmniRepere.exe', 'personal-searchd.exe', 'personal-indexd.e
         throw "staged binary missing: $name (run tools/gui-verify/Build-Staging.ps1 first)"
     }
 }
-
-$variantSuffix = if ($WithoutModels) { '-nomodels' } else { '' }
-$packageName = "OmniRepere-$Version$variantSuffix"
-$packageRoot = Join-Path $OutRoot $packageName
-$appDir = Join-Path $packageRoot 'OmniRepere'
-$zipPath = Join-Path $OutRoot ($packageName + '-win64.zip')
-$manifestPath = Join-Path $OutRoot ($packageName + '-manifest.json')
-
-if (Test-Path -LiteralPath $packageRoot) {
-    # Junction-aware cleanup: a staged payload must never be walked through a
-    # junction into the shared _tmp stores.
-    $resolved = [System.IO.Path]::GetFullPath($packageRoot)
-    if (-not $resolved.StartsWith($OutRoot + [System.IO.Path]::DirectorySeparatorChar,
-            [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "refusing to clean outside the package root: $resolved"
-    }
-    Remove-Item -LiteralPath $resolved -Recurse -Force
+$modelsSource = Join-Path $source 'models'
+if (-not (Test-Path -LiteralPath $modelsSource)) {
+    throw "staging tree has no models/: $modelsSource"
 }
-New-Item -ItemType Directory -Path $appDir -Force | Out-Null
 
 # `data/` is the user's index and is created on first launch.  `staging.env`
 # pins absolute _tmp paths, so a packaged install must rely on the defaults:
@@ -60,70 +53,62 @@ New-Item -ItemType Directory -Path $appDir -Force | Out-Null
 $skipNames = @('data', 'staging.env', 'staging-env.ps1')
 $skipPatterns = @('*.pdb', '*.ilk', '*.exp', '*.lib', '*.log', '*.dmp')
 
-foreach ($entry in Get-ChildItem -LiteralPath $source -Force) {
-    if ($skipNames -contains $entry.Name) {
-        continue
-    }
-    if ($WithoutModels -and $entry.PSIsContainer -and $entry.Name -eq 'models') {
-        continue
-    }
-    $skipped = $false
-    foreach ($pattern in $skipPatterns) {
-        if (-not $entry.PSIsContainer -and $entry.Name -like $pattern) {
-            $skipped = $true
-            break
+# Copies a staged tree, materialising junctions so a shipped tree owns real
+# directories.  Never walks a junction without first resolving its target: a
+# staged tree links models/ and runtime/ to the shared _tmp stores.
+function Copy-Tree {
+    param(
+        [Parameter(Mandatory)][string]$From,
+        [Parameter(Mandatory)][string]$To,
+        [string[]]$Skip = @(),
+        [string[]]$Patterns = @()
+    )
+    New-Item -ItemType Directory -Path $To -Force | Out-Null
+    foreach ($entry in Get-ChildItem -LiteralPath $From -Force) {
+        if ($Skip -contains $entry.Name) {
+            continue
         }
-    }
-    if ($skipped) {
-        continue
-    }
-    $destination = Join-Path $appDir $entry.Name
-    if ($entry.PSIsContainer) {
+        if (-not $entry.PSIsContainer) {
+            $skipped = $false
+            foreach ($pattern in $Patterns) {
+                if ($entry.Name -like $pattern) {
+                    $skipped = $true
+                    break
+                }
+            }
+            if ($skipped) {
+                continue
+            }
+            Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $To $entry.Name) -Force
+            continue
+        }
         if ($entry.LinkType) {
-            # A staged tree junctions models/runtime into the shared _tmp
-            # stores; a shippable tree owns real directories.
             $target = [string]($entry.Target | Select-Object -First 1)
             if (-not $target) {
                 throw "junction without a target: $($entry.FullName)"
             }
-            New-Item -ItemType Directory -Path $destination -Force | Out-Null
-            Copy-Item -Path (Join-Path $target '*') -Destination $destination -Recurse -Force
+            Copy-Tree -From $target -To (Join-Path $To $entry.Name) -Skip $Skip -Patterns $Patterns
         }
         else {
-            Copy-Item -LiteralPath $entry.FullName -Destination $destination -Recurse -Force
+            Copy-Tree -From $entry.FullName -To (Join-Path $To $entry.Name) -Skip $Skip -Patterns $Patterns
         }
     }
-    else {
-        Copy-Item -LiteralPath $entry.FullName -Destination $destination -Force
+}
+
+function Add-ReleaseDocs {
+    param([Parameter(Mandatory)][string]$AppDir)
+    foreach ($doc in @('README.md', 'LICENSE', 'THIRD_PARTY.md', 'MODEL_BOM.json', 'CHANGELOG.md')) {
+        $docPath = Join-Path $repo $doc
+        if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) {
+            throw "release document missing: $docPath"
+        }
+        Copy-Item -LiteralPath $docPath -Destination (Join-Path $AppDir $doc) -Force
     }
 }
 
-if (Test-Path -LiteralPath (Join-Path $appDir 'data')) {
-    throw "package must not carry an index: $((Join-Path $appDir 'data'))"
-}
-$requiredNames = if ($WithoutModels) { @('runtime', 'OmniRepere.exe') } else { @('models', 'runtime', 'OmniRepere.exe') }
-foreach ($required in $requiredNames) {
-    if (-not (Test-Path -LiteralPath (Join-Path $appDir $required))) {
-        throw "package is missing $required"
-    }
-}
-
-if ($WithoutModels) {
-    $note = @"
-OmniRepere $Version (no models)
-
-This package intentionally omits models/.  Place the model tree described by
-MODEL_BOM.json into a sibling directory named models/ next to OmniRepere.exe
-before launching; the supervisor resolves models/ relative to its own
-executable.
-"@
-    [System.IO.File]::WriteAllText(
-        (Join-Path $appDir 'MODELS-NOT-INCLUDED.txt'),
-        $note,
-        [System.Text.UTF8Encoding]::new($false))
-}
-
-$config = @"
+function Add-Config {
+    param([Parameter(Mandatory)][string]$AppDir)
+    $config = @"
 # OmniRepere $Version configuration generated by tools/gui-verify/Package.ps1.
 #
 # Relative paths resolve against the directory holding OmniRepere.exe: the
@@ -152,56 +137,211 @@ poll_interval_secs = 300
 vector_min_similarity = 0.55
 clip_min_similarity = 0.3
 "@
-[System.IO.File]::WriteAllText(
-    (Join-Path $appDir 'config.toml'),
-    $config,
-    [System.Text.UTF8Encoding]::new($false))
+    [System.IO.File]::WriteAllText(
+        (Join-Path $AppDir 'config.toml'),
+        $config,
+        [System.Text.UTF8Encoding]::new($false))
+}
 
-foreach ($doc in @('README.md', 'LICENSE', 'THIRD_PARTY.md', 'MODEL_BOM.json', 'CHANGELOG.md')) {
-    $docPath = Join-Path $repo $doc
-    if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) {
-        throw "release document missing: $docPath"
+function New-Manifest {
+    param(
+        [Parameter(Mandatory)][string]$RootDir,
+        [Parameter(Mandatory)][string]$ManifestPath,
+        [Parameter(Mandatory)][string]$Variant
+    )
+    $files = Get-ChildItem -LiteralPath $RootDir -Recurse -File -Force | Sort-Object FullName
+    $totalBytes = ($files | Measure-Object -Sum Length).Sum
+    if ($null -eq $totalBytes) {
+        $totalBytes = 0
     }
-    Copy-Item -LiteralPath $docPath -Destination (Join-Path $appDir $doc) -Force
+    $entries = foreach ($file in $files) {
+        [ordered]@{
+            name = $file.FullName.Substring($RootDir.Length + 1).Replace('\', '/')
+            bytes = $file.Length
+            sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+    $manifest = [ordered]@{
+        version = $Version
+        variant = $Variant
+        configuration = $Configuration
+        generated_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        source_staging = $source
+        total_files = $files.Count
+        total_bytes = $totalBytes
+        files = $entries
+    }
+    [System.IO.File]::WriteAllText(
+        $ManifestPath,
+        ($manifest | ConvertTo-Json -Depth 4),
+        [System.Text.UTF8Encoding]::new($false))
 }
 
-$files = Get-ChildItem -LiteralPath $appDir -Recurse -File -Force | Sort-Object FullName
-$totalBytes = ($files | Measure-Object -Sum Length).Sum
-$entries = foreach ($file in $files) {
-    [ordered]@{
-        name = $file.FullName.Substring($appDir.Length + 1).Replace('\', '/')
-        bytes = $file.Length
-        sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+function New-Zip {
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$ZipPath,
+        # True when the archive must expose $Source's contents at its root
+        # instead of nesting them under $Source's directory name.
+        [bool]$ContentsAtRoot = $false
+    )
+    if (Test-Path -LiteralPath $ZipPath) {
+        [System.IO.File]::Delete([System.IO.Path]::GetFullPath($ZipPath))
+    }
+    if ($ContentsAtRoot) {
+        Compress-Archive -Path (Join-Path $Source '*') -DestinationPath $ZipPath -CompressionLevel Optimal
+    }
+    else {
+        Compress-Archive -LiteralPath $Source -DestinationPath $ZipPath -CompressionLevel Optimal
     }
 }
-$manifest = [ordered]@{
-    version = $Version
-    configuration = $Configuration
-    generated_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-    source_staging = $source
-    total_files = $files.Count
-    total_bytes = $totalBytes
-    files = $entries
-}
-[System.IO.File]::WriteAllText(
-    $manifestPath,
-    ($manifest | ConvertTo-Json -Depth 4),
-    [System.Text.UTF8Encoding]::new($false))
 
-if (Test-Path -LiteralPath $zipPath) {
-    Remove-Item -LiteralPath $zipPath -Force
+function Reset-PackageDir {
+    param([Parameter(Mandatory)][string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        # Junction-aware cleanup: a staged payload must never be walked through
+        # a junction into the shared _tmp stores.
+        $resolved = [System.IO.Path]::GetFullPath($Path)
+        if (-not $resolved.StartsWith($OutRoot + [System.IO.Path]::DirectorySeparatorChar,
+                [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "refusing to clean outside the package root: $resolved"
+        }
+        [System.IO.Directory]::Delete($resolved, $true)
+    }
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
 }
-Compress-Archive -LiteralPath $appDir -DestinationPath $zipPath -CompressionLevel Optimal
 
-$zip = Get-Item -LiteralPath $zipPath
-$zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-[ordered]@{
-    package = $packageName
-    app_dir = $appDir
-    zip = $zipPath
-    zip_bytes = $zip.Length
-    zip_sha256 = $zipHash
-    files = $files.Count
-    bytes = $totalBytes
-    manifest = $manifestPath
-} | ConvertTo-Json -Compress
+# Builds the application directory tree and returns the app dir.
+function New-ApplicationTree {
+    param(
+        [Parameter(Mandatory)][string]$PackageRoot,
+        [Parameter(Mandatory)][bool]$IncludeModels
+    )
+    $appDir = Join-Path $PackageRoot 'OmniRepere'
+    Reset-PackageDir -Path $PackageRoot
+    $appSkip = $skipNames
+    if (-not $IncludeModels) {
+        $appSkip = $skipNames + 'models'
+    }
+    Copy-Tree -From $source -To $appDir -Skip $appSkip -Patterns $skipPatterns
+    if (Test-Path -LiteralPath (Join-Path $appDir 'data')) {
+        throw "package must not carry an index: $((Join-Path $appDir 'data'))"
+    }
+    $requiredNames = if ($IncludeModels) { @('models', 'runtime', 'OmniRepere.exe') } else { @('runtime', 'OmniRepere.exe') }
+    foreach ($required in $requiredNames) {
+        if (-not (Test-Path -LiteralPath (Join-Path $appDir $required))) {
+            throw "package is missing $required"
+        }
+    }
+    Add-Config -AppDir $appDir
+    Add-ReleaseDocs -AppDir $appDir
+    if (-not $IncludeModels) {
+        $note = @"
+OmniRepere $Version (application only)
+
+This archive intentionally omits models/.  Lightweight index and search work
+without it; heavy analysis lanes stay unavailable until the companion pack
+OmniRepere-$Version-models-win64.zip is extracted into the folder holding
+OmniRepere.exe so that OmniRepere\models\ exists.  MODEL_BOM.json lists the
+exact model files and their hashes.
+"@
+        [System.IO.File]::WriteAllText(
+            (Join-Path $appDir 'MODELS-NOT-INCLUDED.txt'),
+            $note,
+            [System.Text.UTF8Encoding]::new($false))
+    }
+    return $appDir
+}
+
+# Builds a standalone models pack whose zip root holds `models/`, so extracting
+# it next to OmniRepere.exe yields the layout the supervisor expects.
+function New-ModelsTree {
+    param([Parameter(Mandatory)][string]$PackageRoot)
+    Reset-PackageDir -Path $PackageRoot
+    Copy-Tree -From $modelsSource -To (Join-Path $PackageRoot 'models') -Skip @() -Patterns $skipPatterns
+    $bom = Join-Path $repo 'MODEL_BOM.json'
+    if (-not (Test-Path -LiteralPath $bom -PathType Leaf)) {
+        throw "release document missing: $bom"
+    }
+    Copy-Item -LiteralPath $bom -Destination (Join-Path $PackageRoot 'MODEL_BOM.json') -Force
+    $note = @"
+OmniRepere $Version model pack
+
+Extract this archive into the folder that holds OmniRepere.exe so the tree
+becomes OmniRepere\models\... .  The supervisor resolves models/ relative to
+its own executable, so no configuration change is needed.
+
+The application archive (OmniRepere-$Version-win64.zip) is fully usable
+without this pack: lightweight index and search keep working, and heavy
+analysis lanes report a missing-model error until models/ is present.
+
+Model licenses and hashes: MODEL_BOM.json.  Shipping and redistribution rules
+are documented in THIRD_PARTY.md of the application archive.
+"@
+    [System.IO.File]::WriteAllText(
+        (Join-Path $PackageRoot 'MODELS-README.txt'),
+        $note,
+        [System.Text.UTF8Encoding]::new($false))
+    return $PackageRoot
+}
+
+$results = @()
+
+function Emit-PackageResult {
+    param(
+        [Parameter(Mandatory)][string]$Variant,
+        [Parameter(Mandatory)][string]$PackageName,
+        [Parameter(Mandatory)][string]$RootDir,
+        [Parameter(Mandatory)][string]$RepoRootDir,
+        [bool]$ContentsAtRoot = $false
+    )
+    $zipPath = Join-Path $OutRoot ($PackageName + '-win64.zip')
+    $manifestPath = Join-Path $OutRoot ($PackageName + '-manifest.json')
+    New-Manifest -RootDir $RepoRootDir -ManifestPath $manifestPath -Variant $Variant
+    New-Zip -Source $RootDir -ZipPath $zipPath -ContentsAtRoot $ContentsAtRoot
+    $zip = Get-Item -LiteralPath $zipPath
+    $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $files = Get-ChildItem -LiteralPath $RepoRootDir -Recurse -File -Force
+    $bytes = ($files | Measure-Object -Sum Length).Sum
+    if ($null -eq $bytes) {
+        $bytes = 0
+    }
+    $script:results += [ordered]@{
+        variant = $Variant
+        package = $PackageName
+        root_dir = $RootDir
+        zip = $zipPath
+        zip_bytes = $zip.Length
+        zip_sha256 = $zipHash
+        files = $files.Count
+        bytes = $bytes
+        manifest = $manifestPath
+    }
+}
+
+if ($WithModels) {
+    $packageName = "OmniRepere-$Version-full"
+    $packageRoot = Join-Path $OutRoot $packageName
+    $appDir = New-ApplicationTree -PackageRoot $packageRoot -IncludeModels $true
+    Emit-PackageResult -Variant 'full' -PackageName $packageName -RootDir $appDir -RepoRootDir $appDir
+}
+else {
+    $appName = "OmniRepere-$Version"
+    $appRoot = Join-Path $OutRoot $appName
+    $appDir = New-ApplicationTree -PackageRoot $appRoot -IncludeModels $false
+    Emit-PackageResult -Variant 'application' -PackageName $appName -RootDir $appDir -RepoRootDir $appDir
+
+    if (-not $WithoutModels) {
+        $modelsName = "OmniRepere-$Version-models"
+        $modelsRoot = Join-Path $OutRoot $modelsName
+        $modelsDir = New-ModelsTree -PackageRoot $modelsRoot
+        Emit-PackageResult -Variant 'models' -PackageName $modelsName -RootDir $modelsDir -RepoRootDir $modelsDir -ContentsAtRoot $true
+        # The pack duplicates the shared model store on disk.  Once the archive
+        # and manifest exist the unpacked copy is disposable, so a repeat
+        # packaging run does not accumulate another 1.3 GB under _tmp.
+        [System.IO.Directory]::Delete($modelsDir, $true)
+        $results[-1]['root_dir_removed'] = $true
+    }
+}
+
+$results | ConvertTo-Json -Depth 4

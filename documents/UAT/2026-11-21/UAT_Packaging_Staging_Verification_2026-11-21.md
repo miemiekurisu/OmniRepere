@@ -298,3 +298,20 @@ slim 包不含模型时模型车道按“工件缺失”报告，属预期行为
 - `Stage.ps1` 在目标二进制被运行中实例占用时的失败路径：会先删除部分 staging 文件再抛错，留下半成品树。
   本轮以“优雅停机（`ps.exe <config> stop`）→ 重建 staging”恢复；`data/` 索引未受影响（保留用于压测对比）。
   该失败路径未在 production code 中修改，仅记录为构建脚本健壮性待改进项。
+
+### 11.6 2026-11-21 修订：默认交付拆包（应用包 + 模型包）
+
+用户反馈制品体积异常，核对后确认：`models/` 占交付体积 83%，而应用本体只有约 262 MiB。
+把 1.3 GB 权重塞进应用 zip 会让「改一个 exe」和「换一个权重」都变成 1 GB 级重下，因此打包默认行为改为拆包：
+
+| 制品 | zip 字节 | zip sha256 | zip 条目 | 解包字节 |
+|---|---|---|---|---|
+| `OmniRepere-1.1.0-beta-win64.zip`（应用） | 103,528,423 | `9aaab1f00f8c5ba29b0b538dc7d44fbfb99c83979235a6f4a098a6cae56bde9a` | 313 | 274,592,324 |
+| `OmniRepere-1.1.0-beta-models-win64.zip`（模型） | 1,088,732,463 | `1078995089b503bc624ad085c99f03a47aa88cdeb2dda179f91d04959f0efe42` | 71 | 1,351,536,605 |
+
+- 应用包不含 `models/`，含 `MODELS-NOT-INCLUDED.txt` 指向模型包；轻量索引与搜索照常工作，重型车道报「工件缺失」。
+- 模型包 zip 根即 `models/`（外加 `MODEL_BOM.json` 与 `MODELS-README.txt`），解压到 exe 同目录即可。
+- 两包各自带逐文件 `bytes + sha256` manifest（`*-manifest.json`）。\n- 上表为 2026-11-21 最后一次打包结果；zip 元数据含构建时间戳，重跑打包会得到不同的 zip sha256，发布校验以随包 manifest 的逐文件哈希为准。
+- `-WithoutModels` 现为兼容性别名（输出与默认的应用包一致）；`-WithModels` 仍可产出旧的单 zip 自包含整包（`-full-win64.zip`）。
+- 模型包解压后的目录副本在打包成功后自动删除，避免 `_tmp` 每次多占 1.3 GB。
+- 包内布局、`config.toml`、索引目录约定均未改变，无需重索引。

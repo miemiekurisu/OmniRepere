@@ -4,7 +4,7 @@
 
 ## [1.1.0-beta] - 2026-11-18
 
-首个公开 beta。Windows x64，单 zip 自包含交付。
+首个公开 beta。Windows x64，交付拆为「应用包 + 模型包」：应用包约 99 MB，模型包约 1.04 GB；`Package.ps1 -WithModels` 仍可生成单 zip 自包含整包。
 
 ### 新增
 
@@ -19,6 +19,7 @@
 - 设置页“模型”tab：Hugging Face 镜像端点、按能力下载、断点续传与 SHA-256 校验。
 - 轻/重索引分阶段进度展示；诊断信息折叠面板。
 - 高级设置：分析开关、提示词配置、“只在空闲时索引”。
+- 交付拆包：默认产出 OmniRepere-<ver>-win64.zip（应用，无 models/）与 OmniRepere-<ver>-models-win64.zip（模型，解压到 exe 同目录即得 models/），各带逐文件 SHA-256 manifest；模型更新不再强制重下二进制，二进制更新不再重下 1 GB 权重。
 
 ### 修复
 
