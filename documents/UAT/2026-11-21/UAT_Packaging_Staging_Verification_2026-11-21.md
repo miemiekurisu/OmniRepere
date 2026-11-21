@@ -197,3 +197,32 @@ pwsh -NoProfile -File _tmp/scripts/uat-bench-20261121.ps1
 ```
 
 采样原始文件：`_tmp/uat/probe-20261121/query-latency2.txt`（端到端）、`_tmp/uat/probe-20261121/single-hanzi-runs.txt`（单汉字 40 次）、`_tmp/uat/probe-20261121/queryd-growth.txt`（内存平台期）、`_tmp/uat/probe-20261121/idle-samples.csv`（空闲资源）（`_tmp` 可随时删除并重新生成）。
+
+## 10. 最终制品复核（HEAD `11230ce`）
+
+- 复核时间：2026-11-21 11:00 CST
+- 源码基线：`master` @ `11230ce`；引擎二进制构建于 09:07–09:08，晚于 `6a1474d`（reanalyze 假成功 / 只读状态查询）与 `6ebcaa2`（VLM/heavy 生命周期日志）；`858fec9`、`11230ce` 仅文档改动。
+- 重打包：`pwsh -NoProfile -File tools/gui-verify/Package.ps1 -Configuration Release -Version 1.1.0-beta`
+
+| 项 | 值 |
+|---|---|
+| zip 字节 | 1,195,342,926 |
+| zip sha256 | `a5f76d36ea09fe81a0698608e1160a1af2af8c7d7426151a3713f9d28b0a950d` |
+| zip 条目数 | 381（379 文件 + 目录项） |
+| 解包字节 | 1,626,094,432 |
+| 逐文件清单 | `_tmp/artifacts/OmniRepere-1.1.0-beta-manifest.json` |
+
+核验结果：
+
+1. `OmniRepere.exe`、`personal-searchd.exe`、`personal-indexd.exe`、`personal-queryd.exe`、`ps.exe` 与 staging 同文件 SHA256 完全一致。
+2. `config.toml` 的 `endpoint_name = "personal-searchd.sock"`，与 GUI 无 `staging.env` 时的回退端点配对。
+3. zip 内无 `data/`、无 `staging.env`、无 `*.pdb`。
+4. GUI 二进制已包含 `4604874` 的 ToastHost 修复（二进制中可见 `已移入回收站` 文案），且无 GUI 源文件比 staged 二进制更新。
+
+§1–§9 的查询延迟与资源数字来自同一组 staging 二进制（进程于 09:15 启动、沿用既有索引），重打包只重新组装产物，不改变实测结论。此前 §2 记录的 `400ab32f…` 制品基线为 `d54e6fb`，早于上述引擎修复，已被本节制品取代。
+
+## 11. 磁盘与临时产物
+
+- 删除 `_tmp/target/debug`（3.48 GB，可重新生成），D 盘可用空间由 44.84 GB 升至 51.65 GB。
+- `_tmp/target/release`（3.54 GB）保留：它是 staging 与打包的二进制来源。
+- `_tmp` 根目录的一次性 patch/probe/残留文件已清理；`_tmp/uat`、`_tmp/reports`、`_tmp/staging` 与既有索引未动。
