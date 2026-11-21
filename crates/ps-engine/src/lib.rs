@@ -2500,6 +2500,24 @@ impl ResourcePolicy {
         self.log_governor_state(&next);
     }
 
+    /// Test seam: pins the idle-gate CPU sample so an index-convergence
+    /// test is decided by the gate logic instead of by host load. The
+    /// production path is `refresh` -> `latch`, which accepts at most one
+    /// sample per probe interval; re-arming keeps the pin for an hour.
+    #[cfg(test)]
+    pub(crate) fn force_idle_sample(&self, sample: f32) {
+        let mut gate = self
+            .idle_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        gate.probe.force_next();
+        assert!(
+            gate.probe.observe(0, Some(sample)),
+            "a re-armed probe must accept the first finite sample"
+        );
+        gate.probe.set_interval_secs(3_600);
+    }
+
     /// KI-2026-11-14-01: applies the idle-only policy. Returns the effective
     /// probe interval after clamping to `[300, 3600]`.
     ///
@@ -7944,13 +7962,21 @@ impl Engine {
     }
 
     /// Cheap plane signature for the query cache: the object + content lexical
-    /// generations and the two vector-plane write epochs. Any index mutation
-    /// changes at least one component (doc 附录 A.3.1).
+    /// generations, the two vector-plane write epochs and the duplicate-plane
+    /// revision. Any index mutation changes at least one component (doc 附录 A.3.1).
     ///
     /// The IMAGE epoch is its own component because the heavy lane commits
     /// photo vectors AFTER the lexical pass: folding only the BGE epoch let a
     /// cached answer keep hiding freshly embedded photos until some unrelated
     /// lexical commit bumped a generation.
+    ///
+    /// The duplicate-plane revision is its own component because duplicate
+    /// folding happens inside the query path (it reads the published duplicate
+    /// plane): a publication that lands after an answer was cached must
+    /// invalidate that answer even when no lexical or vector plane moved.
+    /// `dup_published` is the exact revision this process last published
+    /// successfully, and it is only advanced after the snapshot is durable, so
+    /// a failed publication keeps the signature — and the cached answer — valid.
     fn plane_signature(&self) -> query_cache::Signature {
         let vector_epoch = self.vectors.as_ref().map_or(0, |v| v.epoch());
         let image_epoch = self
@@ -7963,6 +7989,7 @@ impl Engine {
             self.content.generation(),
             vector_epoch,
             image_epoch,
+            self.dup_published.load(Ordering::SeqCst),
         )
     }
 
@@ -20354,26 +20381,55 @@ mod tests {
         assert!(matches!(scan, Response::ScanDone { .. }), "{scan:?}");
 
         let _service = service::IndexService::start(Arc::clone(&engine));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        // Drive the reconcile that produces content-group rows directly.
+        // The service tick is gated by the resource governor, and a fully
+        // parallel runner can latch the idle gate for the whole deadline
+        // (sibling test processes push measured CPU over the 90% floor), so
+        // waiting on the scheduler here would be nondeterministic. Only the
+        // scheduling hop is removed: the real root registration, indexer,
+        // reconcile pass and duplicate-plane publication are all exercised.
+        let root_path = dir.to_string_lossy().into_owned();
+        let root_id = engine
+            .list_roots()
+            .expect("list roots")
+            .into_iter()
+            .find(|known| known.path.eq_ignore_ascii_case(&root_path))
+            .map(|known| u64::try_from(known.id).expect("root id"))
+            .expect("scan registered the root");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
-            // Publish explicitly instead of waiting for the 10s maintenance
-            // cadence: a fully parallel runner can starve that tick for the
-            // whole deadline even though the group plane has already moved.
-            engine.publish_dup_plane().expect("publish duplicate plane");
-            let probe = expect_hits(engine.handle(Request::Search {
-                query: "手册".into(),
-                top_k: 20,
-            }));
-            if probe
-                .iter()
-                .any(|hit| hit.duplicates > 0 && hit.group_token.is_some())
-            {
-                break;
+            let indexer = engine
+                .runtime_snapshot()
+                .expect("snapshot")
+                .into_iter()
+                .find(|(live_id, _)| *live_id == root_id)
+                .map(|(_, indexer)| indexer);
+            if let Some(indexer) = indexer {
+                // Serialized against a worker pass that may already be
+                // running for this root; a busy gate just retries below.
+                if let Some(_gate) = indexer.try_maintenance_gate() {
+                    indexer.process_pending().expect("reconcile pass");
+                }
+                engine.publish_dup_plane().expect("publish duplicate plane");
+                let probe = expect_hits(engine.handle(Request::Search {
+                    query: "手册".into(),
+                    top_k: 20,
+                }));
+                if probe
+                    .iter()
+                    .any(|hit| hit.duplicates > 0 && hit.group_token.is_some())
+                {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    panic!("duplicate plane did not converge: {probe:?}");
+                }
+            } else {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "root indexer never registered"
+                );
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "duplicate plane did not converge: {probe:?}"
-            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
 
@@ -22359,16 +22415,7 @@ mod tests {
     /// Injects a CPU verdict into the idle gate without touching the OS, then
     /// arms the probe an hour out so a later `refresh()` cannot replace it.
     fn latch_idle_cpu(policy: &ResourcePolicy, sample: f32) {
-        let mut gate = policy
-            .idle_gate
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        gate.probe.force_next();
-        assert!(
-            gate.probe.observe(0, Some(sample)),
-            "a re-armed probe must accept the first finite sample"
-        );
-        gate.probe.set_interval_secs(3_600);
+        policy.force_idle_sample(sample);
     }
 
     fn idle_status(engine: &Engine) -> IndexStatus {

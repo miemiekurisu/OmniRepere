@@ -7,7 +7,7 @@ use crate::state::FileRecord;
 use crate::test_support::tmp_dir;
 use ps_engine_state::StateError;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 // ---------------------------------------------------------------- test scaffolding
 
@@ -844,28 +844,39 @@ fn publish_stops_when_a_replayed_page_cannot_advance_the_cursor() {
 }
 
 #[test]
-fn publish_reports_a_snapshot_temp_it_cannot_create() {
-    let dir = data_dir("publish-snapshot-temp-fail");
+fn publish_reports_a_snapshot_target_it_cannot_replace() {
+    let dir = data_dir("publish-snapshot-rename-fail");
     let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
     let mirror = dir.join(DUP_MIRROR_DIR);
-    std::fs::create_dir_all(mirror.join("psdup-4.bin.tmp")).expect("blocking dir");
-    let error = publish_bounded(&dir, &store, 4, 64, 64).expect_err("snapshot temp open fails");
-    assert!(error.contains("dup plane temp open failed"), "got {error}");
-    assert!(!mirror.join("psdup-4.bin").exists());
+    // Temp names are process-unique now, so the failure is forced at the shared
+    // step instead: a directory squatting on the snapshot name makes the
+    // rename onto it fail on every platform.
+    std::fs::create_dir_all(mirror.join("psdup-4.bin")).expect("blocking dir");
+    let error = publish_bounded(&dir, &store, 4, 64, 64).expect_err("snapshot rename fails");
+    assert!(error.contains("dup plane rename failed"), "got {error}");
+    assert!(
+        temp_files(&mirror).is_empty(),
+        "temp files left behind: {:?}",
+        temp_files(&mirror)
+    );
     assert!(!mirror.join(DUP_MIRROR_CURRENT).exists());
 }
 
 #[test]
-fn publish_reports_a_pointer_temp_it_cannot_create_and_stays_fail_closed() {
-    let dir = data_dir("publish-pointer-temp-fail");
+fn publish_reports_a_pointer_target_it_cannot_replace_and_stays_fail_closed() {
+    let dir = data_dir("publish-pointer-rename-fail");
     let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
     let mirror = dir.join(DUP_MIRROR_DIR);
-    std::fs::create_dir_all(mirror.join(format!("{DUP_MIRROR_CURRENT}.tmp")))
-        .expect("blocking dir");
-    let error = publish_bounded(&dir, &store, 4, 64, 64).expect_err("pointer temp open fails");
-    assert!(error.contains("dup plane temp open failed"), "got {error}");
+    std::fs::create_dir_all(mirror.join(DUP_MIRROR_CURRENT)).expect("blocking dir");
+    let error = publish_bounded(&dir, &store, 4, 64, 64).expect_err("pointer rename fails");
+    assert!(error.contains("dup plane rename failed"), "got {error}");
+    assert!(
+        temp_files(&mirror).is_empty(),
+        "temp files left behind: {:?}",
+        temp_files(&mirror)
+    );
     // The data file landed, but nothing points at it: readers keep the old plane.
-    assert!(mirror.join("psdup-4.bin").exists());
+    assert!(mirror.join("psdup-4.bin").is_file());
     assert!(load_current(&dir).is_none());
 }
 
@@ -958,16 +969,56 @@ fn publish_keeps_two_generations_and_leaves_no_temp_files() {
         snapshot_files(&dir.join(DUP_MIRROR_DIR)),
         vec!["psdup-3.bin".to_owned(), "psdup-4.bin".to_owned()]
     );
-    let leftovers: Vec<String> = std::fs::read_dir(dir.join(DUP_MIRROR_DIR))
-        .expect("mirror dir")
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .filter(|name| name.ends_with(".tmp"))
-        .collect();
+    let leftovers = temp_files(&dir.join(DUP_MIRROR_DIR));
     assert!(
         leftovers.is_empty(),
         "temp files left behind: {leftovers:?}"
     );
+}
+
+#[test]
+fn concurrent_publishes_never_share_a_temp_file_name() {
+    // Regression: `current.json.tmp` was a fixed name, so the maintenance tick
+    // and an explicit publish raced on it; one `rename` failed with `os error 2`
+    // and that pointer flip was dropped.
+    let dir = data_dir("publish-concurrent");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    let next_revision = AtomicU64::new(1);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                for _ in 0..5 {
+                    let revision = next_revision.fetch_add(1, Ordering::SeqCst);
+                    publish_bounded(&dir, &store, revision, 64, 64).expect("concurrent publish");
+                }
+            });
+        }
+    });
+
+    let loaded = load_current(&dir).expect("a complete snapshot must stay readable");
+    assert!(
+        loaded.pointer(10).is_some(),
+        "the pointer must name an existing, decodable snapshot"
+    );
+    assert!(
+        temp_files(&dir.join(DUP_MIRROR_DIR)).is_empty(),
+        "temp files left behind: {:?}",
+        temp_files(&dir.join(DUP_MIRROR_DIR))
+    );
+    let generations = snapshot_files(&dir.join(DUP_MIRROR_DIR)).len();
+    assert!(
+        generations <= MIRROR_KEEP_GENERATIONS + 2,
+        "snapshot generations must stay bounded by the publisher count, found {generations}"
+    );
+}
+
+fn temp_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("mirror dir")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .filter(|name| name.ends_with(".tmp"))
+        .collect()
 }
 
 // ---------------------------------------------------------------- atomic write / prune
@@ -975,26 +1026,129 @@ fn publish_keeps_two_generations_and_leaves_no_temp_files() {
 #[test]
 fn write_atomic_renames_the_temp_and_leaves_nothing_behind() {
     let dir = data_dir("write-atomic");
-    let temp = dir.join("a.tmp");
     let target = dir.join("a.bin");
-    write_atomic(&temp, &target, b"hello").expect("write");
+    write_atomic(&target, b"hello").expect("write");
     assert_eq!(std::fs::read(&target).expect("read"), b"hello");
-    assert!(!temp.exists());
+    assert!(temp_files(&dir).is_empty());
+}
+
+#[test]
+fn temp_path_for_is_unique_per_call_and_keeps_the_target_directory() {
+    let dir = data_dir("temp-path");
+    let target = dir.join("current.json");
+    let first = temp_path_for(&target);
+    let second = temp_path_for(&target);
+    assert_ne!(first, second, "two writers must never share a temp path");
+    assert_eq!(first.parent(), Some(dir.as_path()));
+    assert_eq!(second.parent(), Some(dir.as_path()));
+    let name = first.file_name().and_then(|n| n.to_str()).expect("utf8");
+    assert!(name.starts_with("current.json."), "got {name}");
+    assert!(name.ends_with(".tmp"), "got {name}");
 }
 
 #[test]
 fn write_atomic_reports_open_and_rename_failures_and_cleans_up() {
     let dir = data_dir("write-atomic-fail");
-    let missing = dir.join("absent").join("x.tmp");
-    let error = write_atomic(&missing, &dir.join("x.bin"), b"y").expect_err("open must fail");
+    let missing = dir.join("absent").join("x.bin");
+    let error = write_atomic(&missing, b"y").expect_err("open must fail");
     assert!(error.contains("temp open failed"), "got {error}");
 
     let blocker = dir.join("blocker");
     std::fs::create_dir_all(&blocker).expect("blocker dir");
-    let temp = dir.join("t.tmp");
-    let error = write_atomic(&temp, &blocker, b"y").expect_err("rename must fail");
+    let error = write_atomic(&blocker, b"y").expect_err("rename must fail");
     assert!(error.contains("rename failed"), "got {error}");
-    assert!(!temp.exists(), "a failed rename must remove its temp file");
+    assert!(
+        temp_files(&dir).is_empty(),
+        "a failed rename must remove its temp file"
+    );
+}
+
+#[test]
+fn prune_reclaims_a_stale_temp_left_by_a_killed_publisher() {
+    let dir = data_dir("sweep-stale-temp");
+    let mirror = dir.join(DUP_MIRROR_DIR);
+    std::fs::create_dir_all(&mirror).expect("mirror dir");
+    let stale = mirror.join("psdup-9.bin.11.tmp");
+    std::fs::write(&stale, b"partial snapshot").expect("write");
+    set_age(&stale, TEMP_FILE_MAX_AGE_SECS + 60);
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    publish_bounded(&dir, &store, 1, 64, 64).expect("publish");
+    assert!(!stale.exists(), "a stale temp must be reclaimed");
+}
+
+#[test]
+fn prune_keeps_a_fresh_temp_because_a_writer_may_still_own_it() {
+    let dir = data_dir("sweep-fresh-temp");
+    let mirror = dir.join(DUP_MIRROR_DIR);
+    std::fs::create_dir_all(&mirror).expect("mirror dir");
+    let fresh = mirror.join("psdup-9.bin.12.tmp");
+    std::fs::write(&fresh, b"in flight").expect("write");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    publish_bounded(&dir, &store, 1, 64, 64).expect("publish");
+    assert!(fresh.exists(), "a live writer's temp must not be touched");
+}
+
+#[test]
+fn prune_keeps_a_temp_whose_timestamp_is_in_the_future() {
+    // A clock step or a network share can hand out an mtime ahead of now;
+    // `elapsed()` then errors and the sweep must leave the file alone
+    // instead of guessing an age.
+    let dir = data_dir("sweep-future-temp");
+    let mirror = dir.join(DUP_MIRROR_DIR);
+    std::fs::create_dir_all(&mirror).expect("mirror dir");
+    let future = mirror.join("psdup-9.bin.13.tmp");
+    std::fs::write(&future, b"future").expect("write");
+    let when = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&future)
+        .expect("open")
+        .set_modified(when)
+        .expect("set mtime");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    publish_bounded(&dir, &store, 1, 64, 64).expect("publish");
+    assert!(
+        future.exists(),
+        "an unreadable age must not delete the temp"
+    );
+}
+
+#[test]
+fn sweep_stale_temps_ignores_a_missing_directory() {
+    let dir = data_dir("sweep-absent-dir");
+    std::fs::create_dir_all(&dir).expect("data dir");
+    sweep_stale_temps(&dir.join(DUP_MIRROR_DIR));
+    assert!(!dir.join(DUP_MIRROR_DIR).exists());
+}
+
+#[test]
+fn prune_tolerates_a_stale_temp_it_cannot_delete() {
+    // `remove_file` refuses a directory entry on every supported platform,
+    // which is the one delete failure the sweep must absorb instead of
+    // failing the whole publication.
+    let dir = data_dir("sweep-locked-temp");
+    let mirror = dir.join(DUP_MIRROR_DIR);
+    std::fs::create_dir_all(&mirror).expect("mirror dir");
+    let locked = mirror.join("psdup-9.bin.14.tmp");
+    std::fs::create_dir_all(&locked).expect("undeletable temp");
+    with_trace_sink(|| {
+        sweep_stale_temps_older_than(&mirror, std::time::Duration::ZERO);
+    });
+    assert!(
+        locked.exists(),
+        "an undeletable temp stays until it can be removed"
+    );
+    std::fs::remove_dir_all(&locked).expect("cleanup");
+}
+
+fn set_age(path: &Path, age_secs: u64) {
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open")
+        .set_modified(when)
+        .expect("set mtime");
 }
 
 fn seed_snapshots(dir: &Path, revisions: &[u64]) {

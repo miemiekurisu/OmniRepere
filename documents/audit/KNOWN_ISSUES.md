@@ -49,7 +49,7 @@
 | KI-2026-11-09-06 | Windows 网络路径瞬断被映射为 NotFound，一次 reconcile 清空 root#9 约 12.5 万行 | P0 | 已修复（`crates/ps-fs/src/lib.rs`、`crates/ps-engine/src/state.rs`） |
 | KI-2026-11-09-07 | 语义检索下限高于当前语料相似度分布，语义通道整批被门控（已修复 2026-11-21） | P2 | 已修复：0.60→0.55，BGE 相对门槛 0.85→0.90，BGE 行上限 20 |
 | KI-2026-11-13-01 | GUI 协议契约缺少 ReanalyzeObject 驱动，--logic-probe --case all 恒有 2 项失败 | P2 | 已修复（2026-11-13） |
-| KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已记录（未修改；正文状态行已于 2026-11-18 校正，见同节） |
+| KI-2026-11-13-02 | `duplicate_relation_filter_hard_cut` 并行全量测试偶发失败 | P3 | 已修复（2026-11-21：根因=IdleGate 90% ingest 地板，测试不再依赖调度 hop，新增 `force_idle_sample` 缝隙） |
 | KI-2026-11-13-03 | XLSX 段落丢弃单元格坐标，证据只能到 sheet-N | P3 | 已修复并验证（2026-11-18，标签改为 SheetN!<cell>） |
 | KI-2026-11-13-04 | 扫描件 PDF 的 OCR 文本按单字加空格，预览正文无法匹配连续中文查询词 | P3 | 已修复并验证（2026-11-15，见同节「实施记录」） |
 | KI-2026-11-13-05 | 文档预览片段定位只认精确词，近似词命中会回退到正文开头 | P3 | 已修复（2026-11-13，见同节「实施记录」） |
@@ -87,6 +87,8 @@
 | KI-2026-11-21-02 | 展开卡片中删除失败只写状态行，索引状态刷新会覆盖，失败原因看不到 | P2 | 已修复（2026-11-21，新增 ToastHost overlay：5 秒气泡、红/蓝强调色、不改行高与窗口高度） |
 | KI-2026-11-21-03 | `queryd` 持续查询负载下驻留内存抬升到 ~390 MB WS（已观测平台期） | P3 | 已记录（未修改；500 次查询后稳定在 350–352 MB Private，判定有界非泄漏，beta 期不动作） |
 | KI-2026-11-21-04 | 未启用（lane 关闭）的模型车道被显示为“未就绪/工件缺失” | P1 | 已修复（2026-11-21，wire minor 38 新增 `ModelLaneStatus.enabled`） |
+| KI-2026-11-21-05 | dup plane 发布使用固定 `*.tmp` 名，并发发布时 `rename` 报 `os error 2`，指针翻转被静默丢弃 | P2 | 已修复（2026-11-21，进程唯一 temp 名 + 10 分钟 age-gated 残留回收） |
+| KI-2026-11-21-06 | 查询缓存签名不含 duplicate plane revision，折叠结果可能返回陈旧列表 | P2 | 已修复（2026-11-21，签名扩为五元组含 `dup_published`） |
 
 ---
 
@@ -2906,18 +2908,37 @@ KI-21 更正（2026-11-02 21:47 CST，只读）— 撤回"reconcile 只阻塞 li
 
 - 严重性：P3（测试稳定性；不影响 production 运行时行为）
 - 发现时间：2026-11-13 15:10 CST
-- 状态：**已记录，未修改**（2026-11-18 校正：此前本节状态行误写为“已修复 2026-11-16”，
-  但正文没有对应的修复记录，根因仍标为“待确认”；与汇总表口径不一致，以“未修改”为准）
+- 状态：**已修复（2026-11-21，测试确定性；production 语义不变）**，见本节末「实施记录」
+  （2026-11-18 曾校正为“未修改”，当时根因标为“待确认”；本轮定位到 IdleGate 90% ingest 地板后关闭）
 - 现象：`cargo test -p ps-engine --lib` 在全量并行执行时，`tests::duplicate_relation_filter_hard_cut` 偶发失败一次；随后整库复跑 1092 passed / 0 failed。
 - 证据：
   - 失败只出现在一次全量并行运行；该次输出的具体断言文本未保留（后续复跑均通过）。
   - 隔离复跑 10 次（`--exact`）全部通过，单次耗时 0.38–0.52 s。
   - 测试本身已有 90 s 收敛 deadline 与 150 s watchdog，注释明确说明该断言是 "eventually" 语义、并行 runner 下可能被拖慢。
-- 根因（待确认）：最可能是并行 oversubscription 下 duplicate plane 的发布/查询窗口被拖长，触及 90 s 收敛 deadline；`tmp_dir` 已按进程 + 计数器 + 纳秒生成唯一目录，排除目录共享碰撞。
+- 根因（2026-11-21 确认）：并行全量 runner 会让系统 CPU 采样越过 90% 的 ingest 地板，`ResourcePolicy::ingest_allowed`
+  因此整段 park 索引（这是 KI-2026-11-14-01 的既定语义，不是缺陷）。duplicate plane 的发布窗口被拖到
+  in-body 收敛 deadline 之外，断言失败；与 `tmp_dir` 唯一性无关。同一根因也命中
+  `service::create_modify_delete_converge_through_service`（并行偶发），二者均按同一方式修复。
 - 影响：全量测试偶发变红，降低门禁信号价值；不涉及用户可见功能。
 - 修复方向：下次复现时保留完整失败输出与 `--test-threads` 配置；若确认为收敛 deadline，将断言改为带明确超时错误的轮询，并把该测试标记为需要较低并行度（或延长 deadline，同时保持 watchdog 严格大于 in-body deadline）。
 - 验收要点：并行全量连续运行 10 次无失败；不降低断言强度；失败时能直接看到未收敛的具体 probe 内容。
 - 代码参考：`crates/ps-engine/src/lib.rs:20353`；`crates/ps-engine/src/test_support.rs:223`（`timed_test!`）。
+
+### 实施记录（2026-11-21）
+
+- 新增 `#[cfg(test)] ResourcePolicy::force_idle_sample(sample)` 缝隙（`lib.rs:2503` 附近）：把下一次
+  idle-probe 采样钉死为给定值，并把探测间隔拉到 1 小时，避免测试期间再次被真实 CPU 采样覆盖。
+  这是 test-only seam，不改变 production 的 30%/90%/300 s 契约。
+- `duplicate_relation_filter_hard_cut` 不再等待调度环：保留真实 root 注册、indexer、reconcile 与
+  duplicate-plane 发布，只移除「等 IdleGate 放行」这一跳（注释已写明原因）。
+- `service::create_modify_delete_converge_through_service` 在 `set_mode_override(Aggressive)` 后调用
+  `engine.policy.force_idle_sample(0.0)`，退出时仍恢复 `set_mode_override(None)`。
+- 验证：`cargo test -p ps-engine --lib` → **1268 passed / 0 failed**（94.79 s，`_tmp/uat/full_lib_run2.log`）；
+  `_tmp/scripts/run_service_parallel.ps1` 8 进程 × 5 轮 = **40/40 通过**；`cargo fmt --all`、
+  `cargo clippy -p ps-engine --all-targets --all-features -- -D warnings` 均通过。
+- 附带修复并行脚本判定 bug：原脚本读 `$_.ExitCode`，在 `-File` 上下文恒为空，导致「8 FAILED」假报；
+  现改为匹配输出文本 `test result: ok. 1 passed`。
+
 
 ---
 
@@ -4645,4 +4666,45 @@ scan expected_total=141280 skipped_total=144
   - v37 客户端解码不 panic，按 `enabled = true` 处理。
 - 代码参考：`crates/ps-ipc/src/messages.rs`（`ModelLaneStatus.enabled`）、`crates/ps-ipc/src/codec.rs`（`PROTOCOL_MINOR = 38`）、`crates/ps-engine/src/lib.rs`（`model_lane_status` / `model_status`）、`apps/ps-cli/src/main.rs`（`format_model_status`）、`apps/ps-gui-native/ipc/SearchClient.cpp`（按 minor 解码）、`apps/ps-gui-native/SettingsWindow.cpp`（汇总行“就绪 N/M，未启用 K”）。
 - 验证记录：`cargo test -p ps-cli` 54 passed；`cargo test -p ps-engine --lib model_lane_status model_status` 2 passed；`cargo test -p ps-ipc --all-targets` 111 + 4 passed（wire golden 已重生成）；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；staging `ps models` → `ready 6/6`；打包版 `ps models` → `ready 4/6（未启用 2）`。
-- 制品说明：该修复不改索引结构，无需重索引；旧索引可直接沿用。
+- 制品说明：该修复不改索引结构，无需重索引；旧索引可直接沿用。
+
+---
+
+## KI-2026-11-21-05 — dup plane 固定 `*.tmp` 名导致并发发布失败
+
+- 严重性：P2（去重镜像可能停在旧 revision，折叠结果滞后直到下一次成功发布）
+- 发现时间：2026-11-21 14:05 CST
+- 状态：**已修复（2026-11-21）**
+- 现象：`ps-engine` 并行全量测试中出现 `dup plane rename failed: os error 2`，该次指针翻转被丢弃。
+- 根因：`publish_bounded` 把临时文件名固定为 `<target>.bin.tmp` / `psdup-current.json.tmp`。10 s 维护
+  tick 与显式 publish 可能同时对同一 target 写入：先完成的一侧 rename 走了文件，另一侧的 rename 找不到
+  源路径，返回 `os error 2`，整次发布失败。
+- 修复：`write_atomic(target, bytes)` 内部用 `temp_path_for(target)` 生成 `<target>.<seq>.tmp`，
+  `seq` 来自进程内 `AtomicU64`（`TEMP_SEQ`），并发写入者不再共享 temp 路径；rename 仍是唯一共享步骤，
+  仍是同目录同卷的原子替换。
+- 有界性：唯一 temp 名会让崩溃残留无人复用，因此在 `prune()` 首行加入 `sweep_stale_temps(dir)`：
+  只处理 `*.tmp`，mtime 年龄 ≥ `TEMP_FILE_MAX_AGE_SECS = 600` 才删除（未来时间戳不删），删除失败只记
+  `tracing::debug!`。因此镜像目录的临时文件数有上界（进程内并发写入数 + 10 分钟内残留）。
+- 测试（`dupplane/tests.rs`，+5）：陈旧 temp 被回收；新鲜 temp 保留；未来时间戳保留；目录缺失不报错；
+  无法删除的 temp 不影响 prune。
+- 代码参考：`crates/ps-engine/src/dupplane.rs`（`TEMP_SEQ`、`TEMP_FILE_MAX_AGE_SECS`、`write_atomic`、
+  `temp_path_for`、`sweep_stale_temps`）、`crates/ps-engine/src/dupplane/tests.rs`。
+- 制品说明：不改索引结构，不需要重索引。
+
+---
+
+## KI-2026-11-21-06 — 查询缓存签名未包含 duplicate plane revision
+
+- 严重性：P2（用户可见：折叠结果可能返回陈旧列表）
+- 发现时间：2026-11-21 14:05 CST
+- 状态：**已修复（2026-11-21）**
+- 现象：duplicate plane 发布后，同一查询在 TTL 内仍返回发布前的折叠结果（缺 `duplicates` / `also`）。
+- 根因：`query_cache::Signature` 只有 `(object_generation, content_generation, bge_epoch, clip_image_epoch)`。
+  折叠发生在查询路径上，dup 发布既不动 object/content 代数也不动向量 epoch，因此签名不变，缓存条目被
+  错误地判为有效。
+- 修复：签名扩为五元组，第五项为 `Engine::dup_published`（本进程最近一次成功发布的 revision）。
+  `plane_signature()` 直接读取该原子值，任何一次成功发布都会让全部缓存条目失效。
+- 测试：`query_cache` 13 例（含「dup revision 变化即 miss」）；`cargo test -p ps-engine --lib` 1268 passed。
+- 代码参考：`crates/ps-engine/src/query_cache.rs`（`Signature`）、`crates/ps-engine/src/lib.rs:7962`
+  （`plane_signature`）。
+- 制品说明：不改索引结构，不需要重索引。

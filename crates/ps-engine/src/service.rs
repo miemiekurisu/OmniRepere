@@ -1404,6 +1404,17 @@ mod tests {
             Arc::clone(&engine),
             make_config(WatchMode::PollWith(Duration::from_millis(80))),
         );
+        // This test asserts create/modify/delete convergence, not the idle
+        // gate: a parallel test runner can hold system CPU above the 90 %
+        // ingest floor for the whole window, which parks the tick by design
+        // (KI-2026-11-14-01) rather than by defect. Pin both the tier and the
+        // latched sample so the convergence assertion observes the indexer
+        // instead of host load; the gate itself is covered by
+        // `governor_paused_override_parks_tick_and_resume_drains`.
+        engine
+            .policy
+            .set_mode_override(Some(ps_exec::governor::GovernorMode::Aggressive));
+        engine.policy.force_idle_sample(0.0);
         wait_status(
             "initial reconcile indexes 1 file",
             &engine,
@@ -1458,6 +1469,7 @@ mod tests {
             |status| status.indexed_files == 1,
         );
         service.stop();
+        engine.policy.set_mode_override(None);
     });
 
     // ---- §49 ResourceGovernor wiring ------------------------------------

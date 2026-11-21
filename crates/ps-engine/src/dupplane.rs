@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ps_engine_state::EngineStateStore;
@@ -51,6 +52,18 @@ pub const PUBLISH_SCAN_ROW_CAP: usize = 1_000_000;
 pub const PUBLISH_SCAN_CHUNK_ROWS: usize = 8_192;
 /// Throttle for the query mirror refresh probe.
 pub const MIRROR_REFRESH_MS: u64 = 2_000;
+/// Monotonic token that keeps every temp file name unique inside this process.
+///
+/// The 10s maintenance tick and an explicit publish can write the same target
+/// concurrently. A shared `*.tmp` name let one thread rename the file out from
+/// under the other, which surfaced as `rename failed: os error 2` and dropped
+/// that pointer flip entirely.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// A temp file older than this has no live writer: every atomic write
+/// renames its temp within milliseconds, and temp names are process-unique,
+/// so nothing else can own it. Generous enough that a suspended publisher or
+/// a slow network share is never cut off.
+pub const TEMP_FILE_MAX_AGE_SECS: u64 = 600;
 /// Snapshots kept on disk (current + previous) so a reader that opened the
 /// older file while the writer prunes never loses its mapping.
 pub const MIRROR_KEEP_GENERATIONS: usize = 2;
@@ -511,22 +524,14 @@ pub fn publish_bounded(
     std::fs::create_dir_all(&dir).map_err(|e| format!("dup plane dir failed: {e}"))?;
     let name = format!("psdup-{revision}.bin");
     let file = dir.join(&name);
-    write_atomic(
-        &dir.join(format!("psdup-{revision}.bin.tmp")),
-        &file,
-        &bytes,
-    )?;
+    write_atomic(&file, &bytes)?;
     let current = format!(
         "{{\"revision\":{revision},\"file\":\"{name}\",\"bytes\":{},\"groups\":{},\"metas\":{}}}\n",
         bytes.len(),
         snapshot.group_count(),
         snapshot.meta_count()
     );
-    write_atomic(
-        &dir.join(format!("{DUP_MIRROR_CURRENT}.tmp")),
-        &dir.join(DUP_MIRROR_CURRENT),
-        current.as_bytes(),
-    )?;
+    write_atomic(&dir.join(DUP_MIRROR_CURRENT), current.as_bytes())?;
     prune(&dir, revision)?;
 
     Ok(PublishReport {
@@ -540,12 +545,21 @@ pub fn publish_bounded(
     })
 }
 
-/// Writes `bytes` to `temp` (durably) then renames it onto `target`.
-fn write_atomic(temp: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Writes `bytes` durably to a temp file next to `target`, then renames it onto
+/// `target`.
+///
+/// Concurrent publishers are allowed: each write gets its own temp name
+/// (see [`temp_path_for`]), so the rename of the temp onto `target` is the only
+/// shared step. Whichever complete snapshot renames last becomes the pointer;
+/// a publisher that loses the race may leave a slightly older but still
+/// complete snapshot visible until the next publish, which is bounded and
+/// self-healing because revisions only move forward.
+fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
+    let temp = temp_path_for(target);
     let outcome = (|| -> Result<(), String> {
         let mut handle =
-            std::fs::File::create(temp).map_err(|e| format!("dup plane temp open failed: {e}"))?;
+            std::fs::File::create(&temp).map_err(|e| format!("dup plane temp open failed: {e}"))?;
         handle
             .write_all(bytes)
             .map_err(|e| format!("dup plane temp write failed: {e}"))?;
@@ -554,18 +568,31 @@ fn write_atomic(temp: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> 
             .map_err(|e| format!("dup plane temp sync failed: {e}"))
     })();
     if let Err(e) = outcome {
-        let _ = std::fs::remove_file(temp);
+        let _ = std::fs::remove_file(&temp);
         return Err(e);
     }
-    std::fs::rename(temp, target).map_err(|e| {
-        let _ = std::fs::remove_file(temp);
+    std::fs::rename(&temp, target).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
         format!("dup plane rename failed: {e}")
     })
+}
+
+/// `<target>.<seq>.tmp`, in the same directory as `target` so the rename stays
+/// on one volume and therefore atomic. The suffix is process-unique, so two
+/// concurrent writers never share a temp path.
+fn temp_path_for(target: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".");
+    name.push(seq.to_string());
+    name.push(".tmp");
+    PathBuf::from(name)
 }
 
 /// Keeps the newest [`MIRROR_KEEP_GENERATIONS`] snapshots (bounded disk).
 fn prune(dir: &Path, current_revision: u64) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("dup plane prune failed: {e}"))?;
+    sweep_stale_temps(dir);
     let mut revisions: Vec<u64> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -595,6 +622,46 @@ fn prune(dir: &Path, current_revision: u64) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Reclaims temp files that a killed publisher could not clean up itself.
+///
+/// Age-gated so a live writer is never disturbed, and bounded because it
+/// runs on every publish: without it, unique temp names would let crash
+/// leftovers accumulate forever in the mirror directory.
+fn sweep_stale_temps(dir: &Path) {
+    sweep_stale_temps_older_than(dir, Duration::from_secs(TEMP_FILE_MAX_AGE_SECS));
+}
+
+/// The age-gated core of [`sweep_stale_temps`]; the threshold is a
+/// parameter so a test can force the stale branch without touching mtimes.
+fn sweep_stale_temps_older_than(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if !stale {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(entry.path())
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(error = %e, "dup plane prune left a stale temp file");
+        }
+    }
 }
 
 /// Reads the snapshot named by `current.json`, if a complete one exists.
