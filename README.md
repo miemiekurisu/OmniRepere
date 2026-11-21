@@ -34,7 +34,23 @@ personal-searchd.exe  兼容 launcher，仅监督 split 进程
 
 - Windows 10 1809+ / Windows 11，x64
 - 首次索引需要可用的磁盘空间（索引体积与文件数量相关）
-- 重型分析需要下载对应模型（见下文）
+- 重型分析需要模型包（见「安装」与「模型」）
+
+## 安装（发布包）
+
+发布拆为两个 zip，均解压到同一目录即可，无需安装器：
+
+1. `OmniRepere-1.1.0-beta-win64.zip`（约 99 MB）解压得到 `OmniRepere\`，其中包含
+   `OmniRepere.exe`、后端 `personal-*.exe`、`runtime/` 与 `config.toml`。
+2. 需要图片 / 音频 / 视频分析时，把 `OmniRepere-1.1.0-beta-models-win64.zip`
+   （约 1.04 GB）解压到同一 `OmniRepere\` 目录，得到 `OmniRepere\models\`。
+
+启动 `OmniRepere.exe` 即同时拉起索引与查询后端；`data/`（索引、状态、日志）在程序目录下
+首次启动时自动创建。仅解压应用包时，文件名 / 全文检索可用，分析车道显示「未就绪」，
+不会启动缺失的模型。模型也可稍后从「设置 → 模型」按需下载，两种来源等价。
+
+应用包与模型包各自附带逐文件 SHA-256 manifest（`*-manifest.json`），
+`MODEL_BOM.json` 记录模型文件与许可证。
 
 ## 构建
 
