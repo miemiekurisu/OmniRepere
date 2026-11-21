@@ -21527,7 +21527,7 @@ mod tests {
         assert!(matches!(response, Response::Error { .. }), "{response:?}");
     });
 
-    timed_test!(stream_perf_first_batch_vs_full, 120, {
+    timed_test!(stream_perf_first_batch_vs_full, 150, {
         let engine = make_engine("stream-perf");
         let corpus = tmp_dir("ps-engine", "stream-perf-corpus");
         for i in 0..120 {
@@ -21550,7 +21550,14 @@ mod tests {
         // gate with retry-until-quiet. Rounds interleave stream/full so any
         // residual load inflates both samples together; the ratio is only
         // recorded for review.
-        let _gate = crate::test_support::PerfGate::acquire();
+        let Some(_gate) = crate::test_support::PerfGate::acquire() else {
+            eprintln!(
+                "_perf stream NOT MEASURED: perf gate busy for {}s",
+                crate::test_support::PERF_GATE_WAIT.as_secs()
+            );
+            crate::test_support::perf_gate_skip("stream-search-first-batch");
+            return;
+        };
         let budget_ms = 120.0;
         let deadline = std::time::Duration::from_secs(20);
         let one_round = || -> (f64, f64) {
@@ -24935,7 +24942,7 @@ mod tests {
     // video_similar is a plane-scan query: O(identity rows) per call. The
     // 1000-row plane closes in well under 10ms single-run; the budget adds
     // parallel-load headroom. Percentiles ARE the doc §64 query contract.
-    timed_test!(perf_video_similar_scan_percentiles, 60, {
+    timed_test!(perf_video_similar_scan_percentiles, 170, {
         use ps_ipc::{Request, Response};
         let engine = Engine::open(&tmp_dir("perf-vscan", "root")).expect("open");
         const ROWS: u64 = 1_000;
@@ -24973,8 +24980,16 @@ mod tests {
         // serialize every perf probe behind one OS file lock, then retry rounds
         // until a quiet sample lands, bounded by a deadline. A genuine
         // regression never fits the budget, so it still trips the assert once
-        // the deadline elapses. Watchdog >= deadline + 30s (test_support rule).
-        let _gate = crate::test_support::PerfGate::acquire();
+        // the deadline elapses. The gate wait is bounded by PERF_GATE_WAIT
+        // (90s), so the watchdog covers gate + deadline + 30s slack.
+        let Some(_gate) = crate::test_support::PerfGate::acquire() else {
+            eprintln!(
+                "_perf video-similar NOT MEASURED: perf gate busy for {}s",
+                crate::test_support::PERF_GATE_WAIT.as_secs()
+            );
+            crate::test_support::perf_gate_skip("video-similar-scan");
+            return;
+        };
         let mut quiet = (0.0_f64, f64::INFINITY, 0.0_f64);
         let mut probe = || -> f64 {
             let mut walls: Vec<f64> = Vec::with_capacity(25);

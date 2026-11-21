@@ -11399,7 +11399,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // This probe spawns 20 ffmpeg/ffprobe children and saturates the CPU
         // for ~13s. Without the gate it runs concurrently with the
         // quiet-sample probes below and starves them past their deadline.
-        let _gate = crate::test_support::PerfGate::acquire();
+        let Some(_gate) = crate::test_support::PerfGate::acquire() else {
+            eprintln!(
+                "_perf video-upsert NOT MEASURED: perf gate busy for {}s",
+                crate::test_support::PERF_GATE_WAIT.as_secs()
+            );
+            crate::test_support::perf_gate_skip("video-upsert-throughput");
+            return;
+        };
         let Some(binary) = ps_media::track::discover_binary() else {
             eprintln!("skip: ffmpeg absent");
             return;
@@ -11446,7 +11453,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     // Subtitle sidecar lane parse throughput: the ingest path a video
     // with an .srt sidecar runs even when subtitles win the text route.
-    timed_test!(perf_subtitle_sidecar_parse_smoke, 60, {
+    timed_test!(perf_subtitle_sidecar_parse_smoke, 170, {
         let dir = tmp_dir("perf-subs", "root");
         let path = dir.join("sample.srt");
         let mut body = String::with_capacity(220_000);
@@ -11461,8 +11468,16 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // rounds until a quiet sample lands (bounded by a deadline). A real
         // parse regression never fits the budget and trips the assert once
         // the deadline elapses. The window is 45s so a sample can still land
-        // after a full model-lane fan-out drains; the watchdog stays 60s.
-        let _gate = crate::test_support::PerfGate::acquire();
+        // after a full model-lane fan-out drains. The gate wait is bounded by
+        // PERF_GATE_WAIT (90s), so the watchdog must cover gate + window + 30s.
+        let Some(_gate) = crate::test_support::PerfGate::acquire() else {
+            eprintln!(
+                "_perf subtitle-sidecar NOT MEASURED: perf gate busy for {}s",
+                crate::test_support::PERF_GATE_WAIT.as_secs()
+            );
+            crate::test_support::perf_gate_skip("subtitle-sidecar-parse");
+            return;
+        };
         let one_round = || -> f64 {
             let mut walls: Vec<f64> = Vec::with_capacity(30);
             for _ in 0..30 {

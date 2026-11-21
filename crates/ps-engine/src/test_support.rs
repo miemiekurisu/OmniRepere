@@ -233,16 +233,24 @@ macro_rules! timed_test {
     };
 }
 
+/// Upper bound on how long a budget probe waits for the cross-process gate.
+/// Four probes share `_tmp/perf-gate.lock`; the slowest legitimately holds it
+/// for ~15s (20 ffmpeg children), but a wedged holder must never become a
+/// watchdog `abort()` (0xC0000409) in every sibling test. So the wait is
+/// bounded and a still-busy gate means "not measured", never "aborted".
+#[cfg(test)]
+pub const PERF_GATE_WAIT: Duration = Duration::from_secs(90);
+
 /// Cross-process serialization for the absolute-ms / relative-ms perf
-/// budget probes (doc §13.1: formal perf numbers belong on uncontended,
+/// budget probes (AGENTS 13.1: formal perf numbers belong on uncontended,
 /// fixed hardware). nextest fans tests out over `-j N` OS processes and a
 /// debug-build wall-clock sample is hypersensitive to that oversubscription
 /// (68ms quiet vs 336ms under -j16). Every budget probe takes ONE OS
 /// advisory file lock (`_tmp/perf-gate.lock`) first: the probes then measure
 /// each other out of the picture, and combined with the caller's
 /// retry-until-a-quiet-sample loop the gate stays a real regression detector
-/// instead of a contention lottery. `File::lock` maps to LockFileEx (Windows)
-/// / flock (unix) and is released on `unlock` or process exit.
+/// instead of a contention lottery. `File::try_lock` maps to LockFileEx
+/// (Windows) / flock (unix) and is released on `unlock` or process exit.
 #[cfg(test)]
 pub struct PerfGate {
     file: std::fs::File,
@@ -250,12 +258,20 @@ pub struct PerfGate {
 
 #[cfg(test)]
 impl PerfGate {
-    /// Wait our turn (blocking exclusive lock) so the probe measures on a
-    /// core no sibling perf probe is hammering.
+    /// Wait our turn for at most [`PERF_GATE_WAIT`].
+    ///
+    /// `None` means the gate stayed busy for the whole window. Callers MUST
+    /// treat that as "not measured": record it and skip the regression
+    /// assertion. It is emphatically NOT a pass, because a silent green here
+    /// would hide exactly the contention the gate exists to expose.
     #[must_use]
-    pub fn acquire() -> Self {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/perf-gate.lock");
+    pub fn acquire() -> Option<Self> {
+        Self::acquire_at(&gate_path(), PERF_GATE_WAIT)
+    }
+
+    /// `acquire` with an explicit limit, so the timeout path is testable
+    /// without waiting out the production 90s window.
+    fn acquire_at(path: &std::path::Path, wait: Duration) -> Option<Self> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -264,10 +280,47 @@ impl PerfGate {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(&path)
+            .open(path)
             .expect("open perf gate lock file");
-        let _ = file.lock();
-        Self { file }
+        let started = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(Self { file }),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                // Advisory locks are unsupported on some filesystems (SMB,
+                // some FUSE mounts). Degrade to an unserialized run instead
+                // of silently dropping every perf probe on that host.
+                Err(std::fs::TryLockError::Error(e)) => {
+                    eprintln!("perf gate: {e}; running unserialized");
+                    return Some(Self { file });
+                }
+            }
+            if started.elapsed() >= wait {
+                return None;
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+#[cfg(test)]
+fn gate_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/perf-gate.lock")
+}
+/// Records a probe that could not measure because the perf gate stayed busy.
+/// Writing the file replaces any earlier measurement, so `_tmp/bench-results/`
+/// never keeps showing a stale green number for a run that did not measure.
+#[cfg(test)]
+pub fn perf_gate_skip(test: &str) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/bench-results");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let body = format!(
+            "# {test}\n\n\
+             - NOT MEASURED: perf gate `_tmp/perf-gate.lock` stayed busy for {}s.\n\
+             - No regression verdict was produced; rerun on an idle machine.\n",
+            PERF_GATE_WAIT.as_secs()
+        );
+        let _ = std::fs::write(dir.join(format!("{test}.md")), body);
     }
 }
 
@@ -467,6 +520,35 @@ pub fn corrupt_test_zip_member(bytes: &mut [u8], member: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The regression-gate contract: a probe must NEVER hang on the shared
+    // lock. Give up after the wait, report "not measured", and release on
+    // drop. Uses a dedicated lock file so sibling perf probes cannot make
+    // this unit flaky.
+    timed_test!(perf_gate_bounded_wait_times_out, 30, {
+        let dir = tmp_dir("ps-engine", "perf-gate-self");
+        let path = dir.join("gate.lock");
+        let held = PerfGate::acquire_at(&path, Duration::from_secs(5))
+            .expect("fresh gate file must be free");
+        let started = std::time::Instant::now();
+        assert!(
+            PerfGate::acquire_at(&path, Duration::from_millis(250)).is_none(),
+            "a second handle must observe the held lock and give up"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(250),
+            "returned before the wait elapsed: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "bounded wait overshot its deadline: {waited:?}"
+        );
+        drop(held);
+        let again = PerfGate::acquire_at(&path, Duration::from_secs(5));
+        assert!(again.is_some(), "dropping the guard must release the gate");
+        drop(again);
+    });
 
     timed_test!(guard_disarms_on_scope_exit, 5, {
         let _g = TestTimeout::start("prog", 5);
