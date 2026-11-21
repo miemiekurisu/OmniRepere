@@ -226,3 +226,21 @@ pwsh -NoProfile -File _tmp/scripts/uat-bench-20261121.ps1
 - 删除 `_tmp/target/debug`（3.48 GB，可重新生成），D 盘可用空间由 44.84 GB 升至 51.65 GB。
 - `_tmp/target/release`（3.54 GB）保留：它是 staging 与打包的二进制来源。
 - `_tmp` 根目录的一次性 patch/probe/残留文件已清理；`_tmp/uat`、`_tmp/reports`、`_tmp/staging` 与既有索引未动。
+
+## 12. 绿色安装冒烟（zip 解包即用）
+
+- 时间：2026-11-21 11:10–11:20 CST
+- 制品：§10 的 `_tmp/artifacts/OmniRepere-1.1.0-beta-win64.zip`
+- 解包位置：`_tmp/uat/packagesmoke/OmniRepere-1.1.0-beta/OmniRepere`（任意目录，非固定安装路径）
+
+步骤与结果：
+
+1. 解包后直接 `personal-searchd.exe config.toml` 启动，无需安装器；searchd 自动拉起 indexd/queryd，`data/` 在 exe 旁生成（不依赖仓库或 staging 路径）。
+2. `ps.exe config.toml ping` → `pong server=1.1.0 protocol=0.37`；`doctor` → `ok`。
+3. 夹具 `_tmp/uat/packagesmoke/fixture`：3 个文本 + 1 个 PNG（96×96 蓝底白框）。`roots add` 后 1.9 s 内 `files=4`、`census_settled=true`、`pending=0`。
+4. 查询「雨伞」命中 `产品说明.txt` 正文；查询「蓝色」命中 2 条：文本 + 图片，图片 snippet 为 VLM 生成的 caption（“白色方形轮廓……形成 X 形分割。背景为纯蓝色”）。
+5. `lanes --l2 on --clip on` 后 `models ready 6/6`；`llama-server.exe` 从包内 `models/vlm/bin` 独立拉起，队列空闲 60 s TTL 后卸载并释放 session。
+
+结论：绿色安装、进程自拉起、数据自建、索引、中文正文/图像语义查询、模型生命周期六项全部通过。同目录 `data/captions` 未生成是图片 caption 走 content plane 正文路径所致，不是缺失；该图片的 caption 确实可被检索。
+
+已知观察（不阻塞）：包默认 `config.toml` 为 `l2=false`、`l2_clip=false`，因此未开 lane 时 `ps models` 显示 4/6 且 CLIP/VLM 标“已关闭”。这是默认关闭而非模型缺失，后续可把计数文案拆成“就绪/未启用”两档。
