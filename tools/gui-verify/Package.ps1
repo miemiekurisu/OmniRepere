@@ -254,6 +254,17 @@ function Assert-ZipLayout {
             throw "unknown archive variant: $Variant"
         }
     }
+    if ($Variant -eq 'models') {
+        # Only the pack's own readme may sit next to models/.  Any other
+        # root-level file (MODEL_BOM.json, README.md, ...) also exists in the
+        # application archive and would collide on extract.
+        $extraDocs = @($names | Where-Object {
+            $_ -notmatch '/' -and $_ -ne 'MODELS-README.txt'
+        })
+        if ($extraDocs.Count -gt 0) {
+            throw "models archive repeats release documents ($($extraDocs -join ', ')): $ZipPath"
+        }
+    }
 }
 
 # Refuses to emit an application archive past a fixed size ceiling.  Layout
@@ -358,11 +369,14 @@ function New-ModelsTree {
     param([Parameter(Mandatory)][string]$PackageRoot)
     Reset-PackageDir -Path $PackageRoot
     Copy-Tree -From $modelsSource -To (Join-Path $PackageRoot 'models') -Skip @() -Patterns $skipPatterns
+    # MODEL_BOM.json ships once, in the application archive.  Repeating it
+    # here makes `extract models pack into the install dir` fail on an
+    # already-existing MODEL_BOM.json, which is exactly what a green-install
+    # upgrade does.
     $bom = Join-Path $repo 'MODEL_BOM.json'
     if (-not (Test-Path -LiteralPath $bom -PathType Leaf)) {
         throw "release document missing: $bom"
     }
-    Copy-Item -LiteralPath $bom -Destination (Join-Path $PackageRoot 'MODEL_BOM.json') -Force
     $note = @"
 OmniRepere $Version model pack
 
@@ -374,8 +388,9 @@ The application archive (OmniRepere-$Version-win64.zip) is fully usable
 without this pack: lightweight index and search keep working, and heavy
 analysis lanes report a missing-model error until models/ is present.
 
-Model licenses and hashes: MODEL_BOM.json.  Shipping and redistribution rules
-are documented in THIRD_PARTY.md of the application archive.
+Model licenses and hashes: MODEL_BOM.json in the application archive.
+This pack deliberately does not repeat release documents, so it can be
+extracted over an existing install without overwriting them.
 "@
     [System.IO.File]::WriteAllText(
         (Join-Path $PackageRoot 'MODELS-README.txt'),
@@ -466,9 +481,19 @@ function Assert-PackageSelfCheck {
     }
 
     $models = Join-Path $dir 'models-good.zip'
-    New-CheckZip -Path $models -Entries @('models\clip\text_tower.onnx::x')
+    New-CheckZip -Path $models -Entries @(
+        'models\clip\text_tower.onnx::x',
+        'MODELS-README.txt::x')
     Assert-ZipLayout -ZipPath $models -Variant 'models'
     Write-Host 'selftest ok: models pack exposing models/ at its root is accepted'
+
+    $modelsDupDoc = Join-Path $dir 'models-with-bom.zip'
+    New-CheckZip -Path $modelsDupDoc -Entries @(
+        'models\clip\text_tower.onnx::x',
+        'MODEL_BOM.json::x')
+    Expect-GuardThrow -Because 'models pack repeating MODEL_BOM.json' -Action {
+        Assert-ZipLayout -ZipPath $modelsDupDoc -Variant 'models'
+    }
 
     $modelsFlat = Join-Path $dir 'models-flat.zip'
     New-CheckZip -Path $modelsFlat -Entries @('clip\text_tower.onnx::x')
@@ -481,7 +506,7 @@ function Assert-PackageSelfCheck {
     }
 
     [System.IO.Directory]::Delete($dir, $true)
-    Write-Host 'package selftest: 6 checks passed'
+    Write-Host 'package selftest: 7 checks passed'
 }
 
 if ($SelfCheck) {
