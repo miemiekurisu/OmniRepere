@@ -196,6 +196,50 @@ function New-Zip {
     }
 }
 
+# Refuses to emit an archive whose layout contradicts its variant.  An
+# accidental `-LiteralPath` over a staging tree (or a future edit that drops a
+# skip entry) would otherwise ship the user's index or a duplicate 1.3 GB
+# model store inside the application zip, which nobody notices until download.
+function Assert-ZipLayout {
+    param(
+        [Parameter(Mandatory)][string]$ZipPath,
+        [Parameter(Mandatory)][string]$Variant
+    )
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $names = @($zip.Entries | ForEach-Object { $_.FullName })
+    }
+    finally {
+        $zip.Dispose()
+    }
+    $hasModels = @($names | Where-Object { $_ -match '(^|/)models/' }).Count -gt 0
+    $hasData = @($names | Where-Object { $_ -match '(^|/)data/' }).Count -gt 0
+    if ($hasData) {
+        throw "archive must never carry a user index (data/): $ZipPath"
+    }
+    switch ($Variant) {
+        'application' {
+            if ($hasModels) {
+                throw "application archive must not carry models/: $ZipPath"
+            }
+        }
+        'models' {
+            if (-not $hasModels) {
+                throw "models archive must expose models/ at its root: $ZipPath"
+            }
+        }
+        'full' {
+            if (-not $hasModels) {
+                throw "full archive must carry models/: $ZipPath"
+            }
+        }
+        default {
+            throw "unknown archive variant: $Variant"
+        }
+    }
+}
+
 function Reset-PackageDir {
     param([Parameter(Mandatory)][string]$Path)
     if (Test-Path -LiteralPath $Path) {
@@ -299,6 +343,7 @@ function Emit-PackageResult {
     $manifestPath = Join-Path $OutRoot ($PackageName + '-manifest.json')
     New-Manifest -RootDir $RepoRootDir -ManifestPath $manifestPath -Variant $Variant
     New-Zip -Source $RootDir -ZipPath $zipPath -ContentsAtRoot $ContentsAtRoot
+    Assert-ZipLayout -ZipPath $zipPath -Variant $Variant
     $zip = Get-Item -LiteralPath $zipPath
     $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $files = Get-ChildItem -LiteralPath $RepoRootDir -Recurse -File -Force
