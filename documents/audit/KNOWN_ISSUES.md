@@ -4743,7 +4743,7 @@ scan expected_total=141280 skipped_total=144
 
 - 严重性：P2（用户可见：界面显示服务在线/绿灯，但索引平面已退出，进度与查询 forever 停在旧状态）
 - 发现时间：2026-11-21 18:05 CST
-- 状态：**已修复（2026-11-21，待提交）**
+- 状态：**已修复并验证（2026-11-21，提交 a38a412；发布包内实测杀 indexd 后 0.6 s 收敛退出）**
 - 现象：干净启动 `personal-searchd.exe config.toml` 得到三元组后，`taskkill /F` 杀掉
   `personal-indexd.exe`，16 秒以上 launcher 仍存活，只剩 `personal-searchd.exe` +
   `personal-queryd.exe`；`data/logs/daemon.log` 没有任何 `background plane exited` / 退出错误行。
@@ -4767,3 +4767,13 @@ scan expected_total=141280 skipped_total=144
 - 制品说明：仅 launcher 监督逻辑，不改索引结构，不需要重索引。GUI 侧
   `SettingsWindow::ProbeService` 本就要求 queryd 的 `Ping` 与 indexd 的 `IndexStatus` 同时成功才显示
   绿灯，launcher 收敛后 socket 关闭，灯会在下一次 1 Hz 探针变红。
+
+### 发布包验证（2026-11-21 18:56 CST）
+
+- 制品重建自 `24926a0`（工作树干净），包内 `personal-searchd.exe` SHA-256 与构建清单一致
+  （`875ad03c…`），应用包 98.72 MB / 311 文件，压缩包内无 `models/`、`data/`。
+- 干净解压应用包（不含模型）后启动 `personal-searchd.exe config.toml`：三元组齐起、`ping` 正常；
+  `models` 报 `ready 0/6（未启用 2）` 并逐项给出缺失原因，不崩溃；索引 3 个夹具文件后 `doctor` 全绿
+  （`object_docs=3 content_docs=3 pending=0 census_settled=true parse_failures=0`），检索 `测试`/`猫`/`冒烟` 命中 3/3。
+- `Stop-Process -Force` 杀 `personal-indexd.exe` 后 0.6 s 内 launcher 与 queryd 一并退出，无残留进程；
+  `data/logs/daemon.log` 记录 `background plane exited; launcher stopping the pair error=personal-indexd exited with exit code: 0xffffffff`。
