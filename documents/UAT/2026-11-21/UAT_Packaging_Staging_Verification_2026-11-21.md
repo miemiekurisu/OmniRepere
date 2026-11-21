@@ -306,12 +306,37 @@ slim 包不含模型时模型车道按“工件缺失”报告，属预期行为
 
 | 制品 | zip 字节 | zip sha256 | zip 条目 | 解包字节 |
 |---|---|---|---|---|
-| `OmniRepere-1.1.0-beta-win64.zip`（应用） | 103,528,423 | `9aaab1f00f8c5ba29b0b538dc7d44fbfb99c83979235a6f4a098a6cae56bde9a` | 313 | 274,592,324 |
-| `OmniRepere-1.1.0-beta-models-win64.zip`（模型） | 1,088,732,463 | `1078995089b503bc624ad085c99f03a47aa88cdeb2dda179f91d04959f0efe42` | 71 | 1,351,536,605 |
+| `OmniRepere-1.1.0-beta-win64.zip`（应用） | 103,518,389 | `7de506c77009eea7d7408d8d9d6d2b871b92693c1ddd72074e5a01b7b76c0e33` | 313 | 274,569,221 |
+| `OmniRepere-1.1.0-beta-models-win64.zip`（模型） | 1,088,732,463 | `1498ad41b60b4a4d6c5daef3b64bea3f8136981c6402a189ebaff27e511377a4` | 71 | 1,351,536,605 |
 
 - 应用包不含 `models/`，含 `MODELS-NOT-INCLUDED.txt` 指向模型包；轻量索引与搜索照常工作，重型车道报「工件缺失」。
 - 模型包 zip 根即 `models/`（外加 `MODEL_BOM.json` 与 `MODELS-README.txt`），解压到 exe 同目录即可。
-- 两包各自带逐文件 `bytes + sha256` manifest（`*-manifest.json`）。\n- 上表为 2026-11-21 最后一次打包结果；zip 元数据含构建时间戳，重跑打包会得到不同的 zip sha256，发布校验以随包 manifest 的逐文件哈希为准。
+- 两包各自带逐文件 `bytes + sha256` manifest（`*-manifest.json`）。上表为当前 `_tmp/artifacts` 的最终复核值；zip 元数据含构建时间戳，重跑打包会得到不同的 zip sha256，发布校验以随包 manifest 的逐文件哈希为准。
 - `-WithoutModels` 现为兼容性别名（输出与默认的应用包一致）；`-WithModels` 仍可产出旧的单 zip 自包含整包（`-full-win64.zip`）。
 - 模型包解压后的目录副本在打包成功后自动删除，避免 `_tmp` 每次多占 1.3 GB。
 - 包内布局、`config.toml`、索引目录约定均未改变，无需重索引。
+
+### 11.7 复核：约 1.9 GB 的 zip 是怎么来的
+
+结论：**模型没有被放进应用包**。1.9 GB 来自早期打包流程按“整棵 staging `Release` 目录”压缩，该目录同时挂着模型与压测索引：
+
+| 部分 | 磁盘大小 | 压缩后的贡献 |
+|---|---|---|
+| `models/`（junction → `_tmp/models`） | 1,351.5 MB | 权重与 ONNX 基本不可压缩，约 1.0 GB |
+| `data/`（2.3 GB 压测索引） | 2,339.7 MB | 索引里是文本/向量，估算压缩后约 0.4–0.5 GB |
+| 顶层 exe/dll | 251.3 MB | 约 0.1 GB |
+| `runtime/` | 18.7 MB | 计入上项 |
+
+合计压缩后约 1.8–1.9 GB，与观察到的 1.9 GB 吻合。当前 `_tmp/artifacts` 只保留两个包：
+
+- 应用包 103,518,389 B（98.72 MB），313 条目，`models/` 与 `data/` 条目数均为 0，唯一根目录 `OmniRepere/`，解包 274.6 MB。
+- 模型包 1,088,732,463 B（1,038.30 MB），71 条目，根为 `models/` + `MODEL_BOM.json` + `MODELS-README.txt`，解包 1,351.5 MB。
+
+防复发守卫（`tools/gui-verify/Package.ps1`）：
+
+- `Assert-ZipLayout`：应用包出现 `models/` 或 `data/` 条目即抛错；模型包必须暴露 `models/` 根。
+- `Assert-ZipSize`：应用包解包 ≤ 700 MB、zip ≤ 300 MB。
+- 构建树生成时 `$skipNames` 已包含 `data`、`staging.env`、`staging-env.ps1`。
+- `Package.ps1 -SelfCheck`：6/6 通过（2026-11-21 复核）。任何 1 GB 级应用包都会在体积上限处被拒绝，无需人工核对。
+
+若需要更小的模型分发粒度，模型包可按车道拆分为「核心包」（bge 22.9 + PP-OCR 15.7 + PicoDet 4.6 + Silero 2.1 + Dolphin ASR 99.6 + tokenizer 0.4 ≈ 145.3 MB 解包，约 111 MB zip）与「视觉包」（CLIP 468.1 + VLM 675.4 ≈ 1,143.5 MB 解包，约 928 MB zip）。是否拆分待定，默认不拆分。
