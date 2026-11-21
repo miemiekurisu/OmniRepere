@@ -342,6 +342,7 @@ fn extract_into_work(
     // undrained pipe deadlocks the child once the OS buffer fills, and null
     // destroys the only record of *why* a command was rejected.
     let stderr_file = std::fs::File::create(&stderr_path).map_err(|_| PipelineError::Io)?;
+    ps_exec::hide_console(&mut command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

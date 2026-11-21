@@ -707,6 +707,104 @@
                     </ScrollViewer>
                 </Grid>
             </PivotItem>
+            <PivotItem Header="模型与推理">
+                <Grid>
+                    <ScrollViewer
+                        VerticalScrollBarVisibility="Auto"
+                        HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="llama-server 启动参数" FontWeight="SemiBold" />
+                            <TextBlock
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="保存后立即生效：后台会结束当前 llama-server 会话，下一次图片或视频分析用新参数启动。只影响运行时资源，不改变索引结构，无需重索引。" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock VerticalAlignment="Center" Text="推理线程数（1 - 8，默认 4）" />
+                                <TextBox
+                                    x:Name="VlmThreadsBox"
+                                    AutomationProperties.AutomationId="VlmThreadsBox"
+                                    AutomationProperties.Name="llama-server 推理线程数"
+                                    Width="120"
+                                    Text="4" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock VerticalAlignment="Center" Text="上下文 token（1024 - 32768，默认 8192）" />
+                                <TextBox
+                                    x:Name="VlmCtxTokensBox"
+                                    AutomationProperties.AutomationId="VlmCtxTokensBox"
+                                    AutomationProperties.Name="llama-server 上下文 token"
+                                    Width="120"
+                                    Text="8192" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock VerticalAlignment="Center" Text="最大生成 token（1 - 128，默认 48）" />
+                                <TextBox
+                                    x:Name="VlmMaxNewTokensBox"
+                                    AutomationProperties.AutomationId="VlmMaxNewTokensBox"
+                                    AutomationProperties.Name="llama-server 最大生成 token"
+                                    Width="120"
+                                    Text="48" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock VerticalAlignment="Center" Text="图像长边像素（128 - 1024，默认 384）" />
+                                <TextBox
+                                    x:Name="VlmImageSideBox"
+                                    AutomationProperties.AutomationId="VlmImageSideBox"
+                                    AutomationProperties.Name="图片分析输入长边像素"
+                                    Width="120"
+                                    Text="384" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock VerticalAlignment="Center" Text="llama-server 路径" />
+                                <TextBox
+                                    x:Name="VlmServerPathBox"
+                                    AutomationProperties.AutomationId="VlmServerPathBox"
+                                    AutomationProperties.Name="llama-server 可执行文件路径"
+                                    Width="480"
+                                    Text="" />
+                            </StackPanel>
+                            <TextBlock
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="路径留空 = 自动探测 model\vlm\llama-server.exe；填写时必须是已存在的普通文件。" />
+                            <Button
+                                x:Name="SaveVlmSettingsButton"
+                                AutomationProperties.AutomationId="SaveVlmSettingsButton"
+                                AutomationProperties.Name="保存 llama-server 启动参数"
+                                HorizontalAlignment="Left"
+                                Content="保存 llama-server 参数"
+                                Click="OnSaveVlmSettingsClick" />
+
+                            <TextBlock Text="模型清单与官方下载" FontWeight="SemiBold" />
+                            <TextBlock
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="仅提供官方页面链接，由系统浏览器打开；本程序不在应用内下载模型。缺失的模型会在上方状态中显示为红灯。" />
+                            <StackPanel x:Name="ModelLinksPanel" Spacing="6" />
+
+                            <TextBlock Text="六通道实时状态" FontWeight="SemiBold" />
+                            <TextBlock
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="只在点击刷新时查询后台，不轮询。绿灯 = 已就绪；红灯 = 已启用但未就绪；灰灯 = 用户主动关闭。" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button
+                                    x:Name="RefreshModelStatusButton"
+                                    AutomationProperties.AutomationId="RefreshModelStatusButton"
+                                    AutomationProperties.Name="刷新模型状态"
+                                    Content="刷新模型状态"
+                                    Click="OnRefreshModelStatusClick" />
+                                <TextBlock
+                                    x:Name="ModelStatusSummaryText"
+                                    AutomationProperties.AutomationId="ModelStatusSummaryText"
+                                    VerticalAlignment="Center"
+                                    Text="尚未读取" />
+                            </StackPanel>
+                            <StackPanel x:Name="ModelStatusPanel" Spacing="6" />
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </PivotItem>
         </Pivot>
 
         <!--

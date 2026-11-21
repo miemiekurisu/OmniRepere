@@ -142,6 +142,8 @@ namespace winrt::OmniRepere::implementation
         void OnRebuildIndexClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSaveAnalysisLanesClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSaveAnalysisPromptClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnSaveVlmSettingsClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnRefreshModelStatusClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceControlClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceRestartClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -187,6 +189,16 @@ namespace winrt::OmniRepere::implementation
         // The prompt box owns its own save button, so a wording change does not have to
         // ride on a lanes write that would restate values the user may not have looked at.
         void SubmitSetCaptionPrompt(std::wstring captionPrompt);
+        // Model tab: llama.cpp sizing rows are runtime, not index structure.  A save retires
+        // the live llama-server child and the next analysis request starts a new one with the
+        // written values, so no rescan is involved.  AutoProbe commits a delete of the path row
+        // so the shipped search order wins again.
+        void SubmitSaveVlmSettings(std::uint32_t threads, std::uint32_t ctxTokens,
+            std::uint32_t maxNewTokens, std::uint32_t imageSide,
+            std::wstring serverPath, bool autoProbe);
+        // Six-channel model status is query-on-click, never polled, so the worker thread only
+        // answers the exact question the operator asked and no idle traffic reaches the daemon.
+        void SubmitRefreshModelStatus();
         void SubmitServiceProbe();
         // Two operator controls: the primary button means start while disconnected and
         // stop while connected; the restart button is only offered while connected and
@@ -199,6 +211,15 @@ namespace winrt::OmniRepere::implementation
         void RenderRoots(std::vector<omni::ipc::RootInfo> const& roots);
         void RenderStatus(std::wstring const& status, bool isError);
         void RenderServiceState(ServiceSnapshot const& snapshot);
+        // Paints the six lanes (bge / ocr / det / clip / vlm / asr) from one answer.  An empty
+        // vector with a non-empty failure renders the failure sentence instead of six zeros,
+        // because a daemon that did not answer is not a daemon with six missing models.
+        void RenderModelStatus(std::vector<omni::ipc::ModelLane> const& lanes,
+            std::wstring const& failure);
+        // Builds the official-download buttons once at construction.  Buttons are created here
+        // rather than in XAML so the catalog stays a plain array LogicProbe can reason about and
+        // the page does not carry eleven hand-maintained blocks.
+        void BuildModelLinks();
         void SetBusy(bool busy);
         HWND OwnerHandle();
         bool PickFolderWithNativeDialog(HWND owner, std::wstring const& title, std::wstring& result,

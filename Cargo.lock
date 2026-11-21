@@ -2282,6 +2282,7 @@ name = "ps-media"
 version = "1.1.0"
 dependencies = [
  "image",
+ "ps-exec",
  "serde_json",
  "symphonia",
 ]

@@ -4843,3 +4843,29 @@ scan expected_total=141280 skipped_total=144
 - 影响：纯 caption 后处理，不改索引结构，无需重索引；已索引的旧 caption 若含片段，可在重分析该条目时自愈。
 - 已 port 与实测（2026-11-21 20:37 CST）：`_tmp\staging\OmniRepere\Release` 二进制重建后，真实照片 `ps.exe reanalyze`
   产出的 caption 不再以 `可辨认的主体与动作：` 开头；staging 旧索引中仍含历史片段的 caption 属旧数据，重分析后自愈。
+
+---
+
+## KI-2026-11-22-01 — `ps.exe stop` 返回成功但三进程未在 40 秒内退出
+
+- 严重性：P2（停止语义不可靠；脚本/运维无法确认后台已收敛，残留进程继续占用 CPU 与磁盘）
+- 发现时间：2026-11-22 04:45 CST
+- 状态：**已记录（未修改）**；本轮 llama.cpp 设置提交不夹带 shutdown 改动。
+- 现象：对 staging 实例执行 `ps.exe stop`（带 staging `config.toml`）返回 `daemon stopping`；
+  等待 40 秒后 `personal-searchd.exe`、`personal-indexd.exe`、`personal-queryd.exe` 三者仍存活，
+  其中 `indexd` 累计 CPU 已达约 156 秒；最终只能 `Stop-Process -Force` 清理。
+  正常路径的 `queryd.log` 应出现 `shutdown request accepted; draining ipc server` 与
+  `personal-queryd stopped`，`daemon.log` 应出现 `background plane exited; sibling stopped`。
+- 影响：用户关闭/停止后可能仍有后台索引；违反“前端关闭 → 后台跟随关闭”的产品约束。
+- 初步定位（待复现确认，不作结论）：
+  - CLI 的 `Stop` 只向主 IPC endpoint 发送 `Request::Shutdown`，返回 `Response::Bye` 即打印成功，
+    不等待进程退出；
+  - 需核对 `-c` 指向的 endpoint 是否与 staging `config.toml` 一致；
+  - 需核对 `queryd` 退出后 launcher 的 `supervise_pair` 是否收敛，以及 `indexd` 的
+    `IndexService::stop()` / `Engine::shutdown_indexers()` 是否在重索引/提交窗口内阻塞。
+- 修复方向：`stop` 改为“发送 Shutdown + 有界等待（例如 10 s）+ 失败返回非零并给出残留 PID”；
+  launcher 监督循环与 indexd drain 增加可观测日志；补真实三进程集成测试。
+- 验收：`stop` 后 10 秒内三进程全部退出、socket 释放、`data` 一致；重复 `stop` 幂等；
+  无残留 `llama-server` 子进程。
+- 复现材料：`_tmp/staging/OmniRepere/Release/data/logs/{daemon,queryd,indexd}.log`；
+  当前 staging 实例（PID 16212/136248/137708/40992）未受影响。

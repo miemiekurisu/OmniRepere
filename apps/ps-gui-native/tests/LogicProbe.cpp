@@ -32,6 +32,7 @@
 #include "insights/ResultRowNavigation.h"
 #include "insights/RenderPacing.h"
 #include "insights/TypeFilter.h"
+#include "insights/VlmRuntimeSettings.h"
 #include "insights/Workspace.h"
 #include "ipc/ProtocolContract.h"
 #include "ipc/SearchClient.h"
@@ -11692,6 +11693,139 @@ namespace omni::diagnostics
             L"prompt.default_text_as_row_needs_delete");
     }
 
+    // llama.cpp sizing panel: the client half of the five `analysis.vlm_*` runtime keys.
+    //
+    // The daemon refuses an out-of-range number rather than clamping it, so the panel has to
+    // make exactly the same decision; otherwise a save would come back changed and look like
+    // a typo was silently rewritten.  These cases pin the shipped ranges, the Rust
+    // `u32::from_str` shapes (leading '+', no sign, no float/exponent/hex/underscore), the
+    // both-sides-of-the-boundary grid, and the server-path preflight.
+    void RunVlmRuntimeSettings()
+    {
+        using insights::ParseVlmInteger;
+        using insights::TrimSettingText;
+        using insights::VlmServerPathDraft;
+
+        CheckCount(insights::MinVlmThreads, 1u, L"vlmruntime.threads_minimum");
+        CheckCount(insights::MaxVlmThreads, 8u, L"vlmruntime.threads_maximum");
+        CheckCount(insights::DefaultVlmThreads, 4u, L"vlmruntime.threads_default");
+        CheckCount(insights::MinVlmCtxTokens, 1024u, L"vlmruntime.ctx_minimum");
+        CheckCount(insights::MaxVlmCtxTokens, 32768u, L"vlmruntime.ctx_maximum");
+        CheckCount(insights::DefaultVlmCtxTokens, 8192u, L"vlmruntime.ctx_default");
+        CheckCount(insights::MinVlmMaxNewTokens, 1u, L"vlmruntime.new_tokens_minimum");
+        CheckCount(insights::MaxVlmMaxNewTokens, 128u, L"vlmruntime.new_tokens_maximum");
+        CheckCount(insights::DefaultVlmMaxNewTokens, 48u, L"vlmruntime.new_tokens_default");
+        CheckCount(insights::MinVlmImageSide, 128u, L"vlmruntime.image_side_minimum");
+        CheckCount(insights::MaxVlmImageSide, 1024u, L"vlmruntime.image_side_maximum");
+        CheckCount(insights::DefaultVlmImageSide, 384u, L"vlmruntime.image_side_default");
+        CheckCount(insights::MaxVlmServerPathChars, 32767u, L"vlmruntime.server_path_capacity");
+
+        auto const threads = [](std::wstring const& text)
+        {
+            return insights::ParseVlmInteger(text, insights::MinVlmThreads,
+                insights::MaxVlmThreads);
+        };
+        auto const ctx = [](std::wstring const& text)
+        {
+            return insights::ParseVlmInteger(text, insights::MinVlmCtxTokens,
+                insights::MaxVlmCtxTokens);
+        };
+        auto const newTokens = [](std::wstring const& text)
+        {
+            return insights::ParseVlmInteger(text, insights::MinVlmMaxNewTokens,
+                insights::MaxVlmMaxNewTokens);
+        };
+        auto const side = [](std::wstring const& text)
+        {
+            return insights::ParseVlmInteger(text, insights::MinVlmImageSide,
+                insights::MaxVlmImageSide);
+        };
+
+        // Leading and trailing Unicode White_Space is what Rust's str::trim removes; the
+        // daemon stores the trimmed value and the worker compares the read-back exactly.
+        CheckEq(TrimSettingText(L"  \t 4 \r\n\u3000"), L"4", L"vlmruntime.trim_edges");
+        CheckEq(TrimSettingText(L"4 5"), L"4 5", L"vlmruntime.trim_keeps_inner_space");
+
+        // Boundary - 1 / boundary / boundary + 1 for every lever.
+        Check(!threads(L"0").has_value(), L"vlmruntime.threads_below_minimum_rejected");
+        Check(threads(L"1").value_or(0u) == 1u, L"vlmruntime.threads_at_minimum");
+        Check(threads(L"8").value_or(0u) == 8u, L"vlmruntime.threads_at_maximum");
+        Check(!threads(L"9").has_value(), L"vlmruntime.threads_above_maximum_rejected");
+        Check(!ctx(L"1023").has_value(), L"vlmruntime.ctx_below_minimum_rejected");
+        Check(ctx(L"1024").value_or(0u) == 1024u, L"vlmruntime.ctx_at_minimum");
+        Check(ctx(L"32768").value_or(0u) == 32768u, L"vlmruntime.ctx_at_maximum");
+        Check(!ctx(L"32769").has_value(), L"vlmruntime.ctx_above_maximum_rejected");
+        Check(!newTokens(L"0").has_value(), L"vlmruntime.new_tokens_below_minimum_rejected");
+        Check(newTokens(L"1").value_or(0u) == 1u, L"vlmruntime.new_tokens_at_minimum");
+        Check(newTokens(L"128").value_or(0u) == 128u, L"vlmruntime.new_tokens_at_maximum");
+        Check(!newTokens(L"129").has_value(), L"vlmruntime.new_tokens_above_maximum_rejected");
+        Check(!side(L"127").has_value(), L"vlmruntime.image_side_below_minimum_rejected");
+        Check(side(L"128").value_or(0u) == 128u, L"vlmruntime.image_side_at_minimum");
+        Check(side(L"1024").value_or(0u) == 1024u, L"vlmruntime.image_side_at_maximum");
+        Check(!side(L"1025").has_value(), L"vlmruntime.image_side_above_maximum_rejected");
+
+        // Rust's u32::from_str accepts a leading '+'; it rejects a sign, floats, exponents,
+        // hex, digit separators, whitespace inside the number and an empty draft.
+        Check(threads(L"+4").value_or(0u) == 4u, L"vlmruntime.leading_plus_is_accepted");
+        Check(threads(L" +8 ").value_or(0u) == 8u, L"vlmruntime.padded_plus_is_accepted");
+        Check(!threads(L"-1").has_value(), L"vlmruntime.negative_rejected");
+        Check(!threads(L"+").has_value(), L"vlmruntime.bare_plus_rejected");
+        Check(!threads(L"4.0").has_value(), L"vlmruntime.float_rejected");
+        Check(!threads(L"1e3").has_value(), L"vlmruntime.exponent_rejected");
+        Check(!threads(L"0x10").has_value(), L"vlmruntime.hex_rejected");
+        Check(!threads(L"1_000").has_value(), L"vlmruntime.underscore_rejected");
+        Check(!threads(L"4 5").has_value(), L"vlmruntime.inner_space_rejected");
+        Check(!threads(L"").has_value(), L"vlmruntime.empty_rejected");
+        Check(!threads(L"   ").has_value(), L"vlmruntime.all_blank_rejected");
+        Check(!threads(L"999999999999999999999999999999").has_value(),
+            L"vlmruntime.overflow_rejected");
+        Check(!threads(L"4294967296").has_value(), L"vlmruntime.u32_overflow_rejected");
+        Check(!threads(L"٤").has_value(), L"vlmruntime.non_ascii_digit_rejected");
+
+        // Server path: blank means "probe the shipped location"; a non-blank value must be an
+        // existing regular file, and the preflight must never throw on a malformed paste.
+        std::wstring normalized;
+        Check(insights::NormalizeVlmServerPath(L"", normalized)
+            == VlmServerPathDraft::AutoProbe, L"vlmruntime.blank_server_path_is_auto_probe");
+        Check(normalized.empty(), L"vlmruntime.blank_server_path_normalizes_empty");
+        Check(insights::NormalizeVlmServerPath(L" \t\r\n\u3000", normalized)
+            == VlmServerPathDraft::AutoProbe, L"vlmruntime.all_blank_server_path_is_auto_probe");
+        Check(insights::NormalizeVlmServerPath(
+                L"_tmp/logicprobe/definitely-missing-llama-server.exe", normalized)
+            == VlmServerPathDraft::MissingFile, L"vlmruntime.missing_server_file_rejected");
+        Check(insights::NormalizeVlmServerPath(L"<>\n\0bad", normalized)
+            == VlmServerPathDraft::MissingFile, L"vlmruntime.malformed_server_path_rejected");
+
+        std::wstring const tooLong(insights::MaxVlmServerPathChars + 1u, L'a');
+        Check(insights::NormalizeVlmServerPath(tooLong, normalized)
+            == VlmServerPathDraft::TooLong, L"vlmruntime.oversized_server_path_rejected");
+
+        // A real file in _tmp proves the accept path and the trimming contract.  The probe
+        // creates and removes only its own file and directory; it never touches the daemon
+        // tree.
+        std::error_code filesystemError;
+        std::filesystem::path const probeDir =
+            std::filesystem::current_path(filesystemError) / L"_tmp" / L"logicprobe" / L"vlmruntime";
+        Check(!filesystemError, L"vlmruntime.probe_directory_base_resolved");
+        std::filesystem::create_directories(probeDir, filesystemError);
+        Check(!filesystemError, L"vlmruntime.probe_directory_created");
+        std::filesystem::path const probeFile = probeDir / L"llama-server.exe";
+        {
+            std::ofstream stream{ probeFile, std::ios::binary | std::ios::trunc };
+            stream << "probe";
+        }
+        Check(std::filesystem::is_regular_file(probeFile, filesystemError),
+            L"vlmruntime.probe_file_created");
+        Check(insights::NormalizeVlmServerPath(L"  " + probeFile.wstring() + L"  ", normalized)
+            == VlmServerPathDraft::Valid, L"vlmruntime.existing_server_file_accepted");
+        CheckEq(normalized, probeFile.wstring(), L"vlmruntime.server_path_is_trimmed");
+        Check(insights::NormalizeVlmServerPath(probeDir.wstring(), normalized)
+            == VlmServerPathDraft::MissingFile, L"vlmruntime.directory_is_not_a_server_file");
+        std::filesystem::remove(probeFile, filesystemError);
+        std::filesystem::remove(probeDir, filesystemError);
+        Check(!filesystemError, L"vlmruntime.probe_artifacts_removed");
+    }
+
     // The result list interleaves three kinds of positions: parent rows from the daemon batch,
     // synthesised copy rows inside an open duplicate group, and rows that name no file at all -
     // the duplicate overflow line plus the blank padding that keeps the preview page height.
@@ -13366,6 +13500,7 @@ namespace omni::diagnostics
         matched = run(L"marquee", RunMarquee) || matched;
         matched = run(L"launchersession", RunLauncherSession) || matched;
         matched = run(L"prompt", RunAnalysisPrompt) || matched;
+        matched = run(L"vlmruntime", RunVlmRuntimeSettings) || matched;
         matched = run(L"rownavigation", RunResultRowNavigation) || matched;
         matched = run(L"resultmenu", RunResultContextMenu) || matched;
         if (arguments.caseName == L"all") {
@@ -13421,6 +13556,7 @@ namespace omni::diagnostics
             RunMarquee();
             RunLauncherSession();
             RunAnalysisPrompt();
+            RunVlmRuntimeSettings();
             RunResultRowNavigation();
             RunResultContextMenu();
             matched = true;

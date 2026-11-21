@@ -56,6 +56,14 @@ namespace omni::insights
             || code == 0x202F || code == 0x205F || code == 0x3000;
     }
 
+    // Neutral alias for the settings panes that trim a scalar row instead of a prompt.  It is
+    // the same predicate, named for its use so a reader does not think a number box carries a
+    // caption policy.
+    inline bool IsSettingBlank(wchar_t code)
+    {
+        return IsCaptionPromptBlank(code);
+    }
+
     // UTF-8 length without encoding.  Mirrors the frame encoder's accounting: a valid
     // surrogate pair is four bytes, an unpaired surrogate is counted as three (its Windows
     // encoding shape) and flagged.

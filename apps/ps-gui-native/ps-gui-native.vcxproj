@@ -187,6 +187,7 @@
     <ClInclude Include="BackgroundService.h" />
     <ClInclude Include="StagingEnvironment.h" />
     <ClInclude Include="insights\SearchMatchHighlight.h" />
+    <ClInclude Include="insights\VlmRuntimeSettings.h" />
     <Midl Include="MainWindow.idl" />
 
     <Midl Include="ResultItem.idl" />

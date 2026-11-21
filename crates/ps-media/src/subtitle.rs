@@ -605,15 +605,15 @@ impl FfmpegSubtitleBackend {
 
     fn spawn_and_cap(&self, video: &Path) -> Result<Vec<u8>, SubtitleError> {
         let video = lexically_normalized(video);
-        let mut child = Command::new(&self.binary)
-            .args(["-v", "quiet", "-i"])
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["-v", "quiet", "-i"])
             .arg(&video)
             .args(["-map", "0:s:0", "-f", "srt", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| SubtitleError::Missing)?;
+            .stderr(Stdio::null());
+        ps_exec::hide_console(&mut cmd);
+        let mut child = cmd.spawn().map_err(|_| SubtitleError::Missing)?;
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();

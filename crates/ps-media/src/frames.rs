@@ -110,11 +110,11 @@ impl FfmpegFrames {
         let max_frames = max_frames.clamp(1, VIDEO_FRAMES_MAX);
         let video = crate::subtitle::lexically_normalized(video);
         let deadline = Instant::now() + self.wall;
-        let mut child = Command::new(&self.binary)
-            // `-skip_frame nokey` is a DECODER option: it must precede
-            // `-i` (ffmpeg 8 rejects it on the output side outright;
-            // older versions only applied it there by leniency).
-            .args(["-v", "error", "-skip_frame", "nokey", "-i"])
+        let mut cmd = Command::new(&self.binary);
+        // `-skip_frame nokey` is a DECODER option: it must precede
+        // `-i` (ffmpeg 8 rejects it on the output side outright;
+        // older versions only applied it there by leniency).
+        cmd.args(["-v", "error", "-skip_frame", "nokey", "-i"])
             .arg(&video)
             .args([
                 "-map",
@@ -133,9 +133,9 @@ impl FfmpegFrames {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| FrameError::Missing)?;
+            .stderr(Stdio::null());
+        ps_exec::hide_console(&mut cmd);
+        let mut child = cmd.spawn().map_err(|_| FrameError::Missing)?;
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill();
             return Err(FrameError::Unreadable);

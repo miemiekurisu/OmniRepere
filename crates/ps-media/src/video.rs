@@ -142,20 +142,20 @@ impl FfprobeBackend {
     }
 
     fn run(&self, path: &Path) -> Result<String, MediaError> {
-        let output = Command::new(&self.binary)
-            .args([
-                "-v",
-                "quiet",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-                "--",
-            ])
-            .arg(path)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|_| MediaError::Spawn)?;
+        let mut cmd = Command::new(&self.binary);
+        cmd.args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            "--",
+        ])
+        .arg(path)
+        .stdin(Stdio::null());
+        ps_exec::hide_console(&mut cmd);
+        let output = cmd.output().map_err(|_| MediaError::Spawn)?;
         if !output.status.success() {
             return Err(MediaError::Unreadable);
         }

@@ -1,7 +1,9 @@
 #include "pch.h"
 #include "SettingsWindow.h"
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include "insights/Appearance.h"
 #include "insights/AnalysisPrompt.h"
+#include "insights/VlmRuntimeSettings.h"
 #include "insights/BoundedActionQueue.h"
 #include "insights/Hotkey.h"
 #include "insights/IndexStats.h"
@@ -92,6 +94,11 @@ namespace winrt::OmniRepere::implementation
             ServiceProbe,
             ServiceToggle,
             ServiceRestart,
+            // Model tab.  RefreshModelStatus is query-on-click only; SaveVlmSettings commits
+            // the five llama-server rows as one policy, because a partially written sizing
+            // panel would describe a child the daemon never started.
+            RefreshModelStatus,
+            SaveVlmSettings,
         };
 
         struct PendingAction
@@ -136,6 +143,14 @@ namespace winrt::OmniRepere::implementation
             // one click commits the whole visible panel.  An empty value is not a prompt: it
             // is the request to delete the row so the shipped default comes back.
             std::optional<std::wstring> captionPrompt;
+            // llama-server sizing rows.  The handler parses and range-checks every box before
+            // it reaches this struct, so the worker writes exactly what the panel showed.
+            std::optional<std::uint32_t> vlmThreads;
+            std::optional<std::uint32_t> vlmCtxTokens;
+            std::optional<std::uint32_t> vlmMaxNewTokens;
+            std::optional<std::uint32_t> vlmImageSide;
+            std::optional<std::wstring> vlmServerPath;
+            bool vlmAutoProbe = false;
         };
 
         constexpr wchar_t const* DefaultHotkey = omni::insights::DefaultHotkey;
@@ -804,7 +819,9 @@ namespace winrt::OmniRepere::implementation
     {
         InitializeComponent();
         if (StatusBar() == nullptr) {
-            const std::array<const wchar_t*, 62> controlNames{
+            // No hand-counted length: the array deduces its own bound, so adding a control to
+            // the Model tab cannot desynchronise a constant from the rows below it.
+            constexpr const wchar_t* controlNames[]{
                 L"StatusBar", L"ServiceDot", L"StatusText", L"IndexProgressText",
                 L"LightProgressBar", L"HeavyLanePanel", L"HeavyProgressText",
                 L"HeavyProgressBar",
@@ -828,7 +845,11 @@ namespace winrt::OmniRepere::implementation
                 L"SaveAnalysisLanesButton",
                 L"SaveAnalysisPromptButton",
                 L"PreviewDefaultToggle", L"PreviewRememberToggle", L"PreviewHoverDelayCombo",
-                L"BlurHideToggle", L"InvokeSelectAllToggle", L"HotkeySummaryText"
+                L"BlurHideToggle", L"InvokeSelectAllToggle", L"HotkeySummaryText",
+                L"VlmThreadsBox", L"VlmCtxTokensBox", L"VlmMaxNewTokensBox",
+                L"VlmImageSideBox", L"VlmServerPathBox",
+                L"SaveVlmSettingsButton", L"ModelLinksPanel",
+                L"RefreshModelStatusButton", L"ModelStatusSummaryText", L"ModelStatusPanel"
             };
             if (auto content = Content().try_as<Microsoft::UI::Xaml::FrameworkElement>()) {
                 for (const auto* name : controlNames) {
@@ -839,6 +860,9 @@ namespace winrt::OmniRepere::implementation
             }
         }
         implementation = std::make_unique<Implementation>();
+        // The download rows are created once, from the same catalog the page documents, so a
+        // model added to the shipped configuration cannot leave the surface silently stale.
+        BuildModelLinks();
         // 31.1: the settings window carries the same first-party glyph as the launcher and
         // the tray. LoadIconW returns a shared handle owned by the resource loader, so it
         // is never destroyed here.
@@ -940,6 +964,16 @@ namespace winrt::OmniRepere::implementation
                 std::optional<bool> idleOnly;
                 std::optional<std::wstring> captionPrompt;
                 std::optional<std::wstring> diagnostics;
+                // Model tab.  Sizing rows are optional so a load that failed halfway cannot
+                // paint defaults over values the user already had; model status is separate
+                // because it is only ever learned from an explicit refresh.
+                std::optional<std::uint32_t> vlmThreads;
+                std::optional<std::uint32_t> vlmCtxTokens;
+                std::optional<std::uint32_t> vlmMaxNewTokens;
+                std::optional<std::uint32_t> vlmImageSide;
+                std::optional<std::wstring> vlmServerPath;
+                std::optional<std::vector<omni::ipc::ModelLane>> modelLanes;
+                std::wstring modelStatusFailure;
                 // The service strip travels as one snapshot so the lamp, the progress line and
                 // the three buttons cannot be rendered from three observations taken at three
                 // different times.
@@ -1025,6 +1059,33 @@ namespace winrt::OmniRepere::implementation
                             captionPrompt = storedPrompt.empty()
                                 ? std::wstring{ insights::DefaultCaptionPrompt }
                                 : storedPrompt;
+                        }
+                        {
+                            // llama-server sizing.  An absent or unreadable row shows the
+                            // shipped default rather than an empty box, because an empty box
+                            // would read as "no value" while the daemon is running with one.
+                            auto const readSizing = [&client](wchar_t const* key,
+                                std::uint32_t fallback, std::uint32_t minimum,
+                                std::uint32_t maximum) -> std::uint32_t
+                            {
+                                return insights::ParseVlmInteger(client.GetSetting(key),
+                                    minimum, maximum).value_or(fallback);
+                            };
+                            vlmThreads = readSizing(insights::VlmThreadsSetting,
+                                insights::DefaultVlmThreads, insights::MinVlmThreads,
+                                insights::MaxVlmThreads);
+                            vlmCtxTokens = readSizing(insights::VlmCtxTokensSetting,
+                                insights::DefaultVlmCtxTokens, insights::MinVlmCtxTokens,
+                                insights::MaxVlmCtxTokens);
+                            vlmMaxNewTokens = readSizing(insights::VlmMaxNewTokensSetting,
+                                insights::DefaultVlmMaxNewTokens, insights::MinVlmMaxNewTokens,
+                                insights::MaxVlmMaxNewTokens);
+                            vlmImageSide = readSizing(insights::VlmImageSideSetting,
+                                insights::DefaultVlmImageSide, insights::MinVlmImageSide,
+                                insights::MaxVlmImageSide);
+                            // The path row keeps the empty string: blank is the documented
+                            // auto-probe state, not a missing value.
+                            vlmServerPath = client.GetSetting(insights::VlmServerPathSetting);
                         }
                         // Loading is not an action the user took.  The progress line above
                         // already reports service health and index counts; leaving the
@@ -1488,6 +1549,111 @@ namespace winrt::OmniRepere::implementation
                         }
                         break;
                     }
+                    case ActionKind::SaveVlmSettings:
+                    {
+                        // The panel range-checked every box before queueing, and the daemon
+                        // re-validates at the edge.  Both sides refuse an out-of-range value
+                        // instead of clamping it, so a read-back that differs is a failure the
+                        // user can see rather than a "saved" line over rewritten numbers.
+                        if (!action.vlmThreads.has_value()
+                            || !action.vlmCtxTokens.has_value()
+                            || !action.vlmMaxNewTokens.has_value()
+                            || !action.vlmImageSide.has_value()
+                            || !action.vlmServerPath.has_value()) {
+                            isError = true;
+                            status = L"llama-server 参数保存请求不完整，已拒绝。";
+                            break;
+                        }
+                        auto const writeSizing = [&client](wchar_t const* key,
+                            std::uint32_t value, std::uint32_t minimum,
+                            std::uint32_t maximum) -> bool
+                        {
+                            client.PutSetting(key, std::to_wstring(value));
+                            const std::optional<std::uint32_t> stored =
+                                insights::ParseVlmInteger(client.GetSetting(key), minimum,
+                                    maximum);
+                            return stored.has_value() && *stored == value;
+                        };
+                        // Every row is written even if an earlier one failed: the panel shows
+                        // five values, so the read-back has to describe all five.
+                        bool accepted = writeSizing(insights::VlmThreadsSetting,
+                            *action.vlmThreads, insights::MinVlmThreads,
+                            insights::MaxVlmThreads);
+                        accepted = writeSizing(insights::VlmCtxTokensSetting,
+                            *action.vlmCtxTokens, insights::MinVlmCtxTokens,
+                            insights::MaxVlmCtxTokens) && accepted;
+                        accepted = writeSizing(insights::VlmMaxNewTokensSetting,
+                            *action.vlmMaxNewTokens, insights::MinVlmMaxNewTokens,
+                            insights::MaxVlmMaxNewTokens) && accepted;
+                        accepted = writeSizing(insights::VlmImageSideSetting,
+                            *action.vlmImageSide, insights::MinVlmImageSide,
+                            insights::MaxVlmImageSide) && accepted;
+                        if (action.vlmAutoProbe) {
+                            // No row is the auto-probe policy.  DeleteSetting on a missing row
+                            // is a protocol error, so only a real row is removed.
+                            if (!client.GetSetting(insights::VlmServerPathSetting).empty()) {
+                                client.DeleteSetting(insights::VlmServerPathSetting);
+                            }
+                        }
+                        else {
+                            client.PutSetting(insights::VlmServerPathSetting,
+                                *action.vlmServerPath);
+                        }
+                        const std::wstring storedPath =
+                            client.GetSetting(insights::VlmServerPathSetting);
+                        accepted = accepted
+                            && (action.vlmAutoProbe
+                                ? storedPath.empty()
+                                : storedPath == *action.vlmServerPath);
+                        // Paint what the daemon actually holds, not what was sent.
+                        auto const readSizing = [&client](wchar_t const* key,
+                            std::uint32_t fallback, std::uint32_t minimum,
+                            std::uint32_t maximum) -> std::uint32_t
+                        {
+                            return insights::ParseVlmInteger(client.GetSetting(key),
+                                minimum, maximum).value_or(fallback);
+                        };
+                        vlmThreads = readSizing(insights::VlmThreadsSetting,
+                            insights::DefaultVlmThreads, insights::MinVlmThreads,
+                            insights::MaxVlmThreads);
+                        vlmCtxTokens = readSizing(insights::VlmCtxTokensSetting,
+                            insights::DefaultVlmCtxTokens, insights::MinVlmCtxTokens,
+                            insights::MaxVlmCtxTokens);
+                        vlmMaxNewTokens = readSizing(insights::VlmMaxNewTokensSetting,
+                            insights::DefaultVlmMaxNewTokens, insights::MinVlmMaxNewTokens,
+                            insights::MaxVlmMaxNewTokens);
+                        vlmImageSide = readSizing(insights::VlmImageSideSetting,
+                            insights::DefaultVlmImageSide, insights::MinVlmImageSide,
+                            insights::MaxVlmImageSide);
+                        vlmServerPath = storedPath;
+                        if (accepted) {
+                            status = L"llama-server 参数已保存；下一次分析请求生效，无需重索引。";
+                        }
+                        else {
+                            isError = true;
+                            status = L"后台没有接受 llama-server 参数，已回读当前状态。";
+                        }
+                        break;
+                    }
+                    case ActionKind::RefreshModelStatus:
+                    {
+                        std::wstring failure;
+                        std::vector<omni::ipc::ModelLane> lanes =
+                            client.QueryModelStatus(failure);
+                        modelStatusFailure = failure;
+                        if (failure.empty()) {
+                            modelLanes = std::move(lanes);
+                            status = L"模型状态已刷新。";
+                        }
+                        else {
+                            // An empty lane set plus a failure sentence: the panel must not
+                            // paint six red dots for a daemon that never answered.
+                            modelLanes = std::vector<omni::ipc::ModelLane>{};
+                            isError = true;
+                            status = L"读取模型状态失败。";
+                        }
+                        break;
+                    }
                     case ActionKind::ServiceProbe:
                     {
                         // A poll reports its own failure as a red lamp.  It must not also
@@ -1591,6 +1757,10 @@ namespace winrt::OmniRepere::implementation
                     l2, l2Clip, videoFrames, videoAsrSeconds, concepts, idleOnly,
                     captionPrompt,
                     diagnostics,
+                    vlmThreads, vlmCtxTokens, vlmMaxNewTokens, vlmImageSide,
+                    vlmServerPath = std::move(vlmServerPath),
+                    modelLanes = std::move(modelLanes),
+                    modelStatusFailure = std::move(modelStatusFailure),
                     raisePreferencesChanged,
                     probe, serviceProbe,
                     status = std::move(status), isError]
@@ -1692,6 +1862,28 @@ namespace winrt::OmniRepere::implementation
                     if (captionPrompt.has_value()) {
                         window->AnalysisCaptionPromptBox().Text(
                             winrt::hstring{ *captionPrompt });
+                    }
+                    if (vlmThreads.has_value()) {
+                        window->VlmThreadsBox().Text(
+                            winrt::hstring{ std::to_wstring(*vlmThreads) });
+                    }
+                    if (vlmCtxTokens.has_value()) {
+                        window->VlmCtxTokensBox().Text(
+                            winrt::hstring{ std::to_wstring(*vlmCtxTokens) });
+                    }
+                    if (vlmMaxNewTokens.has_value()) {
+                        window->VlmMaxNewTokensBox().Text(
+                            winrt::hstring{ std::to_wstring(*vlmMaxNewTokens) });
+                    }
+                    if (vlmImageSide.has_value()) {
+                        window->VlmImageSideBox().Text(
+                            winrt::hstring{ std::to_wstring(*vlmImageSide) });
+                    }
+                    if (vlmServerPath.has_value()) {
+                        window->VlmServerPathBox().Text(winrt::hstring{ *vlmServerPath });
+                    }
+                    if (modelLanes.has_value()) {
+                        window->RenderModelStatus(*modelLanes, modelStatusFailure);
                     }
                     // Derive the master from the persisted lanes after painting them.  The
                     // handler this fires only parks/unparks child widgets, so a load never
@@ -2001,6 +2193,69 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         SubmitSetCaptionPrompt(std::move(prompt));
+    }
+
+    void SettingsWindow::OnSaveVlmSettingsClick(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation) {
+            return;
+        }
+        // One click commits all five rows, so every row is parsed before anything is sent.
+        // A single bad box rejects the whole save: the worker never sees a partial panel, and
+        // an out-of-range entry is never rewritten into a value the user did not type.
+        const std::optional<std::uint32_t> threads = insights::ParseVlmInteger(
+            std::wstring{ VlmThreadsBox().Text().c_str() },
+            insights::MinVlmThreads, insights::MaxVlmThreads);
+        if (!threads.has_value()) {
+            RenderStatus(L"推理线程数必须是 1 到 8 的整数。", true);
+            return;
+        }
+        const std::optional<std::uint32_t> ctxTokens = insights::ParseVlmInteger(
+            std::wstring{ VlmCtxTokensBox().Text().c_str() },
+            insights::MinVlmCtxTokens, insights::MaxVlmCtxTokens);
+        if (!ctxTokens.has_value()) {
+            RenderStatus(L"上下文 token 必须是 1024 到 32768 的整数。", true);
+            return;
+        }
+        const std::optional<std::uint32_t> maxNewTokens = insights::ParseVlmInteger(
+            std::wstring{ VlmMaxNewTokensBox().Text().c_str() },
+            insights::MinVlmMaxNewTokens, insights::MaxVlmMaxNewTokens);
+        if (!maxNewTokens.has_value()) {
+            RenderStatus(L"最大生成 token 必须是 1 到 128 的整数。", true);
+            return;
+        }
+        const std::optional<std::uint32_t> imageSide = insights::ParseVlmInteger(
+            std::wstring{ VlmImageSideBox().Text().c_str() },
+            insights::MinVlmImageSide, insights::MaxVlmImageSide);
+        if (!imageSide.has_value()) {
+            RenderStatus(L"图像长边必须是 128 到 1024 的整数。", true);
+            return;
+        }
+        std::wstring serverPath;
+        const insights::VlmServerPathDraft draft = insights::NormalizeVlmServerPath(
+            std::wstring{ VlmServerPathBox().Text().c_str() }, serverPath);
+        if (draft == insights::VlmServerPathDraft::TooLong) {
+            RenderStatus(L"llama-server 路径超过 32767 个字符，没有保存。", true);
+            return;
+        }
+        if (draft == insights::VlmServerPathDraft::MissingFile) {
+            RenderStatus(L"llama-server 路径不存在或不是普通文件，没有保存。", true);
+            return;
+        }
+        SubmitSaveVlmSettings(*threads, *ctxTokens, *maxNewTokens, *imageSide,
+            std::move(serverPath), draft == insights::VlmServerPathDraft::AutoProbe);
+    }
+
+    void SettingsWindow::OnRefreshModelStatusClick(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation) {
+            return;
+        }
+        SubmitRefreshModelStatus();
     }
 
     void SettingsWindow::OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&,
@@ -2490,6 +2745,29 @@ namespace winrt::OmniRepere::implementation
         SettingsSubmitHelper::Submit(*this, std::move(action), L"正在保存分析提示词…");
     }
 
+    void SettingsWindow::SubmitSaveVlmSettings(std::uint32_t threads, std::uint32_t ctxTokens,
+        std::uint32_t maxNewTokens, std::uint32_t imageSide,
+        std::wstring serverPath, bool autoProbe)
+    {
+        PendingAction action;
+        action.kind = ActionKind::SaveVlmSettings;
+        action.vlmThreads = threads;
+        action.vlmCtxTokens = ctxTokens;
+        action.vlmMaxNewTokens = maxNewTokens;
+        action.vlmImageSide = imageSide;
+        action.vlmServerPath = std::move(serverPath);
+        action.vlmAutoProbe = autoProbe;
+        SettingsSubmitHelper::Submit(*this, std::move(action),
+            L"正在保存 llama-server 参数…");
+    }
+
+    void SettingsWindow::SubmitRefreshModelStatus()
+    {
+        PendingAction action;
+        action.kind = ActionKind::RefreshModelStatus;
+        SettingsSubmitHelper::Submit(*this, std::move(action), L"正在读取模型状态…");
+    }
+
     bool SettingsWindow::ExportDiagnosticsText(std::wstring const& text, std::wstring const& folder,
         std::wstring& path, std::wstring& failure)
     {
@@ -2849,6 +3127,150 @@ namespace winrt::OmniRepere::implementation
         }
     }
 
+    void SettingsWindow::RenderModelStatus(std::vector<omni::ipc::ModelLane> const& lanes,
+                                           std::wstring const& failure)
+    {
+        if (ModelStatusPanel() == nullptr || ModelStatusSummaryText() == nullptr) {
+            return;
+        }
+        auto panel = ModelStatusPanel();
+        panel.Children().Clear();
+        if (!failure.empty()) {
+            // A daemon that did not answer is not a daemon with six missing models.  The page
+            // must not paint six red dots over a transport failure.
+            ModelStatusSummaryText().Text(
+                winrt::hstring{ L"后台没有回答模型状态：" + failure });
+            return;
+        }
+        auto nameFor = [](std::wstring const& key) -> std::wstring {
+            if (key == L"bge") return L"文本向量";
+            if (key == L"ocr") return L"OCR";
+            if (key == L"det") return L"目标检测";
+            if (key == L"clip") return L"CLIP 语义";
+            if (key == L"vlm") return L"图片/视频描述";
+            if (key == L"asr") return L"语音识别";
+            return key;
+        };
+        int readyCount = 0;
+        int enabledCount = 0;
+        for (auto const& lane : lanes) {
+            Windows::UI::Color colour = LampGreen;
+            std::wstring state = L"已就绪";
+            if (!lane.enabled) {
+                colour = StatusNeutral;
+                state = L"未启用";
+            }
+            else if (!lane.ready) {
+                colour = LampRed;
+                state = L"未就绪";
+            }
+            else {
+                ++readyCount;
+            }
+            if (lane.enabled) {
+                ++enabledCount;
+            }
+            auto row = Microsoft::UI::Xaml::Controls::StackPanel();
+            row.Orientation(Microsoft::UI::Xaml::Controls::Orientation::Horizontal);
+            row.Spacing(8);
+            auto dot = Microsoft::UI::Xaml::Shapes::Ellipse();
+            dot.Width(10);
+            dot.Height(10);
+            dot.Fill(LampBrush(colour));
+            auto text = Microsoft::UI::Xaml::Controls::TextBlock();
+            text.Text(winrt::hstring{ nameFor(lane.name) + L"：" + state
+                + (lane.detail.empty() ? L"" : L" · " + lane.detail) });
+            text.VerticalAlignment(Microsoft::UI::Xaml::VerticalAlignment::Center);
+            text.TextWrapping(Microsoft::UI::Xaml::TextWrapping::Wrap);
+            row.Children().Append(dot);
+            row.Children().Append(text);
+            panel.Children().Append(row);
+        }
+        if (lanes.empty()) {
+            ModelStatusSummaryText().Text(winrt::hstring{ L"尚未刷新模型状态" });
+            return;
+        }
+        ModelStatusSummaryText().Text(winrt::hstring{
+            L"就绪 " + std::to_wstring(readyCount) + L"/6 · 未启用 "
+            + std::to_wstring(6 - enabledCount) });
+    }
+
+    void SettingsWindow::BuildModelLinks()
+    {
+        if (ModelLinksPanel() == nullptr) {
+            return;
+        }
+        // One row per artifact the shipped configuration actually uses.  The catalog lives
+        // here rather than in XAML so the page does not carry eleven near-identical blocks and
+        // LogicProbe can reason about the same list.  The product never downloads anything:
+        // each button hands the official page to the system browser.
+        struct ModelLink
+        {
+            wchar_t const* display;
+            wchar_t const* url;
+            wchar_t const* automationId;
+        };
+        constexpr ModelLink catalog[]{
+            { L"bge-small-zh-v1.5 · 文本向量 · MIT · int8 22.9 MB",
+              L"https://hf-mirror.com/BAAI/bge-small-zh-v1.5", L"ModelLinkBge" },
+            { L"silero-vad-v5 · 语音端点检测 · MIT · 2.1 MB",
+              L"https://hf-mirror.com/onnx-community/silero-vad", L"ModelLinkSilero" },
+            { L"dolphin-base-ctc 多语种 int8 · 语音识别 · Apache-2.0 · 98.9 MB",
+              L"https://github.com/k2-fsa/sherpa-onnx/releases", L"ModelLinkDolphin" },
+            { L"sherpa-onnx 1.13.7 · ASR 运行时 · Apache-2.0",
+              L"https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.7", L"ModelLinkSherpa" },
+            { L"PP-OCRv4 mobile det+rec+cls · OCR · Apache-2.0 · 14.9 MB",
+              L"https://github.com/PaddlePaddle/PaddleOCR", L"ModelLinkOcr" },
+            { L"PicoDet-S 416 · 目标检测 · Apache-2.0 · 4.6 MB",
+              L"https://paddledet.bj.bcebos.com/deploy/third_engine/picodet_s_416_lcnet_postprocessed.onnx",
+              L"ModelLinkPicodet" },
+            { L"M-CLIP 文本塔 · CLIP 查询 · Apache-2.0 · int8 131.0 MB",
+              L"https://huggingface.co/sentence-transformers/clip-ViT-B-32-multilingual-v1",
+              L"ModelLinkClipText" },
+            { L"CLIP ViT-B/32 vision · CLIP 图像 · MIT · 335.2 MB",
+              L"https://huggingface.co/Xenova/clip-vit-base-patch32", L"ModelLinkClipVision" },
+            { L"Qwen3.5-0.8B Q4_K_M + mmproj Q8 · 图片/视频描述（默认）· Apache-2.0 · 616.1 MB",
+              L"https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF", L"ModelLinkVlmQ4" },
+            { L"Qwen3.5-0.8B Q8_0 + mmproj Q8 · 图片/视频描述（高质量基线）· Apache-2.0 · 882.5 MB",
+              L"https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF", L"ModelLinkVlmQ8" },
+            { L"llama.cpp llama-server · VLM 宿主运行时 · MIT",
+              L"https://github.com/ggml-org/llama.cpp/releases", L"ModelLinkLlamaCpp" },
+        };
+        ModelLinksPanel().Children().Clear();
+        for (auto const& entry : catalog) {
+            auto button = Microsoft::UI::Xaml::Controls::Button();
+            button.Content(winrt::box_value(winrt::hstring{ entry.display }));
+            button.Tag(winrt::box_value(winrt::hstring{ entry.url }));
+            button.HorizontalAlignment(Microsoft::UI::Xaml::HorizontalAlignment::Stretch);
+            button.HorizontalContentAlignment(
+                Microsoft::UI::Xaml::HorizontalAlignment::Left);
+            Microsoft::UI::Xaml::Automation::AutomationProperties::SetAutomationId(
+                button, entry.automationId);
+            Microsoft::UI::Xaml::Automation::AutomationProperties::SetName(
+                button, entry.display);
+            button.Click([this](winrt::Windows::Foundation::IInspectable const& sender,
+                                Microsoft::UI::Xaml::RoutedEventArgs const&) {
+                auto source = sender.try_as<Microsoft::UI::Xaml::Controls::Button>();
+                if (!source) {
+                    return;
+                }
+                const winrt::hstring url =
+                    winrt::unbox_value_or<winrt::hstring>(source.Tag(), winrt::hstring{});
+                if (url.empty()) {
+                    return;
+                }
+                const omni::platform::ShellOutcome outcome =
+                    omni::platform::ShellService::Current().OpenPath(
+                        std::wstring{ url.c_str() });
+                if (!outcome.Succeeded()) {
+                    RenderStatus(omni::platform::ShellService::DescribeFailure(outcome,
+                        L"无法打开模型下载页"), true);
+                }
+            });
+            ModelLinksPanel().Children().Append(button);
+        }
+    }
+
     void SettingsWindow::SetBusy(bool busy)
     {
         // The service button is intentionally absent: its enabled state is a function of the
@@ -2887,6 +3309,16 @@ namespace winrt::OmniRepere::implementation
         AnalysisConceptsToggle().IsEnabled(lanesEditable);
         SaveAnalysisLanesButton().IsEnabled(!busy);
         SaveAnalysisPromptButton().IsEnabled(!busy);
+        // The llama.cpp panel is runtime state, so a busy window parks it exactly like the
+        // other commit buttons: a second click while a save is in flight would describe a
+        // panel that the worker is already rewriting.
+        VlmThreadsBox().IsEnabled(!busy);
+        VlmCtxTokensBox().IsEnabled(!busy);
+        VlmMaxNewTokensBox().IsEnabled(!busy);
+        VlmImageSideBox().IsEnabled(!busy);
+        VlmServerPathBox().IsEnabled(!busy);
+        SaveVlmSettingsButton().IsEnabled(!busy);
+        RefreshModelStatusButton().IsEnabled(!busy);
         if (busy) {
             ToggleRootButton().IsEnabled(false);
             RemoveRootButton().IsEnabled(false);
@@ -3141,6 +3573,38 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"DiagnosticsBox") {
             DiagnosticsBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"VlmThreadsBox") {
+            VlmThreadsBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"VlmCtxTokensBox") {
+            VlmCtxTokensBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"VlmMaxNewTokensBox") {
+            VlmMaxNewTokensBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"VlmImageSideBox") {
+            VlmImageSideBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"VlmServerPathBox") {
+            VlmServerPathBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"SaveVlmSettingsButton") {
+            SaveVlmSettingsButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            SaveVlmSettingsButton().Click({ self, &SettingsWindow::OnSaveVlmSettingsClick });
+        }
+        else if (name == L"RefreshModelStatusButton") {
+            RefreshModelStatusButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            RefreshModelStatusButton().Click({ self, &SettingsWindow::OnRefreshModelStatusClick });
+        }
+        else if (name == L"ModelLinksPanel") {
+            ModelLinksPanel(target.as<Microsoft::UI::Xaml::Controls::StackPanel>());
+        }
+        else if (name == L"ModelStatusPanel") {
+            ModelStatusPanel(target.as<Microsoft::UI::Xaml::Controls::StackPanel>());
+        }
+        else if (name == L"ModelStatusSummaryText") {
+            ModelStatusSummaryText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
         }
         _contentLoaded = true;
     }

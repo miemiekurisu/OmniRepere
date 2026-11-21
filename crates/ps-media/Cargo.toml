@@ -8,6 +8,7 @@ license.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 symphonia.workspace = true
 serde_json.workspace = true
+ps-exec.workspace = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

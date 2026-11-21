@@ -1184,6 +1184,63 @@ pub struct ModelPlane {
 /// (ModelPool discipline); describes serialize behind the mutex.
 pub type VlmSession = Arc<std::sync::Mutex<Box<dyn ps_model::vlm::VlmDescriber + Send>>>;
 
+/// Live `llama-server` sizing shared by every `VlmPlane` of one engine.
+///
+/// Persisted under the `analysis.vlm_*` business keys and editable from the
+/// settings window. Values are validated at the edge (settings save) and
+/// clamped again by `LlamaServerConfig::validate` before a child spawns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VlmRuntimeConfig {
+    pub threads: u32,
+    pub ctx_tokens: u32,
+    pub max_new_tokens: u32,
+    pub image_side: u32,
+    pub server_path: Option<PathBuf>,
+}
+
+impl Default for VlmRuntimeConfig {
+    fn default() -> Self {
+        let tuned = ps_model::vlm::LlamaServerConfig::default();
+        Self {
+            threads: tuned.threads,
+            ctx_tokens: tuned.ctx_tokens,
+            max_new_tokens: tuned.max_new_tokens,
+            image_side: crate::indexer::L2_JPEG_MAX_SIDE,
+            server_path: None,
+        }
+    }
+}
+
+impl VlmRuntimeConfig {
+    /// Process-level fallback used only when no persisted row exists (or a
+    /// stored row is malformed). The env levers stay available for bench
+    /// arms, but the persisted setting always wins at load time.
+    fn from_env() -> Self {
+        let mut cfg = Self::default();
+        cfg.threads = vlm_resolve_lever(
+            std::env::var("PS_VLM_THREADS").ok().as_deref(),
+            cfg.threads,
+            1,
+            ps_model::vlm::MAX_SERVER_THREADS,
+        );
+        cfg.ctx_tokens = vlm_resolve_lever(
+            std::env::var("PS_VLM_CTX_TOKENS").ok().as_deref(),
+            cfg.ctx_tokens,
+            ps_model::vlm::MIN_CTX_TOKENS,
+            ps_model::vlm::MAX_CTX_TOKENS,
+        );
+        cfg.max_new_tokens = vlm_resolve_lever(
+            std::env::var("PS_VLM_MAX_NEW_TOKENS").ok().as_deref(),
+            cfg.max_new_tokens,
+            1,
+            ps_model::vlm::MAX_NEW_TOKENS_CAP,
+        );
+        cfg.image_side =
+            resolve_caption_input_side(std::env::var("PS_VLM_IMAGE_SIDE").ok().as_deref());
+        cfg
+    }
+}
+
 /// Lazily-spawned serialized VLM session plane. One subprocess engine per
 /// engine (ModelPool discipline); describes serialize behind the inner
 /// mutex; the spawn attempt happens once per engine lifetime.
@@ -1192,9 +1249,14 @@ pub struct VlmPlane {
     session: std::sync::Mutex<Option<VlmSession>>,
     spawn_attempted: AtomicBool,
     data_dir: PathBuf,
-    /// Resolved once per engine: long edge of the JPEG handed to the caption
-    /// model ([`MIN_CAPTION_INPUT_SIDE`]..=[`MAX_CAPTION_INPUT_SIDE`]).
-    caption_input_side: u32,
+    /// Live `llama-server` sizing. Shared with the owning `Engine`, which
+    /// swaps it from the settings path and bumps `epoch`.
+    runtime: Arc<RwLock<VlmRuntimeConfig>>,
+    /// Monotone settings epoch. A child spawned under an older epoch is
+    /// retired before it can answer the next request.
+    epoch: Arc<AtomicU64>,
+    /// Epoch the live session was spawned under; `u64::MAX` = no session.
+    session_epoch: AtomicU64,
 }
 
 impl Default for VlmPlane {
@@ -1224,14 +1286,31 @@ impl VlmPlane {
     /// when no explicit model-root environment variable is present.
     #[must_use]
     pub fn with_gate_at(enabled: Arc<AtomicBool>, data_dir: PathBuf) -> Self {
+        Self::with_gate_at_config(
+            enabled,
+            data_dir,
+            Arc::new(RwLock::new(VlmRuntimeConfig::from_env())),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    /// Builds a plane bound to the engine-owned runtime sizing, so a
+    /// settings save reaches every plane without re-opening the engine.
+    #[must_use]
+    pub fn with_gate_at_config(
+        enabled: Arc<AtomicBool>,
+        data_dir: PathBuf,
+        runtime: Arc<RwLock<VlmRuntimeConfig>>,
+        epoch: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             enabled,
             session: std::sync::Mutex::new(None),
             spawn_attempted: AtomicBool::new(false),
             data_dir,
-            caption_input_side: resolve_caption_input_side(
-                std::env::var("PS_VLM_IMAGE_SIDE").ok().as_deref(),
-            ),
+            runtime,
+            epoch,
+            session_epoch: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -1266,15 +1345,20 @@ impl VlmPlane {
             describer.stop();
         }
         tracing::info!(had_session, "vlm session stop requested (idempotent)");
+        self.session_epoch.store(u64::MAX, Ordering::SeqCst);
         self.spawn_attempted.store(false, Ordering::SeqCst);
     }
 
     /// Long edge (px) of the caption-model input. Bench/operator lever
-    /// `PS_VLM_IMAGE_SIDE`; the elected default is 384px (ADR-MODEL-005
-    /// section 6g, same-batch 384-vs-336 A/B, p=0.0129).
+    /// persisted as `analysis.vlm_image_side` (fallback `PS_VLM_IMAGE_SIDE`);
+    /// the elected default is 384px (ADR-MODEL-005 section 6g, same-batch
+    /// 384-vs-336 A/B, p=0.0129).
     #[must_use]
     pub fn caption_input_side(&self) -> u32 {
-        self.caption_input_side
+        self.runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .image_side
     }
 
     fn is_enabled(&self) -> bool {
@@ -1288,6 +1372,13 @@ impl VlmPlane {
     pub fn session(&self) -> Option<VlmSession> {
         if !self.is_enabled() {
             return None;
+        }
+        // A settings save bumps the epoch; retire a child spawned under the
+        // old parameters before it can answer the next request.
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let live_epoch = self.session_epoch.load(Ordering::Acquire);
+        if live_epoch != u64::MAX && live_epoch != epoch {
+            self.stop_session();
         }
         if let Some(live) = self
             .session
@@ -1315,7 +1406,12 @@ impl VlmPlane {
         }
         self.spawn_attempted
             .store(true, std::sync::atomic::Ordering::Release);
-        match open_vlm_session(&self.data_dir) {
+        let runtime = self
+            .runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match open_vlm_session(&self.data_dir, &runtime) {
             Some(describer) => {
                 tracing::info!(
                     engine = describer.engine_name(),
@@ -1324,6 +1420,7 @@ impl VlmPlane {
                 );
                 let arc: VlmSession = Arc::new(std::sync::Mutex::new(describer));
                 *guard = Some(Arc::clone(&arc));
+                self.session_epoch.store(epoch, Ordering::Release);
                 Some(arc)
             }
             None => {
@@ -1402,7 +1499,14 @@ fn resolve_caption_input_side(raw: Option<&str>) -> u32 {
 /// caller (`VlmPlane::session`) already checked the shared gate; then
 /// artifact resolution:
 /// `PS_L2_MODEL_DIR` first, else `model/vlm` under the artifact root.
-fn open_vlm_session(data_dir: &Path) -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
+///
+/// `runtime` carries the operator-editable `llama-server` sizing
+/// (`analysis.vlm_*` keys). An explicit `server_path` replaces only the
+/// executable; the GGUF pair keeps resolving from the artifact dir.
+fn open_vlm_session(
+    data_dir: &Path,
+    runtime: &VlmRuntimeConfig,
+) -> Option<Box<dyn ps_model::vlm::VlmDescriber + Send>> {
     // Test stub wins and takes over the engine slot; a cell swap is
     // exact-once (set None back so a second engine in this process gets
     // its own resolution path).
@@ -1414,42 +1518,39 @@ fn open_vlm_session(data_dir: &Path) -> Option<Box<dyn ps_model::vlm::VlmDescrib
         return Some(stub);
     }
     let dir = vlm_artifact_dir(data_dir);
-    // Layout tolerance: llama-server may live at the dir root or under a
-    // bin/ subdir (upstream release bundles both shapes).
-    let exe_names: [&str; 2] = if cfg!(windows) {
-        ["llama-server.exe", "bin/llama-server.exe"]
-    } else {
-        ["llama-server", "bin/llama-server"]
+    let exe = match runtime.server_path.as_deref() {
+        Some(path) if path.is_file() => path.to_path_buf(),
+        Some(path) => {
+            eprintln!(
+                "warn: configured llama-server path unusable: {}; caption lane disabled",
+                path.display()
+            );
+            return None;
+        }
+        None => {
+            // Layout tolerance: llama-server may live at the dir root or
+            // under a bin/ subdir (upstream release bundles both shapes).
+            let exe_names: [&str; 2] = if cfg!(windows) {
+                ["llama-server.exe", "bin/llama-server.exe"]
+            } else {
+                ["llama-server", "bin/llama-server"]
+            };
+            exe_names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|candidate| candidate.is_file())?
+        }
     };
-    let exe = exe_names
-        .iter()
-        .map(|name| dir.join(name))
-        .find(|candidate| candidate.is_file())?;
     // Elected weights (ADR-MODEL-005 §6g): Qwen3.5-0.8B Q4_K_M + mmproj Q8_0.
     // The historical Q8_0 pair and any bench arm stay resolvable, so the lane
     // never hard-codes a filename that a measured swap would have to edit.
     let (model, mmproj) = read_gguf_pair(&dir)?;
-    // Lane sizing levers (bounded, clamped): the elected defaults stay in
-    // force unless the operator raises them for a measured reason.
+    // Lane sizing: already validated when persisted; the config constructor
+    // seeds the same defaults from the legacy env levers.
     let tuned = ps_model::vlm::LlamaServerConfig::default();
-    let threads = vlm_resolve_lever(
-        std::env::var("PS_VLM_THREADS").ok().as_deref(),
-        tuned.threads,
-        1,
-        ps_model::vlm::MAX_SERVER_THREADS,
-    );
-    let ctx_tokens = vlm_resolve_lever(
-        std::env::var("PS_VLM_CTX_TOKENS").ok().as_deref(),
-        tuned.ctx_tokens,
-        ps_model::vlm::MIN_CTX_TOKENS,
-        ps_model::vlm::MAX_CTX_TOKENS,
-    );
-    let max_new_tokens = vlm_resolve_lever(
-        std::env::var("PS_VLM_MAX_NEW_TOKENS").ok().as_deref(),
-        tuned.max_new_tokens,
-        1,
-        ps_model::vlm::MAX_NEW_TOKENS_CAP,
-    );
+    let threads = runtime.threads;
+    let ctx_tokens = runtime.ctx_tokens;
+    let max_new_tokens = runtime.max_new_tokens;
     // Arm identity in the log: a model A/B is only auditable if the run says
     // which weights answered (stems captured before the paths move).
     let arm = model
@@ -1468,7 +1569,8 @@ fn open_vlm_session(data_dir: &Path) -> Option<Box<dyn ps_model::vlm::VlmDescrib
     match ps_model::vlm::open_vlm(ps_model::vlm::VlmEngineKind::LlamaServer(cfg)) {
         Ok(describer) => {
             eprintln!(
-                "info: l2 deep vision engine opened (arm={arm} ctx={ctx_tokens} threads={threads} new_tokens={max_new_tokens})"
+                "info: l2 deep vision engine opened (arm={arm} ctx={ctx_tokens} threads={threads} new_tokens={max_new_tokens} side={})",
+                runtime.image_side
             );
             Some(describer)
         }
@@ -1862,6 +1964,12 @@ pub struct Engine {
     /// `Arc<String>` is swapped under the lock; indexers snapshot it before
     /// a describe call and never hold the lock across inference.
     caption_prompt: Arc<RwLock<Arc<String>>>,
+    /// Live `llama-server` sizing (`analysis.vlm_*`), shared with every
+    /// `VlmPlane` this engine owns. Settings saves swap it in place.
+    vlm_runtime: Arc<RwLock<VlmRuntimeConfig>>,
+    /// Monotone settings epoch; a child spawned under an older epoch is
+    /// retired on the next describe request.
+    vlm_epoch: Arc<AtomicU64>,
     /// Backend-owned exclude policy shared by all roots. The inner `Arc` is
     /// swapped atomically so scans and pumps never clone the rule set.
     /// Pinned cloud-sync guard (see `cloud_policy`): locations this process
@@ -2114,6 +2222,10 @@ struct HeavyPlaneHolder {
     light_plane: Arc<ModelPlane>,
     l2_gate: Arc<AtomicBool>,
     l2_clip_gate: Arc<AtomicBool>,
+    /// Shared `analysis.vlm_*` sizing; consulted for artifact probing and
+    /// handed to any VLM plane this holder has to build itself.
+    vlm_runtime: Arc<RwLock<VlmRuntimeConfig>>,
+    vlm_epoch: Arc<AtomicU64>,
     plane: Option<Arc<ModelPlane>>,
     /// CLIP policy the resident plane was opened under. The VLM gate is
     /// read live by the shared `VlmPlane`, but the CLIP towers are eager
@@ -2128,12 +2240,16 @@ impl HeavyPlaneHolder {
         light_plane: Arc<ModelPlane>,
         l2_gate: Arc<AtomicBool>,
         l2_clip_gate: Arc<AtomicBool>,
+        vlm_runtime: Arc<RwLock<VlmRuntimeConfig>>,
+        vlm_epoch: Arc<AtomicU64>,
     ) -> Self {
         Self {
             data_dir,
             light_plane,
             l2_gate,
             l2_clip_gate,
+            vlm_runtime,
+            vlm_epoch,
             plane: None,
             opened_l2_clip: false,
             open_failed: false,
@@ -2157,10 +2273,20 @@ impl heavy::HeavySessions for HeavyPlaneHolder {
         if self.open_failed {
             return false;
         }
+        let vlm_runtime = self
+            .vlm_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         // Nothing to open yet: gates may be off while artifacts exist, and
         // a later settings flip must be able to arm the plane. This probe is
         // deliberately NOT memoized as a failure.
-        if !Engine::heavy_plane_would_open(&self.light_plane, &self.data_dir, l2_clip) {
+        if !Engine::heavy_plane_would_open(
+            &self.light_plane,
+            &self.data_dir,
+            l2_clip,
+            Some(&vlm_runtime),
+        ) {
             return false;
         }
         match Engine::open_heavy_model_plane(
@@ -2168,6 +2294,8 @@ impl heavy::HeavySessions for HeavyPlaneHolder {
             &self.data_dir,
             &self.l2_gate,
             l2_clip,
+            &vlm_runtime,
+            &self.vlm_epoch,
         ) {
             Some(plane) => {
                 tracing::info!(l2_clip, "heavy model plane opened");
@@ -3690,6 +3818,114 @@ fn normalize_caption_prompt(value: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// Business settings for the live `llama-server` child. Every key is written
+/// through `PutSetting`, validated at this edge, and applied without an
+/// engine restart: the owning `VlmPlane` retires its old child when the
+/// settings epoch advances.
+pub const VLM_THREADS_KEY: &str = "analysis.vlm_threads";
+/// Context window handed to `llama-server` (`--ctx-size`).
+pub const VLM_CTX_TOKENS_KEY: &str = "analysis.vlm_ctx_tokens";
+/// Caption output cap (`--n-predict`).
+pub const VLM_MAX_NEW_TOKENS_KEY: &str = "analysis.vlm_max_new_tokens";
+/// Long edge (px) of the caption input image.
+pub const VLM_IMAGE_SIDE_KEY: &str = "analysis.vlm_image_side";
+/// Optional explicit `llama-server` executable. Empty row = auto-probe.
+pub const VLM_SERVER_PATH_KEY: &str = "analysis.vlm_server_path";
+
+/// Every sizing key, in a stable order so the loader is deterministic.
+const VLM_RUNTIME_KEYS: [&str; 5] = [
+    VLM_THREADS_KEY,
+    VLM_CTX_TOKENS_KEY,
+    VLM_MAX_NEW_TOKENS_KEY,
+    VLM_IMAGE_SIDE_KEY,
+    VLM_SERVER_PATH_KEY,
+];
+
+fn is_vlm_runtime_key(key: &str) -> bool {
+    VLM_RUNTIME_KEYS.contains(&key)
+}
+
+fn parse_vlm_u32(key: &str, value: &str, min: u32, max: u32) -> Result<u32, String> {
+    let trimmed = value.trim();
+    let parsed = trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("{key} must be an integer in {min}..={max}"))?;
+    if !(min..=max).contains(&parsed) {
+        return Err(format!("{key} value {parsed} outside {min}..={max}"));
+    }
+    Ok(parsed)
+}
+
+fn parse_vlm_server_path(value: &str) -> Result<Option<PathBuf>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_file() {
+        return Err(format!(
+            "{VLM_SERVER_PATH_KEY} must point at an existing llama-server file: {}",
+            path.display()
+        ));
+    }
+    Ok(Some(path))
+}
+
+/// Validates one persisted runtime row and returns the updated config.
+/// Unknown keys are a programmer error for the settings path, so they are
+/// rejected instead of silently ignored.
+fn apply_vlm_runtime_setting(
+    current: &VlmRuntimeConfig,
+    key: &str,
+    value: &str,
+) -> Result<VlmRuntimeConfig, String> {
+    let mut next = current.clone();
+    match key {
+        VLM_THREADS_KEY => {
+            next.threads = parse_vlm_u32(key, value, 1, ps_model::vlm::MAX_SERVER_THREADS)?;
+        }
+        VLM_CTX_TOKENS_KEY => {
+            next.ctx_tokens = parse_vlm_u32(
+                key,
+                value,
+                ps_model::vlm::MIN_CTX_TOKENS,
+                ps_model::vlm::MAX_CTX_TOKENS,
+            )?;
+        }
+        VLM_MAX_NEW_TOKENS_KEY => {
+            next.max_new_tokens = parse_vlm_u32(key, value, 1, ps_model::vlm::MAX_NEW_TOKENS_CAP)?;
+        }
+        VLM_IMAGE_SIDE_KEY => {
+            next.image_side =
+                parse_vlm_u32(key, value, MIN_CAPTION_INPUT_SIDE, MAX_CAPTION_INPUT_SIDE)?;
+        }
+        VLM_SERVER_PATH_KEY => next.server_path = parse_vlm_server_path(value)?,
+        other => return Err(format!("unknown vlm runtime setting: {other}")),
+    }
+    Ok(next)
+}
+
+/// Loads `analysis.vlm_*` rows at engine open. A malformed row degrades to
+/// the shipped/env value for that field only: one bad setting must never
+/// prevent the daemon from starting or the other overrides from applying.
+fn load_vlm_runtime_config(business_path: &Path) -> VlmRuntimeConfig {
+    let mut cfg = VlmRuntimeConfig::from_env();
+    let Ok(store) = ps_business::BusinessStore::open(business_path) else {
+        return cfg;
+    };
+    for key in VLM_RUNTIME_KEYS {
+        match store.get_setting(key) {
+            Ok(Some(value)) => match apply_vlm_runtime_setting(&cfg, key, &value) {
+                Ok(next) => cfg = next,
+                Err(e) => eprintln!("warn: stored {key} ignored: {e}"),
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("warn: setting {key} unavailable: {e}"),
+        }
+    }
+    cfg
+}
+
 /// Loads the persisted prompt at engine open. A missing or malformed row
 /// degrades to the shipped default instead of failing startup: the prompt
 /// is quality policy, not a lane gate.
@@ -3884,6 +4120,12 @@ impl Engine {
         // `set_analysis_lanes` writes after `Engine::open` returns.
         let l2_gate = Arc::new(AtomicBool::new(lanes.l2));
         let l2_clip_gate = Arc::new(AtomicBool::new(lanes.l2_clip));
+        // Settings must be loaded before the planes: the lazy VLM spawn and
+        // the heavy worker capture these Arcs, so seeding them after
+        // construction would leave the first run on the old sizing.
+        let business_path = business_dir.join("business.db");
+        let vlm_runtime = Arc::new(RwLock::new(load_vlm_runtime_config(&business_path)));
+        let vlm_epoch = Arc::new(AtomicU64::new(0));
         // ADR-HEAVY-001 Phase 1 (photo-only): OCR and CLIP image embeddings
         // stay off the ingest plane and run through the worker. L1 and the
         // lazy VLM plane remain available to the legacy video keyframe lane
@@ -3896,9 +4138,11 @@ impl Engine {
                 bge: Arc::clone(bge),
                 vectors: Arc::clone(vectors),
                 det: Self::open_det(data_dir),
-                vlm: Some(Arc::new(VlmPlane::with_gate_at(
+                vlm: Some(Arc::new(VlmPlane::with_gate_at_config(
                     Arc::clone(&l2_gate),
                     data_dir.to_path_buf(),
+                    Arc::clone(&vlm_runtime),
+                    Arc::clone(&vlm_epoch),
                 ))),
                 clip: None,
             })),
@@ -3927,7 +4171,15 @@ impl Engine {
         // unload). The queue is shared with every root's indexer config.
         let heavy_available = models.is_some()
             && Self::heavy_lanes_enabled()
-            && Self::heavy_artifacts_present(data_dir);
+            && Self::heavy_artifacts_present(
+                data_dir,
+                Some(
+                    &vlm_runtime
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                ),
+            );
         let heavy_queue =
             heavy_available.then(|| Arc::new(heavy::HeavyQueue::new(HEAVY_QUEUE_CAP)));
         let heavy_router = Arc::new(HeavyRouter::new());
@@ -3953,6 +4205,8 @@ impl Engine {
                 };
                 let stop = Arc::clone(&heavy_stop);
                 let holder_data_dir = worker_data_dir.clone();
+                let holder_vlm_runtime = Arc::clone(&vlm_runtime);
+                let holder_vlm_epoch = Arc::clone(&vlm_epoch);
                 let spawned = std::thread::Builder::new()
                     .name("ps-heavy-worker".to_owned())
                     .spawn(move || {
@@ -3961,6 +4215,8 @@ impl Engine {
                             light_plane,
                             l2_gate,
                             l2_clip_gate,
+                            holder_vlm_runtime,
+                            holder_vlm_epoch,
                         );
                         heavy::run_heavy_worker(
                             &queue,
@@ -3988,7 +4244,6 @@ impl Engine {
         // Cloud-sync guard: detected once per engine, pinned into every
         // exclude policy this engine builds afterwards.
         let cloud = detect_cloud_guard();
-        let business_path = business_dir.join("business.db");
         let caption_prompt = load_caption_prompt(&business_path);
         let engine = Self {
             started: Instant::now(),
@@ -4020,6 +4275,8 @@ impl Engine {
             video_asr_seconds: AtomicU64::new(lanes.video_asr_seconds),
             concept_lane: AtomicBool::new(lanes.concepts),
             caption_prompt,
+            vlm_runtime,
+            vlm_epoch,
             cloud: Arc::clone(&cloud),
             exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
             vectors,
@@ -4107,7 +4364,13 @@ impl Engine {
         let l2_clip_enabled = self.l2_clip.load(Ordering::SeqCst);
         let clip_ready =
             l2_clip_enabled && Self::heavy_clip_artifacts_present(self.data_dir.as_path());
-        let vlm_ready = l2_enabled && Self::heavy_vlm_artifacts_present(self.data_dir.as_path());
+        let vlm_runtime = self
+            .vlm_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let vlm_ready = l2_enabled
+            && Self::heavy_vlm_artifacts_present(self.data_dir.as_path(), Some(&vlm_runtime));
         let asr_ready = self.speech.is_some();
         let ocr_gate_off = std::env::var_os(OCR_GATE_ENV).is_some_and(|value| value == "0");
         let det_gate_off = std::env::var_os(L1_GATE_ENV).is_some_and(|value| value == "0");
@@ -4412,6 +4675,10 @@ impl Engine {
             // Read-only plane: it never runs indexing, so it does not need
             // to load the persisted prompt.
             caption_prompt: default_caption_prompt(),
+            // The query mirror never spawns a VLM child; the sizing shape is
+            // still total so `model_status` has a coherent answer.
+            vlm_runtime: Arc::new(RwLock::new(VlmRuntimeConfig::from_env())),
+            vlm_epoch: Arc::new(AtomicU64::new(0)),
             cloud: Arc::clone(&cloud),
             exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
             vectors,
@@ -4644,39 +4911,51 @@ impl Engine {
     }
 
     /// File-only VLM presence check. Mirrors `open_vlm_session` gates without
-    /// launching llama-server.
-    fn heavy_vlm_artifacts_present(data_dir: &Path) -> bool {
+    /// launching llama-server. `runtime` lets an operator-picked executable
+    /// arm the lane even when it lives outside the artifact dir.
+    fn heavy_vlm_artifacts_present(data_dir: &Path, runtime: Option<&VlmRuntimeConfig>) -> bool {
         let dir = vlm_artifact_dir(data_dir);
-        let exe_names: [&str; 2] = if cfg!(windows) {
-            ["llama-server.exe", "bin/llama-server.exe"]
-        } else {
-            ["llama-server", "bin/llama-server"]
+        let exe_present = match runtime.and_then(|cfg| cfg.server_path.as_deref()) {
+            Some(path) => path.is_file(),
+            None => {
+                let exe_names: [&str; 2] = if cfg!(windows) {
+                    ["llama-server.exe", "bin/llama-server.exe"]
+                } else {
+                    ["llama-server", "bin/llama-server"]
+                };
+                exe_names.iter().any(|name| dir.join(name).is_file())
+            }
         };
-        exe_names.iter().any(|name| dir.join(name).is_file()) && read_gguf_pair(&dir).is_some()
+        exe_present && read_gguf_pair(&dir).is_some()
     }
 
     /// ADR-HEAVY-001 gate: heavy lanes are worth a worker only when the
     /// artifact FILES exist (no session opens here — those live in the
     /// worker). Any one heavy artifact is enough because the full plane
     /// loads lanes independently.
-    fn heavy_artifacts_present(data_dir: &Path) -> bool {
+    fn heavy_artifacts_present(data_dir: &Path, runtime: Option<&VlmRuntimeConfig>) -> bool {
         Self::heavy_ocr_artifacts_present(data_dir)
             || Self::heavy_det_artifacts_present(data_dir)
             || Self::heavy_clip_artifacts_present(data_dir)
-            || Self::heavy_vlm_artifacts_present(data_dir)
+            || Self::heavy_vlm_artifacts_present(data_dir, runtime)
     }
 
     /// Would the heavy plane expose at least one lane under this policy?
     /// OCR/PicoDet are L0/L1 lanes (default on); CLIP and VLM are L2 levers
     /// owned by the live engine atomics. Used by the worker before opening
     /// sessions so an all-off policy never memoizes an open failure.
-    fn heavy_plane_would_open(light: &ModelPlane, data_dir: &Path, l2_clip: bool) -> bool {
+    fn heavy_plane_would_open(
+        light: &ModelPlane,
+        data_dir: &Path,
+        l2_clip: bool,
+        runtime: Option<&VlmRuntimeConfig>,
+    ) -> bool {
         Self::heavy_plane_armed(
             light.det.is_some(),
             Self::heavy_ocr_artifacts_present(data_dir),
             l2_clip,
             Self::heavy_clip_artifacts_present(data_dir),
-            Self::heavy_vlm_artifacts_present(data_dir),
+            Self::heavy_vlm_artifacts_present(data_dir, runtime),
         )
     }
 
@@ -4702,16 +4981,20 @@ impl Engine {
         data_dir: &Path,
         l2_gate: &Arc<AtomicBool>,
         l2_clip_enabled: bool,
+        runtime: &VlmRuntimeConfig,
+        epoch: &Arc<AtomicU64>,
     ) -> Option<Arc<ModelPlane>> {
         let ocr = Self::open_ocr(data_dir);
         let det = light.det.clone().or_else(|| Self::open_det(data_dir));
         let clip = Self::open_clip(data_dir, true, l2_clip_enabled);
-        let vlm_present = Self::heavy_vlm_artifacts_present(data_dir);
+        let vlm_present = Self::heavy_vlm_artifacts_present(data_dir, Some(runtime));
         let vlm = light.vlm.clone().or_else(|| {
             vlm_present.then(|| {
-                Arc::new(VlmPlane::with_gate_at(
+                Arc::new(VlmPlane::with_gate_at_config(
                     Arc::clone(l2_gate),
                     data_dir.to_path_buf(),
+                    Arc::new(RwLock::new(runtime.clone())),
+                    Arc::clone(epoch),
                 ))
             })
         });
@@ -9608,17 +9891,39 @@ impl Engine {
 
     fn put_setting(&self, key: &str, value: &str) -> Result<i64, String> {
         let _guard = self.business_guard();
-        // Validate BEFORE touching the store: an over-long prompt must not
-        // leave a durable row or an object-index doc behind.
+        // Validate BEFORE touching the store: an over-long prompt or an
+        // out-of-range runtime knob must not leave a durable row behind.
         let live_prompt = if key == VLM_CAPTION_PROMPT_KEY {
             Some(normalize_caption_prompt(value)?)
         } else {
             None
         };
-        let value = live_prompt.as_deref().unwrap_or(value);
+        let live_runtime = if is_vlm_runtime_key(key) {
+            let current = self
+                .vlm_runtime
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            Some(apply_vlm_runtime_setting(&current, key, value)?)
+        } else {
+            None
+        };
+        // Runtime sizing rows are machine values: persist the trimmed form so
+        // a reload sees exactly what the parser accepted.
+        let value = match live_prompt.as_deref() {
+            Some(prompt) => prompt,
+            None if live_runtime.is_some() => value.trim(),
+            None => value,
+        };
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
         let setting_id = store.set_setting(key, value).map_err(|e| e.to_string())?;
+        if let Some(runtime) = live_runtime {
+            // Runtime sizing is operational state, not user content: keep it
+            // out of the object index / embedding plane.
+            self.install_vlm_runtime(runtime);
+            return Ok(setting_id);
+        }
         apply_chunked(
             self.object.backend(),
             &[Self::setting_doc(setting_id, key, value)],
@@ -9646,6 +9951,14 @@ impl Engine {
         let store =
             ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
         let deleted = store.delete_setting(key).map_err(|e| e.to_string())?;
+        if is_vlm_runtime_key(key) {
+            // Deleting restores the shipped/env value for that one key while
+            // every other persisted key keeps applying, so reload the whole
+            // config from the store instead of guessing the sibling rows.
+            let runtime = load_vlm_runtime_config(&self.business_path);
+            self.install_vlm_runtime(runtime);
+            return Ok(deleted.is_some());
+        }
         if let Some(setting_id) = deleted {
             apply_chunked(
                 self.object.backend(),
@@ -9664,6 +9977,21 @@ impl Engine {
                 Arc::new(ps_model::DEFAULT_CAPTION_PROMPT.to_owned());
         }
         Ok(deleted.is_some())
+    }
+
+    /// Swaps the live `llama-server` sizing and retires the child that was
+    /// spawned under the previous parameters. Never holds the runtime write
+    /// lock across `stop_session`, which can wait for an in-flight describe.
+    fn install_vlm_runtime(&self, runtime: VlmRuntimeConfig) {
+        *self
+            .vlm_runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime;
+        self.vlm_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Some(vlm) = self.models.as_ref().and_then(|plane| plane.vlm.as_ref()) {
+            vlm.stop_session();
+        }
+        tracing::info!("vlm runtime settings applied; session retired");
     }
 
     /// Last-line gate for a path a client names directly.
@@ -16361,6 +16689,14 @@ mod tests {
             .to_owned()
     }
 
+    fn live_vlm_runtime(engine: &Engine) -> VlmRuntimeConfig {
+        engine
+            .vlm_runtime
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     // ---- lexical segment governance (doc §38C): compact() is a maintenance
     // contract the daemon must actually run, bounded and pause-aware --------
 
@@ -22297,6 +22633,244 @@ mod tests {
             Some(custom)
         );
     });
+
+    // ---- operator-editable llama-server sizing (`analysis.vlm_*`) ----
+
+    #[test]
+    fn vlm_runtime_bounds_covers_edges() {
+        let shipped = VlmRuntimeConfig::default();
+        let tuned = ps_model::vlm::LlamaServerConfig::default();
+        assert_eq!(shipped.threads, tuned.threads);
+        assert_eq!(shipped.ctx_tokens, tuned.ctx_tokens);
+        assert_eq!(shipped.max_new_tokens, tuned.max_new_tokens);
+        assert_eq!(shipped.image_side, crate::indexer::L2_JPEG_MAX_SIDE);
+        assert_eq!(shipped.server_path, None);
+
+        let apply = |key: &str, value: &str| apply_vlm_runtime_setting(&shipped, key, value);
+
+        // Threads: 0 and MAX+1 rejected, bounds and surrounding whitespace
+        // accepted, non-numeric rejected.
+        for (value, ok) in [
+            ("0", false),
+            ("1", true),
+            ("8", true),
+            ("9", false),
+            (" 4 ", true),
+            ("four", false),
+        ] {
+            assert_eq!(
+                apply(VLM_THREADS_KEY, value).is_ok(),
+                ok,
+                "threads {value:?}"
+            );
+        }
+        assert_eq!(apply(VLM_THREADS_KEY, " 4 ").expect("trimmed").threads, 4);
+
+        let min_ctx = ps_model::vlm::MIN_CTX_TOKENS;
+        let max_ctx = ps_model::vlm::MAX_CTX_TOKENS;
+        for (value, ok) in [
+            ((min_ctx - 1).to_string(), false),
+            (min_ctx.to_string(), true),
+            (max_ctx.to_string(), true),
+            ((max_ctx + 1).to_string(), false),
+        ] {
+            assert_eq!(apply(VLM_CTX_TOKENS_KEY, &value).is_ok(), ok, "ctx {value}");
+        }
+
+        let max_new = ps_model::vlm::MAX_NEW_TOKENS_CAP;
+        for (value, ok) in [
+            ("0".to_owned(), false),
+            ("1".to_owned(), true),
+            (max_new.to_string(), true),
+            ((max_new + 1).to_string(), false),
+        ] {
+            assert_eq!(
+                apply(VLM_MAX_NEW_TOKENS_KEY, &value).is_ok(),
+                ok,
+                "max_new {value}"
+            );
+        }
+
+        for (value, ok) in [
+            ((MIN_CAPTION_INPUT_SIDE - 1).to_string(), false),
+            (MIN_CAPTION_INPUT_SIDE.to_string(), true),
+            (MAX_CAPTION_INPUT_SIDE.to_string(), true),
+            ((MAX_CAPTION_INPUT_SIDE + 1).to_string(), false),
+        ] {
+            assert_eq!(
+                apply(VLM_IMAGE_SIDE_KEY, &value).is_ok(),
+                ok,
+                "side {value}"
+            );
+        }
+
+        let dir = tmp_dir("ps-engine", "vlm-runtime-bounds");
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert_eq!(
+            apply(VLM_SERVER_PATH_KEY, "").expect("empty").server_path,
+            None
+        );
+        assert_eq!(
+            apply(VLM_SERVER_PATH_KEY, "   ")
+                .expect("blank")
+                .server_path,
+            None
+        );
+        assert!(
+            apply(VLM_SERVER_PATH_KEY, &dir.to_string_lossy()).is_err(),
+            "a directory is not an executable"
+        );
+        assert!(
+            apply(
+                VLM_SERVER_PATH_KEY,
+                &dir.join("missing-llama.exe").to_string_lossy()
+            )
+            .is_err()
+        );
+        let exe = dir.join("llama-server.exe");
+        std::fs::write(&exe, b"stub").expect("stub");
+        assert_eq!(
+            apply(VLM_SERVER_PATH_KEY, &exe.to_string_lossy())
+                .expect("file")
+                .server_path,
+            Some(exe)
+        );
+        assert!(apply("analysis.vlm_unknown", "1").is_err());
+    }
+
+    #[test]
+    fn load_vlm_runtime_config_degrades_per_key() {
+        let dir = tmp_dir("ps-engine", "vlm-runtime-load");
+        let db = dir.join("business.db");
+        {
+            let store = ps_business::BusinessStore::open(&db).expect("store");
+            store.set_setting(VLM_THREADS_KEY, "2").expect("threads");
+            store
+                .set_setting(VLM_CTX_TOKENS_KEY, "512")
+                .expect("bad ctx");
+            store.set_setting(VLM_IMAGE_SIDE_KEY, "448").expect("side");
+        }
+        let cfg = load_vlm_runtime_config(&db);
+        let shipped = VlmRuntimeConfig::default();
+        assert_eq!(cfg.threads, 2);
+        assert_eq!(
+            cfg.ctx_tokens, shipped.ctx_tokens,
+            "one out-of-range row must not stop the sibling rows"
+        );
+        assert_eq!(cfg.image_side, 448);
+        assert_eq!(cfg.max_new_tokens, shipped.max_new_tokens);
+        assert_eq!(
+            load_vlm_runtime_config(&dir.join("missing.db")),
+            VlmRuntimeConfig::from_env()
+        );
+    }
+
+    timed_test!(vlm_runtime_setting_round_trips_without_object_doc, 60, {
+        let dir = tmp_dir("ps-engine", "vlm-runtime-setting");
+        let engine = Engine::open(&dir).expect("open");
+        let before = engine.vlm_epoch.load(Ordering::SeqCst);
+        let id = engine.put_setting(VLM_THREADS_KEY, " 3 ").expect("put");
+        assert!(id > 0);
+        assert_eq!(live_vlm_runtime(&engine).threads, 3);
+        assert_eq!(engine.vlm_epoch.load(Ordering::SeqCst), before + 1);
+        assert_eq!(
+            engine.get_setting(VLM_THREADS_KEY).expect("get").as_deref(),
+            Some("3"),
+            "the stored row carries the trimmed machine value"
+        );
+        // Runtime sizing is operational state: it must stay out of the
+        // object projection a normal setting would occupy.
+        assert!(
+            engine
+                .object
+                .backend()
+                .get(ObjectId(setting_object_id(id)))
+                .expect("lookup")
+                .is_none()
+        );
+
+        // Rejected writes leave both the store and the live config untouched.
+        assert!(engine.put_setting(VLM_THREADS_KEY, "9").is_err());
+        assert!(engine.put_setting(VLM_THREADS_KEY, "0").is_err());
+        assert_eq!(
+            engine.get_setting(VLM_THREADS_KEY).expect("get").as_deref(),
+            Some("3")
+        );
+        assert_eq!(live_vlm_runtime(&engine).threads, 3);
+
+        // Deleting one key restores only that key's shipped value.
+        engine.put_setting(VLM_IMAGE_SIDE_KEY, "448").expect("side");
+        assert!(engine.delete_setting(VLM_THREADS_KEY).expect("delete"));
+        let cfg = live_vlm_runtime(&engine);
+        assert_eq!(cfg.threads, VlmRuntimeConfig::default().threads);
+        assert_eq!(cfg.image_side, 448);
+        assert_eq!(engine.get_setting(VLM_THREADS_KEY).expect("get"), None);
+        assert!(
+            !engine
+                .delete_setting(VLM_THREADS_KEY)
+                .expect("second delete")
+        );
+    });
+
+    timed_test!(vlm_runtime_survives_reopen, 60, {
+        let dir = tmp_dir("ps-engine", "vlm-runtime-reopen");
+        let exe = dir.join("llama-server.exe");
+        std::fs::write(&exe, b"stub").expect("stub");
+        {
+            let engine = Engine::open(&dir).expect("open");
+            engine.put_setting(VLM_THREADS_KEY, "4").expect("threads");
+            engine.put_setting(VLM_CTX_TOKENS_KEY, "4096").expect("ctx");
+            engine
+                .put_setting(VLM_MAX_NEW_TOKENS_KEY, "64")
+                .expect("new");
+            engine.put_setting(VLM_IMAGE_SIDE_KEY, "336").expect("side");
+            engine
+                .put_setting(VLM_SERVER_PATH_KEY, &exe.to_string_lossy())
+                .expect("exe");
+        }
+        let engine = Engine::open(&dir).expect("reopen");
+        let cfg = live_vlm_runtime(&engine);
+        assert_eq!(cfg.threads, 4);
+        assert_eq!(cfg.ctx_tokens, 4096);
+        assert_eq!(cfg.max_new_tokens, 64);
+        assert_eq!(cfg.image_side, 336);
+        assert_eq!(cfg.server_path.as_deref(), Some(exe.as_path()));
+    });
+
+    #[test]
+    fn vlm_plane_retires_session_when_runtime_epoch_moves() {
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let runtime = Arc::new(RwLock::new(VlmRuntimeConfig::default()));
+        let dir = tmp_dir("ps-engine", "vlm-epoch");
+        // Hermetic spawn: an explicit missing executable makes the post-retire
+        // look-up return None instead of opening the machine's real model tree.
+        runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .server_path = Some(dir.join("missing-llama-server.exe"));
+        let plane = VlmPlane::with_gate_at_config(
+            Arc::new(AtomicBool::new(true)),
+            dir,
+            Arc::clone(&runtime),
+            Arc::clone(&epoch),
+        );
+        let session: VlmSession = Arc::new(std::sync::Mutex::new(Box::new(StopCountingVlm {
+            stops: Arc::clone(&stops),
+        })));
+        *plane
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(session);
+        plane.session_epoch.store(0, Ordering::SeqCst);
+        epoch.fetch_add(1, Ordering::SeqCst);
+
+        // A look-up under the new epoch retires the stale child; the fresh
+        // spawn has no artifacts in this directory and reports None.
+        assert!(plane.session().is_none());
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "stale child stopped once");
+        assert_eq!(plane.session_epoch.load(Ordering::SeqCst), u64::MAX);
+    }
 
     timed_test!(index_status_surface_reports_planes, 60, {
         let engine = make_engine("index-status");

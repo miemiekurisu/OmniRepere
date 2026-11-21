@@ -99,15 +99,17 @@ fn spawn_sibling(
     config_args: &[std::ffi::OsString],
     ingest_endpoint: &str,
 ) -> anyhow::Result<Child> {
-    Command::new(sibling_path(name)?)
-        .args(config_args)
+    let mut cmd = Command::new(sibling_path(name)?);
+    cmd.args(config_args)
         // KI-2026-11-08-03: the launcher pins the resolved ingest endpoint
         // for both children, so a second instance with its own
         // `ipc.endpoint_name` can never attach to the first instance's
         // indexd (that cross-write silently indexed into the wrong tree).
-        .env("PS_INDEXD_ENDPOINT", ingest_endpoint)
-        .spawn()
-        .with_context(|| format!("spawn {name}"))
+        .env("PS_INDEXD_ENDPOINT", ingest_endpoint);
+    // KI-2026-11-21-11: the packaged supervisor is started detached, so a
+    // console subsystem child would open its own black window at launch.
+    ps_exec::hide_console(&mut cmd);
+    cmd.spawn().with_context(|| format!("spawn {name}"))
 }
 
 fn wait_for_indexd(child: &mut Child, endpoint: &str, timeout: Duration) -> anyhow::Result<()> {

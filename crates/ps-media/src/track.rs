@@ -124,6 +124,7 @@ pub fn audio_track_f32_bounded(
             "f32le",
             "-",
         ]);
+    ps_exec::hide_console(&mut command);
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -17,6 +17,27 @@ pub mod cpu_load;
 pub mod governor;
 pub mod priority;
 
+/// Suppresses the console window a console-subsystem child would otherwise
+/// open when its parent has none (daemon -> indexd/queryd, indexd -> ffmpeg).
+///
+/// A packaged install runs the supervisor detached, so every child spawned
+/// without this flag allocates its own console window: that is the pair of
+/// black windows users see at launch (KI-2026-11-21-11). The flag stays
+/// required *after* indexd/queryd stop allocating consoles, because their
+/// own console children (ffmpeg/ffprobe/llama-server) would then each pop a
+/// window. Children that need stdio set stdin/stdout/stderr explicitly, so
+/// hiding the console never loses a stream.
+#[cfg(windows)]
+pub fn hide_console(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// Non-Windows spawns inherit the caller's terminal naturally; no-op.
+#[cfg(not(windows))]
+pub fn hide_console(_cmd: &mut std::process::Command) {}
+
 /// Hard quotas for the four logical pools. One process spawns exactly
 /// `threads * 4` service threads at most, regardless of roots/clients.
 #[derive(Debug)]
@@ -280,6 +301,23 @@ pub use named::{io_pool, model_pool, parser_pool, query_pool};
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// The flag must not break spawning or stdio wiring: a console-subsystem
+    /// child still runs to completion with its console suppressed.  Window
+    /// absence itself is asserted by the packaged-install window enumeration
+    /// in the UAT run, which is the only place a real console could appear.
+    #[test]
+    fn hide_console_child_still_runs_and_exits_zero() {
+        #[cfg(windows)]
+        let (program, args) = ("cmd.exe", ["/c", "exit 0"]);
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", ["-c", "exit 0"]);
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args).stdin(std::process::Stdio::null());
+        hide_console(&mut cmd);
+        let status = cmd.status().expect("child spawn");
+        assert!(status.success());
+    }
     use std::sync::mpsc;
 
     fn make(threads: usize, cap: usize) -> BoundedPool {
