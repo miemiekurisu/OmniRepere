@@ -90,6 +90,7 @@
 | KI-2026-11-21-05 | dup plane 发布使用固定 `*.tmp` 名，并发发布时 `rename` 报 `os error 2`，指针翻转被静默丢弃 | P2 | 已修复（2026-11-21，进程唯一 temp 名 + 10 分钟 age-gated 残留回收） |
 | KI-2026-11-21-06 | 查询缓存签名不含 duplicate plane revision，折叠结果可能返回陈旧列表 | P2 | 已修复（2026-11-21，签名扩为五元组含 `dup_published`） |
 | KI-2026-11-21-07 | 打包布局守卫因 zip 条目反斜杠分隔符而空转，1.9 GB 错误归档未被拦截 | P2 | 已修复（2026-11-21，分隔符归一化 + 体积天花板 + `-SelfCheck` 回归，见本节实施记录） |
+| KI-2026-11-21-08 | launcher 子进程死亡后不收敛：索引平面死、查询平面仍在服务 socket，GUI 绿灯但索引不动 | P2 | 已修复（2026-11-21，单一监督循环保留两个 `Child` 句柄，见本节实施记录） |
 
 ---
 
@@ -4735,3 +4736,34 @@ scan expected_total=141280 skipped_total=144
   完整打包 `EXIT=0`，application 96.21 MB / 261.86 MB、models 1043.77 MB / 1288.9 MB 两变体均通过
   （`_tmp/uat/package_2026-11-21.log`）。
 - 制品说明：纯构建工具改动，不影响二进制与索引结构，无需重索引。
+
+---
+
+## KI-2026-11-21-08 — launcher 子进程死亡后不收敛，绿灯但索引已死
+
+- 严重性：P2（用户可见：界面显示服务在线/绿灯，但索引平面已退出，进度与查询 forever 停在旧状态）
+- 发现时间：2026-11-21 18:05 CST
+- 状态：**已修复（2026-11-21，待提交）**
+- 现象：干净启动 `personal-searchd.exe config.toml` 得到三元组后，`taskkill /F` 杀掉
+  `personal-indexd.exe`，16 秒以上 launcher 仍存活，只剩 `personal-searchd.exe` +
+  `personal-queryd.exe`；`data/logs/daemon.log` 没有任何 `background plane exited` / 退出错误行。
+  由于 `personal-searchd.sock` 由 queryd 继续服务，连通性探测仍成功，索引平面却已死亡。
+- 根因：`main.rs` 用 `filter_map` 把两个 `Child` 从 `ChildPair` 中 `take(kind)` 移出，交给各自
+  worker 线程；`supervise_child` 在某个平面退出后调用 `pair.stop_other(kind)`，但 `stop_other`
+  只能在共享 map 中找到另一个 `Child`——它早已被另一个线程 `take` 走，`remove` 返回 `None`，
+  于是存活平面永远不会被 kill。随后 `main` 的 `worker.join()` 阻塞在存活平面的 `child.wait()`
+  上，launcher 永不退出。
+- 修复：
+  - 删除「把 `Child` 移入线程」的结构；两个 `Child` 始终保留在 `ChildPair` 内，
+    由单一监督循环 `supervise_pair` 以 250 ms 周期 `try_wait` 两个句柄。
+  - 任一平面退出 → `stop_all()` kill + wait 另一个平面 → launcher 有界返回，并把失败写入
+    `daemon.log`（`background plane exited; launcher stopping the pair`）。
+  - `ChildPair` 提供 `insert` / `stop` / `stop_all`，不再暴露 `take`，结构上排除同类缺陷。
+  - 删除已无用途的 `ProcessKind::other()`，避免 dead-code。
+- 测试：`cargo test -p ps-daemon` 17 passed（新增 4 例：两个方向「一个平面死亡必须杀掉另一个且
+  10 秒内收敛」、干净退出仍停止兄弟平面、活/缺席句柄轮询返回 `None`）；
+  `cargo clippy -p ps-daemon --all-targets -D warnings` 通过；`cargo fmt -p ps-daemon --check` 通过。
+- 代码参考：`apps/ps-daemon/src/main.rs`（`ChildPair`、`poll_exit`、`supervise_pair`）。
+- 制品说明：仅 launcher 监督逻辑，不改索引结构，不需要重索引。GUI 侧
+  `SettingsWindow::ProbeService` 本就要求 queryd 的 `Ping` 与 indexd 的 `IndexStatus` 同时成功才显示
+  绿灯，launcher 收敛后 socket 关闭，灯会在下一次 1 Hz 探针变红。

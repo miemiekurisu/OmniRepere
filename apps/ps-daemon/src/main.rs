@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::process::{Child, Command};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -181,13 +180,6 @@ impl ProcessKind {
             Self::Queryd => QUERYD_NAME,
         }
     }
-
-    fn other(self) -> Self {
-        match self {
-            Self::Indexd => Self::Queryd,
-            Self::Queryd => Self::Indexd,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -196,40 +188,71 @@ struct ChildPair {
 }
 
 impl ChildPair {
-    fn take(&mut self, kind: ProcessKind) -> Option<Child> {
-        self.children.remove(&kind)
+    fn insert(&mut self, kind: ProcessKind, child: Child) {
+        self.children.insert(kind, child);
     }
 
-    fn stop_other(&mut self, exited: ProcessKind) {
-        let other = exited.other();
-        if let Some(mut child) = self.children.remove(&other) {
+    fn stop(&mut self, kind: ProcessKind) {
+        if let Some(mut child) = self.children.remove(&kind) {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
-}
 
-fn supervise_child(
-    kind: ProcessKind,
-    mut child: Child,
-    pair: Arc<Mutex<ChildPair>>,
-) -> anyhow::Result<()> {
-    let status = child
-        .wait()
-        .with_context(|| format!("wait for {}", kind.name()))?;
-    let mut pair = pair.lock().expect("child pair mutex poisoned");
-    pair.stop_other(kind);
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("{} exited with {status}", kind.name());
+    fn stop_all(&mut self) {
+        for kind in [ProcessKind::Indexd, ProcessKind::Queryd] {
+            self.stop(kind);
+        }
     }
 }
 
-fn stop_child(pair: &mut ChildPair, kind: ProcessKind) {
-    if let Some(mut child) = pair.take(kind) {
-        let _ = child.kill();
-        let _ = child.wait();
+// Liveness poll for the two planes.  Both `Child` handles stay inside `ChildPair`: an earlier
+// version moved one handle into each worker thread, so the survivor was no longer in the map
+// when the other plane died.  `stop_other` then found nothing to kill, `join()` blocked on a
+// plane that never exits, and the daemon socket kept answering while indexing was dead
+// (KI-2026-11-21-08).  Polling two handles four times a second is cheap and bounded.
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Report the first plane that has exited, without removing it from the pair.
+fn poll_exit(pair: &mut ChildPair) -> anyhow::Result<Option<(ProcessKind, ExitStatus)>> {
+    for kind in [ProcessKind::Indexd, ProcessKind::Queryd] {
+        let Some(child) = pair.children.get_mut(&kind) else {
+            continue;
+        };
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("poll {}", kind.name()))?
+        {
+            return Ok(Some((kind, status)));
+        }
+    }
+    Ok(None)
+}
+
+/// Wait for the first plane to exit, stop its sibling, and report the exit.
+///
+/// Neither `Child` handle is moved out, so every exit path can still kill the survivor and the
+/// launcher returns a bounded time after any plane dies.
+fn supervise_pair(pair: &mut ChildPair) -> anyhow::Result<()> {
+    let (kind, status) = loop {
+        match poll_exit(pair) {
+            Ok(Some(exit)) => break exit,
+            Ok(None) => std::thread::sleep(CHILD_POLL_INTERVAL),
+            Err(error) => {
+                pair.stop_all();
+                return Err(error);
+            }
+        }
+    };
+    pair.stop_all();
+    if status.success() {
+        info!(
+            plane = kind.name(),
+            "background plane exited; sibling stopped"
+        );
+        Ok(())
+    } else {
+        anyhow::bail!("{} exited with {status}", kind.name())
     }
 }
 
@@ -291,49 +314,31 @@ fn main() -> anyhow::Result<()> {
             return Err(failure);
         }
     };
-    children.children.insert(ProcessKind::Indexd, indexd);
+    children.insert(ProcessKind::Indexd, indexd);
     match spawn_sibling(QUERYD_NAME, &config_args, &ingest_endpoint) {
         Ok(child) => {
-            children.children.insert(ProcessKind::Queryd, child);
+            children.insert(ProcessKind::Queryd, child);
         }
         Err(error) => {
             error!(error = %error, "queryd did not spawn; launcher stopping indexd");
-            stop_child(&mut children, ProcessKind::Indexd);
+            children.stop(ProcessKind::Indexd);
             return Err(error);
         }
     }
-    let pair = Arc::new(Mutex::new(children));
     info!(
         endpoint = %config.ipc.endpoint_name,
         indexd = %ingest_endpoint,
         "personal-searchd compatibility launcher started"
     );
 
-    let workers = [ProcessKind::Indexd, ProcessKind::Queryd]
-        .into_iter()
-        .filter_map(|kind| {
-            let child = pair.lock().expect("child pair mutex poisoned").take(kind)?;
-            let pair = Arc::clone(&pair);
-            Some(std::thread::spawn(move || {
-                supervise_child(kind, child, pair)
-            }))
-        })
-        .collect::<Vec<_>>();
-
-    let mut first_error = None;
-    for worker in workers {
-        if let Err(error) = worker.join().expect("compatibility worker panicked") {
-            first_error.get_or_insert(error);
-        }
-    }
-    match first_error {
-        Some(failure) => {
-            error!(error = %failure, "background plane exited; launcher stopping the pair");
-            Err(failure)
-        }
-        None => {
+    match supervise_pair(&mut children) {
+        Ok(()) => {
             info!("personal-searchd compatibility launcher stopped");
             Ok(())
+        }
+        Err(failure) => {
+            error!(error = %failure, "background plane exited; launcher stopping the pair");
+            Err(failure)
         }
     }
 }
@@ -423,9 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn process_kind_selects_the_complementary_process() {
-        assert_eq!(ProcessKind::Indexd.other(), ProcessKind::Queryd);
-        assert_eq!(ProcessKind::Queryd.other(), ProcessKind::Indexd);
+    fn process_kind_names_match_the_sibling_binaries() {
         assert_eq!(ProcessKind::Indexd.name(), INDEXD_NAME);
         assert_eq!(ProcessKind::Queryd.name(), QUERYD_NAME);
     }
@@ -530,5 +533,107 @@ mod tests {
         .unwrap_err();
         assert!(failure.to_string().contains("refused"));
         assert_eq!(spawns, 1);
+    }
+
+    fn exit_child(code: i32) -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd.exe")
+                .args(["/C", &format!("exit {code}")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sh")
+                .args(["-c", &format!("exit {code}")])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+    }
+
+    fn long_lived_child() -> Child {
+        #[cfg(windows)]
+        {
+            Command::new("ping.exe")
+                .args(["-n", "120", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("sleep")
+                .arg("120")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn poll_exit_ignores_absent_and_live_planes() {
+        let mut empty = ChildPair::default();
+        assert!(poll_exit(&mut empty).unwrap().is_none());
+
+        let mut pair = ChildPair::default();
+        pair.insert(ProcessKind::Indexd, long_lived_child());
+        pair.insert(ProcessKind::Queryd, long_lived_child());
+        assert!(poll_exit(&mut pair).unwrap().is_none());
+        pair.stop_all();
+        assert!(pair.children.is_empty());
+    }
+
+    // KI-2026-11-21-08: the index plane dies while the query plane (which owns the socket)
+    // survives.  The launcher must kill the survivor and return instead of blocking on it,
+    // otherwise the GUI keeps a green light over a dead index.
+    #[test]
+    fn supervise_pair_kills_query_plane_when_index_plane_dies() {
+        let mut pair = ChildPair::default();
+        pair.insert(ProcessKind::Indexd, exit_child(3));
+        pair.insert(ProcessKind::Queryd, long_lived_child());
+        let started = Instant::now();
+        let failure = supervise_pair(&mut pair).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "launcher did not converge"
+        );
+        assert!(failure.to_string().contains("personal-indexd exited with"));
+        assert!(pair.children.is_empty());
+    }
+
+    #[test]
+    fn supervise_pair_kills_index_plane_when_query_plane_dies() {
+        let mut pair = ChildPair::default();
+        pair.insert(ProcessKind::Indexd, long_lived_child());
+        pair.insert(ProcessKind::Queryd, exit_child(7));
+        let started = Instant::now();
+        let failure = supervise_pair(&mut pair).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "launcher did not converge"
+        );
+        assert!(failure.to_string().contains("personal-queryd exited with"));
+        assert!(pair.children.is_empty());
+    }
+
+    #[test]
+    fn supervise_pair_stops_sibling_on_clean_plane_exit() {
+        let mut pair = ChildPair::default();
+        pair.insert(ProcessKind::Indexd, exit_child(0));
+        pair.insert(ProcessKind::Queryd, long_lived_child());
+        let started = Instant::now();
+        supervise_pair(&mut pair).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "launcher did not converge"
+        );
+        assert!(pair.children.is_empty());
     }
 }
