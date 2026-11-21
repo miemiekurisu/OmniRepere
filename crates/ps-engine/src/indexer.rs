@@ -400,6 +400,22 @@ struct PlanUpsert {
     old: Option<FileRecord>,
 }
 
+/// KI-2026-11-18-07: what the content parser actually did for one plan.
+///
+/// The §59 failure gate can end an upsert without parsing at all, so a forced
+/// rescan cannot infer success from `Ok(())`. The parser verdict is surfaced
+/// explicitly instead of being reconstructed from the persisted failure row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractVerdict {
+    /// The plan never reached the content parser: a media/binary lane, a
+    /// cancelled pass, or a vanished path.
+    NotAttempted,
+    /// The parser ran and the text lane was built from its output.
+    Parsed,
+    /// The parser ran and failed; the §59 failure row now holds the cause.
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PlanRemove {
     object_id: u64,
@@ -2170,6 +2186,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// (decode → OCR/L1/L2 fan-out → segments/textstore/ledger) with the
     /// injected plane. Identity digest reuse keeps unchanged files cheap.
     pub(crate) fn force_rescan(&self, path: &Path) -> Result<(), String> {
+        self.force_rescan_verdict(path).map(|_| ())
+    }
+
+    /// [`Self::force_rescan`] plus the content parser's verdict for this run.
+    ///
+    /// KI-2026-11-18-07: a forced rescan is the user's explicit "parse this
+    /// file again" request, so it bypasses the §59 backoff gate. Without the
+    /// bypass a permanently failing document answered `Ok(())` from inside its
+    /// class window without the parser ever running, and the re-analysis row
+    /// falsely landed on `done`. The bypass is scoped to this entry point: an
+    /// ordinary upsert pass still honours the gate.
+    pub(crate) fn force_rescan_verdict(&self, path: &Path) -> Result<ExtractVerdict, String> {
         // Announce the wait before blocking: the light pass checks this
         // count at every committed chunk and hands the lock over instead of
         // running the whole sweep first (KI-2026-11-09-04).
@@ -2177,11 +2205,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut guard = Some(self.lock_upsert());
         drop(waiter);
         if self.maintenance_cancelled() {
-            return Ok(());
+            return Ok(ExtractVerdict::NotAttempted);
         }
         let Some(FileStat::File { size, mtime_ms }) = stat_file(path) else {
             self.mark_needs_reconcile();
-            return Ok(()); // vanished between enqueue and drain: defer to truth
+            // vanished between enqueue and drain: defer to truth
+            return Ok(ExtractVerdict::NotAttempted);
         };
         let object_id = path_object_id(path);
         let old = self
@@ -2189,6 +2218,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .map_err(|e| format!("engine state: {e}"))?;
         // One plan is below ADAPTIVE_MIN_PASS, so the body never yields:
         // the guard is held start to finish, exactly as before.
+        let mut verdict = ExtractVerdict::NotAttempted;
         self.apply_upserts_locked(
             std::iter::once(PlanUpsert {
                 path: path.to_path_buf(),
@@ -2199,8 +2229,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }),
             1,
             &mut guard,
+            true,
+            &mut verdict,
         )?;
-        Ok(())
+        Ok(verdict)
     }
 
     /// Persists the caption sidecar block for one video's visual segments.
@@ -3313,7 +3345,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // Serializes against the heavy worker's forced rescans on the same
         // root: seg/text bookkeeping must not interleave (ADR-HEAVY-001).
         let mut upsert_guard = Some(self.lock_upsert());
-        self.apply_upserts_locked(upserts, total_hint, &mut upsert_guard)
+        let mut verdict = ExtractVerdict::NotAttempted;
+        self.apply_upserts_locked(upserts, total_hint, &mut upsert_guard, false, &mut verdict)
     }
 
     /// Body of an upsert pass. `upsert_guard` is passed in rather than held
@@ -3321,11 +3354,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// committed chunk instead of pinning the whole root for the sweep
     /// (KI-2026-11-09-04). Every chunk boundary is a commit point, so nothing
     /// of this pass is mid-flight while the lock is elsewhere.
+    /// `force_extract` bypasses the §59 parser-failure gate for every plan in
+    /// the pass (KI-2026-11-18-07); `verdict` is overwritten with the parser
+    /// verdict of the last plan, and is `NotAttempted` when no plan parsed.
     fn apply_upserts_locked<'a, I: Iterator<Item = PlanUpsert>>(
         &'a self,
         upserts: I,
         total_hint: usize,
         upsert_guard: &mut Option<std::sync::MutexGuard<'a, ()>>,
+        force_extract: bool,
+        verdict: &mut ExtractVerdict,
     ) -> Result<u64, String> {
         let _ocr_batch_end = OcrBatchGuard;
         // bug #21: a mass pass with more plans than the configured thresholds
@@ -3395,6 +3433,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 &mut heavy_enqueues,
                 &mut timeline_ops,
                 &mut segment_ops,
+                force_extract,
+                verdict,
             );
             applied += 1;
             progress_batch = progress_batch.saturating_add(1);
@@ -3535,7 +3575,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// One upsert's full doc plan: object metadata doc, content-segment ops
     /// (stale deletes first, then fresh segment upserts), the TextOutcome,
     /// and the follow-up FileRecord.
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn build_file_docs(
         &self,
         plan: &PlanUpsert,
@@ -3544,6 +3584,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         heavy_enqueues: &mut Vec<PlannedHeavyEnqueue>,
         timeline_ops: &mut Vec<(ContentId, TextOutcome)>,
         segment_ops: &mut Vec<(ContentId, TextOutcome)>,
+        force_extract: bool,
+        verdict: &mut ExtractVerdict,
     ) -> (
         SearchDoc,
         Vec<IndexOp>,
@@ -3560,6 +3602,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Vec<ps_concepts::ConceptHit>,
     ) {
         let _phase = crate::index_timing::start("light.build_docs").object(plan.object_id);
+        // Reset first: every media/binary/gated return below leaves the
+        // verdict at `NotAttempted` without touching it again.
+        *verdict = ExtractVerdict::NotAttempted;
         let display_path: String = plan.path.to_string_lossy().into_owned();
         let file_name_os = plan.path.file_name();
         let file_name =
@@ -4080,7 +4125,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
                 _ => true,
             };
-        if !retry_eligible {
+        if !force_extract && !retry_eligible {
             let text = if old_seg_count > 0 {
                 TextOutcome::Remove
             } else {
@@ -4099,6 +4144,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
         let extracted = match extract(&plan.path, &ext, &self.config.content) {
             Ok(extracted) => {
+                *verdict = ExtractVerdict::Parsed;
                 // Done: a healthy parse clears any prior failure row.
                 if let Err(e) = crate::state::parse_fail_remove(
                     self.state.as_ref(),
@@ -4110,6 +4156,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 extracted
             }
             Err(e) => {
+                *verdict = ExtractVerdict::Failed;
                 self.extract_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(path = %plan.path.display(), error = %e, "extract failed");
                 // §59: persist the failure row so retries are governed by
@@ -13968,10 +14015,28 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             assert!(row.retry_after_ms > now_unix_ms());
             assert_eq!(indexer.state_record(obj_id).unwrap().unwrap().seg_count, 0);
 
-            // force_rescan re-plans the unchanged file (version-bump reindex
-            // path): the Permanent row inside its window gates it to
-            // metadata-only WITHOUT a new parse and WITHOUT counting an attempt.
-            indexer.force_rescan(&bad).expect("gated force rescan");
+            // KI-2026-11-18-07: an ORDINARY upsert pass still honours the
+            // gate — an unchanged file inside its window degrades to
+            // metadata-only WITHOUT a new parse and WITHOUT counting an
+            // attempt. Only a forced rescan bypasses it.
+            let record = indexer.state_record(obj_id).unwrap().unwrap();
+            let plan = PlanUpsert {
+                path: bad.clone(),
+                object_id: obj_id,
+                size: record.size,
+                mtime_ms: record.mtime_ms,
+                old: Some(record),
+            };
+            let mut guard = Some(indexer.lock_upsert());
+            let mut verdict = ExtractVerdict::NotAttempted;
+            indexer
+                .apply_upserts_locked(std::iter::once(plan), 1, &mut guard, false, &mut verdict)
+                .expect("gated ordinary pass");
+            assert_eq!(
+                verdict,
+                ExtractVerdict::NotAttempted,
+                "a gated pass never reaches the parser"
+            );
             let row2 =
                 crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
                     .expect("state read")
@@ -13979,6 +14044,9 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             assert_eq!(row2.attempt_count, 1, "gated pass must not count attempts");
             assert_eq!(row2.retry_after_ms, row.retry_after_ms);
             assert_eq!(indexer.state_record(obj_id).unwrap().unwrap().seg_count, 0);
+            // the ordinary pass is over: release the lock it was handed,
+            // otherwise the force_rescan below would self-deadlock.
+            drop(guard);
 
             // a real change (valid PDF replacing the garbage) re-arms: the row
             // clears and segments land.
@@ -14075,8 +14143,8 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     timed_test!(parse_failure_gate_drops_stale_segments_of_gated_file, 60, {
         // a file that once parsed (segments live) sitting inside a Permanent
-        // window must degrade to metadata-only and DROP its stale body on
-        // force-rescan — the old_seg_count > 0 gated branch.
+        // window must degrade to metadata-only and DROP its stale body on an
+        // ordinary upsert pass — the old_seg_count > 0 gated branch.
         let root = tmp_dir("parse-fail-stale-segs", "root");
         let indexer = make_indexer("parse-fail-stale-segs", &root);
         let f = root.join("book.pdf");
@@ -14094,7 +14162,24 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         };
         crate::state::parse_fail_put(indexer.state.as_ref(), indexer.root_id, obj_id, &row)
             .expect("seed row");
-        indexer.force_rescan(&f).expect("gated rescan");
+        let record = indexer.state_record(obj_id).unwrap().unwrap();
+        let plan = PlanUpsert {
+            path: f.clone(),
+            object_id: obj_id,
+            size: record.size,
+            mtime_ms: record.mtime_ms,
+            old: Some(record),
+        };
+        let mut guard = Some(indexer.lock_upsert());
+        let mut verdict = ExtractVerdict::NotAttempted;
+        indexer
+            .apply_upserts_locked(std::iter::once(plan), 1, &mut guard, false, &mut verdict)
+            .expect("gated pass");
+        assert_eq!(
+            verdict,
+            ExtractVerdict::NotAttempted,
+            "the gate must skip the parser"
+        );
         assert_eq!(
             indexer.state_record(obj_id).unwrap().unwrap().seg_count,
             0,
@@ -14104,6 +14189,93 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .expect("state read")
             .expect("row persists");
         assert_eq!(row2.attempt_count, 1, "gate does not count attempts");
+    });
+
+    timed_test!(forced_rescan_bypasses_parse_failure_gate, 60, {
+        // KI-2026-11-18-07: a forced rescan is the user's explicit re-parse
+        // request. Inside a Permanent window it must actually run the parser
+        // and report the real outcome instead of answering "done".
+        let root = tmp_dir("parse-fail-forced", "root");
+        let indexer = make_indexer("parse-fail-forced", &root);
+        let bad = root.join("broken.pdf");
+        std::fs::write(&bad, b"%PDF-1.4 this xref is garbage").expect("write");
+        indexer.reconcile().expect("first");
+        let obj_id = crate::path_object_id(&bad);
+        let first = crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+            .expect("state read")
+            .expect("failure row must exist");
+        assert_eq!(first.attempt_count, 1);
+
+        assert_eq!(
+            indexer.force_rescan_verdict(&bad).expect("forced rescan"),
+            ExtractVerdict::Failed,
+            "a still-broken file must report the parser failure"
+        );
+        let row = crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+            .expect("state read")
+            .expect("row persists");
+        assert_eq!(row.attempt_count, 2, "forced pass re-parses and counts");
+        assert!(row.retry_after_ms > first.retry_after_ms, "backoff grows");
+
+        // The legacy wrapper keeps its `Result<(), String>` shape and still
+        // forces the parse, so a "done" row can never hide a skipped parser.
+        indexer.force_rescan(&bad).expect("wrapper rescan");
+        let row = crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, obj_id)
+            .expect("state read")
+            .expect("row persists");
+        assert_eq!(row.attempt_count, 3, "every forced pass re-parses");
+
+        // A healthy file reports `Parsed`, and the forced pass clears any
+        // stale row left by an earlier failure.
+        let good = root.join("ok.txt");
+        std::fs::write(&good, b"hello forced body").expect("write");
+        let good_id = crate::path_object_id(&good);
+        indexer.reconcile().expect("seed ok");
+        assert_eq!(
+            indexer.force_rescan_verdict(&good).expect("forced ok"),
+            ExtractVerdict::Parsed
+        );
+        assert!(
+            crate::state::parse_fail_get(indexer.state.as_ref(), indexer.root_id, good_id)
+                .unwrap()
+                .is_none(),
+            "healthy parse leaves no failure row"
+        );
+    });
+
+    timed_test!(forced_rescan_verdict_reports_skips, 60, {
+        // Both early exits of the forced entry point report `NotAttempted`:
+        // a cancelled pass and a path that vanished before the lock was won.
+        let root = tmp_dir("parse-fail-skip", "root");
+        std::fs::create_dir_all(&root).expect("root");
+        let cancelled = make_indexer("parse-fail-skip-cancel", &root);
+        let target = root.join("present.txt");
+        std::fs::write(&target, b"body").expect("write");
+        cancelled.cancel_maintenance();
+        assert_eq!(
+            cancelled
+                .force_rescan_verdict(&target)
+                .expect("cancelled run"),
+            ExtractVerdict::NotAttempted
+        );
+
+        let fresh = make_indexer("parse-fail-skip-vanished", &root);
+        let missing = root.join("never-written.txt");
+        assert_eq!(
+            fresh.force_rescan_verdict(&missing).expect("vanished run"),
+            ExtractVerdict::NotAttempted
+        );
+        assert!(
+            fresh.reconcile_requested.load(Ordering::SeqCst),
+            "a vanished path must re-arm reconcile"
+        );
+        assert!(
+            fresh
+                .state_record(crate::path_object_id(&missing))
+                .unwrap()
+                .is_none(),
+            "a vanished path writes no state row"
+        );
     });
 
     // KI-DOC-OBS-3: the durable failure row shares the file row's lifecycle.
@@ -15191,7 +15363,13 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         };
         let mut guard = Some(indexer.lock_upsert());
         let err = indexer
-            .apply_upserts_locked(std::iter::once(plan), 1, &mut guard)
+            .apply_upserts_locked(
+                std::iter::once(plan),
+                1,
+                &mut guard,
+                false,
+                &mut ExtractVerdict::NotAttempted,
+            )
             .expect_err("a cancelled pass must abort");
         assert_eq!(err, CANCELLED_PASS);
         assert!(

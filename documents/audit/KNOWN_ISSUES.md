@@ -72,13 +72,13 @@
 | KI-2026-11-17-01 | 重复组批量删除在“空 census 回复”上被当作已枚举，命令被静默丢弃 | P1 | 已修复（2026-11-17，提交 37dd9ee） |
 | KI-2026-11-17-02 | 批量删除确认框弹出时父窗口被失焦隐藏，确认框成为无主模态 | P2 | 已修复（2026-11-17，提交 3056190） |
 | KI-2026-11-17-03 | 重复组两处交互待真实鼠标复验：“另有 X 个文件”点击疑似回到主列表；多文件操作子菜单疑似无动作 | P1 | 已修复并收口（2026-11-18 22:14 无人值守 walk 全绿，见同节「第四轮实施记录」）；真实鼠标为可选抽查 |
-| KI-2026-11-18-01 | `reanalyze` 没有只读状态查询，查询动作等同重排 | P3 | 已记录（未修改） |
+| KI-2026-11-18-01 | `reanalyze` 没有只读状态查询，查询动作等同重排 | P3 | 已实现（2026-11-21） |
 | KI-2026-11-18-02 | ASR 歌曲切片质量门失败（60s 器乐前奏仅出 4 字符） | P2 | 已澄清并改写为质量基线（2026-11-18，见同节「结论」） |
 | KI-2026-11-18-04 | 纯器乐音频按 VAD 逐窗送入仍有 6/15 窗口通过 speech_admission，幻觉文本可入索引 | P2 | **已复核（2026-11-21）：当前门控 `jazz60s` 0/16，现象不复现；剩余边界 `song60s` 1/15、`vocal05` 7/36 均属唱词，保留** |
 | KI-2026-11-18-05 | PDF `/ToUnicode` CMap 名称缺少前导 `/` 导致 Identity-H 文本乱码 | P2 | 已修复（2026-11-18） |
 | KI-2026-11-18-03 | staged 监控脚本把日志历史记录计入本次采样窗口 | P2 | 已修复（2026-11-18，`errors.csv` 增加 `in_window_count`，见同节「修复记录」） |
 | KI-2026-11-18-06 | 超过 25 MiB 的容器文档被前缀截断后仍交给解析器，失败被误分类为 permanent | P2 | **已修复**（2026-11-18，采用方案 A，见同节） |
-| KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已记录（未修改） |
+| KI-2026-11-18-07 | reanalyze 对「重扫成功但正文抽取仍失败」返回 done | P3 | 已修复（2026-11-21） |
 | KI-2026-11-20-01 | 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only，未存储） | P1 | 已修复（2026-11-20，caption sidecar；加性存储，无需重索引） |
 | KI-2026-11-20-02 | 单汉字查询（猫/狗）排序失真：ASR 正文命中压过文件名与语义图像命中 | P1 | 已修复（2026-11-20 收尾；三条根因：证据归因按请求字段收敛、行级 timed 判定、timed 容器缺 segment map 时 caption fail-closed；单测 1249/186、全量 workspace 测试与 clippy 全绿，staging E2E `狗`/`猫` 复核通过） |
 | KI-2026-11-20-03 | L1 概念别名行进入可搜索正文，检测误报（hand→`dog 0.82`）直接污染单汉字检索 | P2 | 已修复（2026-11-20，commit `bfed82d`；照片父对象改走 body 探测、预算耗尽 fail-closed；staging 真实索引 `狗`/`猫` 前 12 名均为实义命中） |
@@ -3746,7 +3746,7 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 
 - 严重性：P3（工具语义；无数据风险）
 - 发现时间：2026-11-18 CST
-- 状态：**已记录，未修改**
+- 状态：**已实现（2026-11-21）**
 
 ### 现象
 
@@ -3772,6 +3772,19 @@ CPU 时间 +0.41 s（约 0.9% 单核），读 +4.85 MB（约 100 KB/s），WS �
 
 - 对已完成对象连续调用只读查询 N 次，`index-status` 的 `heavy_done` / 队列深度不变化；
 - 只读查询仍能返回 `state=done|failed|absent` 与 `error_code`。
+
+### 实现（2026-11-21）
+
+- IPC：`crates/ps-ipc/src/messages.rs` 新增 `MSG_REANALYZE_STATUS_QUERY = 109`，含
+  `ReanalyzeStatusQuery` 变体与请求名映射；编解码往返用例在 `messages.rs:6193`。
+- 引擎：`crates/ps-engine/src/lib.rs:11197 reanalyze_status`（`:11228` 回包）只读返回
+  `ReanalyzeJobStatus`，不入队、不改 `heavy_done` 或队列深度。
+- CLI：`apps/ps-cli/src/main.rs:790 reanalyze-status <root> <obj>` +
+  `:1494 format_reanalyze_status`；解析用例在 `main.rs:2670`。
+- 幂等证据：`reanalyze_request_reports_absent_without_a_durable_row`
+  （只读查询对无行对象返回 absent，且不建行、不入队）。
+- 字段语义：`queued` 只表示"持久化行存在"，终态 `done`/`failed` 的行在 prune 之前仍为
+  `true`，不代表还在待处理；判断是否仍在推进应看 `state=pending` 与 `root_pending`。
 
 ## KI-2026-11-18-02 — ASR 歌曲切片质量门测试失败（60s 歌曲仅出 4 个字符）
 
@@ -4057,7 +4070,7 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
 
 - 严重性：P3（用户可见语义误导，不损坏数据）
 - 发现时间：2026-11-18（对 root #10 `corrupt-probe.pdf` 做 reanalyze 复验时）
-- 状态：**已记录，未修改**
+- 状态：**已修复（2026-11-21）**
 - 现象：对故意损坏的 PDF 发起 `ps.exe reanalyze 10 0x...` 得到 `state=done`，
   但随后 `parse-failures` 仍返回该行（`attempts` 增加），正文仍搜不到。
 - 根因：`crates/ps-engine/src/lib.rs:10272 execute_reanalyze`
@@ -4069,6 +4082,45 @@ lopdf 0.45 的 CMap 解析器要求名字带 `/`，整段 ToUnicode 解析失败
   `Failed(REANALYZE_ERR_EXTRACT_FAILED)` 或新增 `Partial` 终态；涉及
   `resolve_reanalyze_target` / `force_rescan` 返回抽取结果的签名变更，需同步单测与
   `ps.exe reanalyze` 输出文案。
+
+### 真实根因（2026-11-21 复核，比原记录更深）
+
+原记录只看到 `force_rescan` 的 `Result` 语义。真正的第一层根因在
+**§59 parse-fail 门控**：`crates/ps-engine/src/indexer.rs` 的 `build_file_docs`
+先算 `retry_eligible = stale(PARSER_VERSION) || changed || now >= retry_after_ms`，
+不满足时**直接返回 metadata-only、从不调用 `extract()`**，且返回 `Ok`。
+`Permanent` 类的回退窗口是 7 天，所以对"刚失败的坏文件"再次 `force_rescan`
+实际什么都没解析，`execute_reanalyze` 自然只能看到 `Ok`。
+因此只改 `execute_reanalyze` 的返回判定还不够，必须让强制重扫**真的绕过门控**。
+
+### 修复实施（2026-11-21）
+
+- `crates/ps-engine/src/indexer.rs`
+  - 新增 `pub(crate) enum ExtractVerdict { NotAttempted, Parsed, Failed }`
+    （`ExtractVerdict` 在 `PlanRemove` 前，`indexer.rs:409`）。
+  - `force_rescan` 变为 `force_rescan_verdict(...).map(|_| ())`；新方法
+    `force_rescan_verdict(&Path) -> Result<ExtractVerdict, String>`：取消/路径消失返回
+    `NotAttempted`（不改状态、不建行），否则以 `force_extract = true` 走 upsert。
+  - `apply_upserts_locked` / `build_file_docs` 增加 `force_extract: bool` +
+    `verdict: &mut ExtractVerdict`；门控条件改为 `if !force_extract && !retry_eligible`；
+    `Ok(extracted)` 记 `Parsed`，`Err(e)` 记 `Failed`，入口先置 `NotAttempted`。
+  - 普通（非强制）pass 的门控语义**完全不变**，旧用例改为显式断言
+    `verdict == NotAttempted`。
+- `crates/ps-engine/src/state.rs`：新增 `REANALYZE_ERR_EXTRACT_FAILED = 6`
+  （`REANALYZE_ERR_MAX` 同步），`reanalyze_error_label` 增加 `extract_failed`。
+- `crates/ps-engine/src/lib.rs execute_reanalyze`：改为 `force_rescan_verdict`；
+  `Ok(ExtractVerdict::Failed)` → `ReanalyzeOutcome::Failed(REANALYZE_ERR_EXTRACT_FAILED)`，
+  不再报 `done`。
+- 新增/改造单测：
+  `forced_rescan_bypasses_parse_failure_gate`、
+  `forced_rescan_verdict_reports_skips`、
+  `reanalyze_drain_reports_extract_failure_not_done`；
+  既有 `parse_failure_row_gates_unchanged_file_and_clears_on_fix`、
+  `parse_failure_gate_drops_stale_segments_of_gated_file` 保留门控语义断言
+  （前者顺带修掉本次重构引入的测试内自锁：`apply_upserts_locked` 拿到的 guard
+  必须在 `force_rescan` 之前 `drop`）。
+- 持久化影响：**不改变索引结构**，只新增一个 SQLite state 错误码取值，
+  **不需要重索引**。
 
 ## KI-2026-11-20-01 — 视频结果行“另有 N 处匹配”摘要为空（媒体分段正文为 index-only）
 

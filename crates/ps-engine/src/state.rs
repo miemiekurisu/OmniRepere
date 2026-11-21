@@ -839,7 +839,11 @@ pub const REANALYZE_ERR_PATH_MISMATCH: u8 = 2;
 pub const REANALYZE_ERR_OUTSIDE_ROOT: u8 = 3;
 pub const REANALYZE_ERR_RESCAN_FAILED: u8 = 4;
 pub const REANALYZE_ERR_PATH_VANISHED: u8 = 5;
-pub const REANALYZE_ERR_MAX: u8 = REANALYZE_ERR_PATH_VANISHED;
+/// The rescan ran and the content parser still rejected the file
+/// (KI-2026-11-18-07). Distinct from `RESCAN_FAILED`: the upsert itself
+/// succeeded, but the document degraded to metadata-only.
+pub const REANALYZE_ERR_EXTRACT_FAILED: u8 = 6;
+pub const REANALYZE_ERR_MAX: u8 = REANALYZE_ERR_EXTRACT_FAILED;
 
 /// Stable, non-localised label for a persisted error code. Unknown bytes are
 /// reported as `unknown` rather than silently mapped onto a real cause.
@@ -852,6 +856,7 @@ pub fn reanalyze_error_label(code: u8) -> &'static str {
         REANALYZE_ERR_OUTSIDE_ROOT => "outside_root",
         REANALYZE_ERR_RESCAN_FAILED => "rescan_failed",
         REANALYZE_ERR_PATH_VANISHED => "path_vanished",
+        REANALYZE_ERR_EXTRACT_FAILED => "extract_failed",
         _ => "unknown",
     }
 }
@@ -1229,6 +1234,10 @@ mod reanalyze_tests {
         assert_eq!(
             reanalyze_error_label(REANALYZE_ERR_PATH_VANISHED),
             "path_vanished"
+        );
+        assert_eq!(
+            reanalyze_error_label(REANALYZE_ERR_EXTRACT_FAILED),
+            "extract_failed"
         );
         assert_eq!(reanalyze_error_label(REANALYZE_ERR_MAX + 1), "unknown");
     });

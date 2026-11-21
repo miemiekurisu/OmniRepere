@@ -11497,10 +11497,13 @@ impl Engine {
         if self.refuse_cloud_path(file_path, "reanalyzed").is_err() {
             return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_PATH_UNAVAILABLE);
         }
-        if let Err(e) = indexer.force_rescan(file_path) {
-            tracing::warn!(root = root_id, object = object_id, error = %e, "re-analysis rescan failed");
-            return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_RESCAN_FAILED);
-        }
+        let verdict = match indexer.force_rescan_verdict(file_path) {
+            Ok(verdict) => verdict,
+            Err(e) => {
+                tracing::warn!(root = root_id, object = object_id, error = %e, "re-analysis rescan failed");
+                return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_RESCAN_FAILED);
+            }
+        };
         if indexer.maintenance_cancelled() {
             return ReanalyzeOutcome::Deferred;
         }
@@ -11509,6 +11512,12 @@ impl Engine {
         // file is still there before claiming success.
         if !matches!(std::fs::metadata(file_path), Ok(meta) if meta.is_file()) {
             return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_PATH_VANISHED);
+        }
+        // KI-2026-11-18-07: a forced rescan bypasses the §59 gate, so this
+        // verdict is the real parser result. A file that still fails must not
+        // be reported as done: the row carries the terminal cause instead.
+        if verdict == crate::indexer::ExtractVerdict::Failed {
+            return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_EXTRACT_FAILED);
         }
         ReanalyzeOutcome::Done
     }
@@ -23728,6 +23737,54 @@ mod tests {
         let counts = state::reanalyze_counts(engine.state.as_ref(), root_id).expect("counts");
         assert_eq!(counts.pending, 0);
         assert_eq!(counts.done, 1);
+        assert_eq!(counts.failed, 1);
+    });
+
+    timed_test!(reanalyze_drain_reports_extract_failure_not_done, 120, {
+        // KI-2026-11-18-07: the executor used to answer `done` whenever
+        // `force_rescan` returned `Ok` — including the §59 gate's silent
+        // metadata-only pass. A document the parser rejects must land on a
+        // terminal failure row that names the real cause.
+        let engine = make_engine("reanalyze-extract-fail");
+        let corpus = tmp_dir("ps-engine", "reanalyze-extract-fail-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let broken = corpus.join("broken.pdf");
+        std::fs::write(&broken, b"%PDF-1.4 this xref is garbage").expect("broken pdf");
+        let root_id = u64::try_from(
+            engine
+                .add_root(&corpus.to_string_lossy(), "reanalyze")
+                .expect("root registers"),
+        )
+        .expect("root id fits u64");
+        let object_id = path_object_id(&broken);
+        reanalyze_seed(&engine, root_id, object_id, &broken);
+        assert_eq!(
+            reanalyze_reply(&engine, root_id, object_id).state,
+            ReanalyzeJobState::Pending
+        );
+
+        let indexer = reanalyze_indexer(&engine, root_id, &corpus);
+        assert_eq!(
+            engine
+                .drain_reanalyze_queue(root_id, &indexer)
+                .expect("drain"),
+            1
+        );
+
+        let status = engine.reanalyze_status(root_id, object_id).expect("status");
+        assert_eq!(status.state, ReanalyzeJobState::Failed);
+        assert_eq!(
+            status.error_code,
+            state::REANALYZE_ERR_EXTRACT_FAILED,
+            "an unparsable document must not be reported as done"
+        );
+        assert_eq!(
+            state::reanalyze_error_label(status.error_code),
+            "extract_failed"
+        );
+        let counts = state::reanalyze_counts(engine.state.as_ref(), root_id).expect("counts");
+        assert_eq!(counts.pending, 0);
+        assert_eq!(counts.done, 0);
         assert_eq!(counts.failed, 1);
     });
 
