@@ -32,7 +32,7 @@
 | KI-2026-11-01-14 | 结果右键菜单锚点与动作对象可能偏离鼠标所指物理行（系统 Shell 菜单落点为菜单项位置） | P2（对象错位时按 P1 复核） | 已修复（2026-11-05，见同节「实施记录」） |
 | KI-2026-11-01-15 | 索引期 Tantivy 提交频率过高（每分钟 8–42 次 `save metas`），与查询 p95 抖动同窗 | P3 | 已记录（未修改；性能观察，尚未确认为缺陷） |
 | KI-2026-11-02-16 | 网络盘瞬时离线触发 source offline，doctor 状态塌陷且进度口径与真实扫描不一致 | P2 | 已记录（未修改） |
-| KI-2026-11-02-17 | llama-server 生命周期日志缺失；heavy 累计计数器时间戳停滞 | P3 | 已记录（未修改） |
+| KI-2026-11-02-17 | llama-server 生命周期日志缺失；heavy 累计计数器时间戳停滞 | P3 | 部分修复（生命周期日志已落地 2026-11-21） |
 | KI-2026-11-02-18 | 视频 fan-out 字幕抽取 100% 产出 cues=0 | P2 | 已修复（2026-11-20，见同节「结论」） |
 | KI-2026-11-02-19 | content 索引平面提交停摆：object 持续增长而 content 冻结 1 小时以上 | P1 | 已复核（2026-11-20 现行构建未复现：content_docs=1,292,976、pending=0、census settled） |
 | KI-2026-11-02-20 | 日志留存脚本在轮转 shrink 时整文件重放，导致测量数据重复与漏行 | P3 | 已修复（由 KI-2026-11-18-03 的 `in_window_count` 覆盖，2026-11-18） |
@@ -1693,9 +1693,9 @@ no-root mtime-start   avg=18.6ms  min=16.3  max=21.9
 
 ## KI-2026-11-02-17 — llama-server 生命周期日志缺失；heavy 累计计数器时间戳停滞
 
-- 严重性：P3（可观测性/测量口径，尚未修改）
+- 严重性：P3（可观测性/测量口径）
 - 发现时间：2026-11-02 04:11 CST
-- 状态：**已记录，未修改**
+- 状态：**部分修复（2026-11-21）：生命周期日志与 worker 退出原因已落地；采样脚本口径待改**
 
 ### 现象
 
@@ -1740,6 +1740,33 @@ no-root mtime-start   avg=18.6ms  min=16.3  max=21.9
   20:01:26 后停止。需检查 reconcile 触发节流与失败退避。
 - 04:27:38 仍未恢复：`object_docs=2`、`files=0`、`hashes=19423c`，`meta.json` 无新写入。
 - 评级暂不修改；统一修复前建议按 P1 看待（用户可见数据长时间丢失）。
+
+### 修复记录（2026-11-21，只加日志，不改索引结构与持久化）
+
+1. `crates/ps-engine/src/lib.rs` `VlmPlane::session`：首次 spawn 成功输出
+   `vlm session spawned engine=<engine> data_dir=<dir>`；spawn 失败一次性输出
+   `vlm session unavailable; caption lane disabled for this engine`，随后 memo，不刷屏。
+2. `VlmPlane::stop_session`：输出 `vlm session stop requested (idempotent) had_session=<bool>`，
+   区分「真的停了子进程」与「空调用只重置 memo」。
+3. `HeavyPlaneHolder::ensure_open`：成功输出 `heavy model plane opened l2_clip=<bool>`；
+   失败从无上下文的 `eprintln!` 改为结构化 `tracing::warn!`，带 `l2_clip`。
+4. `HeavyPlaneHolder::unload`：输出 `heavy model plane unloaded; releasing shared vlm session had_plane=<bool>`。
+5. `crates/ps-engine/src/heavy.rs` `run_heavy_worker`：启动时记录 batch / idle_ttl_ms / tick_ms；
+   四个退出点分别记录 `idle check` / `policy parked` / `queue empty` / `mid-batch` 与 pending 深度；
+   idle TTL 卸载区分 `policy parked` 与 `queue empty` 两种触发原因。
+
+验证：`cargo fmt --all -- --check` 通过；
+`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；
+`cargo test -p ps-engine --lib` 1259 passed / 0 failed。
+
+仍未关闭（剩余三项均为测量口径或独立性能审计，不是本次代码缺口）：
+
+- 第 2 项 heavy 计数时间戳：`heavy-cumulative.csv` 由 `_tmp` 外部采样脚本生成，停滞来自脚本只写累计起点。
+  引擎侧 `heavy_done` 经 `DurableCountSnapshot`（`HEAVY_DONE_STATUS_CACHE_TTL = 10 s`）返回，
+  口径是「最多滞后 10 s」，不是无限陈旧，无需改 IPC。
+- 第 3 项「资源采样对消失 PID 标注 exited」属外部采样脚本口径，不在 production code。
+- 第 4 项 indexd 全模型退出后的常驻内存归属：已知空闲 Private ≈1.37 GB，属独立分配器级审计（性能观察项），
+  与本条日志缺失无关。
 ### KI-16 追加证据（2026-11-02 04:48 CST，只读）
 
 - 04:48:43 CST：`object_docs=2`、`content_docs=71064`、`pending=0`、`heavy=0`、`files=0`、

@@ -1258,12 +1258,14 @@ impl VlmPlane {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        let had_session = taken.is_some();
         if let Some(session) = taken {
             let mut describer = session
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             describer.stop();
         }
+        tracing::info!(had_session, "vlm session stop requested (idempotent)");
         self.spawn_attempted.store(false, Ordering::SeqCst);
     }
 
@@ -1315,11 +1317,25 @@ impl VlmPlane {
             .store(true, std::sync::atomic::Ordering::Release);
         match open_vlm_session(&self.data_dir) {
             Some(describer) => {
+                tracing::info!(
+                    engine = describer.engine_name(),
+                    data_dir = %self.data_dir.display(),
+                    "vlm session spawned"
+                );
                 let arc: VlmSession = Arc::new(std::sync::Mutex::new(describer));
                 *guard = Some(Arc::clone(&arc));
                 Some(arc)
             }
-            None => None,
+            None => {
+                // Memoized for the engine lifetime: this line appearing at all
+                // is the proof that the spawn was attempted and why the lane
+                // stays off (missing artifacts, bad pair, startup failure).
+                tracing::info!(
+                    data_dir = %self.data_dir.display(),
+                    "vlm session unavailable; caption lane disabled for this engine"
+                );
+                None
+            }
         }
     }
 }
@@ -2154,19 +2170,27 @@ impl heavy::HeavySessions for HeavyPlaneHolder {
             l2_clip,
         ) {
             Some(plane) => {
+                tracing::info!(l2_clip, "heavy model plane opened");
                 self.plane = Some(plane);
                 self.opened_l2_clip = l2_clip;
                 true
             }
             None => {
                 self.open_failed = true;
-                eprintln!("warn: heavy model plane failed to open; heavy lanes disabled");
+                tracing::warn!(
+                    l2_clip,
+                    "heavy model plane failed to open; heavy lanes disabled"
+                );
                 false
             }
         }
     }
 
     fn unload(&mut self) {
+        tracing::info!(
+            had_plane = self.plane.is_some(),
+            "heavy model plane unloaded; releasing shared vlm session"
+        );
         self.plane = None;
         // The VLM plane is shared with the light plane, so dropping the
         // heavy plane alone does not release `llama-server` (~1 GB of

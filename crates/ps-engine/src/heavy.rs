@@ -452,9 +452,16 @@ pub fn run_heavy_worker(
     stop: &std::sync::atomic::AtomicBool,
     options: &HeavyWorkerOptions,
 ) -> usize {
+    tracing::info!(
+        batch = options.batch,
+        idle_ttl_ms = %options.idle_ttl.as_millis(),
+        tick_ms = %options.tick.as_millis(),
+        "heavy worker started"
+    );
     let mut idle_since: Option<Instant> = None;
     loop {
         if stop.load(std::sync::atomic::Ordering::SeqCst) {
+            tracing::info!(pending = queue.len(), "heavy worker stopped (idle check)");
             return queue.len();
         }
         match policy.decide() {
@@ -470,10 +477,15 @@ pub fn run_heavy_worker(
                     idle_since.get_or_insert_with(Instant::now);
                     if idle_since.is_some_and(|since| since.elapsed() >= options.idle_ttl) {
                         sessions.unload();
+                        tracing::info!("heavy sessions unloaded after idle ttl (policy parked)");
                         idle_since = None;
                     }
                 }
                 if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    tracing::info!(
+                        pending = queue.len(),
+                        "heavy worker stopped (policy parked)"
+                    );
                     return queue.len();
                 }
                 std::thread::sleep(options.tick);
@@ -485,10 +497,12 @@ pub fn run_heavy_worker(
                 idle_since.get_or_insert_with(Instant::now);
                 if idle_since.is_some_and(|since| since.elapsed() >= options.idle_ttl) {
                     sessions.unload();
+                    tracing::info!("heavy sessions unloaded after idle ttl (queue empty)");
                     idle_since = None;
                 }
             }
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::info!("heavy worker stopped (queue empty)");
                 return 0;
             }
             queue.wait_for_job(options.tick, stop);
@@ -512,6 +526,7 @@ pub fn run_heavy_worker(
             // what releases the in-flight marker that makes that refill
             // possible again inside this same process.
             if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::info!(pending = queue.len(), "heavy worker stopped (mid-batch)");
                 return queue.len();
             }
             sink.apply(job, plane.as_ref());
