@@ -178,6 +178,13 @@ pub const MSG_CANCEL_DOCUMENT_PREVIEW: u16 = 106;
 pub const MSG_PARSE_FAILURES: u16 = 107;
 pub const MSG_PARSE_FAILURE_LIST: u16 = 108;
 pub const MSG_REANALYZE_STATUS_QUERY: u16 = 109;
+// v39: in-app model installation. Start/cancel are ingest-owned writes;
+// status is a read-only snapshot. Separate frames keep the model catalog
+// out of the search wire family entirely.
+pub const MSG_MODEL_DOWNLOAD_START: u16 = 110;
+pub const MSG_MODEL_DOWNLOAD_CANCEL: u16 = 111;
+pub const MSG_MODEL_DOWNLOAD_STATUS: u16 = 112;
+pub const MSG_MODEL_DOWNLOAD_STATUS_REPLY: u16 = 113;
 
 /// Hard page cap for `Request::ParseFailures`. One page is bounded by
 /// `rows * (row + path)` so the reply stays well inside `MAX_PAYLOAD_LEN`.
@@ -934,6 +941,69 @@ pub struct ModelStatus {
     pub asr: ModelLaneStatus,
 }
 
+/// Where the daemon should fetch model bytes from. `kind` is the fixed
+/// vocabulary `modelscope` / `huggingface`; `mirror_template` is only read for
+/// `huggingface` and must contain `{repo}`, `{revision}` and `{path}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadSource {
+    pub kind: String,
+    pub mirror_template: String,
+}
+
+impl Default for DownloadSource {
+    fn default() -> Self {
+        Self {
+            kind: "modelscope".to_owned(),
+            mirror_template: String::new(),
+        }
+    }
+}
+
+/// One download row. States are order-independent snapshots: a caller polls
+/// `ModelDownloadStatus` and must not infer progress from message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelDownloadState {
+    Queued,
+    Downloading,
+    Verifying,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// Bounded progress row. `total` is the expected artifact size, `done` the
+/// durable bytes already on disk (`resume_bytes` is the prefix reused from a
+/// previous attempt). `message` is short display text, never a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelDownloadRow {
+    pub id: String,
+    pub state: ModelDownloadState,
+    pub done: u64,
+    pub total: u64,
+    pub resume_bytes: u64,
+    pub message: String,
+}
+
+impl ModelDownloadRow {
+    #[must_use]
+    pub fn queued(id: &str, total: u64, resume_bytes: u64) -> Self {
+        Self {
+            id: id.to_owned(),
+            state: ModelDownloadState::Queued,
+            done: resume_bytes,
+            total,
+            resume_bytes,
+            message: String::new(),
+        }
+    }
+}
+
+/// Hard wire bounds for download requests. The catalog has far fewer ids than
+/// this; the caps exist so a malformed frame cannot materialise work.
+pub const MAX_DOWNLOAD_IDS: usize = 32;
+pub const MAX_DOWNLOAD_ID_LEN: usize = 64;
+pub const MAX_MIRROR_TEMPLATE_LEN: usize = 512;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     Ping {
@@ -1368,6 +1438,20 @@ pub enum Request {
         /// Requested page size, clamped to `1..=PARSE_FAIL_PAGE_MAX`.
         limit: u32,
     },
+    /// Queue the given catalog artifacts for a resumable background download.
+    /// Answered with [`Response::Ack`]; progress comes from
+    /// [`Request::ModelDownloadStatus`].
+    ModelDownloadStart {
+        ids: Vec<String>,
+        source: DownloadSource,
+    },
+    /// Cancel queued or in-flight downloads. Partial files are kept so a
+    /// later start resumes instead of re-downloading from zero.
+    ModelDownloadCancel {
+        ids: Vec<String>,
+    },
+    /// Read-only snapshot of every known download row.
+    ModelDownloadStatus,
 }
 
 /// Point-in-time heavy-lane evidence for one `(root, object)` pair.
@@ -1856,6 +1940,10 @@ pub enum Response {
         rows: Vec<ParseFailureRow>,
         next_cursor: Option<u64>,
     },
+    /// Snapshot for [`Request::ModelDownloadStatus`].
+    ModelDownloadStatus {
+        rows: Vec<ModelDownloadRow>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1908,6 +1996,17 @@ pub enum RequestValidationError {
     /// `limit` must stay inside `1..=PARSE_FAIL_PAGE_MAX`; zero would make
     /// "no rows" indistinguishable from "the page cap rejected the request".
     ParseFailLimitOutOfRange(u32),
+    /// A download request must name at least one artifact.
+    EmptyDownloadIds,
+    TooManyDownloadIds(usize),
+    /// Ids are catalog keys: lowercase ASCII, digits and `_`, bounded length.
+    InvalidDownloadId(String),
+    DuplicateDownloadId(String),
+    /// Source kind must be `modelscope` or `huggingface`.
+    InvalidDownloadSource(String),
+    /// The mirror template must be http(s), bounded, and carry exactly one
+    /// `{repo}`, `{revision}` and `{path}` with no unknown placeholder.
+    InvalidMirrorTemplate,
 }
 
 /// Kind strings are fixed vocabulary; the bound only rejects absurd input
@@ -1970,6 +2069,12 @@ impl Request {
             }
             Request::DeleteNote { .. } | Request::DeleteBookmark { .. } => Ok(()),
             Request::ClearNotes | Request::ClearBookmarks | Request::ModelStatus => Ok(()),
+            Request::ModelDownloadStart { ids, source } => {
+                validate_download_ids(ids)?;
+                validate_download_source(source)
+            }
+            Request::ModelDownloadCancel { ids } => validate_download_ids(ids),
+            Request::ModelDownloadStatus => Ok(()),
             // Object ids start at 1; zero is not a real identity and would
             // make a typo look like a valid "not indexed" answer.
             Request::ObjectStatus { object_id, .. } => {
@@ -2451,6 +2556,66 @@ fn validate_path(root: &str) -> Result<(), RequestValidationError> {
     Ok(())
 }
 
+fn validate_download_ids(ids: &[String]) -> Result<(), RequestValidationError> {
+    if ids.is_empty() {
+        return Err(RequestValidationError::EmptyDownloadIds);
+    }
+    if ids.len() > MAX_DOWNLOAD_IDS {
+        return Err(RequestValidationError::TooManyDownloadIds(ids.len()));
+    }
+    for (index, id) in ids.iter().enumerate() {
+        let shaped = !id.is_empty()
+            && id.len() <= MAX_DOWNLOAD_ID_LEN
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+        if !shaped {
+            return Err(RequestValidationError::InvalidDownloadId(id.clone()));
+        }
+        // At most 32 ids, so a quadratic duplicate check is cheaper than a
+        // HashSet allocation on this cold path.
+        if ids[index + 1..].iter().any(|other| other == id) {
+            return Err(RequestValidationError::DuplicateDownloadId(id.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_download_source(source: &DownloadSource) -> Result<(), RequestValidationError> {
+    match source.kind.as_str() {
+        "modelscope" => Ok(()),
+        "huggingface" => validate_mirror_template(&source.mirror_template),
+        other => Err(RequestValidationError::InvalidDownloadSource(
+            other.to_owned(),
+        )),
+    }
+}
+
+fn validate_mirror_template(template: &str) -> Result<(), RequestValidationError> {
+    if template.len() > MAX_MIRROR_TEMPLATE_LEN
+        || !(template.starts_with("https://") || template.starts_with("http://"))
+    {
+        return Err(RequestValidationError::InvalidMirrorTemplate);
+    }
+    for placeholder in ["{repo}", "{revision}", "{path}"] {
+        if template.matches(placeholder).count() != 1 {
+            return Err(RequestValidationError::InvalidMirrorTemplate);
+        }
+    }
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find('}') else {
+            return Err(RequestValidationError::InvalidMirrorTemplate);
+        };
+        if !matches!(&rest[..end], "repo" | "revision" | "path") {
+            return Err(RequestValidationError::InvalidMirrorTemplate);
+        }
+        rest = &rest[end + 1..];
+    }
+    Ok(())
+}
+
 fn validate_short_title(title: &str) -> Result<(), RequestValidationError> {
     if title.is_empty() {
         return Err(RequestValidationError::EmptyTitle);
@@ -2653,6 +2818,9 @@ pub fn message_type_of_request(request: &Request) -> u16 {
         Request::CancelDocumentPreview { .. } => MSG_CANCEL_DOCUMENT_PREVIEW,
         Request::ReanalyzeStatusQuery { .. } => MSG_REANALYZE_STATUS_QUERY,
         Request::ParseFailures { .. } => MSG_PARSE_FAILURES,
+        Request::ModelDownloadStart { .. } => MSG_MODEL_DOWNLOAD_START,
+        Request::ModelDownloadCancel { .. } => MSG_MODEL_DOWNLOAD_CANCEL,
+        Request::ModelDownloadStatus => MSG_MODEL_DOWNLOAD_STATUS,
     }
 }
 
@@ -2695,6 +2863,7 @@ pub fn message_type_of_response(response: &Response) -> u16 {
         Response::DocumentPreviewContent { .. } => MSG_DOCUMENT_PREVIEW_REPLY,
         Response::ReanalyzeStatus { .. } => MSG_REANALYZE_OBJECT_REPLY,
         Response::ParseFailureList { .. } => MSG_PARSE_FAILURE_LIST,
+        Response::ModelDownloadStatus { .. } => MSG_MODEL_DOWNLOAD_STATUS_REPLY,
     }
 }
 
@@ -2762,6 +2931,8 @@ pub fn expected_response_type(request: &Request) -> u16 {
         Request::CancelDocumentPreview { .. } => MSG_ACK,
         Request::ReanalyzeStatusQuery { .. } => MSG_REANALYZE_OBJECT_REPLY,
         Request::ParseFailures { .. } => MSG_PARSE_FAILURE_LIST,
+        Request::ModelDownloadStart { .. } | Request::ModelDownloadCancel { .. } => MSG_ACK,
+        Request::ModelDownloadStatus => MSG_MODEL_DOWNLOAD_STATUS_REPLY,
         Request::ListSchedule => MSG_SCHEDULE_LIST,
         Request::PutCollection { .. }
         | Request::DeleteCollection { .. }

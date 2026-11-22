@@ -655,6 +655,12 @@ mod tests {
                     },
                 }
             }
+            Request::ModelDownloadStart { .. } | Request::ModelDownloadCancel { .. } => {
+                Response::Ack {
+                    message: "契约桩：模型下载未接入".into(),
+                }
+            }
+            Request::ModelDownloadStatus => Response::ModelDownloadStatus { rows: vec![] },
         }
     }
 
