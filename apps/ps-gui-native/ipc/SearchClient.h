@@ -326,6 +326,31 @@ namespace omni::ipc
         std::wstring detail;
     };
 
+    // messages.rs ModelDownloadState, declaration order preserved because the
+    // wire carries the postcard ordinal rather than a name.
+    enum class ModelDownloadState : std::uint8_t
+    {
+        Queued,
+        Downloading,
+        Verifying,
+        Done,
+        Failed,
+        Cancelled,
+    };
+
+    // One bounded download row. `done` is durable bytes on disk (including a
+    // reused `.part` prefix reported by `resumeBytes`); `total` is the
+    // catalog's expected size. `message` is short display text, never a path.
+    struct ModelDownloadRow
+    {
+        std::wstring id;
+        ModelDownloadState state{ ModelDownloadState::Queued };
+        std::uint64_t done{};
+        std::uint64_t total{};
+        std::uint64_t resumeBytes{};
+        std::wstring message;
+    };
+
     // messages.rs PreviewLocator.  A verified position is either a PDF page, a
     // slide in presentation order, or a human-readable section label; None is a
     // first-class answer because the RC index cannot prove DOCX pages or XLSX
@@ -609,6 +634,17 @@ namespace omni::ipc
         bool ReanalyzeObject(std::uint64_t rootId, std::uint64_t objectId,
             ReanalyzeJobStatus& status, std::wstring& error);
         std::vector<ModelLane> QueryModelStatus(std::wstring& error);
+
+        // In-app model download plane (v39). The daemon owns the destination
+        // directory; the GUI only names catalog artifact ids and a source.
+        // Start/Cancel are Acked; progress is polled through
+        // QueryModelDownloadStatus. None of these throw across the boundary.
+        bool StartModelDownload(std::vector<std::wstring> const& ids,
+            std::wstring const& sourceKind, std::wstring const& mirrorTemplate,
+            std::wstring& error);
+        bool CancelModelDownload(std::vector<std::wstring> const& ids,
+            std::wstring& error);
+        std::vector<ModelDownloadRow> QueryModelDownloadStatus(std::wstring& error);
 
     };
 

@@ -9726,6 +9726,20 @@ namespace omni::diagnostics
             { L"model_status", [](std::vector<Arg> const&, std::wstring& reported) {
                 SearchClient client; client.QueryModelStatus(reported);
             } },
+            { L"model_download_start", [](std::vector<Arg> const& args,
+                    std::wstring& reported) {
+                SearchClient client; client.StartModelDownload(
+                    Split(ArgValue(args, L"ids"), L';'), ArgValue(args, L"source"),
+                    ArgValue(args, L"mirror"), reported);
+            } },
+            { L"model_download_cancel", [](std::vector<Arg> const& args,
+                    std::wstring& reported) {
+                SearchClient client; client.CancelModelDownload(
+                    Split(ArgValue(args, L"ids"), L';'), reported);
+            } },
+            { L"model_download_status", [](std::vector<Arg> const&, std::wstring& reported) {
+                SearchClient client; client.QueryModelDownloadStatus(reported);
+            } },
             { L"search_filtered", [](std::vector<Arg> const& args, std::wstring& reported) {
                 SearchClient client; reported = client.SearchFiltered(
                     BuildSearchRequest(args)).error;

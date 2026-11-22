@@ -1015,6 +1015,35 @@ fn fixtures() -> Vec<Fixture> {
             request: Request::ModelStatus,
         },
         Fixture {
+            name: "model_download_start",
+            variant: "ModelDownloadStart",
+            message_type: MSG_MODEL_DOWNLOAD_START,
+            args: "ids=bge_model;bge_tokenizer,source=modelscope,mirror=".to_owned(),
+            request: Request::ModelDownloadStart {
+                ids: vec!["bge_model".to_owned(), "bge_tokenizer".to_owned()],
+                source: DownloadSource {
+                    kind: "modelscope".to_owned(),
+                    mirror_template: String::new(),
+                },
+            },
+        },
+        Fixture {
+            name: "model_download_cancel",
+            variant: "ModelDownloadCancel",
+            message_type: MSG_MODEL_DOWNLOAD_CANCEL,
+            args: "ids=clip_vision;vlm_q4".to_owned(),
+            request: Request::ModelDownloadCancel {
+                ids: vec!["clip_vision".to_owned(), "vlm_q4".to_owned()],
+            },
+        },
+        Fixture {
+            name: "model_download_status",
+            variant: "ModelDownloadStatus",
+            message_type: MSG_MODEL_DOWNLOAD_STATUS,
+            args: String::new(),
+            request: Request::ModelDownloadStatus,
+        },
+        Fixture {
             name: "time_neighbors",
             variant: "TimeNeighbors",
             message_type: MSG_TIME_NEIGHBORS,

@@ -27,6 +27,14 @@ namespace omni::ipc
 
         inline constexpr std::size_t MaxTags = 64;
 
+        // messages.rs MAX_DOWNLOAD_IDS / MAX_MIRROR_TEMPLATE_LEN. The daemon
+        // re-checks both; the duplicate copies here are so a request that could
+        // never be accepted is refused before the pipe is opened. Bounds shared
+        // with the protocol probe (rows / id length / message length) live in
+        // ipc/ProtocolContract.h so there is exactly one definition.
+        inline constexpr std::size_t MaxDownloadIds = 32;
+        inline constexpr std::size_t MaxMirrorTemplateBytes = 512;
+
         // A file note is user prose, so it is allowed to be larger than a search
         // term, but it is still bounded well below the frame limit.
         inline constexpr std::uint64_t MaxNoteBodyBytes = 1u << 20;
@@ -565,6 +573,7 @@ namespace omni::ipc
                 ReanalyzeObjectReplyMessageType,
                 ContentGroupListMessageType, HierarchyDirListMessageType,
                 NoteReplyMessageType, FileNoteReplyMessageType, ModelStatusReplyMessageType,
+                ModelDownloadStatusReplyMessageType,
                 FileFavoriteReplyMessageType, FileTagsReplyMessageType,
                 SmartCollectionListMessageType,
                 // Tag and collection replies (doc 25.2/68): the three frame types the personal
@@ -1114,6 +1123,114 @@ namespace omni::ipc
         {
             ByteWriter writer;
             writer.Varint(RequestModelStatus);
+            return writer.Bytes();
+        }
+
+        void RequireDownloadIds(std::vector<std::wstring> const& ids)
+        {
+            if (ids.empty() || ids.size() > MaxDownloadIds) {
+                throw std::invalid_argument{ "invalid IPC download id count" };
+            }
+            // At most 32 ids: a quadratic duplicate check is cheaper than a set.
+            for (std::size_t index = 0; index < ids.size(); ++index) {
+                if (ids[index].empty()) {
+                    throw std::invalid_argument{ "IPC download id is empty" };
+                }
+                for (wchar_t const ch : ids[index]) {
+                    const bool shaped = (ch >= L'a' && ch <= L'z')
+                        || (ch >= L'0' && ch <= L'9') || ch == L'_';
+                    if (!shaped) {
+                        throw std::invalid_argument{ "IPC download id is not shaped" };
+                    }
+                }
+                if (ids[index].size() > MaxDownloadIdBytes) {
+                    throw std::invalid_argument{ "IPC download id is too long" };
+                }
+                for (std::size_t other = index + 1; other < ids.size(); ++other) {
+                    if (ids[other] == ids[index]) {
+                        throw std::invalid_argument{ "IPC download id is duplicated" };
+                    }
+                }
+            }
+        }
+
+        // Mirrors messages.rs validate_download_source: only the fixed
+        // vocabulary, and an HF template must be http(s), fit the byte bound,
+        // and carry each placeholder exactly once with no other braces.
+        void RequireDownloadSource(std::wstring const& kind, std::wstring const& mirror)
+        {
+            if (kind == L"modelscope") {
+                return;
+            }
+            if (kind != L"huggingface") {
+                throw std::invalid_argument{ "IPC download source is invalid" };
+            }
+            if (mirror.empty() || mirror.size() > MaxMirrorTemplateBytes
+                || (mirror.compare(0, 8, L"https://") != 0
+                    && mirror.compare(0, 7, L"http://") != 0)) {
+                throw std::invalid_argument{ "IPC download mirror template is invalid" };
+            }
+            constexpr wchar_t const* placeholders[] = { L"{repo}", L"{revision}", L"{path}" };
+            for (wchar_t const* placeholder : placeholders) {
+                const std::wstring needle{ placeholder };
+                const std::size_t first = mirror.find(needle);
+                if (first == std::wstring::npos
+                    || mirror.find(needle, first + needle.size()) != std::wstring::npos) {
+                    throw std::invalid_argument{ "IPC download mirror template is invalid" };
+                }
+            }
+            std::size_t cursor = 0;
+            while (cursor < mirror.size()) {
+                const std::size_t open = mirror.find(L'{', cursor);
+                if (open == std::wstring::npos) {
+                    break;
+                }
+                const std::size_t close = mirror.find(L'}', open + 1);
+                if (close == std::wstring::npos) {
+                    throw std::invalid_argument{ "IPC download mirror template is invalid" };
+                }
+                const std::wstring token = mirror.substr(open + 1, close - open - 1);
+                if (token != L"repo" && token != L"revision" && token != L"path") {
+                    throw std::invalid_argument{ "IPC download mirror template is invalid" };
+                }
+                cursor = close + 1;
+            }
+        }
+
+        std::vector<std::uint8_t> EncodeModelDownloadStart(
+            std::vector<std::wstring> const& ids, std::wstring const& kind,
+            std::wstring const& mirror)
+        {
+            RequireDownloadIds(ids);
+            RequireDownloadSource(kind, mirror);
+            ByteWriter writer;
+            writer.Varint(RequestModelDownloadStart);
+            writer.Varint(ids.size());
+            for (std::wstring const& id : ids) {
+                writer.String(id);
+            }
+            writer.String(kind);
+            writer.String(mirror);
+            return writer.Bytes();
+        }
+
+        std::vector<std::uint8_t> EncodeModelDownloadCancel(
+            std::vector<std::wstring> const& ids)
+        {
+            RequireDownloadIds(ids);
+            ByteWriter writer;
+            writer.Varint(RequestModelDownloadCancel);
+            writer.Varint(ids.size());
+            for (std::wstring const& id : ids) {
+                writer.String(id);
+            }
+            return writer.Bytes();
+        }
+
+        std::vector<std::uint8_t> EncodeModelDownloadStatus()
+        {
+            ByteWriter writer;
+            writer.Varint(RequestModelDownloadStatus);
             return writer.Bytes();
         }
 
@@ -3080,6 +3197,83 @@ namespace omni::ipc
             lanes.clear();
         }
         return lanes;
+    }
+
+    bool SearchClient::StartModelDownload(std::vector<std::wstring> const& ids,
+        std::wstring const& sourceKind, std::wstring const& mirrorTemplate,
+        std::wstring& error)
+    {
+        error.clear();
+        try {
+            ReadIndexControlAck(RequestControl(ModelDownloadStartMessageType,
+                EncodeModelDownloadStart(ids, sourceKind, mirrorTemplate)),
+                L"model download start");
+            return true;
+        }
+        catch (std::exception const& failure) {
+            error = FailureMessage(failure);
+            return false;
+        }
+    }
+
+    bool SearchClient::CancelModelDownload(std::vector<std::wstring> const& ids,
+        std::wstring& error)
+    {
+        error.clear();
+        try {
+            ReadIndexControlAck(RequestControl(ModelDownloadCancelMessageType,
+                EncodeModelDownloadCancel(ids)),
+                L"model download cancel");
+            return true;
+        }
+        catch (std::exception const& failure) {
+            error = FailureMessage(failure);
+            return false;
+        }
+    }
+
+    std::vector<ModelDownloadRow> SearchClient::QueryModelDownloadStatus(std::wstring& error)
+    {
+        error.clear();
+        std::vector<ModelDownloadRow> rows;
+        try {
+            ControlReply reply = RequestControl(ModelDownloadStatusMessageType,
+                EncodeModelDownloadStatus());
+            if (reply.messageType != ModelDownloadStatusReplyMessageType) {
+                throw std::runtime_error{ "unexpected IPC model download response" };
+            }
+            ByteReader reader{ reply.payload };
+            if (reader.Varint() != ResponseModelDownloadStatus) {
+                throw std::runtime_error{ "unexpected IPC model download payload" };
+            }
+            const std::uint64_t count = reader.Varint();
+            if (count > MaxDownloadRows) {
+                throw std::runtime_error{ "IPC model download row count is invalid" };
+            }
+            rows.reserve(static_cast<std::size_t>(count));
+            for (std::uint64_t index = 0; index < count; ++index) {
+                ModelDownloadRow row;
+                row.id = reader.String(MaxDownloadIdBytes);
+                const std::uint64_t state = reader.Varint();
+                if (state > 5) {
+                    throw std::runtime_error{ "IPC model download state is invalid" };
+                }
+                row.state = static_cast<ModelDownloadState>(state);
+                row.done = reader.Varint();
+                row.total = reader.Varint();
+                row.resumeBytes = reader.Varint();
+                row.message = reader.String(MaxDownloadMessageBytes);
+                rows.push_back(std::move(row));
+            }
+            if (reader.Offset() != reply.payload.size()) {
+                throw std::runtime_error{ "trailing IPC model download data" };
+            }
+        }
+        catch (std::exception const& failure) {
+            error = FailureMessage(failure);
+            rows.clear();
+        }
+        return rows;
     }
 
     namespace

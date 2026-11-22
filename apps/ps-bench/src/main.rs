@@ -230,6 +230,9 @@ fn handler_single(request: Request) -> ps_ipc::Response {
         | Request::CancelDocumentPreview { .. }
         | Request::ReanalyzeStatusQuery { .. }
         | Request::ParseFailures { .. }
+        | Request::ModelDownloadStart { .. }
+        | Request::ModelDownloadCancel { .. }
+        | Request::ModelDownloadStatus
         | Request::IndexStatus => ps_ipc::Response::Error {
             message: String::from("unsupported for bench"),
         },

@@ -2181,6 +2181,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "image",
+ "libc",
  "lopdf",
  "proptest",
  "ps-asr",
@@ -2196,9 +2197,12 @@ dependencies = [
  "ps-search",
  "ps-vectors",
  "quick-xml",
+ "sha2",
  "thiserror 2.0.20",
  "tracing",
  "tracing-subscriber",
+ "ureq",
+ "windows-sys 0.60.2",
  "xxhash-rust",
 ]
 

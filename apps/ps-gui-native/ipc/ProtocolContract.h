@@ -186,6 +186,15 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint16_t ModelStatusReplyMessageType = 82;
 
+    // v39 in-app model download plane (messages.rs MSG_MODEL_DOWNLOAD_*).
+    inline constexpr std::uint16_t ModelDownloadStartMessageType = 110;
+
+    inline constexpr std::uint16_t ModelDownloadCancelMessageType = 111;
+
+    inline constexpr std::uint16_t ModelDownloadStatusMessageType = 112;
+
+    inline constexpr std::uint16_t ModelDownloadStatusReplyMessageType = 113;
+
     inline constexpr std::uint16_t TimeNeighborsRequestMessageType = 88;
 
     inline constexpr std::uint16_t GetFileFavoriteRequestMessageType = 90;
@@ -287,6 +296,37 @@ namespace omni::ipc::wire
     inline constexpr std::uint64_t RequestHierarchyDirs = 59;
 
     inline constexpr std::uint64_t RequestModelStatus = 63;
+
+    // v39 appends the download family after ParseFailures, so earlier ordinals
+    // are unchanged and a v38 daemon never sends these variants.
+    inline constexpr std::uint64_t RequestModelDownloadStart = 73;
+
+    inline constexpr std::uint64_t RequestModelDownloadCancel = 74;
+
+    inline constexpr std::uint64_t RequestModelDownloadStatus = 75;
+
+    inline constexpr std::uint64_t ResponseModelDownloadStatus = 37;
+
+    // messages.rs ModelDownloadState, in declaration order.
+    inline constexpr std::uint64_t DownloadStateQueued = 0;
+
+    inline constexpr std::uint64_t DownloadStateDownloading = 1;
+
+    inline constexpr std::uint64_t DownloadStateVerifying = 2;
+
+    inline constexpr std::uint64_t DownloadStateDone = 3;
+
+    inline constexpr std::uint64_t DownloadStateFailed = 4;
+
+    inline constexpr std::uint64_t DownloadStateCancelled = 5;
+
+    // Wire bounds mirrored from messages.rs; a longer row list is malformed
+    // rather than merely large.
+    inline constexpr std::uint64_t MaxDownloadRows = 64;
+
+    inline constexpr std::uint64_t MaxDownloadIdBytes = 64;
+
+    inline constexpr std::uint64_t MaxDownloadMessageBytes = 160;
 
 
     inline constexpr std::uint64_t ResponseNoteStored = 7;
@@ -518,7 +558,9 @@ namespace omni::ipc::wire
     // v38 inserts `ModelLaneStatus.enabled` between `ready` and `detail`.
     // The model-status decoder gates that byte on this floor and reads a v37
     // daemon's lane as enabled, so an older ingest plane still parses.
-    inline constexpr std::uint16_t ProtocolMinor = 38;
+    // v39 appends the model-download request/reply family (MSG 110-113); no
+    // existing frame shape changes, so every older decoder stays valid.
+    inline constexpr std::uint16_t ProtocolMinor = 39;
     inline constexpr std::uint16_t ModelLaneEnabledMinor = 38;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate

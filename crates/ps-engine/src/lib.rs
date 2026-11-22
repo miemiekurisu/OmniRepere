@@ -44,6 +44,7 @@ mod embed_cache;
 mod folder_fold;
 pub mod heavy;
 pub mod hierarchy;
+mod model_download;
 // PR-5.2 codec: the indexer/IPC wiring lands as a separate milestone change.
 #[allow(dead_code)]
 mod ocrbbox;
@@ -2077,6 +2078,9 @@ pub struct Engine {
     /// cached result set it needs no plane signature and stays valid across
     /// commits.
     embed_cache: Arc<embed_cache::EmbedCache>,
+    /// Daemon-owned model downloader. Only the ingest plane owns one: the
+    /// query mirror has no artifact root authority (ADR-EXEC-002).
+    download: Option<model_download::ModelDownloadHandle>,
 }
 
 /// Hard cap on concurrently cancelable in-flight searches (bounded map, §6).
@@ -4309,6 +4313,7 @@ impl Engine {
             preview_deadline_ms: AtomicU64::new(DEFAULT_PREVIEW_DEADLINE_MS),
             query_cache: query_cache::QueryCache::new(),
             embed_cache: Arc::new(embed_cache::EmbedCache::new()),
+            download: model_download::ModelDownloadHandle::spawn(artifact_root(data_dir)).ok(),
         };
         engine.reload_notes()?;
         Ok(engine)
@@ -4722,6 +4727,7 @@ impl Engine {
             // cross-process commits, so a hit could be stale (doc 附录 A.3.1).
             query_cache: query_cache::QueryCache::disabled(),
             embed_cache: Arc::new(embed_cache::EmbedCache::new()),
+            download: None,
         };
         Ok(engine)
     }
@@ -13284,6 +13290,36 @@ impl Engine {
             Request::ModelStatus => Response::ModelStatus {
                 status: self.model_status(),
             },
+            Request::ModelDownloadStart { ids, source } => match self.download.as_ref() {
+                Some(download) => match download.start(&ids, &source) {
+                    Ok(accepted) => Response::Ack {
+                        message: format!("已接受 {accepted} 个下载任务"),
+                    },
+                    Err(message) => Response::Error { message },
+                },
+                None => Response::Error {
+                    message: "model download is unavailable on the query plane".to_owned(),
+                },
+            },
+            Request::ModelDownloadCancel { ids } => match self.download.as_ref() {
+                Some(download) => match download.cancel(&ids) {
+                    Ok(touched) => Response::Ack {
+                        message: format!("已取消 {touched} 个下载任务"),
+                    },
+                    Err(message) => Response::Error { message },
+                },
+                None => Response::Error {
+                    message: "model download is unavailable on the query plane".to_owned(),
+                },
+            },
+            Request::ModelDownloadStatus => match self.download.as_ref() {
+                Some(download) => Response::ModelDownloadStatus {
+                    rows: download.status(),
+                },
+                None => Response::Error {
+                    message: "model download is unavailable on the query plane".to_owned(),
+                },
+            },
             Request::ClearPreviewCache => match self.preview.as_ref() {
                 Some(preview) => match preview.clear() {
                     Ok(()) => Response::Ack {
@@ -15220,6 +15256,9 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        if let Some(download) = self.download.take() {
+            download.shutdown();
+        }
         self.clip_reaper_stop
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let reaper = self

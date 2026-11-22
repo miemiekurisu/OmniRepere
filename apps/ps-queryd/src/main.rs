@@ -419,7 +419,10 @@ fn should_serve_locally(request: &Request) -> bool {
         | Request::ListSmartCollections
         | Request::ListSchedule
         | Request::GetSetting { .. }
-        | Request::ModelStatus => false,
+        | Request::ModelStatus
+        | Request::ModelDownloadStart { .. }
+        | Request::ModelDownloadCancel { .. }
+        | Request::ModelDownloadStatus => false,
         // Ingest plane: identity-plane and index-diagnostics reads, same
         // empty-mirror reason. These own identity rows the mirror does not
         // have, so forwarding them is a correctness requirement, not a default.
@@ -868,6 +871,14 @@ mod tests {
             Request::DeleteSmartCollection { id: 1 },
             Request::GetSetting { key: "key".into() },
             Request::ModelStatus,
+            Request::ModelDownloadStart {
+                ids: vec!["bge".into()],
+                source: ps_ipc::DownloadSource::default(),
+            },
+            Request::ModelDownloadCancel {
+                ids: vec!["bge".into()],
+            },
+            Request::ModelDownloadStatus,
             Request::TimeNeighbors {
                 root_id: 1,
                 object_id: 2,
