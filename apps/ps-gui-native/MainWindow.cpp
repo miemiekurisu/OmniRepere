@@ -1074,10 +1074,14 @@ namespace winrt::OmniRepere::implementation
             return nullptr;
         }
 
-        // Rebuilds the row's highlighters from the text it is actually showing.  LocationText holds
-        // the middle-elided path rather than the raw one, so reading the TextBlock is the only way
-        // the ranges line up with what a reader sees.  Clear first: the block is recycled, and the
-        // previous row's ranges would otherwise stay attached to this one's string.
+        // Rebuilds the row's highlighters from the display string the row is bound to.  That string
+        // is the item's own Title or Location -- the Location one is already the middle-elided path
+        // the row draws -- and it is deliberately not read back from the TextBlock: a virtualizing
+        // list hands a recycled container its new item before the one-way binding has written the
+        // new string, so block.Text() here can still hold the previous row's text, and a range
+        // computed against it then lands on whatever the new row happens to spell at those offsets.
+        // Clear first: the block is recycled and the previous row's ranges would otherwise stay
+        // attached to this one's string.
         void ApplyTextHighlight(TextBlock const& block, winrt::hstring const& text,
             std::wstring_view query, Media::SolidColorBrush const& exactBrush,
             Media::SolidColorBrush const& exactBackground,
@@ -1626,6 +1630,21 @@ namespace winrt::OmniRepere::implementation
         bool rowNamesDirty = false;
         bool rowNamesAttached = false;
         winrt::event_token rowNamesToken{};
+        // One queued highlight pass at a time.  A query change owns the paint even when the rows
+        // themselves do not move, and a list with nothing to re-lay-out never raises LayoutUpdated,
+        // so a pass that waits only for layout can be owed forever.
+        bool rowHighlightSyncQueued = false;
+        // Retries are counted per pass, not per row: one stale pass costs one unit however many
+        // rows are waiting for their binding.  Three consecutive stale passes are the ceiling --
+        // a binding that never settles must not spin the dispatcher -- and a clean pass restores
+        // the budget so a later batch gets its own retries.  An unhighlighted row is better than
+        // one marked at the wrong offset.
+        int rowHighlightRetryBudget = 3;
+        bool rowHighlightPassStale = false;
+        // Diagnostics-only: realized blocks whose Text had not caught up with the item they hold
+        // when a pass wired them.  That is the stale-binding window which used to paint a query's
+        // ranges onto the previous row's offsets; reported as rows.textStale while tracing.
+        std::uint64_t staleTextBlocks = 0;
         // The query the realized rows are painted against, plus the two brushes the highlighters
         // hand to TextRange.  UI-thread-only: RenderResults stamps the query, WireItemContainer
         // reads it, and no brush crosses a worker boundary.
@@ -5172,6 +5191,10 @@ namespace winrt::OmniRepere::implementation
         if (implementation->highlightQuery != batchQuery) {
             implementation->highlightQuery = batchQuery;
             implementation->rowNamesDirty = true;
+            implementation->rowHighlightRetryBudget = 3;
+            // A list whose rows did not move raises no LayoutUpdated, so a query change has to
+            // ask for its own pass; without it the previous question's ranges stay on screen.
+            ScheduleRowHighlightSync();
             // The passage is painted from the same query as the rows.  A streamed frame can replace
             // the answer while the selected row itself is not re-prepared, so the text column is
             // repainted here instead of keeping the previous question's colours.  The painter is
@@ -6444,19 +6467,57 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         EnsureHighlightBrushes();
+        // The item, not the container, is the authority for what the row will show.  Both strings
+        // are read once so a pass cannot compute one row's ranges against another row's text.
+        const winrt::hstring titleText = item.Title();
+        const winrt::hstring locationText = item.Location();
+        const bool traced = omni::diag::LatencyLog::Instance().Enabled();
+        bool stale = false;
         if (auto block = FindRowTextBlock(container, L"TitleText", 0)) {
-            ApplyTextHighlight(block, block.Text(), query,
-                implementation->exactHighlightBrush,
-                implementation->exactHighlightBackgroundBrush,
-                implementation->similarHighlightBrush,
-                implementation->similarHighlightBackgroundBrush);
+            if (block.Text() != titleText) {
+                // The container already holds its item but the one-way binding has not written
+                // the new string yet.  Painting this row's ranges against the previous text
+                // would put them at the wrong offsets, so drop them and let one queued pass
+                // repaint once the text has caught up.
+                if (block.TextHighlighters().Size() > 0) {
+                    block.TextHighlighters().Clear();
+                }
+                stale = true;
+                if (traced) {
+                    ++implementation->staleTextBlocks;
+                }
+            }
+            else {
+                ApplyTextHighlight(block, titleText, query,
+                    implementation->exactHighlightBrush,
+                    implementation->exactHighlightBackgroundBrush,
+                    implementation->similarHighlightBrush,
+                    implementation->similarHighlightBackgroundBrush);
+            }
         }
         if (auto block = FindRowTextBlock(container, L"LocationText", 0)) {
-            ApplyTextHighlight(block, block.Text(), query,
-                implementation->exactHighlightBrush,
-                implementation->exactHighlightBackgroundBrush,
-                implementation->similarHighlightBrush,
-                implementation->similarHighlightBackgroundBrush);
+            if (block.Text() != locationText) {
+                if (block.TextHighlighters().Size() > 0) {
+                    block.TextHighlighters().Clear();
+                }
+                stale = true;
+                if (traced) {
+                    ++implementation->staleTextBlocks;
+                }
+            }
+            else {
+                ApplyTextHighlight(block, locationText, query,
+                    implementation->exactHighlightBrush,
+                    implementation->exactHighlightBackgroundBrush,
+                    implementation->similarHighlightBrush,
+                    implementation->similarHighlightBackgroundBrush);
+            }
+        }
+        if (stale) {
+            implementation->rowNamesDirty = true;
+            // The pass, not this row, owns the retry: one stale row and fifty stale rows cost the
+            // same unit, and SyncRowNames queues the next low-priority pass once the loop ends.
+            implementation->rowHighlightPassStale = true;
         }
     }
 
@@ -6529,6 +6590,35 @@ namespace winrt::OmniRepere::implementation
     // a container can answer for itself, because its Content is what the row template is bound
     // to.  So the write waits for layout and reads the pair off one object, which cannot
     // disagree with itself.
+    void MainWindow::ScheduleRowHighlightSync()
+    {
+        if (!implementation || implementation->rowHighlightSyncQueued) {
+            return;
+        }
+        implementation->rowHighlightSyncQueued = true;
+        if (!implementation->dispatcher.TryEnqueue(
+                Microsoft::UI::Dispatching::DispatcherQueuePriority::Low,
+                [weak = get_weak()]
+                {
+                    if (const auto window = weak.get()) {
+                        window->RunRowHighlightSync();
+                    }
+                })) {
+            // The window is already shutting its dispatcher down, so no pass will run and the flag
+            // must not be left holding a slot nobody can release.
+            implementation->rowHighlightSyncQueued = false;
+        }
+    }
+
+    void MainWindow::RunRowHighlightSync()
+    {
+        if (!implementation) {
+            return;
+        }
+        implementation->rowHighlightSyncQueued = false;
+        SyncRowNames();
+    }
+
     void MainWindow::SyncRowNames()
     {
         if (!implementation || implementation->updatingRows) {
@@ -6557,16 +6647,38 @@ namespace winrt::OmniRepere::implementation
         const bool traced = omni::diag::LatencyLog::Instance().Enabled();
         const auto namesAt = std::chrono::steady_clock::now();
         std::int32_t realized = 0;
+        implementation->staleTextBlocks = 0;
+        implementation->rowHighlightPassStale = false;
         for (std::int32_t index = 0; index < count; ++index) {
             if (auto container = ResultList().ContainerFromIndex(index).try_as<ListViewItem>()) {
                 ++realized;
                 WireItemContainer(container, container.Content().try_as<winrt::OmniRepere::ResultItem>());
             }
         }
+        if (implementation->rowHighlightPassStale) {
+            // Low priority lets the pending layout and binding writes run first.  The budget is
+            // per pass and the dispatcher queue dedups the request, so a pass with fifty stale
+            // rows queues exactly one retry.
+            if (implementation->rowHighlightRetryBudget > 0) {
+                --implementation->rowHighlightRetryBudget;
+                ScheduleRowHighlightSync();
+            }
+        }
+        else {
+            // Once every realized row's text matched its item, the episode is over and a later
+            // batch (a streamed page, a scroll) starts with a full budget again.
+            implementation->rowHighlightRetryBudget = 3;
+        }
         if (traced) {
             const auto returnedAt = std::chrono::steady_clock::now();
             omni::diag::LatencyLog::Instance().Phase("rows.realized", returnedAt - namesAt,
                 static_cast<std::uint64_t>(realized));
+            // Zero once the fix that reads the bound item rather than the recycled block is in
+            // place and the bindings have settled; a non-zero count names how many rows were wired
+            // while their Text still held the previous row's string.
+            omni::diag::LatencyLog::Instance().Phase("rows.textStale",
+                std::chrono::steady_clock::duration{ 0 },
+                implementation->staleTextBlocks);
             // How tall the list is on screen, in dp, sitting beside the number of rows the panel
             // actually made.  The pair is what the audit was missing: eight rows in a viewport that
             // fits eight says the row itself costs, eight rows in a viewport that fits three says the

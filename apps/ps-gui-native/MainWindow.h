@@ -493,6 +493,11 @@ namespace winrt::OmniRepere::implementation
         // Name the realized rows from the containers that show them, once the list has been laid
         // out.  Owed by SyncRowSlots and by the container-changing event.
         void SyncRowNames();
+        // A query change must repaint the realized rows even when nothing on screen moves, and a
+        // list that does not re-lay-out never raises LayoutUpdated.  This queues exactly one pass
+        // at an idle dispatcher priority; a pass the layout hook already ran makes it a no-op.
+        void ScheduleRowHighlightSync();
+        void RunRowHighlightSync();
         // The horizontal reveal for the selected row: hold at the start, scroll to the tail,
         // rest there for two seconds, snap back, repeat.  Only the selected row animates, and
         // only when its title or folder is wider than the column it is painted in.

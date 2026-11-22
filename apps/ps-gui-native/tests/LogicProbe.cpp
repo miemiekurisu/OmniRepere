@@ -9951,6 +9951,14 @@ namespace omni::diagnostics
                 messageTypes);
             CheckConstant(c, L"MSG_LIST_SMART_COLLECTIONS",
                 wire::ListSmartCollectionsRequestMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_MODEL_DOWNLOAD_CANCEL",
+                wire::ModelDownloadCancelMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_MODEL_DOWNLOAD_START",
+                wire::ModelDownloadStartMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_MODEL_DOWNLOAD_STATUS",
+                wire::ModelDownloadStatusMessageType, consumed, messageTypes);
+            CheckConstant(c, L"MSG_MODEL_DOWNLOAD_STATUS_REPLY",
+                wire::ModelDownloadStatusReplyMessageType, consumed, messageTypes);
             CheckConstant(c, L"MSG_MODEL_STATUS", wire::ModelStatusRequestMessageType, consumed,
                 messageTypes);
             CheckConstant(c, L"MSG_MODEL_STATUS_REPLY", wire::ModelStatusReplyMessageType,
@@ -12040,6 +12048,36 @@ namespace omni::diagnostics
                 L"hl.cjk_exact_range");
             Check(out.size() == 1u && out[0].kind == MatchHighlightKind::Exact,
                 L"hl.cjk_exact_is_red");
+        }
+        {
+            // The row surfaced because the folder above it contains the query.  The title itself
+            // does not spell the term, so a paint pass against the title must produce nothing:
+            // a non-empty span here is exactly how a recycled row's previous query used to land
+            // red marks on a filename that never contained the word.
+            const auto out =
+                spans(L"2048.cc-\u5029\u5029_20240528-000727-775.mp4", L"\u9ad8\u8ddf\u978b");
+            Check(out.empty(), L"hl.path_only_match_paints_no_title_span");
+        }
+        {
+            // A title that does spell the term marks the term itself, not a prefix or suffix that
+            // happens to sit at the same offsets in some other row's recycled text.
+            const std::wstring title =
+                L"\u7eaf\u6b32\u7cfb\u773c\u955c\u5c0f\u9a9a\u8d27\uff0c\u6781\u54c1\u7f8e\u817f"
+                L"\u9ad8\u8ddf\u978b.mp4";
+            const auto out = spans(title, L"\u9ad8\u8ddf\u978b");
+            CheckCount(out.size(), 1u, L"hl.title_match_is_one_span");
+            Check(out.size() == 1u && out[0].start == 13 && out[0].length == 3
+                && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.title_match_range_is_the_term");
+        }
+        {
+            // UTF-16 offsets, not bytes: an astral character before the term occupies two units,
+            // and the span must start after both halves rather than between them.
+            const std::wstring title = L"a\U0001F600\u9ad8\u8ddf\u978b.txt";
+            const auto out = spans(title, L"\u9ad8\u8ddf\u978b");
+            CheckCount(out.size(), 1u, L"hl.astral_prefix_is_one_span");
+            Check(out.size() == 1u && out[0].start == 3 && out[0].length == 3,
+                L"hl.astral_prefix_range_uses_utf16_units");
         }
         {
             // KI-2026-11-13-04: the OCR lane separates every recognised glyph, so a scanned
