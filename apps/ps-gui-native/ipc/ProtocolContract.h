@@ -560,8 +560,13 @@ namespace omni::ipc::wire
     // daemon's lane as enabled, so an older ingest plane still parses.
     // v39 appends the model-download request/reply family (MSG 110-113); no
     // existing frame shape changes, so every older decoder stays valid.
-    inline constexpr std::uint16_t ProtocolMinor = 39;
+    // v40 appends `MatchEvidence.highlight_spans` (A2) and `SearchHit.similar`
+    // (A3). Both sit inside postcard structs, so decoding a v40 hit needs this
+    // floor; a v39 peer's rows simply end earlier and are decoded as "no
+    // spans / zero similar".
+    inline constexpr std::uint16_t ProtocolMinor = 40;
     inline constexpr std::uint16_t ModelLaneEnabledMinor = 38;
+    inline constexpr std::uint16_t TextSpanEvidenceMinor = 40;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not

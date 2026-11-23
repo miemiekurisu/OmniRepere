@@ -661,10 +661,15 @@
                                 Grid.Column="3"
                                 Orientation="Horizontal"
                                 Spacing="4"
-                                Margin="8,0,0,0"
-                                VerticalAlignment="Center"
-                                Visibility="{Binding DuplicateVisibility}">
+                                VerticalAlignment="Center">
+                                <!--  v40 (A3): the count of near-duplicate versions is its own
+                                      capsule.  A row can have exact copies, similar versions, both
+                                      or neither, so the container stays present and each capsule
+                                      owns its own visibility; a collapsed child contributes no
+                                      width, which keeps the Auto column at zero for a plain row. -->
                                 <Border
+                                    Margin="8,0,0,0"
+                                    Visibility="{Binding DuplicateVisibility}"
                                     Background="{ThemeResource LauncherRowSelectedBrush}"
                                     CornerRadius="8"
                                     Padding="6,1,6,2"
@@ -677,8 +682,24 @@
                                         Foreground="{ThemeResource LauncherAccentTextBrush}" />
                                 </Border>
                                 <Border
+                                    Margin="8,0,0,0"
+                                    Visibility="{Binding SimilarVisibility}"
+                                    Background="{ThemeResource LauncherRowSelectedBrush}"
+                                    CornerRadius="8"
+                                    Padding="6,1,6,2"
+                                    VerticalAlignment="Center">
+                                    <TextBlock
+                                        AutomationProperties.AutomationId="SimilarBadge"
+                                        Text="{Binding SimilarBadge}"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        Foreground="{ThemeResource LauncherMetaBrush}" />
+                                </Border>
+                                <Border
                                     x:Name="ChevronButton"
                                     AutomationProperties.AutomationId="ChevronButton"
+                                    Margin="4,0,0,0"
+                                    Visibility="{Binding DuplicateVisibility}"
                                     Width="32"
                                     Height="32"
                                     Background="Transparent"

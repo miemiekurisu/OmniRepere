@@ -98,7 +98,12 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// cancel and a read-only status snapshot. All three request variants are
 /// appended after `ParseFailures`, so no existing postcard index moves; the
 /// only wire change is the new message types and the minor byte.
-pub const PROTOCOL_MINOR: u16 = 39;
+/// v40: adds trailing `MatchEvidence.highlight_spans` (A2, server-proven
+/// match spans inside `snippet`) and trailing `SearchHit.similar` (A3,
+/// simhash near-duplicate count). postcard reads a struct's fields in order,
+/// so a v39 reader must not decode v40 `Vec<SearchHit>`-shaped payloads;
+/// both sides of the bundled build move together.
+pub const PROTOCOL_MINOR: u16 = 40;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -372,6 +377,8 @@ mod tests {
     // missing artifact. Older readers must not decode v38 model-status
     // payloads: that byte would be read as the detail length prefix.
     // v39 adds the model-download request/reply family (MSG 110–113).
+    // v40 appends `MatchEvidence.highlight_spans` and `SearchHit.similar`,
+    // so v39 readers must not decode v40 hit payloads.
     // Only byte 6 changed; every other byte and the whole header layout are
     // frozen.
     #[test]
@@ -383,7 +390,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x27, 0x00, // protocol_minor = 39 (v39: model download family), LE
+                0x28, 0x00, // protocol_minor = 40 (v40: highlight spans + similar), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

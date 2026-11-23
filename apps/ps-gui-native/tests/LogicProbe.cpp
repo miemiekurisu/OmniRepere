@@ -4076,7 +4076,7 @@ namespace
     // Mirrors DecodeHit exactly; the point is that a hand-built frame and a daemon
     // frame are indistinguishable to the decoder.
     void WriteSyntheticHit(ByteWriter& writer, std::uint64_t objectId, std::wstring const& name,
-        std::wstring const& path)
+        std::wstring const& path, std::uint64_t similar = omni::ipc::wire::ProtocolMinor)
     {
         writer.Varint(objectId);
         const std::vector<std::uint8_t> score = DoubleBytes(1.5);
@@ -4089,6 +4089,9 @@ namespace
         writer.Varint(0u);              // duplicate samples
         writer.Varint(0u);              // indexedSize: None
         writer.Varint(0u);              // indexedMtimeMs: None
+        if (similar >= omni::ipc::wire::TextSpanEvidenceMinor) {
+            writer.Varint(0u);          // v40 similar: none
+        }
     }
 
     std::vector<std::uint8_t> SyntheticHitList(std::uint64_t variant, std::size_t hits)
@@ -4190,7 +4193,8 @@ namespace
         }), L"wire.float_beyond_payload_throws");
 
         const std::vector<std::uint8_t> single = SyntheticHitList(21u, 1u);
-        const std::vector<SearchResult> hits = DecodeHitListPayload(single, 21u, 64u, L"duplicate");
+        const std::vector<SearchResult> hits = DecodeHitListPayload(single, 21u, 64u, L"duplicate",
+            omni::ipc::wire::ProtocolMinor);
         CheckCount(hits.size(), 1u, L"wire.single_hit_decodes");
         if (!hits.empty()) {
             Check(hits[0].objectId == 1u, L"wire.hit_object_id");
@@ -4205,40 +4209,48 @@ namespace
         }
 
         Check(Throws([single]() {
-            DecodeHitListPayload(single, 22u, 64u, L"duplicate");
+            DecodeHitListPayload(single, 22u, 64u, L"duplicate",
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.wrong_variant_index_throws");
 
         Check(Throws([single]() {
-            DecodeHitListPayload(single, 21u, 0u, L"duplicate");
+            DecodeHitListPayload(single, 21u, 0u, L"duplicate",
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.zero_max_hits_rejects_one_row");
 
         const std::vector<std::uint8_t> pair = SyntheticHitList(22u, 2u);
-        CheckCount(DecodeHitListPayload(pair, 22u, 2u, L"similar").size(), 2u,
+        CheckCount(DecodeHitListPayload(pair, 22u, 2u, L"similar",
+            omni::ipc::wire::ProtocolMinor).size(), 2u,
             L"wire.hit_count_at_max_is_accepted");
         Check(Throws([pair]() {
-            DecodeHitListPayload(pair, 22u, 1u, L"similar");
+            DecodeHitListPayload(pair, 22u, 1u, L"similar",
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.hit_count_above_max_is_rejected");
 
         std::vector<std::uint8_t> trailing = pair;
         trailing.push_back(0u);
         Check(Throws([trailing]() {
-            DecodeHitListPayload(trailing, 22u, 64u, L"similar");
+            DecodeHitListPayload(trailing, 22u, 64u, L"similar",
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.trailing_bytes_are_rejected");
 
         std::vector<std::uint8_t> truncated(pair.begin(), pair.end() - 3);
         Check(Throws([truncated]() {
-            DecodeHitListPayload(truncated, 22u, 64u, L"similar");
+            DecodeHitListPayload(truncated, 22u, 64u, L"similar",
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.truncated_hit_is_rejected");
 
         Check(Throws([]() {
             const std::vector<std::uint8_t> empty;
-            DecodeHitListPayload(empty, 21u, 64u, L"duplicate");
+            DecodeHitListPayload(empty, 21u, 64u, L"duplicate",
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.empty_payload_is_rejected");
 
         Check(Throws([single]() {
             std::vector<std::uint8_t> lying = single;
             lying[2] = 200u;       // hit count varint rewritten to exceed maxHits
-            DecodeHitListPayload(lying, 21u, 64u, L"duplicate");
+            DecodeHitListPayload(lying, 21u, 64u, L"duplicate",
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.lying_row_count_is_rejected_before_allocation");
 
         auto const sampleProbe = [](std::uint64_t sampleCount, bool includeSamples)
@@ -4268,7 +4280,7 @@ namespace
             return writer.Bytes();
         };
         const std::vector<SearchResult> samplesAtMax =
-            DecodeHitListPayload(sampleProbe(3u, true), 29u, 64u, L"content group");
+            DecodeHitListPayload(sampleProbe(3u, true), 29u, 64u, L"content group", 29u);
         CheckCount(samplesAtMax[0].duplicateSamples.size(), 3u,
             L"wire.duplicate_sample_count_at_max_is_accepted");
         // The wire order is object_id, name, path.  A decoder that drops the id and reads
@@ -4284,7 +4296,7 @@ namespace
                 L"wire.duplicate_sample_path_is_the_location");
         }
         Check(Throws([sampleProbe]() {
-            DecodeHitListPayload(sampleProbe(4u, false), 29u, 64u, L"content group");
+            DecodeHitListPayload(sampleProbe(4u, false), 29u, 64u, L"content group", 29u);
         }), L"wire.duplicate_sample_count_above_max_is_rejected");
 
         auto const sceneProbe = [](std::uint64_t sceneCount)
@@ -4437,6 +4449,105 @@ namespace
         Check(maxSectionResult.section.has_value() && maxSectionResult.section->size() == 256u,
             L"wire.section_label_at_max_is_accepted");
 
+        // v40 appends SearchHit.similar after indexedMtimeMs and
+        // MatchEvidence.highlight_spans after the section field.  Both are
+        // trailing postcard fields, so the decoder must gate them on the
+        // frame's own minor: a v39 row leaves them at their defaults.
+        auto const similarHitProbe = [](std::uint64_t minor, std::uint64_t similar) {
+            ByteWriter writer;
+            writer.Varint(29u);          // variant
+            writer.Varint(7u);           // generation
+            writer.Varint(1u);           // one hit
+            writer.Varint(1u);           // object id
+            const std::vector<std::uint8_t> score = DoubleBytes(1.5);
+            writer.Raw(score.data(), score.size());
+            writer.String(L"file");
+            writer.String(L"a.txt");
+            writer.String(L"C:\\a.txt");
+            writer.Varint(0u);           // duplicates
+            writer.Varint(0u);           // group token: None
+            writer.Varint(0u);           // duplicate samples
+            writer.Varint(0u);           // indexedSize: None
+            writer.Varint(0u);           // indexedMtimeMs: None
+            if (minor >= omni::ipc::wire::TextSpanEvidenceMinor) {
+                writer.Varint(similar);
+            }
+            return writer.Bytes();
+        };
+        const std::vector<std::uint8_t> v40Hit = similarHitProbe(
+            omni::ipc::wire::ProtocolMinor, 3u);
+        const std::vector<SearchResult> v40Hits = DecodeHitListPayload(v40Hit, 29u, 64u,
+            L"similar", omni::ipc::wire::ProtocolMinor);
+        Check(v40Hits.size() == 1u && v40Hits[0].similar == 3u,
+            L"wire.v40_hit_similar_decodes");
+        const std::vector<std::uint8_t> v39Hit = similarHitProbe(39u, 0u);
+        const std::vector<SearchResult> v39Hits = DecodeHitListPayload(v39Hit, 29u, 64u,
+            L"similar", 39u);
+        Check(v39Hits.size() == 1u && v39Hits[0].similar == 0u,
+            L"wire.v39_hit_has_zero_similar");
+
+        auto const spanProbe = [](std::uint64_t minor,
+                                  std::vector<std::pair<std::uint64_t, std::uint64_t>> const& spans) {
+            ByteWriter writer;
+            writer.Byte(1u);             // Some(evidence)
+            writer.String(L"body");
+            writer.String(L"hello world");
+            writer.Varint(0u);           // extra matches
+            writer.Byte(0u);             // no timestamp
+            writer.Varint(0u);           // no scenes
+            writer.Byte(0u);             // no page
+            writer.Byte(0u);             // no slide
+            if (minor >= omni::ipc::wire::SectionEvidenceMinor) {
+                writer.Byte(0u);         // no section
+            }
+            if (minor >= omni::ipc::wire::TextSpanEvidenceMinor) {
+                writer.Varint(spans.size());
+                for (auto const& span : spans) {
+                    writer.Varint(span.first);
+                    writer.Varint(span.second);
+                }
+            }
+            return writer.Bytes();
+        };
+        const std::vector<std::uint8_t> spanRow = spanProbe(
+            omni::ipc::wire::ProtocolMinor, { { 0u, 5u }, { 6u, 11u } });
+        ByteReader spanReader{ spanRow };
+        SearchResult spanResult;
+        DecodeEvidence(spanReader, spanResult, omni::ipc::wire::ProtocolMinor);
+        Check(spanResult.highlightSpans.size() == 2u
+            && spanResult.highlightSpans[0].first == 0u
+            && spanResult.highlightSpans[0].second == 5u
+            && spanResult.highlightSpans[1].second == 11u,
+            L"wire.v40_highlight_spans_decode");
+        Check(spanReader.AtEnd(), L"wire.v40_highlight_spans_consume_row");
+
+        const std::vector<std::uint8_t> v39SpanRow = spanProbe(39u, {});
+        ByteReader v39SpanReader{ v39SpanRow };
+        SearchResult v39SpanResult;
+        DecodeEvidence(v39SpanReader, v39SpanResult, 39u);
+        Check(v39SpanResult.highlightSpans.empty() && v39SpanReader.AtEnd(),
+            L"wire.v39_evidence_has_no_spans");
+
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> tooManySpans;
+        for (std::uint64_t index = 0; index < 33u; ++index) {
+            tooManySpans.emplace_back(index * 2u, index * 2u + 1u);
+        }
+        const std::vector<std::uint8_t> overCapSpans = spanProbe(
+            omni::ipc::wire::ProtocolMinor, tooManySpans);
+        Check(Throws([&overCapSpans]() {
+            ByteReader reader{ overCapSpans };
+            SearchResult result;
+            DecodeEvidence(reader, result, omni::ipc::wire::ProtocolMinor);
+        }), L"wire.highlight_span_count_above_max_is_rejected");
+
+        const std::vector<std::uint8_t> reversedSpan = spanProbe(
+            omni::ipc::wire::ProtocolMinor, { { 8u, 8u } });
+        Check(Throws([&reversedSpan]() {
+            ByteReader reader{ reversedSpan };
+            SearchResult result;
+            DecodeEvidence(reader, result, omni::ipc::wire::ProtocolMinor);
+        }), L"wire.empty_highlight_span_is_rejected");
+
         ByteWriter grouped;
         grouped.Varint(29u);
         grouped.Varint(3u);
@@ -4462,7 +4573,7 @@ namespace
         grouped.Varint(1u);
         grouped.Varint(1700000000000ull);
         const std::vector<SearchResult> groupedHits =
-            DecodeHitListPayload(grouped.Bytes(), 29u, 64u, L"content group");
+            DecodeHitListPayload(grouped.Bytes(), 29u, 64u, L"content group", 29u);
         CheckCount(groupedHits.size(), 1u, L"wire.grouped_hit_decodes");
         if (!groupedHits.empty()) {
             Check(groupedHits[0].duplicates == 2u, L"wire.grouped_hit_duplicate_count");
@@ -4507,7 +4618,8 @@ namespace
         // token bytes and land in garbage, so a correct decode is the regression signal.
         const std::vector<std::uint8_t> oneGroupHit = contentGroupProbe(45311u, 1u);
         const std::vector<SearchResult> groupHits =
-            DecodeContentGroupPayload(oneGroupHit, groupToken, 64u);
+            DecodeContentGroupPayload(oneGroupHit, groupToken, 64u,
+                omni::ipc::wire::ProtocolMinor);
         CheckCount(groupHits.size(), 1u, L"wire.content_group_one_hit_decodes");
         if (!groupHits.empty()) {
             Check(groupHits[0].objectId == 1u, L"wire.content_group_hit_object_id");
@@ -4515,14 +4627,17 @@ namespace
         }
 
         const std::vector<std::uint8_t> emptyGroup = contentGroupProbe(45311u, 0u);
-        CheckCount(DecodeContentGroupPayload(emptyGroup, groupToken, 64u).size(), 0u,
+        CheckCount(DecodeContentGroupPayload(emptyGroup, groupToken, 64u,
+            omni::ipc::wire::ProtocolMinor).size(), 0u,
             L"wire.content_group_empty_answer_decodes");
 
         const std::vector<std::uint8_t> twoGroupHits = contentGroupProbe(45311u, 2u);
-        CheckCount(DecodeContentGroupPayload(twoGroupHits, groupToken, 2u).size(), 2u,
+        CheckCount(DecodeContentGroupPayload(twoGroupHits, groupToken, 2u,
+            omni::ipc::wire::ProtocolMinor).size(), 2u,
             L"wire.content_group_hit_count_at_max_is_accepted");
         Check(Throws([&twoGroupHits, &groupToken]() {
-            DecodeContentGroupPayload(twoGroupHits, groupToken, 1u);
+            DecodeContentGroupPayload(twoGroupHits, groupToken, 1u,
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.content_group_hit_count_above_max_is_rejected");
 
         // A token echoed for a different group is an answer to a question nobody asked.
@@ -4530,30 +4645,35 @@ namespace
         otherToken.front() = 0x5Bu;
         const std::vector<std::uint8_t> oneHitFrame = contentGroupProbe(45311u, 1u);
         Check(Throws([&oneHitFrame, &otherToken]() {
-            DecodeContentGroupPayload(oneHitFrame, otherToken, 64u);
+            DecodeContentGroupPayload(oneHitFrame, otherToken, 64u,
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.content_group_token_mismatch_is_rejected");
         std::array<std::uint8_t, 32> shortToken = groupToken;
         shortToken.back() = 0xA4u;
         Check(Throws([&oneHitFrame, &shortToken]() {
-            DecodeContentGroupPayload(oneHitFrame, shortToken, 64u);
+            DecodeContentGroupPayload(oneHitFrame, shortToken, 64u,
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.content_group_token_tail_mismatch_is_rejected");
 
         // The variant tag belongs to the frame; a hit-list tag is not silently accepted.
         Check(Throws([&oneHitFrame, &groupToken]() {
             std::vector<std::uint8_t> wrongVariant = oneHitFrame;
             wrongVariant[0] = 21u;
-            DecodeContentGroupPayload(wrongVariant, groupToken, 64u);
+            DecodeContentGroupPayload(wrongVariant, groupToken, 64u,
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.content_group_wrong_variant_is_rejected");
 
         std::vector<std::uint8_t> trailingGroup = oneHitFrame;
         trailingGroup.push_back(0u);
         Check(Throws([&trailingGroup, &groupToken]() {
-            DecodeContentGroupPayload(trailingGroup, groupToken, 64u);
+            DecodeContentGroupPayload(trailingGroup, groupToken, 64u,
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.content_group_trailing_bytes_are_rejected");
 
         std::vector<std::uint8_t> truncatedGroup(oneHitFrame.begin(), oneHitFrame.end() - 3);
         Check(Throws([&truncatedGroup, &groupToken]() {
-            DecodeContentGroupPayload(truncatedGroup, groupToken, 64u);
+            DecodeContentGroupPayload(truncatedGroup, groupToken, 64u,
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.content_group_truncated_hit_is_rejected");
 
         // Truncated inside the token: the reader must fail rather than read past the payload.
@@ -4566,12 +4686,14 @@ namespace
             truncatedToken = writer.Bytes();
         }
         Check(Throws([&truncatedToken, &groupToken]() {
-            DecodeContentGroupPayload(truncatedToken, groupToken, 64u);
+            DecodeContentGroupPayload(truncatedToken, groupToken, 64u,
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.content_group_truncated_token_is_rejected");
 
         Check(Throws([&groupToken]() {
             const std::vector<std::uint8_t> empty;
-            DecodeContentGroupPayload(empty, groupToken, 64u);
+            DecodeContentGroupPayload(empty, groupToken, 64u,
+                omni::ipc::wire::ProtocolMinor);
         }), L"wire.content_group_empty_payload_is_rejected");
     }
 

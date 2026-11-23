@@ -647,7 +647,7 @@ namespace omni::ipc
             return ControlReply{ messageType, std::move(response), protocolMinor };
         }
 
-        SearchResult DecodeHit(ByteReader& reader)
+        SearchResult DecodeHit(ByteReader& reader, std::uint16_t protocolMinor)
         {
             SearchResult result;
             result.objectId = reader.Varint();
@@ -679,12 +679,24 @@ namespace omni::ipc
             if (reader.Byte() != 0) {
                 result.indexedMtimeMs = reader.Varint();
             }
+            if (protocolMinor >= TextSpanEvidenceMinor) {
+                const std::uint64_t similar = reader.Varint();
+                if (similar > std::numeric_limits<std::uint16_t>::max()) {
+                    throw std::invalid_argument{ "IPC hit similar count is invalid" };
+                }
+                result.similar = static_cast<std::uint16_t>(similar);
+            }
             return result;
         }
 
         // Mirrors messages.rs SCENES_PER_EVIDENCE_MAX.  A corrupt or newer
         // peer cannot drive per-hit decoding through arbitrary scene counts.
         constexpr std::size_t MaxDecodedScenes = 16;
+
+        // Mirrors messages.rs HIGHLIGHT_SPANS_PER_EVIDENCE_MAX.  The engine
+        // already caps the vector, but a corrupt peer must not be able to grow
+        // the per-hit span list without bound.
+        constexpr std::size_t MaxDecodedHighlightSpans = 32;
 
         // protocolMinor comes from the frame header: postcard is not
         // self-describing, so only a peer that declared v30 may be asked for
@@ -739,6 +751,23 @@ namespace omni::ipc
                     result.section = std::move(section);
                 }
             }
+            if (protocolMinor >= TextSpanEvidenceMinor) {
+                const std::uint64_t spanCount = reader.Varint();
+                if (spanCount > MaxDecodedHighlightSpans) {
+                    throw std::runtime_error{ "IPC hit evidence exceeds span limit" };
+                }
+                result.highlightSpans.reserve(static_cast<std::size_t>(spanCount));
+                for (std::uint64_t index = 0; index < spanCount; ++index) {
+                    const std::uint64_t start = reader.Varint();
+                    const std::uint64_t end = reader.Varint();
+                    if (start >= end || end > std::numeric_limits<std::uint32_t>::max()) {
+                        throw std::invalid_argument{ "invalid IPC highlight span" };
+                    }
+                    result.highlightSpans.emplace_back(
+                        static_cast<std::uint32_t>(start),
+                        static_cast<std::uint32_t>(end));
+                }
+            }
             if (kind == L"name") result.evidenceLabel = L"文件名";
             else if (kind == L"path") result.evidenceLabel = L"路径";
             else if (kind == L"extension") result.evidenceLabel = L"扩展名";
@@ -755,7 +784,7 @@ namespace omni::ipc
 
 
         std::vector<SearchResult> DecodeHitVector(ByteReader& reader, std::size_t maxHits,
-            wchar_t const* label)
+            wchar_t const* label, std::uint16_t protocolMinor)
         {
             const std::uint64_t hitCount = reader.Varint();
             if (hitCount > maxHits) {
@@ -765,7 +794,7 @@ namespace omni::ipc
             std::vector<SearchResult> hits;
             hits.reserve(static_cast<std::size_t>(hitCount));
             for (std::uint64_t index = 0; index < hitCount; ++index) {
-                hits.push_back(DecodeHit(reader));
+                hits.push_back(DecodeHit(reader, protocolMinor));
             }
             return hits;
         }
@@ -773,24 +802,26 @@ namespace omni::ipc
         // Shared tail for the Duplicate/Similar/Photo/Video/TimeNeighbors answers:
         // `generation` then a bounded Vec<SearchHit>.
         std::vector<SearchResult> DecodeHitList(ByteReader& reader, std::size_t maxHits,
-            wchar_t const* label)
+            wchar_t const* label, std::uint16_t protocolMinor)
         {
             reader.Varint(); // generation
-            return DecodeHitVector(reader, maxHits, label);
+            return DecodeHitVector(reader, maxHits, label, protocolMinor);
         }
 
         // Decodes a full list-response payload: variant tag, generation, the bounded
         // hit vector and the requirement that nothing follows it.  Separated from the
         // pipe so a test can hand it a byte sequence directly.
         std::vector<SearchResult> DecodeHitListPayload(std::vector<std::uint8_t> const& payload,
-            std::uint64_t expectedVariant, std::size_t maxHits, wchar_t const* label)
+            std::uint64_t expectedVariant, std::size_t maxHits, wchar_t const* label,
+            std::uint16_t protocolMinor)
         {
             ByteReader reader{ payload };
             if (reader.Varint() != expectedVariant) {
                 throw std::runtime_error{ Utf8(std::wstring{ L"unexpected IPC " } + label
                     + L" payload") };
             }
-            std::vector<SearchResult> hits = DecodeHitList(reader, maxHits, label);
+            std::vector<SearchResult> hits =
+                DecodeHitList(reader, maxHits, label, protocolMinor);
             if (reader.Offset() != payload.size()) {
                 throw std::runtime_error{ Utf8(std::wstring{ L"trailing IPC " } + label
                     + L" data") };
@@ -803,7 +834,8 @@ namespace omni::ipc
         // token, count, hits) without a daemon.
         std::vector<SearchResult> DecodeContentGroupPayload(
             std::vector<std::uint8_t> const& payload,
-            std::array<std::uint8_t, 32> const& token, std::size_t maxHits)
+            std::array<std::uint8_t, 32> const& token, std::size_t maxHits,
+            std::uint16_t protocolMinor)
         {
             ByteReader reader{ payload };
             if (reader.Varint() != ResponseContentGroupList) {
@@ -815,7 +847,7 @@ namespace omni::ipc
                 throw std::runtime_error{ "content group token mismatch" };
             }
             std::vector<SearchResult> hits =
-                DecodeHitVector(reader, maxHits, L"content group");
+                DecodeHitVector(reader, maxHits, L"content group", protocolMinor);
             if (reader.Offset() != payload.size()) {
                 throw std::runtime_error{ "trailing IPC content group data" };
             }
@@ -1055,7 +1087,8 @@ namespace omni::ipc
                 throw std::runtime_error{ Utf8(std::wstring{ L"unexpected IPC " } + label
                     + L" response") };
             }
-            return DecodeHitListPayload(reply.payload, expectedVariant, maxHits, label);
+            return DecodeHitListPayload(reply.payload, expectedVariant, maxHits, label,
+                reply.protocolMinor);
         }
 
         // The Inspector asks for at most a screenful per section; clamping here
@@ -1837,7 +1870,7 @@ namespace omni::ipc
             }
             reply.hits.reserve(static_cast<std::size_t>(hitCount));
             for (std::uint64_t index = 0; index < hitCount; ++index) {
-                reply.hits.push_back(DecodeHit(reader));
+                reply.hits.push_back(DecodeHit(reader, protocolMinor));
             }
             const std::uint64_t evidenceCount = reader.Varint();
             if (evidenceCount > hitCount) {
@@ -1920,7 +1953,7 @@ namespace omni::ipc
                 reply.hits.clear();
                 reply.hits.reserve(static_cast<std::size_t>(hitCount));
                 for (std::uint64_t index = 0; index < hitCount; ++index) {
-                    reply.hits.push_back(DecodeHit(reader));
+                    reply.hits.push_back(DecodeHit(reader, protocolMinor));
                 }
                 const std::uint64_t evidenceCount = reader.Varint();
                 if (evidenceCount > hitCount) {
@@ -1993,7 +2026,7 @@ namespace omni::ipc
             }
             reply.hits.reserve(static_cast<std::size_t>(hitCount));
             for (std::uint64_t index = 0; index < hitCount; ++index) {
-                reply.hits.push_back(DecodeHit(reader));
+                reply.hits.push_back(DecodeHit(reader, protocolMinor));
             }
             // postcard Option<u64>: one presence byte, then the cursor.
             if (reader.Byte() != 0) {
@@ -2655,7 +2688,8 @@ namespace omni::ipc
             if (reply.messageType != ContentGroupListMessageType) {
                 throw std::runtime_error{ "unexpected IPC content group response" };
             }
-            return DecodeContentGroupPayload(reply.payload, token, MaxInsightHits);
+            return DecodeContentGroupPayload(reply.payload, token, MaxInsightHits,
+                reply.protocolMinor);
         }
         catch (std::exception const& failure) {
             error = FailureMessage(failure);

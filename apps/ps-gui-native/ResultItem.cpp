@@ -103,6 +103,14 @@ namespace winrt::OmniRepere::implementation
         Raise(L"DuplicateBadge");
     }
 
+    void ResultItem::SimilarBadge(winrt::hstring const& value)
+    {
+        if (!Assign(similarBadge, value)) {
+            return;
+        }
+        Raise(L"SimilarBadge");
+    }
+
     void ResultItem::ChevronGlyph(winrt::hstring const& value)
     {
         if (!Assign(chevronGlyph, value)) {
@@ -344,6 +352,14 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         Raise(L"DuplicateVisibility");
+    }
+
+    void ResultItem::SimilarVisibility(Microsoft::UI::Xaml::Visibility value)
+    {
+        if (!Assign(similarVisibility, value)) {
+            return;
+        }
+        Raise(L"SimilarVisibility");
     }
 
     void ResultItem::MediaHintVisibility(Microsoft::UI::Xaml::Visibility value)

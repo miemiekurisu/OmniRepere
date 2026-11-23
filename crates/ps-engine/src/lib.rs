@@ -3560,6 +3560,65 @@ fn snippet_from_text(text: &str, query: &str) -> Option<String> {
     ))
 }
 
+/// A2: server-proven term spans inside an already-built `snippet`, as UTF-8
+/// byte ranges `[start, end)`. The tokens are the same bounded
+/// [`evidence_tokens`] that centered the snippet, so the painted ranges are
+/// what actually surfaced the row rather than a GUI re-derivation of the
+/// query (the client heuristic is what made CJK highlighting drift).
+///
+/// Work is bounded by the snippet itself (<= [`EVIDENCE_SNIPPET_CHARS`]
+/// chars) and by [`EVIDENCE_MAX_TOKENS`] tokens, so one row costs a fixed
+/// scan. Overlapping or adjacent spans are merged, the list is sorted and
+/// truncated to [`ps_ipc::HIGHLIGHT_SPANS_PER_EVIDENCE_MAX`], and every span
+/// starts/ends on a char boundary because `find_token_ci` only matches on
+/// boundaries.
+fn snippet_highlight_spans(snippet: &str, query: &str) -> Vec<(u32, u32)> {
+    if snippet.is_empty() {
+        return Vec::new();
+    }
+    const HITS_PER_TOKEN: usize = 8;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for token in evidence_tokens(query) {
+        let mut from = 0usize;
+        for _ in 0..HITS_PER_TOKEN {
+            let Some(pos) = find_token_ci(&snippet[from..], &token) else {
+                break;
+            };
+            let start = from + pos;
+            let end = start + token.len();
+            spans.push((start, end));
+            from = end.max(start + 1);
+            if from >= snippet.len() {
+                break;
+            }
+        }
+    }
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged.truncate(ps_ipc::HIGHLIGHT_SPANS_PER_EVIDENCE_MAX);
+    merged
+        .into_iter()
+        .filter(|(start, end)| start < end && *end <= snippet.len())
+        // A span that cannot be represented in the wire `u32` offsets is
+        // dropped rather than folded into `u32::MAX`, which would be an
+        // invalid span the client must reject. The snippet is bounded well
+        // below `u32::MAX`, so this is a defensive filter, not a real path.
+        .filter_map(|(start, end)| Some((u32::try_from(start).ok()?, u32::try_from(end).ok()?)))
+        .collect()
+}
+
 type MergedHit = (u64, (f64, String, String, bool, HitEvidence));
 
 /// KI-2026-11-14-01: idle-only policy loaded from the state plane.
@@ -8049,6 +8108,7 @@ impl Engine {
         } else {
             String::new()
         };
+        let highlight_spans = snippet_highlight_spans(&snippet, query);
         // doc §40.2/§40.3: resolve the media timeline for content-matched
         // hits (one bounded store read per hit, only for rows with matched
         // segment ids). Absent/corrupt sidecars degrade to no timeline.
@@ -8069,6 +8129,7 @@ impl Engine {
             page_no: evidence.page_no,
             slide_no: evidence.slide_no,
             section: evidence.section_label.clone(),
+            highlight_spans,
         })
     }
 
@@ -10226,8 +10287,10 @@ impl Engine {
                     revision = report.revision,
                     groups = report.groups,
                     metas = report.metas,
+                    similar = report.similar,
                     bytes = report.bytes,
                     truncated = report.scan_truncated,
+                    similar_truncated = report.similar_truncated,
                     skipped_rows = report.skipped_rows,
                     "duplicate plane published"
                 );
@@ -10452,6 +10515,8 @@ impl Engine {
             // it must reach the client exactly once, never annotated with a
             // duplicate token that a `Duplicates` click could not resolve.
             if hit.kind == "folder" {
+                let mut hit = hit;
+                hit.similar = view.similar(hit.object_id).unwrap_or(0);
                 selected.push(hit);
                 continue;
             }
@@ -10461,6 +10526,8 @@ impl Engine {
                 None
             };
             let Some(token) = token else {
+                let mut hit = hit;
+                hit.similar = view.similar(hit.object_id).unwrap_or(0);
                 selected.push(hit);
                 continue;
             };
@@ -10473,11 +10540,14 @@ impl Engine {
                 hit.object_id,
                 enabled_roots.as_ref(),
             ) else {
+                let mut hit = hit;
+                hit.similar = view.similar(hit.object_id).unwrap_or(0);
                 selected.push(hit);
                 continue;
             };
             let duplicates = Self::group_duplicate_count(row);
             let mut annotated = hit;
+            annotated.similar = view.similar(annotated.object_id).unwrap_or(0);
             annotated.duplicates = duplicates;
             annotated.group_token = Some(token);
             if duplicates == 0 {

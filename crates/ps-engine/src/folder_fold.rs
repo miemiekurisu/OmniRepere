@@ -224,6 +224,7 @@ pub fn fold_path_only_hits(hits: Vec<SearchHit>, query: &str, requested: usize) 
             }),
             indexed_size: None,
             indexed_mtime_ms: None,
+            similar: 0,
         });
     }
     out

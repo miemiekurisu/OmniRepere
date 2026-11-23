@@ -1372,6 +1372,23 @@ pub fn identity_key(root_id: u64, object_id: u64) -> Vec<u8> {
     key
 }
 
+/// Bounds covering the identity rows of every root (`[b'x', b'y')`).
+pub fn identity_scan_bounds() -> (Vec<u8>, Vec<u8>) {
+    (vec![IDENTITY_PREFIX], vec![IDENTITY_PREFIX + 1])
+}
+
+/// Splits an identity-plane key (`root u64_be + object u64_be`) back into its
+/// parts. Returns `None` for any key that is not exactly one identity row.
+#[must_use]
+pub fn identity_key_parts(key: &[u8]) -> Option<(u64, u64)> {
+    if key.len() != 17 || key[0] != IDENTITY_PREFIX {
+        return None;
+    }
+    let root = u64::from_be_bytes(key[1..9].try_into().ok()?);
+    let object = u64::from_be_bytes(key[9..17].try_into().ok()?);
+    Some((root, object))
+}
+
 /// Exclusive end bound of a root's identity keys (`b'x' + be(root+1)`).
 pub fn identity_prefix_end(root_id: u64) -> Vec<u8> {
     let mut key = Vec::with_capacity(9);

@@ -128,6 +128,22 @@ fn identity_bytes(path: &[u8]) -> Vec<u8> {
     .encode()
 }
 
+/// Identity row carrying a SimHash so the similar plane indexes it.
+fn identity_bytes_with_sim(path: &[u8], sim_hash: u64) -> Vec<u8> {
+    crate::identity::IdentityRecord {
+        dev: 7,
+        ino: 9,
+        hash: None,
+        path: path.to_vec(),
+        sim_hash: Some(sim_hash),
+        photo: None,
+        audio: None,
+        video: None,
+        sample: None,
+    }
+    .encode()
+}
+
 /// Store holding one two-member group plus member state/identity rows.
 fn store_with_group(token: Hash, members: &[(u64, u64)]) -> FakeStore {
     let store = FakeStore::default();
@@ -263,16 +279,36 @@ fn snapshot_one_group() -> DupPlaneSnapshot {
         pointers,
         groups,
         metas,
+        similar: HashMap::new(),
     }
 }
 
-fn head(revision: u64, groups: u32, metas: u32) -> Vec<u8> {
+fn head(revision: u64, groups: u32, metas: u32, similar: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     out.push(VERSION);
     out.extend_from_slice(&revision.to_le_bytes());
     out.extend_from_slice(&groups.to_le_bytes());
     out.extend_from_slice(&metas.to_le_bytes());
+    out.extend_from_slice(&similar.to_le_bytes());
+    out
+}
+
+/// v1 header shape (no similar section) for backward-compatibility decoding.
+fn head_v1(revision: u64, groups: u32, metas: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.push(VERSION_LEGACY);
+    out.extend_from_slice(&revision.to_le_bytes());
+    out.extend_from_slice(&groups.to_le_bytes());
+    out.extend_from_slice(&metas.to_le_bytes());
+    out
+}
+
+fn similar_entry(object: u64, count: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&object.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     out
 }
 
@@ -357,10 +393,11 @@ fn empty_snapshot_encodes_and_decodes_to_empty_lookups() {
     assert!(empty.group(&hash_of(1)).is_none());
     assert!(empty.member_meta(0, 0).is_none());
     let bytes = empty.encode().expect("encode empty");
-    assert_eq!(bytes.len(), MAGIC.len() + 1 + 16);
+    assert_eq!(bytes.len(), MAGIC.len() + 1 + 20);
     let decoded = DupPlaneSnapshot::decode(&bytes).expect("decode empty");
     assert_eq!(decoded.group_count(), 0);
     assert_eq!(decoded.meta_count(), 0);
+    assert_eq!(decoded.similar_count(), 0);
 }
 
 #[test]
@@ -385,7 +422,7 @@ fn published_group_to_row_projects_members_and_overflow() {
 #[test]
 fn decode_rejects_every_prefix_shorter_than_the_header() {
     let bytes = snapshot_one_group().encode().expect("encode");
-    let head_len = MAGIC.len() + 1 + 8 + 8;
+    let head_len = MAGIC.len() + 1 + 8 + 12;
     for cut in 0..head_len {
         assert!(
             DupPlaneSnapshot::decode(&bytes[..cut]).is_err(),
@@ -412,13 +449,13 @@ fn decode_rejects_bad_magic_and_unsupported_version() {
 
 #[test]
 fn decode_rejects_counts_over_the_hard_caps() {
-    let groups_over = head(1, MAX_MIRROR_GROUPS as u32 + 1, 0);
+    let groups_over = head(1, MAX_MIRROR_GROUPS as u32 + 1, 0, 0);
     assert!(
         DupPlaneSnapshot::decode(&groups_over)
             .expect_err("group cap")
             .contains("group count")
     );
-    let metas_over = head(1, 0, MAX_MIRROR_METAS as u32 + 1);
+    let metas_over = head(1, 0, MAX_MIRROR_METAS as u32 + 1, 0);
     assert!(
         DupPlaneSnapshot::decode(&metas_over)
             .expect_err("meta cap")
@@ -430,13 +467,13 @@ fn decode_rejects_counts_over_the_hard_caps() {
 fn decode_rejects_counts_the_buffer_cannot_hold() {
     // Declared counts are checked against the bytes that actually exist, so a
     // 24-byte buffer cannot advertise a million groups.
-    let fake_groups = head(1, 10, 0);
+    let fake_groups = head(1, 10, 0, 0);
     assert!(
         DupPlaneSnapshot::decode(&fake_groups)
             .expect_err("group size")
             .contains("file size")
     );
-    let fake_metas = head(1, 0, 10);
+    let fake_metas = head(1, 0, 10, 0);
     assert!(
         DupPlaneSnapshot::decode(&fake_metas)
             .expect_err("meta size")
@@ -449,7 +486,7 @@ fn decode_rejects_a_group_with_too_many_members() {
     let wide: Vec<(u64, u64)> = (0..=CONTENT_GROUP_MAX_MEMBERS as u64)
         .map(|index| (1, index))
         .collect();
-    let mut bytes = head(1, 1, 0);
+    let mut bytes = head(1, 1, 0, 0);
     bytes.extend_from_slice(&entry(hash_of(2), 0, &wide));
     assert!(
         DupPlaneSnapshot::decode(&bytes)
@@ -467,7 +504,7 @@ fn decode_rejects_a_member_total_over_the_meta_cap() {
         0,
         &((0..64).map(|i| (1, i)).collect::<Vec<_>>()),
     );
-    let mut bytes = head(1, groups as u32, 0);
+    let mut bytes = head(1, groups as u32, 0, 0);
     bytes.reserve(groups * one.len());
     for _ in 0..groups {
         bytes.extend_from_slice(&one);
@@ -492,7 +529,7 @@ fn decode_rejects_every_truncation_of_a_valid_snapshot() {
 
 #[test]
 fn decode_rejects_an_over_long_member_path() {
-    let mut bytes = head(1, 0, 1);
+    let mut bytes = head(1, 0, 1, 0);
     bytes.extend_from_slice(&1u64.to_le_bytes());
     bytes.extend_from_slice(&70u64.to_le_bytes());
     bytes.extend_from_slice(&5u64.to_le_bytes());
@@ -505,7 +542,7 @@ fn decode_rejects_an_over_long_member_path() {
 }
 #[test]
 fn decode_maps_a_zero_length_path_to_the_absent_sentinel() {
-    let mut bytes = head(7, 0, 2);
+    let mut bytes = head(7, 0, 2, 0);
     bytes.extend_from_slice(&meta_entry(1, 10, 111, b""));
     bytes.extend_from_slice(&meta_entry(1, 11, 222, b"C:\\dup\\b.txt"));
     let snapshot = DupPlaneSnapshot::decode(&bytes).expect("decode");
@@ -551,7 +588,7 @@ fn decode_reads_only_the_low_bit_of_the_overflow_flag() {
         (0xfe, false),
         (0xff, true),
     ] {
-        let mut bytes = head(4, 1, 0);
+        let mut bytes = head(4, 1, 0, 0);
         bytes.extend_from_slice(&entry(hash_of(5), flag, &[(1, 1), (1, 2)]));
         let snapshot = DupPlaneSnapshot::decode(&bytes).expect("decode");
         assert_eq!(
@@ -564,7 +601,7 @@ fn decode_reads_only_the_low_bit_of_the_overflow_flag() {
 
 #[test]
 fn decode_lets_a_repeated_token_win_with_its_last_entry() {
-    let mut bytes = head(9, 2, 0);
+    let mut bytes = head(9, 2, 0, 0);
     bytes.extend_from_slice(&entry(hash_of(6), 0, &[(1, 1), (1, 2)]));
     bytes.extend_from_slice(&entry(hash_of(6), 1, &[(1, 3), (1, 4)]));
     let snapshot = DupPlaneSnapshot::decode(&bytes).expect("decode");
@@ -594,6 +631,7 @@ fn encode_rejects_structural_shapes_the_decoder_refuses() {
         pointers: HashMap::new(),
         groups,
         metas: HashMap::new(),
+        similar: HashMap::new(),
     };
     assert!(
         wide_snapshot
@@ -615,6 +653,7 @@ fn encode_rejects_structural_shapes_the_decoder_refuses() {
         pointers: HashMap::new(),
         groups: HashMap::new(),
         metas,
+        similar: HashMap::new(),
     };
     assert!(
         long_path
@@ -647,6 +686,7 @@ fn encode_refuses_to_size_a_snapshot_beyond_the_reader_cap() {
         pointers: HashMap::new(),
         groups: HashMap::new(),
         metas,
+        similar: HashMap::new(),
     };
     assert!(
         oversized
@@ -667,6 +707,7 @@ fn encode_rejects_counts_over_the_decoder_caps() {
         pointers: HashMap::new(),
         groups,
         metas: HashMap::new(),
+        similar: HashMap::new(),
     };
     assert!(
         too_many_groups
@@ -690,6 +731,7 @@ fn encode_rejects_counts_over_the_decoder_caps() {
         pointers: HashMap::new(),
         groups: HashMap::new(),
         metas,
+        similar: HashMap::new(),
     };
     assert!(
         too_many_metas
@@ -825,8 +867,10 @@ fn publish_pages_through_every_group_exactly_once() {
     let report = publish_bounded(&dir, &store, 2, 1, 1_000).expect("publish");
     assert_eq!(report.groups, 3);
     assert!(!report.scan_truncated);
-    // Three full pages plus the empty page that proves the walk is finished.
-    assert_eq!(store.scans.load(Ordering::Relaxed), 4);
+    // Group walk: three full pages plus the empty page that proves the walk is
+    // finished. Identity walk (`build_similar_plane`): two identity rows at one
+    // row per page plus the empty page. The fake store shares one counter.
+    assert_eq!(store.scans.load(Ordering::Relaxed), 7);
 }
 
 #[test]
@@ -836,7 +880,7 @@ fn publish_stops_when_a_replayed_page_cannot_advance_the_cursor() {
     let report = publish_bounded(&dir, &store, 5, 1, 1_000).expect("publish");
     // First page advances the cursor; the replay yields a cursor that cannot
     // move forward, so the walk must break instead of spinning forever.
-    assert_eq!(store.scans_replayed(), 2);
+    assert_eq!(store.scans_replayed(), 3);
     assert_eq!(report.groups, 1);
     assert_eq!(report.metas, 2);
     assert!(!report.scan_truncated);
@@ -956,6 +1000,207 @@ fn publish_clamps_nonsensical_chunk_and_cap_requests() {
     let tight = publish_bounded(&dir2, &store, 2, 0, 0).expect("zero caps");
     assert_eq!(tight.groups, 1);
     assert!(tight.scan_truncated, "a one-row cap must report truncation");
+}
+
+// ---------------------------------------------------------------- similar plane (A3)
+
+/// Store holding identity rows that carry a SimHash `(root, object, sim)`.
+fn store_with_sim_rows(rows: &[(u64, u64, u64)]) -> FakeStore {
+    let store = FakeStore::default();
+    for &(root, object, sim) in rows {
+        store.insert(
+            identity::identity_key(root, object),
+            identity_bytes_with_sim(format!("C:/sim/{object}.txt").as_bytes(), sim),
+        );
+    }
+    store
+}
+
+#[test]
+fn similar_plane_counts_pairs_at_the_hamming_gate() {
+    // Six differing bits is the documented gate; both directions are counted.
+    let store = store_with_sim_rows(&[(1, 10, 0), (1, 11, 0x3F)]);
+    let (similar, truncated) = build_similar_plane(&store, 8, 1_000).expect("similar");
+    assert!(!truncated);
+    assert_eq!(similar.get(&10), Some(&1));
+    assert_eq!(similar.get(&11), Some(&1));
+}
+
+#[test]
+fn similar_plane_rejects_pairs_past_the_hamming_gate() {
+    let store = store_with_sim_rows(&[(1, 10, 0), (1, 11, 0x7F)]);
+    let (similar, truncated) = build_similar_plane(&store, 8, 1_000).expect("similar");
+    assert!(!truncated);
+    assert!(similar.is_empty(), "unexpected neighbours: {similar:?}");
+}
+
+#[test]
+fn similar_plane_ignores_rows_without_a_sim_hash() {
+    let store = FakeStore::default();
+    store.insert(
+        identity::identity_key(1, 10),
+        identity_bytes_with_sim(b"C:/a", 0),
+    );
+    store.insert(identity::identity_key(1, 11), identity_bytes(b"C:/b"));
+    let (similar, truncated) = build_similar_plane(&store, 8, 1_000).expect("similar");
+    assert!(!truncated);
+    assert!(similar.is_empty());
+}
+
+#[test]
+fn similar_plane_skips_identity_rows_that_do_not_decode() {
+    let store = store_with_sim_rows(&[(1, 10, 0)]);
+    store.insert(identity::identity_key(1, 11), vec![9, 9, 9]);
+    let (similar, truncated) = build_similar_plane(&store, 8, 1_000).expect("similar");
+    assert!(!truncated);
+    assert!(
+        similar.is_empty(),
+        "a corrupt row must not invent a neighbour"
+    );
+}
+
+#[test]
+fn similar_plane_counts_each_pair_once_across_bands() {
+    // Identical hashes share every band; only the lowest shared band may own
+    // the pair, otherwise one neighbour would be counted eight times.
+    let store = store_with_sim_rows(&[(1, 10, 0), (1, 11, 0)]);
+    let (similar, truncated) = build_similar_plane(&store, 8, 1_000).expect("similar");
+    assert!(!truncated);
+    assert_eq!(similar.get(&10), Some(&1));
+    assert_eq!(similar.get(&11), Some(&1));
+}
+
+#[test]
+fn similar_plane_reports_the_identity_row_cap() {
+    let store = store_with_sim_rows(&[(1, 10, 0), (1, 11, 0)]);
+    let (similar, truncated) = build_similar_plane(&store, 1, 2).expect("similar");
+    assert!(truncated);
+    assert_eq!(
+        similar.get(&10),
+        Some(&1),
+        "the pair on the first page still counts"
+    );
+}
+
+#[test]
+fn similar_plane_reports_a_scan_failure() {
+    let store = store_with_sim_rows(&[(1, 10, 0)]).fail_scan();
+    let error = build_similar_plane(&store, 8, 1_000).expect_err("scan");
+    assert!(error.contains("identity scan failed"), "got {error}");
+}
+
+#[test]
+fn similar_plane_saturates_a_count_at_u16_max() {
+    let mut similar = HashMap::new();
+    similar.insert(7u64, u16::MAX);
+    bump_similar(&mut similar, 7);
+    assert_eq!(similar.get(&7), Some(&u16::MAX));
+    bump_similar(&mut similar, 8);
+    assert_eq!(similar.get(&8), Some(&1));
+}
+
+#[test]
+fn similar_pairs_reports_bucket_saturation() {
+    // Every row shares band 0, so the band-0 bucket overflows its cap.
+    let mut rows: Vec<(u64, u64)> = (0..(SIMILAR_BUCKET_MAX as u64 + 1))
+        .map(|index| (index << 8, index))
+        .collect();
+    rows.sort_unstable();
+    let (_similar, truncated) = similar_pairs(&rows, u64::MAX);
+    assert!(truncated);
+}
+
+#[test]
+fn similar_pairs_reports_pair_budget_exhaustion() {
+    let rows = [(0u64, 1u64), (1u64 << 8, 2u64)];
+    let (similar, truncated) = similar_pairs(&rows, 0);
+    assert!(truncated);
+    assert!(similar.is_empty());
+    let (similar, truncated) = similar_pairs(&rows, 1);
+    assert!(
+        !truncated,
+        "an exactly paid budget must not report truncation"
+    );
+    assert_eq!(similar.get(&1), Some(&1));
+    assert_eq!(similar.get(&2), Some(&1));
+}
+
+#[test]
+fn similar_pairs_keeps_the_earlier_pairs_when_the_budget_runs_out() {
+    // Three identical hashes: the first pair completes, the second attempt
+    // hits the exhausted budget and stops the pass.
+    let rows = [(0u64, 1u64), (0u64, 2u64), (0u64, 3u64)];
+    let (similar, truncated) = similar_pairs(&rows, 1);
+    assert!(truncated);
+    assert_eq!(similar.get(&1), Some(&1));
+    assert_eq!(similar.get(&2), Some(&1));
+    assert_eq!(similar.get(&3), None);
+}
+
+#[test]
+fn publish_carries_the_similar_plane_into_the_snapshot() {
+    let dir = data_dir("publish-similar");
+    let store = store_with_group(hash_of(1), &[(1, 10), (1, 11)]);
+    store.insert(
+        identity::identity_key(1, 10),
+        identity_bytes_with_sim(b"C:/dup/10.txt", 0),
+    );
+    store.insert(
+        identity::identity_key(1, 11),
+        identity_bytes_with_sim(b"C:/dup/11.txt", 0xF),
+    );
+    let report = publish_bounded(&dir, &store, 1, 64, 1_000).expect("publish");
+    assert_eq!(report.similar, 2);
+    assert!(!report.similar_truncated);
+    let loaded = load_current(&dir).expect("load");
+    assert_eq!(loaded.similar(10), Some(1));
+    assert_eq!(loaded.similar(11), Some(1));
+}
+
+#[test]
+fn a_snapshot_roundtrips_its_similar_section() {
+    let mut snapshot = DupPlaneSnapshot::default();
+    snapshot.similar.insert(10, 2);
+    snapshot.similar.insert(11, u16::MAX);
+    let bytes = snapshot.encode().expect("encode");
+    let decoded = DupPlaneSnapshot::decode(&bytes).expect("decode");
+    assert_eq!(decoded.similar_count(), 2);
+    assert_eq!(decoded.similar(10), Some(2));
+    assert_eq!(decoded.similar(11), Some(u16::MAX));
+}
+
+#[test]
+fn decode_reads_a_legacy_v1_snapshot_with_no_similar_section() {
+    let mut bytes = head_v1(5, 1, 0);
+    bytes.extend_from_slice(&entry(hash_of(1), 0, &[(1, 10), (1, 11)]));
+    let snapshot = DupPlaneSnapshot::decode(&bytes).expect("decode v1");
+    assert_eq!(snapshot.revision(), 5);
+    assert_eq!(snapshot.group_count(), 1);
+    assert_eq!(snapshot.similar_count(), 0);
+    assert!(snapshot.similar(10).is_none());
+}
+
+#[test]
+fn decode_rejects_a_similar_count_over_the_cap() {
+    let bytes = head(1, 0, 0, MAX_MIRROR_SIMILAR as u32 + 1);
+    let error = DupPlaneSnapshot::decode(&bytes).expect_err("similar cap");
+    assert!(error.contains("similar count"), "got {error}");
+}
+
+#[test]
+fn decode_rejects_a_similar_count_the_buffer_cannot_hold() {
+    let bytes = head(1, 0, 0, 4);
+    let error = DupPlaneSnapshot::decode(&bytes).expect_err("similar size");
+    assert!(error.contains("remaining bytes"), "got {error}");
+}
+
+#[test]
+fn decode_rejects_trailing_bytes_after_the_similar_section() {
+    let mut bytes = head(1, 0, 0, 1);
+    bytes.extend_from_slice(&similar_entry(10, 1));
+    bytes.push(0);
+    let error = DupPlaneSnapshot::decode(&bytes).expect_err("trailing");
+    assert!(error.contains("trailing bytes"), "got {error}");
 }
 
 #[test]

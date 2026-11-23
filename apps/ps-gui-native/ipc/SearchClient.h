@@ -73,8 +73,16 @@ namespace omni::ipc
         std::vector<GroupSample> duplicateSamples;
         std::optional<std::uint64_t> indexedSize;
         std::optional<std::uint64_t> indexedMtimeMs;
+        // v40 (A3): near-duplicate neighbour count from the published simhash
+        // plane. Zero on a pre-v40 daemon or when no neighbour data exists.
+        std::uint16_t similar{};
         std::wstring evidenceLabel;
         std::wstring evidenceSnippet;
+        // v40 (A2): server-proven match spans inside `evidenceSnippet`, as
+        // UTF-8 byte ranges [start, end). Empty when the evidence carries no
+        // spans (name/path/semantic rows or a pre-v40 daemon), in which case
+        // the GUI falls back to its local approximation.
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> highlightSpans;
         std::uint16_t extraMatches{};
         std::optional<std::uint32_t> bestTimestampSeconds;
         std::optional<std::uint32_t> page;

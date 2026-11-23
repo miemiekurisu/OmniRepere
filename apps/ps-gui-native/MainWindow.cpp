@@ -132,9 +132,71 @@ namespace winrt::OmniRepere::implementation
         // inlines on the UI thread.
         constexpr std::size_t MaxPreviewHighlightSpans = 24;
 
+        // v40 (A2): the engine hands back match spans as UTF-8 byte ranges inside the evidence
+        // snippet, because that is what the wire carries.  A WinUI Run indexes UTF-16 code
+        // units, and one astral character is 4 bytes but 2 units, so casting a byte offset to a
+        // unit index paints the wrong glyph on every row past a non-BMP character.  This walks
+        // the decoded snippet once and returns unit ranges; a boundary inside a multi-byte
+        // sequence keeps pointing at the last completed character, and a range whose end is not
+        // on a character boundary is refused rather than allowed to cut a surrogate pair.
+        std::vector<std::pair<std::size_t, std::size_t>> Utf8SpansToUtf16(
+            std::wstring const& text,
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> const& spans)
+        {
+            std::vector<std::pair<std::size_t, std::size_t>> converted;
+            if (spans.empty() || text.empty()) {
+                return converted;
+            }
+            std::vector<std::size_t> boundaries;
+            boundaries.reserve(text.size() * 3u + 1u);
+            boundaries.push_back(0);
+            std::size_t utf16 = 0;
+            for (std::size_t index = 0; index < text.size();) {
+                const wchar_t first = text[index];
+                std::size_t units = 1;
+                std::size_t bytes = 1;
+                if (first >= 0xD800 && first <= 0xDBFF && index + 1 < text.size()
+                    && text[index + 1] >= 0xDC00 && text[index + 1] <= 0xDFFF) {
+                    units = 2;
+                    bytes = 4;
+                }
+                else {
+                    const auto code = static_cast<std::uint32_t>(first);
+                    bytes = code <= 0x7Fu ? 1u : code <= 0x7FFu ? 2u : 3u;
+                }
+                for (std::size_t inner = 1; inner < bytes; ++inner) {
+                    boundaries.push_back(utf16);
+                }
+                utf16 += units;
+                boundaries.push_back(utf16);
+                index += units;
+            }
+            const std::size_t byteUnits = boundaries.size() - 1u;
+            for (std::pair<std::uint32_t, std::uint32_t> const& span : spans) {
+                if (converted.size() >= MaxPreviewHighlightSpans) {
+                    break;
+                }
+                const std::size_t start = span.first;
+                const std::size_t end = span.second;
+                if (start >= end || end > byteUnits) {
+                    continue;
+                }
+                // An end boundary that sits inside a multi-byte character resolves to the same
+                // unit as its start; that is a malformed span and painting it would be a
+                // guess, so it is dropped.
+                if (boundaries[end] <= boundaries[start]) {
+                    continue;
+                }
+                converted.emplace_back(boundaries[start], boundaries[end]);
+            }
+            return converted;
+        }
+
         void PaintDocumentPreview(TextBlock const& block, insights::DocumentPreviewView const& view,
             Media::SolidColorBrush const& labelBrush, Media::SolidColorBrush const& toneBrush,
-            std::wstring_view query, Media::SolidColorBrush const& exactBrush,
+            std::wstring_view query,
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> const& serverSpans,
+            std::wstring const& evidenceSnippet, Media::SolidColorBrush const& exactBrush,
             Media::SolidColorBrush const& similarBrush)
         {
             auto inlines = block.Inlines();
@@ -166,14 +228,73 @@ namespace winrt::OmniRepere::implementation
                 }
                 inlines.Append(run);
             };
-            auto const appendBody = [&appendSlice, &query, &exactBrush,
-                                     &similarBrush](std::wstring const& text) {
+            std::vector<omni::insights::MatchHighlightSpan> serverSpans16;
+            for (std::pair<std::size_t, std::size_t> const& unitSpan :
+                Utf8SpansToUtf16(evidenceSnippet, serverSpans)) {
+                serverSpans16.push_back(omni::insights::MatchHighlightSpan{
+                    static_cast<std::int32_t>(unitSpan.first),
+                    static_cast<std::int32_t>(unitSpan.second - unitSpan.first),
+                    omni::insights::MatchHighlightKind::Exact });
+            }
+            auto const appendBody = [&appendSlice, &query, &exactBrush, &similarBrush,
+                                     &serverSpans16,
+                                     &evidenceSnippet](std::wstring const& text) {
                 std::vector<omni::insights::MatchHighlightSpan> spans;
+                // The server span belongs where the evidence snippet sits inside this piece,
+                // and the painter has no idea which piece that is.  The snippet and the
+                // passage are both bounded by the daemon, so a prefix match locates it; the
+                // probe halves until it fits, which also survives a cropped BodyPrefix piece.
+                bool serverPainted = false;
+                if (!serverSpans16.empty() && !evidenceSnippet.empty() && !text.empty()) {
+                    std::size_t probe = evidenceSnippet.size() < 96u
+                        ? evidenceSnippet.size()
+                        : 96u;
+                    while (probe >= 8u) {
+                        const std::size_t position = text.find(evidenceSnippet.substr(0, probe));
+                        if (position != std::wstring::npos) {
+                            for (omni::insights::MatchHighlightSpan span : serverSpans16) {
+                                if (static_cast<std::size_t>(span.start) >= probe
+                                    || static_cast<std::size_t>(span.start)
+                                            + static_cast<std::size_t>(span.length) > probe) {
+                                    continue;
+                                }
+                                span.start += static_cast<std::int32_t>(position);
+                                spans.push_back(span);
+                            }
+                            serverPainted = !spans.empty();
+                            break;
+                        }
+                        probe /= 2u;
+                    }
+                }
                 if (!query.empty() && !text.empty()) {
                     // A scanned page's OCR body separates every glyph, so the preview pass is
                     // the one place a CJK needle may skip the separators (KI-2026-11-13-04).
-                    spans = omni::insights::FindMatchHighlights(std::wstring_view{ text }, query,
-                        true);
+                    // The local pass supplies the blue near-miss marks; a range it shares with
+                    // a server-proven red span is skipped, because red owns the overlap.
+                    std::vector<omni::insights::MatchHighlightSpan> local =
+                        omni::insights::FindMatchHighlights(std::wstring_view{ text }, query,
+                            true);
+                    for (omni::insights::MatchHighlightSpan const& candidate : local) {
+                        if (candidate.start < 0 || candidate.length <= 0) {
+                            continue;
+                        }
+                        const std::int32_t candidateEnd = candidate.start + candidate.length;
+                        if (serverPainted) {
+                            bool overlaps = false;
+                            for (omni::insights::MatchHighlightSpan const& proven : spans) {
+                                const std::int32_t provenEnd = proven.start + proven.length;
+                                if (!(candidateEnd <= proven.start || provenEnd <= candidate.start)) {
+                                    overlaps = true;
+                                    break;
+                                }
+                            }
+                            if (overlaps) {
+                                continue;
+                            }
+                        }
+                        spans.push_back(candidate);
+                    }
                     std::sort(spans.begin(), spans.end(),
                         [](omni::insights::MatchHighlightSpan const& left,
                             omni::insights::MatchHighlightSpan const& right) {
@@ -2230,6 +2351,11 @@ namespace winrt::OmniRepere::implementation
         // formatter is still the source of the status sentences; the view is what the column
         // renders so a label can stand apart from its excerpt.
         omni::insights::DocumentPreviewView documentPreviewView;
+        // v40 (A2): the selected hit's server-proven match spans and the exact snippet they
+        // describe, carried alongside the painted view so a query change can repaint the
+        // passage without re-reading the selected row.
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> documentPreviewHighlightSpans;
+        std::wstring documentPreviewEvidenceSnippet;
         // PR-5.2: the reply the body was formatted from, kept because the OCR frames are painted
         // from the passage geometry and not from the body text.  The page raster and the body race
         // each other, so whichever lands second needs the other's half to draw the answer.
@@ -5206,6 +5332,8 @@ namespace winrt::OmniRepere::implementation
                     PaintDocumentPreview(preview, implementation->documentPreviewView,
                         implementation->previewLabelBrush, implementation->previewToneBrush,
                         implementation->highlightQuery,
+                        implementation->documentPreviewHighlightSpans,
+                        implementation->documentPreviewEvidenceSnippet,
                         implementation->exactHighlightBrush,
                         implementation->similarHighlightBrush);
                 }
@@ -5750,6 +5878,17 @@ namespace winrt::OmniRepere::implementation
             }
             evidence += L"另有 " + std::to_wstring(hit.extraMatches) + L" 处匹配";
         }
+        // v40 (A3): a near-duplicate count rides on the row itself so the user does
+        // not have to open the inspector to learn that several versions exist.  It
+        // is a separate claim from the exact-duplicate badge: `similar` counts
+        // distinct files that are close but not byte-identical, and the two are
+        // never summed because that would present one census of two populations.
+        if (hit.similar != 0) {
+            if (!evidence.empty()) {
+                evidence += L" · ";
+            }
+            evidence += L"另有 " + std::to_wstring(hit.similar) + L" 个相似版本";
+        }
         // v30: the label is carried verbatim so the preview request can reuse it
         // as a locator; the row only names it, and clamps it for display.
         if (hit.section && !hit.section->empty()) {
@@ -5850,6 +5989,16 @@ namespace winrt::OmniRepere::implementation
             item.DuplicateBadge(winrt::hstring{});
             item.DuplicateCount(0);
             item.DuplicateVisibility(Visibility::Collapsed);
+        }
+
+        if (hit.similar != 0) {
+            item.SimilarBadge(std::wstring{ L"另有 " } + std::to_wstring(hit.similar) +
+                              L" 个相似版本");
+            item.SimilarVisibility(Visibility::Visible);
+        }
+        else {
+            item.SimilarBadge(winrt::hstring{});
+            item.SimilarVisibility(Visibility::Collapsed);
         }
 
         if (hit.page) {
@@ -6317,6 +6466,8 @@ namespace winrt::OmniRepere::implementation
                 PaintDocumentPreview(preview, implementation->documentPreviewView,
                     implementation->previewLabelBrush, implementation->previewToneBrush,
                     implementation->highlightQuery,
+                    implementation->documentPreviewHighlightSpans,
+                    implementation->documentPreviewEvidenceSnippet,
                     implementation->exactHighlightBrush, implementation->similarHighlightBrush);
             }
             else {
@@ -7599,6 +7750,8 @@ namespace winrt::OmniRepere::implementation
             implementation->documentPreviewObjectId = 0;
             implementation->documentPreviewPath.clear();
             implementation->documentPreviewView = omni::insights::DocumentPreviewView{};
+            implementation->documentPreviewHighlightSpans.clear();
+            implementation->documentPreviewEvidenceSnippet.clear();
             implementation->documentPreviewContent.reset();
             implementation->documentPreviewShown = false;
             // PR-3: the page lane is cancelled the same way.  The token of the render in flight and
@@ -7672,6 +7825,8 @@ namespace winrt::OmniRepere::implementation
         // read; otherwise the repaint paths could keep describing the previous document.
         implementation->documentPreviewShown = false;
         implementation->documentPreviewView = omni::insights::DocumentPreviewView{};
+        implementation->documentPreviewHighlightSpans.clear();
+        implementation->documentPreviewEvidenceSnippet.clear();
         implementation->documentPreviewContent.reset();
         implementation->documentPreviewObjectId = 0;
         implementation->documentPreviewPath.clear();
@@ -8682,6 +8837,8 @@ namespace winrt::OmniRepere::implementation
             }
             implementation->inFlightDocumentPreviewRequestId = 0;
             implementation->documentPreviewView = std::move(view);
+            implementation->documentPreviewHighlightSpans = hit.highlightSpans;
+            implementation->documentPreviewEvidenceSnippet = hit.evidenceSnippet;
             // PR-5.2: the geometry rides with the same reply, and keeping it here is what lets the
             // frames draw whether this answer beat the raster or arrived after it.
             implementation->documentPreviewContent =
@@ -8701,6 +8858,8 @@ namespace winrt::OmniRepere::implementation
             PaintDocumentPreview(preview, implementation->documentPreviewView,
                 implementation->previewLabelBrush, implementation->previewToneBrush,
                 implementation->highlightQuery,
+                implementation->documentPreviewHighlightSpans,
+                implementation->documentPreviewEvidenceSnippet,
                 implementation->exactHighlightBrush, implementation->similarHighlightBrush);
         }
         ApplyPreview(generation);

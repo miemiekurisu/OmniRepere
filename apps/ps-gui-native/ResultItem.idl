@@ -17,6 +17,10 @@ namespace OmniRepere
         String Metadata;
         String Path;
         String DuplicateBadge;
+        // v40 (A3): "另有 N 个相似版本" beside the exact-duplicate badge.  Kept as its own
+        // capsule because a near-duplicate count is a different claim from a physical-location
+        // count and must not be folded into the duplicate badge arithmetic.
+        String SimilarBadge;
         String ChevronGlyph;
         String MediaHint;
         String OfflineBadge;
@@ -47,6 +51,7 @@ namespace OmniRepere
         Microsoft.UI.Xaml.Visibility EvidenceVisibility;
         Microsoft.UI.Xaml.Visibility MetadataVisibility;
         Microsoft.UI.Xaml.Visibility DuplicateVisibility;
+        Microsoft.UI.Xaml.Visibility SimilarVisibility;
         Microsoft.UI.Xaml.Visibility MediaHintVisibility;
         Microsoft.UI.Xaml.Visibility OfflineVisibility;
         // The approved mockups paint the leading icon on a coloured rounded chip per file

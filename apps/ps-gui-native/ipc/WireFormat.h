@@ -209,7 +209,8 @@ namespace omni::ipc::wire
 
     // One messages.rs SearchHit.  Callers must bound the count themselves; the hit
     // itself carries no allocation limit beyond the string bound above.
-    SearchResult DecodeHit(ByteReader& reader);
+    // `protocolMinor` gates the v40 trailing `similar` counter.
+    SearchResult DecodeHit(ByteReader& reader, std::uint16_t protocolMinor);
 
     // One messages.rs MatchEvidence after a hit.  Pipe-free so the probe can drive
     // the hard caps without a daemon.  `protocolMinor` is the frame header value
@@ -219,11 +220,13 @@ namespace omni::ipc::wire
     // Bounded Vec<SearchHit> with no leading generation: the declared count is rejected
     // before the first hit is decoded, so the vector can never grow past maxHits.
     std::vector<SearchResult> DecodeHitVector(
-        ByteReader& reader, std::size_t maxHits, wchar_t const* label);
+        ByteReader& reader, std::size_t maxHits, wchar_t const* label,
+        std::uint16_t protocolMinor);
 
     // Bounded Vec<SearchHit> read after an already-consumed `generation`.
     std::vector<SearchResult> DecodeHitList(
-        ByteReader& reader, std::size_t maxHits, wchar_t const* label);
+        ByteReader& reader, std::size_t maxHits, wchar_t const* label,
+        std::uint16_t protocolMinor);
 
     // The reply body shared by every hit-list message: variant index, generation and
     // then a bounded hit list, with no trailing data allowed.  Pipe-free by design so
@@ -232,7 +235,8 @@ namespace omni::ipc::wire
         std::vector<std::uint8_t> const& payload,
         std::uint64_t expectedVariant,
         std::size_t maxHits,
-        wchar_t const* label);
+        wchar_t const* label,
+        std::uint16_t protocolMinor);
     // Response::ContentGroupList body, byte for byte: variant index, generation, the
     // echoed 32-byte token, then a bounded hit vector and no trailing data.  The token
     // sits between the generation and the hits, so this payload cannot reuse
@@ -240,7 +244,8 @@ namespace omni::ipc::wire
     std::vector<SearchResult> DecodeContentGroupPayload(
         std::vector<std::uint8_t> const& payload,
         std::array<std::uint8_t, 32> const& token,
-        std::size_t maxHits);
+        std::size_t maxHits,
+        std::uint16_t protocolMinor);
 
     // Response::SmartCollectionList body: the variant tag and then a bounded list of
     // persisted query definitions, newest update first, with no trailing data.  The

@@ -602,7 +602,21 @@ pub struct MatchEvidence {
     /// chapter instead of a whole-body prefix.
     #[serde(default)]
     pub section: Option<String>,
+    /// v40 (A2): server-proven match spans inside `snippet`, as UTF-8 byte
+    /// ranges `[start, end)` relative to the snippet string. The GUI paints
+    /// these as exact (red) hits instead of re-deriving them from the query,
+    /// which is what made CJK highlighting drift. Empty when the peer has no
+    /// spans (name/path evidence, semantic rows, a pre-v40 daemon) and the
+    /// GUI falls back to its local approximation. Bounded by
+    /// [`HIGHLIGHT_SPANS_PER_EVIDENCE_MAX`], sorted, non-overlapping and
+    /// char-boundary aligned.
+    #[serde(default)]
+    pub highlight_spans: Vec<(u32, u32)>,
 }
+
+/// Hard cap on server-proven highlight spans carried by one
+/// [`MatchEvidence`]. Keeps the aligned evidence sidecar bounded per hit.
+pub const HIGHLIGHT_SPANS_PER_EVIDENCE_MAX: usize = 32;
 
 /// One matched video scene over the wire (doc §40.2): the start second
 /// inside the media timeline plus the scene label and a bounded text
@@ -681,6 +695,13 @@ pub struct SearchHit {
     /// engines. The GUI compares this snapshot with live filesystem stat.
     #[serde(default)]
     pub indexed_mtime_ms: Option<u64>,
+    /// v40 (A3): how many other rows are near-duplicates of this one, derived
+    /// from the published simhash neighbour plane (Hamming distance at most
+    /// `SIMHASH_HAMMING_MAX` over extracted body text). `0` when no neighbour
+    /// data exists for the object (non-text content, a pre-v40 mirror, or a
+    /// corpus beyond the bounded publish budget).
+    #[serde(default)]
+    pub similar: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5869,6 +5890,7 @@ mod tests {
                     text: "第二个场景".into(),
                 },
             ],
+            highlight_spans: Vec::new(),
         };
         let bytes = postcard::to_allocvec(&with_scenes).unwrap();
         assert_eq!(

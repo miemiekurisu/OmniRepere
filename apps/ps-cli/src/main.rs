@@ -3512,6 +3512,7 @@ mod tests {
             evidence: None,
             indexed_size: Some(42),
             indexed_mtime_ms: Some(7),
+            similar: 0,
         }
     }
 
@@ -3887,6 +3888,7 @@ mod tests {
             evidence: None,
             indexed_size: Some(10),
             indexed_mtime_ms: Some(1_700_000_000_000),
+            similar: 0,
         };
         let request =
             document_preview_request(&hit, "D:/a/b.txt", &ps_ipc::PreviewLocator::Page(2), 64)
@@ -3928,6 +3930,7 @@ mod tests {
             evidence: None,
             indexed_size: None,
             indexed_mtime_ms: None,
+            similar: 0,
         };
         let too_big = usize::try_from(u64::from(u32::MAX) + 1).expect("usize fits");
         assert!(

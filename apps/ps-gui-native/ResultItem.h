@@ -28,6 +28,8 @@ namespace winrt::OmniRepere::implementation
         void Path(winrt::hstring const& value);
         winrt::hstring DuplicateBadge() const noexcept { return duplicateBadge; }
         void DuplicateBadge(winrt::hstring const& value);
+        winrt::hstring SimilarBadge() const noexcept { return similarBadge; }
+        void SimilarBadge(winrt::hstring const& value);
         winrt::hstring ChevronGlyph() const noexcept { return chevronGlyph; }
         void ChevronGlyph(winrt::hstring const& value);
         winrt::hstring MediaHint() const noexcept { return mediaHint; }
@@ -46,6 +48,8 @@ namespace winrt::OmniRepere::implementation
         void MetadataVisibility(Microsoft::UI::Xaml::Visibility value);
         Microsoft::UI::Xaml::Visibility DuplicateVisibility() const noexcept { return duplicateVisibility; }
         void DuplicateVisibility(Microsoft::UI::Xaml::Visibility value);
+        Microsoft::UI::Xaml::Visibility SimilarVisibility() const noexcept { return similarVisibility; }
+        void SimilarVisibility(Microsoft::UI::Xaml::Visibility value);
         Microsoft::UI::Xaml::Visibility MediaHintVisibility() const noexcept { return mediaHintVisibility; }
         void MediaHintVisibility(Microsoft::UI::Xaml::Visibility value);
         Microsoft::UI::Xaml::Visibility OfflineVisibility() const noexcept { return offlineVisibility; }
@@ -163,6 +167,7 @@ namespace winrt::OmniRepere::implementation
         winrt::hstring metadata;
         winrt::hstring path;
         winrt::hstring duplicateBadge;
+        winrt::hstring similarBadge;
         winrt::hstring chevronGlyph{ L"\uE70D" };
         winrt::hstring mediaHint;
         std::uint32_t duplicateCount{};
@@ -175,6 +180,7 @@ namespace winrt::OmniRepere::implementation
         Microsoft::UI::Xaml::Visibility evidenceVisibility = Microsoft::UI::Xaml::Visibility::Visible;
         Microsoft::UI::Xaml::Visibility metadataVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Visibility duplicateVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
+        Microsoft::UI::Xaml::Visibility similarVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Visibility mediaHintVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Visibility offlineVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Media::SolidColorBrush tint{ nullptr };
