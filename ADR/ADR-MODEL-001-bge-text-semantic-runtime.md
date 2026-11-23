@@ -4,6 +4,11 @@
 日期：2026-09-10
 关联：ADR-EXEC-001（ModelPool=1 worker）、权威文档 §70 Batch 3A/3B
 
+> **迁移（2026-11-23，ADR-MODEL-006）**：默认文本编码器已由
+> bge-small-zh-v1.5（512 维）切换为 multilingual-e5-small（384 维，int8，
+> query/passage 非对称前缀）。本 ADR 保留 BGE 运行时设计的历史依据；
+> 维度、前缀、`VECTOR_MIN_SIMILARITY` 与重索引要求以 ADR-MODEL-006 为准。
+
 ## 决定
 1. 运行时 = ort（=2.0.0-rc.13, download-binaries, intra_threads=1）；
    模型工件不进仓库，运行时从 `_tmp/downloads/...` 加载（无网络依赖）。

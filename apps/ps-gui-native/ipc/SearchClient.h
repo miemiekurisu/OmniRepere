@@ -315,7 +315,7 @@ namespace omni::ipc
         std::uint32_t hits{};
     };
 
-    // One model lane reported by the daemon (bge/ocr/det/clip/vlm/asr).
+    // One model lane reported by the daemon (bge=text-embed/ocr/det/clip/vlm/asr).
     struct ModelLane
     {
         std::wstring name;

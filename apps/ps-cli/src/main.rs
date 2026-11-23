@@ -132,7 +132,7 @@ enum Command {
     /// Report per-root incremental index status (files, reconcile flags,
     /// watcher liveness, doc counts, pending queue).
     IndexStatus,
-    /// Report model lane availability (BGE/OCR/PicoDet/CLIP/VLM/ASR).
+    /// Report model lane availability (text-embed/OCR/PicoDet/CLIP/VLM/ASR).
     Models,
     /// Force a full rescan of every root (drops cached per-file state so
     /// the whole extraction pipeline re-runs; test/diag lever).

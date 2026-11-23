@@ -37,7 +37,6 @@ use crate::state::{
     state_set_root,
 };
 use crate::truncate_utf8;
-use ps_model::TextEmbedder as _;
 
 /// Raised 8_000 -> 40_000 (UAT 2026-09-21): with `MAX_BATCH_OPS` raised to
 /// match, each ingest flush accumulates far more ops before the forced
@@ -5324,12 +5323,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let text = truncate_utf8(text.as_ref(), ps_model::MAX_EMBED_TEXT_BYTES);
         let emb = (|| -> Result<Vec<f32>, String> {
             let mut bge = plane.bge.lock().map_err(|_| "bge poisoned".to_owned())?;
-            let refs = std::slice::from_ref(&text);
-            bge.embed(refs)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .next()
-                .ok_or_else(|| "empty embed batch".to_owned())
+            bge.embed_passage(text).map_err(|e| e.to_string())
         })();
         if let Err(e) = emb.and_then(|emb| {
             plane
@@ -9088,13 +9082,20 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     fn bge_dir() -> Option<PathBuf> {
         let root = repo_root();
         [
+            root.join("_tmp/downloads/e5small"),
             root.join("_tmp/models"),
-            root.join("_tmp/downloads/bge-small-zh-v1.5"),
         ]
         .into_iter()
-        .find(|dir| {
-            dir.join("onnx_model_quantized.onnx").exists() && dir.join("tokenizer.json").exists()
-        })
+        .find(|dir| text_embed_model_path(dir).is_some() && dir.join("tokenizer.json").exists())
+    }
+
+    /// First model file present in `dir` (int8 `model_quantized.onnx` for the
+    /// Xenova e5 export, then the retired BGE cache names/fp32).
+    fn text_embed_model_path(dir: &Path) -> Option<PathBuf> {
+        crate::MODEL_FILE_CANDIDATES
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|path| path.exists())
     }
 
     /// Builds an indexer wired to the full model plane and a real FlatStore
@@ -9405,6 +9406,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         use crate::{ModelPlane, OcrTiers};
         let pp = ppocr_artifacts()?;
         let bge = bge_dir()?;
+        let model = text_embed_model_path(&bge)?;
         let dir = tmp_dir("ocr-plane-stores", name);
         let ocr = ps_model::PaddleOcr::open(
             pp.det.as_path(),
@@ -9414,17 +9416,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             1,
         )
         .ok()?;
-        let bge = ps_model::BgeSmallZh::open(
-            bge.join("onnx_model_quantized.onnx").as_path(),
+        let bge = ps_model::BertMeanPoolEmbedder::open_e5_small(
+            model.as_path(),
             bge.join("tokenizer.json").as_path(),
             1,
         )
         .ok()?;
-        let store = ps_vectors::FlatStore::open(
-            &dir.join("vectors.bin"),
-            ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
-        )
-        .expect("flat store opens");
+        let store = ps_vectors::FlatStore::open(&dir.join("vectors.bin"), ps_model::TEXT_EMBED_DIM)
+            .expect("flat store opens");
         let det = picodet_artifact().and_then(|onnx| ps_model::det::PicoDet::open(&onnx, 1).ok());
         let l2_clip = clip_plane.is_some();
         let plane = Arc::new(ModelPlane {
@@ -10307,15 +10306,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             );
         }
         let query_text = truncate_utf8(vector_text.as_str(), ps_model::MAX_EMBED_TEXT_BYTES);
+        // Passage-side self similarity: the stored row was embedded with the
+        // `passage:` prefix, so the probe must use the same side, not raw.
         let qvec = model_plane
             .bge
             .lock()
             .expect("bge")
-            .embed(std::slice::from_ref(&query_text))
-            .expect("embed")
-            .into_iter()
-            .next()
-            .expect("row");
+            .embed_passage(query_text)
+            .expect("embed");
         let hits = model_plane.vectors.search(&qvec, 1).expect("flat search");
         assert!(
             hits.first()
@@ -13399,15 +13397,16 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     /// use it) skips when the model cache is absent.
     fn bge_plane(name: &str) -> Option<Arc<crate::ModelPlane>> {
         let bge = bge_dir()?;
-        let bge = ps_model::BgeSmallZh::open(
-            bge.join("onnx_model_quantized.onnx").as_path(),
+        let model = text_embed_model_path(&bge)?;
+        let bge = ps_model::BertMeanPoolEmbedder::open_e5_small(
+            model.as_path(),
             bge.join("tokenizer.json").as_path(),
             1,
         )
         .ok()?;
         let store = ps_vectors::FlatStore::open(
             &tmp_dir("plane-scope-stores", name).join("vectors.bin"),
-            ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
+            ps_model::TEXT_EMBED_DIM,
         )
         .expect("flat store opens");
         Some(Arc::new(crate::ModelPlane {

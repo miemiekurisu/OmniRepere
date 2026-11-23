@@ -1,7 +1,7 @@
 //! Bounded LRU cache for query embeddings (AGENTS 37).
 //!
 //! The semantic lanes are dominated by the encoder, not by the store scan: a
-//! BGE or CLIP text pass costs single-digit-to-low-double-digit milliseconds
+//! a text-embed or CLIP text pass costs single-digit-to-low-double-digit milliseconds
 //! while the flat ANN scan over the whole vector store is sub-millisecond at
 //! the sizes this project indexes. The GUI asks the SAME text more than once:
 //! every type-filter switch re-runs the semantic refine for the query still on
@@ -13,7 +13,7 @@
 //! query-RESULT cache it does not depend on the index, so it can never go
 //! stale when rows are committed and it stays valid on the read-only query
 //! mirror. The key carries the lane because the two lanes push the same text
-//! through different models (BGE behind a retrieval prefix, CLIP zero-shot);
+//! through different models (text-embed behind a retrieval prefix, CLIP zero-shot);
 //! a shared key would hand a query a vector from the wrong space.
 //!
 //! Caps are hard (AGENTS 37): entry count and total bytes, LRU eviction, and

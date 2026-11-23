@@ -6,6 +6,11 @@ Workspace in-code third-party dependency inventory.
   over the full workspace dependency graph.
 - Runtime models (code/weights/redistribution) live separately in
   `MODEL_BOM.json`.
+- Runtime model weights inventory (2026-11-23): text encoder is
+  `multilingual-e5-small` (Xenova int8 ONNX, MIT, 384-dim, sha256
+  `f80102d3…c193` main + `0b44a9d7…df4c39` tokenizer); the retired
+  `bge-small-zh-v1.5` (MIT) remains listed for rollback only. Vision/OCR/ASR
+  entries unchanged.
 - Vendored code/data under `third_party/` keeps its upstream license
   (currently vendored Tantivy 0.26.1, MIT, unmodified; OpenCC
   `TSCharacters.txt` traditional->simplified character table, Apache-2.0,

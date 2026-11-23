@@ -24,7 +24,6 @@ use ps_ipc::{
     PreviewSource, PreviewStatus, ReanalyzeJobState, ReanalyzeJobStatus, Request, Response,
     RootInfo, RootStatus, SearchFilter, SearchFilterExpr, SearchHit,
 };
-use ps_model::TextEmbedder as _;
 use ps_search::backend::{
     CompactBudget, FieldFilter, FilterExpr, MAX_BATCH_OPS, MAX_FILTER_EXPR_NODES,
     normalize_raw_path, path_within_root,
@@ -323,18 +322,21 @@ enum SemanticSetExpr {
     Intersect(Vec<SemanticSetExpr>),
 }
 /// Vector-plane (Batch 3B/3C ADR-MODEL-001/ADR-VECTOR-001):
-/// Query-side text for the BGE dense lane. The document side embeds short raw
-/// spans (captions, OCR text, file names), not long passages, so the query is
-/// embedded raw as well. The BGE v1.5 card's s2p instruction is tuned for
-/// short-query -> long-passage retrieval and measurably hurt this corpus:
-/// measured 2026-11-21 on staging, it cost lexical-agreement overlap@40 of
-/// 24 -> 16 rows and held the best real query at 0.555, while raw text
-/// reaches 0.628. One helper so the two sides cannot drift apart again.
+/// Query-side text for the text dense lane. Only truncates; the model's
+/// asymmetric `query:` prefix is added by `BertMeanPoolEmbedder::embed_query`
+/// so the cache key stays the raw (truncated) user text.
 fn vector_query_text(query: &str) -> String {
     truncate_utf8(query, ps_model::MAX_EMBED_TEXT_BYTES / 2).to_owned()
 }
 /// Model file candidates, best first (int8 quantized then fp32).
-const MODEL_FILE_CANDIDATES: [&str; 2] = ["onnx_model_quantized.onnx", "onnx_model.onnx"];
+/// `model_quantized.onnx` is the Xenova/multilingual-e5-small artifact name;
+/// the two `onnx_model*` names cover the retired BGE cache layout and a
+/// hand-placed fp32 copy.
+const MODEL_FILE_CANDIDATES: [&str; 3] = [
+    "model_quantized.onnx",
+    "onnx_model_quantized.onnx",
+    "onnx_model.onnx",
+];
 /// Env override for model artifact dir (CLI PoC wiring; tests use the
 /// OnceLock override below, which is race-free across parallel tests).
 const MODEL_DIR_ENV: &str = "PS_MODEL_DIR";
@@ -1165,7 +1167,7 @@ impl OcrTiers {
 /// text. Built once per engine.
 pub struct ModelPlane {
     pub ocr: Option<OcrTiers>,
-    pub bge: Arc<std::sync::Mutex<ps_model::BgeSmallZh>>,
+    pub bge: Arc<std::sync::Mutex<ps_model::BertMeanPoolEmbedder>>,
     pub vectors: Arc<ps_vectors::FlatStore>,
     /// 3F L1 look-once detector (elected PicoDet-S-416). `None` keeps
     /// photos concept-free; session serialized behind the Mutex.
@@ -1982,7 +1984,7 @@ pub struct Engine {
     /// Vector plane (Batch 3B). Present only when model artifacts load;
     /// absent keeps the engine lexical-only with zero behavior drift.
     vectors: Option<Arc<ps_vectors::FlatStore>>,
-    embedder: Option<Arc<std::sync::Mutex<ps_model::BgeSmallZh>>>,
+    embedder: Option<Arc<std::sync::Mutex<ps_model::BertMeanPoolEmbedder>>>,
     /// Shared model plane for indexers (photo OCR + file text vectors).
     /// Present only when BGE artifacts load; OCR inside is optional and
     /// gated separately (PS_OCR gate / artifact presence).
@@ -4109,7 +4111,7 @@ impl Engine {
             Self::open_embedder(data_dir).map(|bge| Arc::new(std::sync::Mutex::new(bge)));
         let vectors = match ps_vectors::FlatStore::open(
             &data_dir.join("vectors.bin"),
-            ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
+            ps_model::TEXT_EMBED_DIM,
         ) {
             Ok(store) => Some(Arc::new(store)),
             Err(e) => {
@@ -4566,7 +4568,7 @@ impl Engine {
             Self::open_embedder(data_dir).map(|bge| Arc::new(std::sync::Mutex::new(bge)));
         let vectors = match ps_vectors::FlatStore::open_read_only(
             &data_dir.join("vectors.bin"),
-            ps_model::BGE_SMALL_ZH_V15_EMBED_DIM,
+            ps_model::TEXT_EMBED_DIM,
         ) {
             Ok(store) => Some(Arc::new(store)),
             Err(e) => {
@@ -4579,9 +4581,9 @@ impl Engine {
                 // Query mirror opens the CLIP text tower + the read-only
                 // IMAGE store; the ingest-side vision tower stays out (351MB).
                 // The image store stays the plane's own `image-vectors.bin`:
-                // the BGE store above is a different vector space, and both
-                // are 512-dim, so pointing CLIP recall at it produced silent
-                // garbage instead of an error.
+                // the text store above is a different vector space (now
+                // 384-dim vs CLIP's 512), so pointing CLIP recall at it must
+                // fail or produce silent garbage rather than a valid hit.
                 let clip = Self::open_clip(data_dir, false, true);
                 Some(Arc::new(ModelPlane {
                     ocr: None,
@@ -4740,9 +4742,9 @@ impl Engine {
         &self.ranking
     }
 
-    /// Resolves BGE model artifacts (env override first, then data_dir/model).
+    /// Resolves text-embedding artifacts (env override first, then data_dir/model).
     /// Missing artifacts are normal (lexical-only engine), open failures warn.
-    fn open_embedder(data_dir: &Path) -> Option<ps_model::BgeSmallZh> {
+    fn open_embedder(data_dir: &Path) -> Option<ps_model::BertMeanPoolEmbedder> {
         let dir = artifact_root(data_dir);
         let model = MODEL_FILE_CANDIDATES
             .iter()
@@ -4752,7 +4754,7 @@ impl Engine {
         let (Some(model), true) = (model, tokenizer.exists()) else {
             return None;
         };
-        match ps_model::BgeSmallZh::open(&model, &tokenizer, 1) {
+        match ps_model::BertMeanPoolEmbedder::open_e5_small(&model, &tokenizer, 1) {
             Ok(bge) => Some(bge),
             Err(e) => {
                 eprintln!("warn: embedding model open failed: {e}; lexical-only mode");
@@ -5632,14 +5634,7 @@ impl Engine {
                     let mut bge = embedder
                         .lock()
                         .map_err(|_| "embedder poisoned".to_owned())?;
-                    let rows = bge
-                        .embed(&[text.as_str()])
-                        .map_err(|e| format!("embed: {e}"))?;
-                    let row = rows
-                        .into_iter()
-                        .next()
-                        .filter(|row| !row.is_empty())
-                        .ok_or_else(|| "embed: no vector".to_owned())?;
+                    let row = bge.embed_query(&text).map_err(|e| format!("embed: {e}"))?;
                     let vector: Arc<[f32]> = Arc::from(row);
                     embed_cache.put(embed_cache::Lane::Text, &cache_text, &vector);
                     vector
@@ -5690,9 +5685,9 @@ impl Engine {
             let mut bge = embedder
                 .lock()
                 .map_err(|_| "embedder poisoned".to_owned())?;
-            let embedded = bge.embed(&[text.as_str()]).map_err(|e| format!("{e}"))?;
+            let embedded = bge.embed_passage(&text).map_err(|e| format!("{e}"))?;
             vectors
-                .upsert(object_id, &embedded[0])
+                .upsert(object_id, &embedded)
                 .map_err(|e| format!("{e}"))
         };
         if let Err(deadline) = ps_search::deadline::run_with_deadline_on(
@@ -5747,7 +5742,9 @@ impl Engine {
                     .lock()
                     .map_err(|_| "embedder poisoned".to_owned())?;
                 let refs: Vec<&str> = owned.iter().map(|(_, t)| t.as_str()).collect();
-                let embedded = bge.embed(&refs).map_err(|e| format!("embed: {e}"))?;
+                let embedded = bge
+                    .embed_passages(&refs)
+                    .map_err(|e| format!("embed: {e}"))?;
                 let mut done = 0usize;
                 for ((id, _), vector) in owned.iter().zip(&embedded) {
                     vectors
@@ -19020,7 +19017,7 @@ mod tests {
         let vector = {
             let mut bge = embedder.lock().expect("embedder lock");
             let text = vector_query_text(query);
-            bge.embed(&[text.as_str()]).expect("embed query").remove(0)
+            bge.embed_query(&text).expect("embed query")
         };
         let vectors = engine.vectors.clone().expect("vector plane open");
         for id in [jpg, png] {
@@ -19103,7 +19100,7 @@ mod tests {
         let vector = {
             let mut bge = embedder.lock().expect("embedder lock");
             let text = vector_query_text(query);
-            bge.embed(&[text.as_str()]).expect("embed query").remove(0)
+            bge.embed_query(&text).expect("embed query")
         };
         let vectors = engine.vectors.clone().expect("vector plane open");
         for id in [activity, photo] {
@@ -19135,9 +19132,7 @@ mod tests {
         let or_vector = {
             let mut bge = embedder.lock().expect("embedder lock");
             let text = vector_query_text("zzzznonexistent|qqqqnonexistent");
-            bge.embed(&[text.as_str()])
-                .expect("embed unknown OR query")
-                .remove(0)
+            bge.embed_query(&text).expect("embed unknown OR query")
         };
         for id in [activity, photo] {
             vectors
@@ -19158,9 +19153,7 @@ mod tests {
         let neg_vector = {
             let mut bge = embedder.lock().expect("embedder lock");
             let text = vector_query_text("paranormal -holiday");
-            bge.embed(&[text.as_str()])
-                .expect("embed negated query")
-                .remove(0)
+            bge.embed_query(&text).expect("embed negated query")
         };
         for id in [activity, photo] {
             vectors
@@ -22222,7 +22215,7 @@ mod tests {
                 .expect("unit engine opens its vector store");
             let doomed = note_object_id(2);
             vectors
-                .upsert(doomed, &vec![0.5; ps_model::BGE_SMALL_ZH_V15_EMBED_DIM])
+                .upsert(doomed, &vec![0.5; ps_model::TEXT_EMBED_DIM])
                 .expect("vector upsert");
             assert_eq!(vectors.tombstones(), 0);
 
@@ -26376,21 +26369,20 @@ mod tests {
         assert!(matches!(unsupported, Response::Error { .. }));
     });
 
-    /// Points the process at BGE artifacts when they exist; `None` means
+    /// Points the process at text-embedder artifacts when they exist; `None` means
     /// the machine has no model cache and vector tests must skip.
     fn model_artifacts() -> Option<PathBuf> {
         // The download cache is the historical location; the staging layout
-        // keeps the same BGE files under `_tmp/models` (the runtime model
+        // keeps the same e5 files under `_tmp/models` (the runtime model
         // root). Accept either so vector tests run against the real artifact
         // the daemon uses instead of silently skipping.
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp");
-        let candidates = [
-            root.join("downloads/bge-small-zh-v1.5"),
-            root.join("models"),
-        ];
+        let candidates = [root.join("downloads/e5small"), root.join("models")];
         for dir in candidates {
-            let ready = dir.join("onnx_model_quantized.onnx").exists()
-                && dir.join("tokenizer.json").exists();
+            let ready = MODEL_FILE_CANDIDATES
+                .iter()
+                .any(|name| dir.join(name).is_file())
+                && dir.join("tokenizer.json").is_file();
             if ready {
                 // First caller wins the OnceLock pin; later callers reuse the
                 // pinned dir (same artifacts path in this harness).
@@ -26510,7 +26502,7 @@ mod tests {
             }
         }
         let path = data_dir.join("vectors.bin");
-        let row_len = (8 + 4 * ps_model::BGE_SMALL_ZH_V15_EMBED_DIM) as u64;
+        let row_len = (8 + 4 * ps_model::TEXT_EMBED_DIM) as u64;
         let physical_rows = |len: u64| (len.saturating_sub(16)) / row_len;
         assert_eq!(
             physical_rows(std::fs::metadata(&path).expect("vec file").len()),

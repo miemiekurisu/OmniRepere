@@ -2,8 +2,36 @@
   "schema": "MODEL_BOM v2 (ADR-MODEL-004 section 7 / AGENTS.md 39)",
   "entries": [
     {
+      "name": "multilingual-e5-small",
+      "role": "text embedding, multilingual (100 languages), 384-dim (ADR-MODEL-006)",
+      "license": "MIT",
+      "files": [
+        "onnx_model_quantized.onnx",
+        "tokenizer.json"
+      ],
+      "sha256": {
+        "onnx_model_quantized.onnx": "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
+        "tokenizer.json": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39"
+      },
+      "source": "modelscope.cn / hf-mirror.com -> Xenova/multilingual-e5-small",
+      "status": "active default text encoder since 2026-11-23",
+      "dtype": "int8 (dynamic quantisation, onnx/model_quantized.onnx)",
+      "quant": "int8",
+      "runtime_selection": "catalog dest_rel onnx_model_quantized.onnx; MODEL_FILE_CANDIDATES also accepts model_quantized.onnx and onnx_model.onnx (crates/ps-engine/src/lib.rs)",
+      "embed_dim": 384,
+      "prefixes": {
+        "query": "query: ",
+        "passage": "passage: "
+      },
+      "size_mb": {
+        "onnx_model_quantized.onnx": 118.3,
+        "tokenizer.json": 16.3
+      },
+      "constraint": "Asymmetric prefixes: query vectors may only be compared with passage vectors. Changing the encoder requires rebuilding vectors.bin (512 -> 384 dims is a typed Corrupt on open)."
+    },
+    {
       "name": "bge-small-zh-v1.5",
-      "role": "text embedding (Batch 3B)",
+      "role": "text embedding (Batch 3B) - RETIRED 2026-11-23, kept for rollback only",
       "license": "MIT",
       "files": [
         "onnx_model.onnx",
@@ -16,7 +44,7 @@
         "tokenizer.json": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26"
       },
       "source": "hf-mirror.com/BAAI/bge-small-zh-v1.5",
-      "status": "working-cache only; BOM hash pending 3F exit",
+      "status": "retired (ADR-MODEL-006); rollback artifact under _tmp/models/bge-small-zh-v1.5",
       "dtype": "int8 (dynamic quantisation) at runtime",
       "quant": "int8",
       "runtime_selection": "MODEL_FILE_CANDIDATES prefers onnx_model_quantized.onnx, falls back to onnx_model.onnx (fp32) (crates/ps-engine/src/lib.rs)",

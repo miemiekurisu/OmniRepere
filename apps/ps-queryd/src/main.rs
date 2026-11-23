@@ -60,7 +60,7 @@ fn main() -> anyhow::Result<()> {
             "query scheduling class pinned"
         );
     }
-    // Query mirror: opens read-only tantivy mirrors + the query-side BGE
+    // Query mirror: opens read-only tantivy mirrors + the query-side text embedder
     // session. Ingest process absent? Dirty-read semantics (ADR-EXEC-002
     // §2): whatever the last commit produced is queryable.
     let engine = Arc::new(

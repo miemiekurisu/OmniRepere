@@ -86,7 +86,8 @@ pwsh tools/gui-verify/Unit.ps1
 
 | 模型 | 分析能力 | 体积 |
 |---|---|---|
-| bge-small-zh-v1.5 INT8 | 文本语义检索 | 22.9 MB |
+| multilingual-e5-small INT8 | 文本语义检索（100 语言，384 维） | 118.3 MB |
+| bge-small-zh-v1.5 INT8（已退役，可回滚） | 旧版中文文本语义 | 22.9 MB |
 | silero-vad-v5 | 语音活动检测 | 2.14 MB |
 | dolphin-base-ctc int8 | 语音识别 | 98.9 MB |
 | PP-OCRv4 | 图片 / 文档文字识别 | 15.5 MB |
@@ -94,7 +95,7 @@ pwsh tools/gui-verify/Unit.ps1
 | CLIP text + vision | 图片跨模态检索 | 850.8 MB |
 | Qwen3.5-0.8B Q8 | 图片描述（重型） | ~970 MB |
 
-状态查看：设置 → 高级 → 诊断输出会实时列出 bge / OCR / PicoDet / CLIP / VLM / ASR 六个车道的就绪状态；缺失工件只影响对应车道，不影响文件名与全文检索。模型文件的 SHA-256 与许可证见 `MODEL_BOM.json`。
+状态查看：设置 → 高级 → 诊断输出会实时列出文本向量 / OCR / PicoDet / CLIP / VLM / ASR 六个车道的就绪状态；缺失工件只影响对应车道，不影响文件名与全文检索。文本向量车道使用 multilingual-e5-small（384 维，query/passage 非对称前缀），切换到它需要重建文本向量索引。模型文件的 SHA-256 与许可证见 `MODEL_BOM.json`。
 
 ## 配置与数据
 

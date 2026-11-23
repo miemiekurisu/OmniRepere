@@ -1,0 +1,227 @@
+# PersonalSearch Pre-Release：检索审计修复 + 多语言 Embedding 切换（整合方案）
+
+**日期**：2026-11-23
+**状态**：当前 **pre-release**。本文是**整合版**，取代并替换以下三份（已删除）：
+`…中文检索审计与轻量级归一化方案…`、`…非CJK检索_Embedding_CPU评估_高亮与相似提示方案…`、`…下个版本_多语言语义Embedding_选型与迁移方案…`。全部问题与方案**在本 pre-release 内解决**。
+
+**界限（务必先读）**：
+- 本会话为**只读审计**，**未修改任何 production code**。
+- 代码结论均带 `crates/...:line` 证据；**CPU 为本机实测**（Python-onnxruntime 代理，见 B.3，权威数字仍以项目自有 `ps-model` bench 为准）；**质量为 HuggingFace 官方卡字面数字**（2026-11-22 抓取），非本会话实测。
+- 本文是**待审核方案**，不是第二设计权威；通过后回写唯一权威文档 / 新建 ADR。
+- **设计标尺**（唯一权威文档）：本地优先、**CPU-only baseline 完全可用**（§7340）；语义向量是 lexical 之外的**补充召回平面**，任何阶段不得成为唯一召回（§7731、ADR-MODEL-001 §3C-1）；模型须"现成、可商用、CPU 可运行"（§5532）、与 **GPL-3.0 兼容**。
+
+---
+
+## 执行摘要（所有工作项）
+
+| ID | 主题 | 严重性 | 处置 | 优先级 |
+|---|---|---|---|---|
+| **EMB** | 文本语义换多语言模型（现状 bge-small-zh 是中文单语，结构上不能多语） | 🔴 | **pre-release 切换**（B 部分） | P0 |
+| F-O2 / F-N1 | 无归一化层：繁简 / 全半角 / 拉丁变音符 | 🟡 | **共享 `ps-text::fold`**（A1） | P0 |
+| F-A1 | 命中高亮靠 GUI 客户端近似，CJK 不准 | 🟡 | 引擎顺出 term byte spans（A2） | P1 |
+| F-B1 | 无行内自动"相似版本"计数 | 🟡 | `SearchHit.similar` additive（A3） | P1 |
+| E4 | `VECTOR_MIN_SIMILARITY` 口径不一（0.55/0.60） | 🟡 | 统一 + 换模型后重标（A4、B6） | P1 |
+| F-M1 | Name/Path 的 CJK 子串 >8 字只能整词精确 | 🟡 | 后置可选（A4） | P2 |
+| F-S1/F-S3 | 单汉字精度数据仅 `猫`/`狗` 硬编码 | 🟡 | 后置：数据外置 + 判定集（A4） | P2 |
+| F-N2 | 无英文词干 | 🟡 | 后置可选（A4） | P2 |
+| F-O1 | `cjk_bigram_spans` O(n²) position 扫描 | 🟢 | 可选顺手（A4） | P3 |
+| F-M2 | 无中文分词（逐词 IDF） | 🔴架构 | **明确不做**（非轻量，A4） | — |
+| F-S2 / 测试缺口 | 繁简/全半角/假名·谚文/emoji/长CJK 无测试 | 🟡 | 测试补齐（A5） | P1 |
+
+**核心取舍（需你拍板）**：多语言模型二选一——**e5-small**（省 CPU ~2×、中文检索 −1.8 分）或 **e5-base**（中文几乎不回退、CPU ~4×）。详见 B.4/B.5。
+
+---
+
+# Part A — 当前 pre-release 检索审计与轻量修复
+
+## A1. 归一化层 `ps-text::fold`（P0，解决 F-O2 + F-N1，核心修复）
+
+### 现状/缺口（事实）
+- 查询与 body 共用 `crates/ps-search/src/memory_backend.rs:114` `tokenize_spans`（ASCII run + 每 CJK 字符 unigram + bigram）；Name/Path 用 `tantivy_backend.rs:276` `ps_simple`（整段 CJK run 一 token）+ `:348` `ps_ngram(2..=8)` 侧翼。
+- **F-O2**：繁简 / 全半角 / Unicode 归一在**查询与索引两侧都无**（只有 `LowerCaser` 小写）；`name_codec` 仅在文件名字节层做 GBK/Big5，不做查询期折叠。**既未测试也未在任何 ADR 记录**。后果：用户打简体搜不到繁体文件、全角数字/字母搜不到半角内容。
+- **F-N1**：`café` 被切成 `["caf","é"]`（`é` 非 ASCII），`cafe` 与 `café` **互相搜不到**；带附加符拉丁词走了 CJK-ish 分支（`tantivy_backend.rs:920`）。
+
+### 方案（轻量最佳，单一 choke point，对称 + 保 offset）
+新增极小 crate **`ps-text`**（纯函数，`#![forbid(unsafe_code)]`，无 I/O）：`fold_char(char)->char` / `fold_str(&str)->String`。规则：
+1. **lowercase**（已有，并入统一）。
+2. **全/半角折叠（零依赖手写）**：`U+FF01..=U+FF5E` → `−0xFEE0`（全角 ASCII→半角）；`U+3000`（表意空格）→ `U+0020`。**不做**半角片假名 / NFKC 过度折叠（避免 `㎏→kg` 这类意外）。
+3. **繁→简字符级折叠（单向、确定性强）**：查询与索引都折到简体；数据＝**vendored 静态字符表**（由 OpenCC `TSCharacters.txt`（Apache-2.0）vendor 时生成为 `third_party/…`，编译进 `ps-text`，**无运行时原生依赖**；不做词级 OpenCC）。
+4. **拉丁变音符折叠（修 F-N1）**：Latin-1/Latin Extended 带附加符字母→基字母（`é→e`、`ñ→n`、`ü→u`）。手写小表（零依赖）或 `unicode-normalization` NFKD+去 marks（一个小依赖，MIT/Apache-2.0）。西里尔/希腊**不折**。
+5. **NFC**（组合字）：CJK 场景罕见，**本期留口不做**。
+
+### 落点（4 处对称接线 + codec bump）
+- 查询/body：`tokenize_spans` **每字符循环顶部**先 `fold_char`，**保留原始 byte offset**（`(token,from,to)` 已分离；bigram 相邻 `a_to==next.from`、snippet 高亮都用原 offset，不受影响）。全角 `Ａ１` 折后并入 ASCII run `a1`（期望行为）。
+- 索引：新增 `FoldFilter`（`tantivy::TokenFilter`）挂 `ps_simple`/`ps_ngram`/`ps_body`，前置于 `LowerCaser`/Ngram。
+- 单汉字重排：`rerank.rs:210/340/652` 的 query char 与 name/path 字符比较**先 fold 再比**（grader 读 stored 原文，fold 仅比较期）。
+- `CODEC_VERSION` `tantivy_backend.rs:569` `"2"→"3"`，沿用 `:478` `ensure_schema_matches` 的 typed 拒绝 + reindex（**不静默 wipe**；与 A.5.4 同策）。**pre-release 无真实用户索引，重建只影响 `_tmp` 开发语料。**
+
+### 为什么轻
+ROI 最高（消最常见中文/拉丁召回漏）；核心规则**零/一小依赖**；单一真相点契合"共享常量禁漂移"哲学（如 `MIN_NGRAM`/`MAX_NGRAM`）；双后端 contract 测试自证一致。
+
+## A2. 命中/关联高亮（Feature A，P1，F-A1）
+
+> 术语：原指令"对羽联部分高亮"全仓无此术语，按上下文解读为**关联/命中高亮**（高亮为何命中）。若另有所指请指出。
+
+- **现状已 ~80%**：GUI 已有红/蓝 `TextHighlighter`（精确→红、ASCII 近似→蓝，`apps/ps-gui-native/insights/SearchMatchHighlight.h`、`MainWindow.cpp:1103`）；引擎有命中字段 `LexicalHit.matched`、`MatchEvidence{kind,snippet,...}`（`crates/ps-ipc/src/messages.rs`）；正文可读（`textstore_file.rs get_range`）；OCR 命中有几何框（`segmentmap.rs`）。
+- **F-A1 缺口**：**无"服务端 term 字符偏移"过线**，GUI 从查询串**客户端近似**高亮 → **CJK 正文高亮不准**，无 exact/fuzzy 真值。
+- **轻量方案**：引擎构建 `MatchEvidence.snippet` 时复用 `tokenize_spans` 已有 byte span，产出**落在 snippet 窗口内**的匹配 term 字节区间（每字段 ≤K 段，有界）；IPC 加 additive `#[serde(default)] highlight_spans: Vec<(u32,u32)>`（codec bump，旧端降级）；GUI 优先用服务端 spans，回退现有近似。
+
+## A3. 相似联系提示（Feature B，P1，F-B1）
+
+- **现状已有**：相似/去重 IPC 齐全（`MSG_SIMILAR_TO`/`PHOTO_SIMILAR`/`VIDEO_SIMILAR`/`CONTENT_GROUP`，`server.rs`）；`identity.rs DedupeEvidence`；hit 上 `SearchHit.duplicates`/`group_token`；GUI 面板/动作/透镜（"找相似"、"相似画面 CLIP"、"近似重复 simhash"）。
+- **F-B1 缺口**：行内只有**精确同内容** duplicates 徽标；"相似版本"是**点击驱动**，无结果流里**自动带出**的"另有 N 个相似版本"。
+- **轻量方案**：引擎搜索期算**有界**相似邻居计数，**优先用最便宜的已建 simhash/group 查表**（**不在 800ms 热路径现算 CLIP/向量邻居**；需要语义邻居则限 Top-K 内、限数量，或后台预计算 `group_token`）；IPC 加 additive `SearchHit.similar: u16`（+可选 `similar_sample`），沿用 `duplicates`/`group_token` additive 先例；GUI 在 duplicate 徽标旁渲染"另有 N 个相似版本"，复用 `FindSimilar` 展开。
+
+## A4. 其他审计发现与处置
+
+- **E4 🟡 阈值口径不一**：`vector_min_similarity` config 默认 **0.55**（`ps-config/src/lib.rs`）vs 唯一权威文档 **0.60**（2026-11-07），引擎另有 0.45/0.75 测试路径。→ **统一到单一真相**；**换模型后必须用新模型正负样本重标**（见 B6）。
+- **F-M1 🟡 长 CJK(>8) Name/Path 子串天花板**：`memory_backend.rs:696` `name_path_term_match_with_terms` 的 `cjk_multi` 分支——`concat` 长度 >`MAX_NGRAM=8` 的 CJK 查询在文件名/路径**只能整词精确相等**（例：12 字中文片段搜不到更长文件名）。两后端一致（契约一致、非 bug）。→ **后置可选**：仿 `single_cjk_substring_query` 对 `concat>8` 加一条词字段 `RegexQuery` 回退（代价：一次全词典正则，~12–22ms/字段）；否则加边界测试钉死。
+- **F-S1/F-S3 🟡 单汉字精度数据硬编码**：`rerank.rs:231` `SINGLE_CJK_COMPOUND_DENYLIST` 只覆盖 `猫`/`狗`；`SINGLE_CJK_STRONG_NAME_LIMIT=12`、营销词表对特定内容域过拟合。机制通用、数据专用。→ **后置**：把复合词/别名/营销词表**外置为数据文件 + ps-eval 判定集回归**，使其它高频单字可增量覆盖而不改代码。
+- **F-N2 🟡 无英文词干**：三套 tokenizer 无 stemmer（`running`↛`run`）。→ **后置可选**：`rust-stemmers`（Snowball，MIT）**仅英文、只作 `Should` 召回扩展**（不改 AND、不进 Name/Path），eval-gated，单独 ADR。
+- **F-O1 🟢 索引热路径微优化**：`cjk_bigram_spans`（`memory_backend.rs:64`）的 `position()` 扫描是 O(n²)（值恒等于 `windows(2)` 下标），被 chunk 大小（~4096）有界。→ 可选顺手改 `.enumerate()`。
+- **F-M2 🔴 无中文分词（逐词 IDF）**：`北京大学` 的 bigram 含跨词界 `京大`，且无逐中文词 IDF。→ **明确不做**（引入 jieba/FST=显著依赖/体积/维护，违背轻量）；现有 unigram+bigram + 连续短语必选 + bigram 加权已是该路线良好实践；若将来做，须在判定集给出量化收益后另立 ADR。
+- **F-M3 🟢**：语义 Sets 多 leaf 不走 BGE（`SEMANTIC_SET_MAX_LEAVES`/`MAX_DEPTH`）——记录即可。
+
+## A5. 测试缺口（P1，均为"通过查询"的空白）
+繁简等价 / NFC-NFD / 全半角折叠 / 假名·谚文单字与多词（F-S2，`single_cjk_char` 的 `0x2E80` 下界套汉字表却无测试）/ emoji 与 4 字节字符作查询词 / 长 CJK(>8) Name·Path 子串边界（F-M1）——**均无测试**。单字 grader 仅以 `猫`/`狗`/`斑马` 测过。→ 随 A1/A4 按最小/最大/边界±1 补齐，并上双后端 contract。
+
+---
+
+# Part B — 文本语义切换为多语言模型（P0，pre-release 窗口最省）
+
+## B1. 为什么现在（pre-release）切
+
+- **现状 bge-small-zh-v1.5 是中文单语模型**（BGE 把中英拆成两个单语模型；language=zh、中文检索指令）。它**结构上不能做多语言**——要英文得换成 bge-small-**en**。所以"多语言语义"**必须换模型**，不是调参能解决。
+- **pre-release 是最便宜的切换窗口**：**没有真实用户的 `text-vectors.bin` 要迁移**，dim 变更只重建 `_tmp` 开发语料；**现在换可避免 GA 后强制用户后台全量重嵌**。
+- **影响面有界**：换 embedding 只影响**语义/向量这一个补充召回平面**；中文的 **lexical 检索（精确/前缀/子串/bigram/单汉字分层重排 + A1 的 fold）完全不受影响**。
+
+## B2. 候选评估（HuggingFace 官方卡，2026-11-22 抓取）
+
+| # | 模型 | 参数 | 维度 | 语言 | 许可 | ONNX | prefix | 定位 |
+|---|---|---:|---:|---|---|---|---|---|
+| 现状 | BAAI/bge-small-zh-v1.5 | 小(512隐藏) | 512 | **仅中文** | MIT | 已用 | query 单指令 | 中文专家、无多语 |
+| **A ★** | **intfloat/multilingual-e5-small** | **0.1B** | **384** | 100 | MIT | 官方+Xenova | `query:`/`passage:` | **最省多语、近 drop-in** |
+| **A' ☆** | **intfloat/multilingual-e5-base** | **0.3B(278M)** | 768 | 100 | MIT | 有 | `query:`/`passage:` | **中文不回退的多语** |
+| C | Alibaba-NLP/gte-multilingual-base | 0.3B(305M) | 768(MRL128–768) | 70+ | Apache-2.0 | 有 | 无 | 质量档、中文强 |
+| D ☆ | Snowflake/arctic-embed-m-v2.0 | 0.3B(305M) | 768(MRL→256) | 多语+英强 | Apache-2.0 | 有 | query 前缀 | 多语+英检索最强 |
+| — | BAAI/bge-m3 | 568M | 1024 | 100+ | MIT | — | — | **太重，排除** |
+| F | minishlab/potion-multilingual-128M | 128M(静态) | 256 | 101 | MIT | 有 | 无 | 极速/低功耗档、质量最弱 |
+
+## B3. CPU 实测对照（本机，同一进程，ONNX Runtime 1.30，`intra_op=1`，int8）
+
+> 方法：合成 token（算力与 id 无关）在匹配序列长度下测 `session.run` p50；是 **Python-onnxruntime 代理**（与项目 Rust `ort` 同 ORT 内核）。**校准**：本 harness 的 BGE `batch1@20tok=3.64ms` 与 ADR-MODEL-001 的 5.5ms 同量级、`batch4@10tok ÷4≈2.2ms/text` 对齐 ADR 的 3.2ms/text → 方法可信；长序列本机偏慢属机器/ORT 差异，**看比值不看绝对**。脚本 `_tmp/scripts/embed_cpu_bench.py`。
+
+**交互查询档（batch=1，p50 ms）——查询期真正相关：**
+
+| 序列 | BGE-zh 现状(512d) | e5-small(384d) | 倍数 |
+|---:|---:|---:|---:|
+| 10 tok | 2.37 | 4.61 | 1.95× |
+| 20 tok | 3.64 | 7.13 | 1.96× |
+| 100 tok | 14.53 | 31.75 | 2.19× |
+| 300 tok | 50.38 | 118.03 | 2.34× |
+| 512 tok | 109.32 | 248.40 | 2.27× |
+
+- **e5-small ≈ 现状 2×**（算力）；但**交互查询 batch=1、短序列**：一次向量化仅 **~5–7ms**（现状 ~2.4–3.6ms），多 ~3–4ms，**相对 800ms SLA 可忽略**；叠加 warm session + `embed_cache` 重复查询≈0。
+- **384 维 < 512** → FlatExact 扫描/RAM 省 ~25%，部分找补 embed 的 2×。
+- 参考：仓库已有的多语 **M-CLIP text tower** 更重（~3× BGE），印证 e5-small 是更轻的多语选择。
+- **e5-base（未实测）** 估 ~2× e5-small ≈ **~4× 现状**；可按需补测。
+
+## B4. 官方质量字面量对比（CJK vs 非CJK）
+
+### CJK（中文，C-MTEB，**同一基准**，来源 BAAI/bge-small-zh-v1.5 官方卡）
+
+| 模型 | 维度 | C-MTEB Avg | **Retrieval（检索，最相关）** |
+|---|---:|---:|---:|
+| **bge-small-zh-v1.5（现状）** | 512 | 57.82 | **61.77** |
+| multilingual-e5-small | 384 | 55.38 | **59.95（−1.82）** |
+| multilingual-e5-base | 768 | 55.48 | **61.63（≈持平）** |
+| multilingual-e5-large | 1024 | 58.79 | 63.66（+1.89） |
+
+e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster 45.26 vs 44.18），**只有检索/STS 略降**。
+
+### 非CJK（英文/多语）——现状模型"根本没有"
+
+| 模型 | 官方数字 | 来源 |
+|---|---|---|
+| **bge-small-zh-v1.5（现状）** | **无英文/多语**（要英文须换 bge-small-en＝MTEB 62.17） | BGE 卡 |
+| multilingual-e5-small | Mr.TyDi MRR@10：**en 54.5 / ja 55.4 / ko 54.3**（avg 64.4，11 语言）；100 语言 | e5 卡 |
+| arctic-embed-m-v2.0 | **BEIR(英) 55.4 / MIRACL(多语) 55.2 / CLEF 51.7** | arctic 卡 |
+| gte-multilingual-base | BEIR 51.1 / MIRACL 52.3 / CLEF 47.7 | arctic 卡 |
+| potion-multilingual-128M | MTEB mean 47.31 / Ret 37.86（最弱） | potion 卡 |
+
+**官方"活证据"**：arctic-embed-**m-v1**（单语英）MIRACL 仅 **24.9**，到 **v2.0 多语**跳到 **55.2**——字面说明"单语模型跨语会崩"，正是现状 bge-small-zh 对非中文的处境。
+
+## B5. 推荐（二选一 + 两个可选档）
+
+| 轴 | 现状 bge-zh | **e5-small** | **e5-base** | arctic-m-v2.0 |
+|---|---|---|---|---|
+| 中文检索(C-MTEB Ret) | 61.77 | 59.95（−1.8） | **61.63（≈平）** | 强(MIRACL/BEIR 口径) |
+| 英文/多语 | **无** | 均衡(en≈ja≈ko≈54-55) | 更强 | **最强** |
+| CPU(本机) | 1× | **~2×（实测）** | ~4×（估） | ~3-4×（估，305M） |
+| 维度 | 512 | **384** | 768 | 768(MRL→256) |
+| 许可 | MIT | MIT | MIT | Apache-2.0 |
+
+**主推决策（需你拍板，二选一）：**
+- **默认 e5-small**：最省 CPU（~2×、384 维）、近 drop-in；代价**中文检索 −1.8 分**。因为语义只是**补充平面 + 相对门槛 0.90×top1 + 精度闸**，且中文 lexical 不受影响，**−1.8 的实际体验影响有界**，通常可接受。
+- **若"中文不许回退"是硬条件 → e5-base**：中文检索 61.63≈现状 61.77，且多语更强；代价 CPU ~4×（短查询绝对值仍个位数~十几 ms，可接受），768 维（存储/扫描更大）。
+
+**可选档**：质量优先且 CPU 有余量→ **arctic-embed-m-v2.0 @ MRL 256d int8**（多语+英最强，256 维比现状 512 还小）；低功耗/超大语料→ **potion-multilingual**（静态、CPU 近免费、质量最弱、不做唯一精排）。
+
+**明确不做**：bge-m3（568M 破 CPU 预算）；双模型常驻（中英各一，破 RAM 预算）；jina-v3 等非商用许可（GPL/商用冲突）；GPU / 自训练。
+
+## B6. 迁移方案（轻量集成，复用既有）
+
+- **ps-model**：把 `BgeSmallZh` **泛化**为 `BertMeanPoolEmbedder`（`TextEmbedder` trait 不变），参数化**维度常量 / 前缀策略**（e5＝`query:`/`passage:` 非对称；arctic＝query 前缀；gte/potion＝无）/ tokenizer 路径；新增 `catalog.rs` 条目（下载源+sha256，int8→fp32 回退沿用）；ONNX int8 工件进 `_tmp/models`（不进仓库）；更新 `MODEL_BOM.json`/`THIRD_PARTY.md`/SBOM，`cargo deny` 审许可（weights+code）。
+- **ps-vectors/ps-engine**：文本 FlatStore **dim 变更 → 新 generation + 全量重嵌** notes/bookmarks/content；沿用既有 reindex/HeavyQueue 编排；**image-vectors.bin 不动**（vision tower 不变，modality 分区）；旧 `text-vectors.bin` typed 拒绝 + 后台重建，不静默 wipe。
+- **阈值重标**：`VECTOR_MIN_SIMILARITY`（E4）用新模型正/负样本对重标并统一口径；单汉字语义平面权重同查。
+- **不变**：ModelPool=1、warm session、`embed_cache`、2048B 查询截断、SIMD 扫描、RRF 融合、补充平面纪律、GUI/IPC——模型在 trait 之后可替换，这是现有设计的红利。
+
+## B7. 准入 Gate（达标才切默认，对齐 ADR-VECTOR-001）
+```
+候选可成为默认 ⇔
+  1) ps-model 自有 CPU benchmark（release/int8/intra=1）：query p50/p95 + FlatExact 扫描 端到端 << 800ms；
+  AND 2) 真实判定集（中/英/中英混输 + MIRACL/CLEF 子集 + 项目既有查询面）recall@k ≥ 现状，且英文语义显著改善、**中文回退在可接受范围**；
+  AND 3) RAM / 向量存储预算可接受（384/256 维优先）；
+  AND 4) 许可（weights+code）可商用 + GPL-3.0 兼容，SBOM/deny 通过。
+```
+
+---
+
+# Part C — 优先级 / DoD / 复查 / 证据来源
+
+## C1. 建议落地顺序
+1. **A1 归一化 `ps-text::fold`**（繁简+全半角+拉丁变音符）——与换模型并行，零/一小依赖。
+2. **EMB 换模型**（B：先定 e5-small / e5-base，过 Gate 再切默认；pre-release 窗口最省）。
+3. **A2 命中高亮 term spans** → **A3 相似计数** → **A5 测试缺口** → **E4 阈值统一**。
+4. 后置：F-M1 / F-S1·S3 / F-N2 / F-O1。
+
+## C2. DoD（合并）
+```
+[ ] ps-text::fold：lowercase+全半角+繁→简+拉丁变音符；纯函数/无 unsafe/保 offset；NFC 留口
+[ ] 4 处对称接线（tokenize_spans / FoldFilter / 单字重排 / CODEC_VERSION bump）；双后端 contract fold_equivalence 一致
+[ ] 文本 embedder 泛化 BertMeanPoolEmbedder；选定 e5-small 或 e5-base，ONNX int8 接入
+[ ] 文本 FlatStore 新 generation + 全量重嵌；image 向量不动；旧库 typed 拒绝+重建
+[ ] VECTOR_MIN_SIMILARITY 用新模型重标并统一口径
+[ ] ps-model CPU benchmark 实测候选（数字落 _tmp/bench-results，非他机/GPU）
+[ ] 判定集：中文回退可接受 + 英文/多语改善（证据落 _tmp）
+[ ] MatchEvidence.highlight_spans additive + GUI 优先用服务端 spans
+[ ] SearchHit.similar additive（simhash 查表优先，不进 800ms 热路径）
+[ ] A5 测试缺口补齐（繁简/全半角/假名·谚文恒等/长CJK 边界/emoji）
+[ ] MODEL_BOM/THIRD_PARTY/SBOM/deny 更新；许可可商用+GPL 兼容
+[ ] ps-text/ps-search/ps-engine/ps-ipc 全绿；clippy -D warnings；fmt；llvm-cov 100%
+[ ] 语义仍为补充平面；GUI/IPC 零回归；_tmp 之外无临时产物，删 _tmp 可重建
+```
+
+## C3. 复查锚点（只读）
+- 词法/归一化：`crates/ps-search/src/memory_backend.rs:46/52/64/114/696`、`tantivy_backend.rs:276/335/348/478/569/784/801`、`backend.rs`(`fuzzy_eligible`)。
+- 单汉字：`crates/ps-engine/src/rerank.rs:210/231/340/368/652`。
+- 模型/向量：`crates/ps-model/src/lib.rs`+`catalog.rs`+`Cargo.toml`、`crates/ps-vectors/src/lib.rs`+`simd.rs`、`crates/ps-engine/src/lib.rs`(vector_search/embed_cache/deadline)、`MODEL_BOM.json`、`ADR/ADR-MODEL-001`、`ADR/ADR-VECTOR-001`、`ADR/ADR-MODEL-005`。
+- 高亮/相似：`apps/ps-gui-native/insights/SearchMatchHighlight.h`、`MainWindow.cpp:1103`、`crates/ps-ipc/src/messages.rs`、`crates/ps-engine/src/identity.rs`、`segmentmap.rs`。
+
+## C4. 证据来源
+- **CPU 实测**（本机，2026-11-23）：`_tmp/scripts/embed_cpu_bench.py`；模型 `_tmp/models/onnx_model_quantized.onnx`(现状 BGE int8)、`_tmp/downloads/e5small/model_quantized.onnx`(e5-small int8)。
+- **质量官方卡**（2026-11-22 抓取）：`huggingface.co/BAAI/bge-small-zh-v1.5`（C-MTEB 表 + MTEB 英文表）、`huggingface.co/intfloat/multilingual-e5-small`（Mr.TyDi 表）、`huggingface.co/Alibaba-NLP/gte-multilingual-base`、`huggingface.co/Snowflake/snowflake-arctic-embed-m-v2.0`（对照表）、`huggingface.co/minishlab/potion-multilingual-128M`。
+
+**落地复验**：`cargo test -p ps-search -p ps-engine -p ps-ipc`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`cargo llvm-cov … --fail-under-lines 100`；生成数据→`_tmp/`。
+
+**结束。等待作者审核真伪 + 本机 CPU/判定集确认后实现。**

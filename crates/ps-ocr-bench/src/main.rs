@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ps_fs::{ScanLimits, ScanVisitor, ScannedFile, scan_tree};
-use ps_model::TextEmbedder as _;
 use ps_model::ocr::PaddleOcr;
 use ps_model::ocr::{PaddleOcrCls, PaddleOcrDet, PaddleOcrRec};
 
@@ -128,15 +127,18 @@ fn main() {
     let mut l1 = ps_model::det::PicoDet::open(&l1_path, 1)
         .map_err(|e| format!("l1 {e}"))
         .ok();
-    let bge_dir = std::env::var_os("PS_BGE_DIR")
+    let text_embed_dir = std::env::var_os("PS_TEXT_EMBED_DIR")
+        .or_else(|| std::env::var_os("PS_BGE_DIR"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("_tmp/downloads/bge-small-zh-v1.5"));
-    let mut bge = ps_model::BgeSmallZh::open(
-        &bge_dir.join("onnx_model_quantized.onnx"),
-        &bge_dir.join("tokenizer.json"),
-        1,
-    )
-    .ok();
+        .unwrap_or_else(|| PathBuf::from("_tmp/downloads/e5small"));
+    let mut text_embed = text_embed_model_path(&text_embed_dir).and_then(|model| {
+        ps_model::BertMeanPoolEmbedder::open_e5_small(
+            &model,
+            &text_embed_dir.join("tokenizer.json"),
+            1,
+        )
+        .ok()
+    });
 
     // ------------------------------------------------------------------
     // Deterministic library sample: full extension-filtered walk (bounded
@@ -178,7 +180,7 @@ fn main() {
     let mut decode = Phase::default();
     let mut metrics_phase = Phase::default();
     let mut l1_phase = Phase::default();
-    let mut bge_phase = Phase::default();
+    let mut text_embed_phase = Phase::default();
     let mut warp_phase = Phase::default();
     let mut det_phase = Phase::default();
     let mut cls_phase = Phase::default();
@@ -308,15 +310,15 @@ fn main() {
                         .map(|b| b.chars().count() >= 15)
                         .unwrap_or(false),
                 );
-                // BGE embed of the OCR body mirrors the engine's vector feed
-                if let (Some(embedder), true) =
-                    (bge.as_mut(), has_text.last().copied().unwrap_or(false))
-                {
+                // e5 passage embed of the OCR body mirrors the engine's vector feed
+                if let (Some(embedder), true) = (
+                    text_embed.as_mut(),
+                    has_text.last().copied().unwrap_or(false),
+                ) {
                     let t = Instant::now();
                     let body = bodies[bodies.len() - 1].clone();
-                    let refs = [body.as_str()];
-                    let _ = embedder.embed(&refs);
-                    bge_phase.record(t.elapsed().as_secs_f64() * 1000.0);
+                    let _ = embedder.embed_passage(&body);
+                    text_embed_phase.record(t.elapsed().as_secs_f64() * 1000.0);
                 }
             }
         }
@@ -350,6 +352,20 @@ fn main() {
             .join("\n")
     }
 
+    /// Resolves the text-encoder ONNX file inside `dir`. Xenova publishes
+    /// `model_quantized.onnx`; the `onnx_model*` names cover a retired BGE
+    /// cache or a hand-placed fp32 copy (mirrors `MODEL_FILE_CANDIDATES`).
+    fn text_embed_model_path(dir: &std::path::Path) -> Option<PathBuf> {
+        [
+            "model_quantized.onnx",
+            "onnx_model_quantized.onnx",
+            "onnx_model.onnx",
+        ]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
+    }
+
     /// UTF-8-safe byte clamp at `max_bytes` (mirrors engine truncate_utf8).
     fn clamp_utf8(text: &str, max_bytes: usize) -> &str {
         if text.len() <= max_bytes {
@@ -377,18 +393,18 @@ fn main() {
     /// Similarity calibration over the sampled photo set (gated at ≥8
     /// text-bearing photos): positives = a natural-language phrase lifted from
     /// the photo’s own body vs that body; negatives = the same phrases vs
-    /// every OTHER photo body. Queries are embedded raw, exactly as ps-engine’s
-    /// `vector_query_text` does, so this is the band VECTOR_MIN_SIMILARITY
-    /// gates at search time.
+    /// every OTHER photo body. Queries go through the same `query: ` prefix
+    /// ps-engine's `embed_query` applies, so this is the band
+    /// VECTOR_MIN_SIMILARITY gates at search time.
     fn similarity_calibration(
         bodies: &[String],
         has_text: &[bool],
         names: &[String],
     ) -> Option<String> {
-        let bge_dir = std::path::Path::new("_tmp/downloads/bge-small-zh-v1.5");
-        let mut bge = ps_model::BgeSmallZh::open(
-            &bge_dir.join("onnx_model_quantized.onnx"),
-            &bge_dir.join("tokenizer.json"),
+        let text_embed_dir = std::path::Path::new("_tmp/downloads/e5small");
+        let mut text_embed = ps_model::BertMeanPoolEmbedder::open_e5_small(
+            &text_embed_model_path(text_embed_dir)?,
+            &text_embed_dir.join("tokenizer.json"),
             1,
         )
         .ok()?;
@@ -409,12 +425,7 @@ fn main() {
             .collect();
         let embeddings: Vec<Vec<f32>> = texts
             .iter()
-            .filter_map(|text| {
-                let refs = [text.as_str()];
-                bge.embed(&refs)
-                    .ok()
-                    .and_then(|rows| rows.into_iter().next().filter(|v| !v.is_empty()))
-            })
+            .filter_map(|text| text_embed.embed_passage(text).ok())
             .collect();
         if embeddings.len() < 2 {
             return None;
@@ -422,12 +433,7 @@ fn main() {
         let queries: Vec<String> = texts.iter().map(|t| query_of_body(t)).collect();
         let query_embs: Vec<Vec<f32>> = queries
             .iter()
-            .filter_map(|q| {
-                let refs = [q.as_str()];
-                bge.embed(&refs)
-                    .ok()
-                    .and_then(|rows| rows.into_iter().next().filter(|v| !v.is_empty()))
-            })
+            .filter_map(|q| text_embed.embed_query(q).ok())
             .collect();
         let mut pos = Vec::new();
         let mut neg = Vec::new();
@@ -538,7 +544,7 @@ fn main() {
             &mut metrics_phase,
         ),
         ("l1_picodet(shared frame, full-res rgb)", &mut l1_phase),
-        ("bge_embed(ocr body)", &mut bge_phase),
+        ("text_embed(ocr body)", &mut text_embed_phase),
         ("det", &mut det_phase),
         ("warp(Σcrops)", &mut warp_phase),
         ("cls(Σcrops, no rescue)", &mut cls_phase),

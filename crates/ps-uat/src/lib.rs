@@ -93,7 +93,7 @@ fn exe(dir: &Path, name: &str) -> PathBuf {
 /// Model artifact dir for UAT children: explicit env overrides win
 /// (PS_UAT_MODEL_DIR, then PS_MODEL_DIR); otherwise the workspace smoke
 /// cache `_tmp/smoke/data/model` (populated earlier by the smoke process)
-/// so UAT exercises the real OCR/BGE pipeline, not the metadata fallback.
+/// so UAT exercises the real OCR/text-embed pipeline, not the metadata fallback.
 fn model_dir_env() -> Option<std::ffi::OsString> {
     for key in ["PS_UAT_MODEL_DIR", "PS_MODEL_DIR"] {
         if let Some(dir) = std::env::var_os(key)

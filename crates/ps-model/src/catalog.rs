@@ -39,7 +39,7 @@ impl ModelLane {
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Bge => "文本向量",
+            Self::Bge => "文本向量（多语言）",
             Self::Ocr => "OCR",
             Self::Det => "图像识别",
             Self::Clip => "图像语义",
@@ -164,36 +164,36 @@ pub const MODELSCOPE_TEMPLATE: &str =
 pub const ARTIFACTS: &[ModelArtifact] = &[
     ModelArtifact {
         id: "bge_model",
-        display_name: "BGE-small-zh-v1.5 文本向量",
+        display_name: "multilingual-e5-small 文本向量（100 语言）",
         lane: ModelLane::Bge,
         dest_rel: "onnx_model_quantized.onnx",
-        size: 24_010_842,
-        sha256: "15b717c382bcb518ba457b93ea6850ede7f4f1cd8937454aa06972366cd19bcc",
+        size: 118_308_185,
+        sha256: "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193",
         license: "MIT",
         modelscope: Some(Origin::Repo(RepoFile::new(
-            "Xenova/bge-small-zh-v1.5",
+            "Xenova/multilingual-e5-small",
             "onnx/model_quantized.onnx",
         ))),
         huggingface: Some(Origin::Repo(RepoFile::new(
-            "Xenova/bge-small-zh-v1.5",
+            "Xenova/multilingual-e5-small",
             "onnx/model_quantized.onnx",
         ))),
         alternate_rel: &["onnx_model.onnx"],
     },
     ModelArtifact {
         id: "bge_tokenizer",
-        display_name: "BGE 分词器",
+        display_name: "multilingual-e5-small 分词器",
         lane: ModelLane::Bge,
         dest_rel: "tokenizer.json",
-        size: 439_125,
-        sha256: "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26",
+        size: 17_082_730,
+        sha256: "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
         license: "MIT",
         modelscope: Some(Origin::Repo(RepoFile::new(
-            "Xenova/bge-small-zh-v1.5",
+            "Xenova/multilingual-e5-small",
             "tokenizer.json",
         ))),
         huggingface: Some(Origin::Repo(RepoFile::new(
-            "Xenova/bge-small-zh-v1.5",
+            "Xenova/multilingual-e5-small",
             "tokenizer.json",
         ))),
         alternate_rel: &[],
@@ -680,7 +680,9 @@ mod tests {
         let url = artifact_url(artifact, SourceKind::ModelScope, DEFAULT_HF_TEMPLATE).unwrap();
         assert!(url.contains("FilePath=onnx/model_quantized.onnx"));
         assert!(url.contains("Revision=master"), "{url}");
-        assert!(url.starts_with("https://modelscope.cn/api/v1/models/Xenova/bge-small-zh-v1.5/"));
+        assert!(
+            url.starts_with("https://modelscope.cn/api/v1/models/Xenova/multilingual-e5-small/")
+        );
     }
 
     #[test]
@@ -689,7 +691,7 @@ mod tests {
         let url = artifact_url(artifact, SourceKind::HuggingFace, DEFAULT_HF_TEMPLATE).unwrap();
         assert_eq!(
             url,
-            "https://hf-mirror.com/Xenova/bge-small-zh-v1.5/resolve/main/tokenizer.json"
+            "https://hf-mirror.com/Xenova/multilingual-e5-small/resolve/main/tokenizer.json"
         );
         let url = artifact_url(
             artifact,

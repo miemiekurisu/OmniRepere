@@ -215,26 +215,29 @@ pub struct IndexConfig {
 /// admission interval is `max(floor, 0.90 * top1) ..= 1.0`: a row must clear
 /// the absolute floor AND reach 90% of the best similarity for that query.
 ///
-/// Measured BGE-small-zh-v1.5 INT8 cosines (2026-11-07, instruction-prefixed
-/// query, document text = `title\nbody`):
+/// Historical BGE-small-zh-v1.5 INT8 cosines (2026-11-07, instruction-prefixed
+/// query, document text = `title\nbody`). Kept for reference only; the
+/// deployed text encoder is now multilingual-e5-small int8, whose cosines sit
+/// on a different scale (see below).
 /// - `我要找一本讲打败恶魔的故事` vs
 ///   `少年冒险记\n主角历经磨难击败了魔王，拯救了村庄。` = 0.5307 — rejected.
 /// - `帮我找一张海边日落风景的旅游照片` vs
 ///   `旅行日记\n旅行时拍下的黄昏海岸风光照` = 0.6303 — admitted.
 /// - `我想看海边黄昏的风景照` vs the same document = 0.6295 — admitted.
 ///
-/// 0.60 was the precision-first floor. 2026-11-21 lowered it to 0.55 because
-/// single-hanzi queries (`猫`, `狗`) were gated wholesale: their captions
-/// score in the 0.52-0.58 band, below 0.60 yet far above an unanchored
-/// term's plateau. The width lost by lowering the floor is taken back by the
-/// tightened 0.90 relative term and the BGE plane's 20-row cap, so precision
-/// is bounded by rows rather than by an absolute cosine. Re-calibrate before
-/// changing again.
+/// 2026-11-21 lowered the floor to 0.55 because single-hanzi queries (`猫`,
+/// `狗`) were gated wholesale under BGE-scale cosines. 2026-11-23 restores
+/// 0.60 with multilingual-e5-small: e5 passages embed with a `passage:` prefix
+/// and queries with `query: `, and its unrelated-pair cosine plateau is lower
+/// than BGE-zh's, so a 0.55 floor admits noticeably more noise. Width is
+/// still bounded by the tightened 0.90 relative term and the plane's 20-row
+/// cap. This value is provisional: re-calibrate from E2E measured cosines
+/// before shipping a different encoder again.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SearchConfig {
     /// Reciprocal Rank Fusion rank divisor (doc A.5.2).
     pub rrf_k: f64,
-    /// Semantic admission floor for normalized BGE similarities.
+    /// Semantic admission floor for normalized text-embed similarities.
     pub vector_min_similarity: f32,
     /// CLIP admission floor before calibrated image-query gating.
     pub clip_min_similarity: f32,
@@ -257,7 +260,7 @@ impl Default for SearchConfig {
     fn default() -> Self {
         Self {
             rrf_k: 60.0,
-            vector_min_similarity: 0.55,
+            vector_min_similarity: 0.60,
             clip_min_similarity: 0.30,
             object_name_boost: 5.0,
             object_path_boost: 2.0,

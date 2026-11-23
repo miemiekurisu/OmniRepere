@@ -460,7 +460,7 @@ pub struct PicoDet {
 }
 
 impl PicoDet {
-    /// `threads` should be 1 (ModelPool serialization, same as BGE/OCR).
+    /// `threads` should be 1 (ModelPool serialization, same as text-embed/OCR).
     pub fn open(model_path: &Path, threads: usize) -> ModelResult<Self> {
         Ok(Self {
             session: build_session_from(model_path, threads)?,

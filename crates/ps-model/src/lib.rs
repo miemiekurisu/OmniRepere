@@ -6,8 +6,9 @@
 //! sessions stay single-threaded (`with_intra_threads(1)`) to keep the CPU
 //! budget flat while inference is serialized on the pool.
 //!
-//! Batch 3B first model: BGE-small-zh-v1.5 (MIT license, 384-dim, mean
-//! pooling + L2 normalize). Authority doc §70 Batch 3B.
+//! Text embedder: multilingual-e5-small (MIT license, 384-dim, BERT-style
+//! mean pooling + L2 normalize). e5 uses asymmetric `query:` / `passage:`
+//! prefixes, so callers must choose the matching method.
 
 use std::path::Path;
 
@@ -33,16 +34,24 @@ pub enum ModelError {
 pub type ModelResult<T> = Result<T, ModelError>;
 
 /// Batching and size guards (AGENTS: bounded batch, bounded input).
-/// 32 (raised from 16, doc 附录 A.2): BGE runs a dynamic batch/seq axis and
+/// 32 (raised from 16, doc 附录 A.2): the BERT-family encoder runs a dynamic
+/// batch/seq axis and
 /// batching is numerically stable (`bge_batch_matches_single_run_...`), so a
 /// larger window halves model calls on bulk ingest at negligible RAM cost.
 pub const MAX_EMBED_BATCH: usize = 32;
 /// Input text cap: ~1k chars is far above real note titles/snippets.
 pub const MAX_EMBED_TEXT_BYTES: usize = 4096;
-/// BGE-small-zh-v1.5 released embedding dim (512 — note: the *en* small
-/// variant is 384, the zh checkpoint is wider).
-pub const BGE_SMALL_ZH_V15_EMBED_DIM: usize = 512;
-/// BERT max positions limit shared by BGE family checkpoints.
+/// Text embedding dimension (multilingual-e5-small: 384). The retired
+/// bge-small-zh-v1.5 checkpoint was 512, so older vector stores are rejected.
+pub const TEXT_EMBED_DIM: usize = 384;
+/// Explicit alias documenting which checkpoint the default dimension and
+/// prefixes belong to.
+pub const MULTILINGUAL_E5_SMALL_EMBED_DIM: usize = TEXT_EMBED_DIM;
+/// e5 asymmetric retrieval prefixes. Query and passage vectors are only
+/// comparable with their own prefix, never with each other's.
+pub const E5_QUERY_PREFIX: &str = "query: ";
+pub const E5_PASSAGE_PREFIX: &str = "passage: ";
+/// BERT max positions limit shared by BERT-family checkpoints.
 pub const MAX_SEQ_LEN: usize = 512;
 
 /// Mean-pool token vectors over an attention mask, then L2-normalize.
@@ -84,20 +93,67 @@ pub trait TextEmbedder {
     fn embed(&mut self, texts: &[&str]) -> ModelResult<Vec<Vec<f32>>>;
 }
 
-/// BGE-small-zh-v1.5 session (Batch 3B PoC): BERT encoder with
-/// input_ids/attention_mask/token_type_ids, last_hidden_state mean
-/// pooling + L2 normalize. Single session reused across calls; callers
-/// serialize access via the ModelPool (1 worker) so `&mut self` is fine.
-pub struct BgeSmallZh {
+/// Truncates to at most `max_bytes` without splitting a UTF-8 code point.
+/// Pure logic; on a boundary return the longest valid prefix.
+fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Builds `prefix + text` truncated so the total never exceeds
+/// `MAX_EMBED_TEXT_BYTES`. Prefixes are ASCII by convention.
+fn prefixed_text(prefix: &str, text: &str) -> String {
+    let budget = MAX_EMBED_TEXT_BYTES.saturating_sub(prefix.len());
+    let body = truncate_bytes(text, budget);
+    let mut out = String::with_capacity(prefix.len() + body.len());
+    out.push_str(prefix);
+    out.push_str(body);
+    out
+}
+
+/// BERT-family encoder with `last_hidden_state` mean pooling + L2 normalize.
+/// Works for any BERT-style sentence embedding ONNX export that exposes
+/// `input_ids` / `attention_mask` / `token_type_ids` and `last_hidden_state`.
+/// Single session reused across calls; callers serialize access via the
+/// ModelPool (1 worker) so `&mut self` is fine.
+pub struct BertMeanPoolEmbedder {
     tokenizer: tokenizers::Tokenizer,
     session: ort::session::Session,
     /// Dense vectors always L2-normalized to exactly this dim.
     embed_dim: usize,
+    query_prefix: &'static str,
+    passage_prefix: &'static str,
 }
 
-impl BgeSmallZh {
-    /// `threads` should be 1 — sessions are serialized on the ModelPool.
-    pub fn open(model_path: &Path, tokenizer_json: &Path, threads: usize) -> ModelResult<Self> {
+impl BertMeanPoolEmbedder {
+    /// Generic constructor. `threads` should be 1 — sessions are serialized
+    /// on the ModelPool. Prefixes are prepended by `embed_query` /
+    /// `embed_passage`; empty prefixes mean a symmetric model.
+    pub fn open(
+        model_path: &Path,
+        tokenizer_json: &Path,
+        threads: usize,
+        embed_dim: usize,
+        query_prefix: &'static str,
+        passage_prefix: &'static str,
+    ) -> ModelResult<Self> {
+        if embed_dim == 0 {
+            return Err(ModelError::Unsupported(
+                "embedding dim must be > 0".to_owned(),
+            ));
+        }
+        if query_prefix.len() > MAX_EMBED_TEXT_BYTES || passage_prefix.len() > MAX_EMBED_TEXT_BYTES
+        {
+            return Err(ModelError::Unsupported(
+                "embedding prefix longer than input cap".to_owned(),
+            ));
+        }
         if !tokenizer_json.exists() {
             return Err(ModelError::NotFound(tokenizer_json.display().to_string()));
         }
@@ -107,12 +163,80 @@ impl BgeSmallZh {
         Ok(Self {
             tokenizer,
             session,
-            embed_dim: BGE_SMALL_ZH_V15_EMBED_DIM,
+            embed_dim,
+            query_prefix,
+            passage_prefix,
         })
+    }
+
+    /// Convenience constructor for the default bundled text model.
+    pub fn open_e5_small(
+        model_path: &Path,
+        tokenizer_json: &Path,
+        threads: usize,
+    ) -> ModelResult<Self> {
+        Self::open(
+            model_path,
+            tokenizer_json,
+            threads,
+            MULTILINGUAL_E5_SMALL_EMBED_DIM,
+            E5_QUERY_PREFIX,
+            E5_PASSAGE_PREFIX,
+        )
     }
 
     pub fn embed_dim(&self) -> usize {
         self.embed_dim
+    }
+
+    pub const fn query_prefix(&self) -> &'static str {
+        self.query_prefix
+    }
+
+    pub const fn passage_prefix(&self) -> &'static str {
+        self.passage_prefix
+    }
+
+    /// Embeds a user query with the model's query prefix.
+    pub fn embed_query(&mut self, text: &str) -> ModelResult<Vec<f32>> {
+        let mut rows = self.embed_with_prefix(self.query_prefix, &[text])?;
+        rows.pop()
+            .filter(|row| !row.is_empty())
+            .ok_or_else(|| ModelError::Runtime("embedding produced no row".to_owned()))
+    }
+
+    /// Embeds one indexed passage with the model's passage prefix.
+    pub fn embed_passage(&mut self, text: &str) -> ModelResult<Vec<f32>> {
+        let mut rows = self.embed_with_prefix(self.passage_prefix, &[text])?;
+        rows.pop()
+            .filter(|row| !row.is_empty())
+            .ok_or_else(|| ModelError::Runtime("embedding produced no row".to_owned()))
+    }
+
+    /// Batch passage embedding; input order is preserved.
+    pub fn embed_passages(&mut self, texts: &[&str]) -> ModelResult<Vec<Vec<f32>>> {
+        self.embed_with_prefix(self.passage_prefix, texts)
+    }
+
+    fn embed_with_prefix(
+        &mut self,
+        prefix: &'static str,
+        texts: &[&str],
+    ) -> ModelResult<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if texts.len() > MAX_EMBED_BATCH {
+            return Err(ModelError::Unsupported(format!(
+                "batch {} exceeds MAX_EMBED_BATCH={MAX_EMBED_BATCH}",
+                texts.len()
+            )));
+        }
+        let mut encoded = Vec::with_capacity(texts.len());
+        for text in texts {
+            encoded.push(self.encode_one(&prefixed_text(prefix, text))?);
+        }
+        self.run_batch(&encoded)
     }
 
     /// Tokenizes one text to (ids, mask) truncated to `max_seq`.
@@ -192,7 +316,7 @@ impl BgeSmallZh {
     }
 }
 
-impl TextEmbedder for BgeSmallZh {
+impl TextEmbedder for BertMeanPoolEmbedder {
     fn embed(&mut self, texts: &[&str]) -> ModelResult<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -250,7 +374,7 @@ fn build_session_from(
 /// per-session peak buffers (hundreds of MiB across det/cls/rec), which
 /// dominated the daemon RSS on photo-heavy roots. Allocating per call
 /// keeps the OCR plane bounded and returns memory when the heavy plane
-/// unloads; BGE/PicoDet/ASR keep the arena path.
+/// unloads; text-embed/PicoDet/ASR keep the arena path.
 fn build_ocr_session_from(
     model_path: &Path,
     intra_threads: usize,
@@ -357,7 +481,34 @@ pub(crate) mod tests {
         let base =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../_tmp/tests/ps-model");
         let ghost = base.join("ps-model-ghost-tokenizer.json");
-        let result = BgeSmallZh::open(&base.join("no.onnx"), &ghost, 1);
+        let result = BertMeanPoolEmbedder::open_e5_small(&base.join("no.onnx"), &ghost, 1);
         assert!(matches!(result, Err(ModelError::NotFound(_))));
+    }
+
+    #[test]
+    fn truncate_bytes_keeps_char_boundaries() {
+        assert_eq!(truncate_bytes("abc", 10), "abc");
+        assert_eq!(truncate_bytes("abcdef", 3), "abc");
+        // "é" is two bytes: cutting at 3 lands mid-code-point and backs off.
+        assert_eq!(truncate_bytes("abé", 3), "ab");
+        assert_eq!(truncate_bytes("é", 1), "");
+        assert_eq!(truncate_bytes("é", 0), "");
+    }
+
+    #[test]
+    fn prefixed_text_respects_total_budget() {
+        assert_eq!(prefixed_text("query: ", "hello"), "query: hello");
+        let long = "a".repeat(MAX_EMBED_TEXT_BYTES + 100);
+        let out = prefixed_text("passage: ", &long);
+        assert_eq!(out.len(), MAX_EMBED_TEXT_BYTES);
+        assert!(out.starts_with("passage: "));
+    }
+
+    #[test]
+    fn default_prefixes_are_e5_contract() {
+        assert_eq!(E5_QUERY_PREFIX, "query: ");
+        assert_eq!(E5_PASSAGE_PREFIX, "passage: ");
+        assert_eq!(MULTILINGUAL_E5_SMALL_EMBED_DIM, TEXT_EMBED_DIM);
+        assert_eq!(TEXT_EMBED_DIM, 384);
     }
 }

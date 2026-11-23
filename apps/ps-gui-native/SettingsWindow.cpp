@@ -3211,8 +3211,8 @@ namespace winrt::OmniRepere::implementation
             wchar_t const* automationId;
         };
         constexpr ModelLink catalog[]{
-            { L"bge-small-zh-v1.5 · 文本向量 · MIT · int8 22.9 MB",
-              L"https://hf-mirror.com/BAAI/bge-small-zh-v1.5", L"ModelLinkBge" },
+            { L"multilingual-e5-small · 文本向量（多语言，100 语言）· MIT · int8 118.3 MB",
+              L"https://hf-mirror.com/Xenova/multilingual-e5-small", L"ModelLinkBge" },
             { L"silero-vad-v5 · 语音端点检测 · MIT · 2.1 MB",
               L"https://hf-mirror.com/onnx-community/silero-vad", L"ModelLinkSilero" },
             { L"dolphin-base-ctc 多语种 int8 · 语音识别 · Apache-2.0 · 98.9 MB",

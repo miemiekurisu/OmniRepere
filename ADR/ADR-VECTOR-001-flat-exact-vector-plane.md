@@ -4,6 +4,11 @@
 日期：2026-09-10
 关联：ADR-MODEL-001（BGE 运行时/3C 前置约束）、ADR-EXEC-001（ModelPool=1 worker）
 
+> **迁移（2026-11-23，ADR-MODEL-006）**：文本平面维度由 512 变为 384
+> （multilingual-e5-small）。平面 header 的 dim 校验使旧 `vectors.bin`
+> 以 typed `Corrupt` 被拒绝，引擎降级为 lexical-only；升级必须重索引。
+> `image-vectors.bin`（CLIP 512 维）不受影响。
+
 ## 决定
 1. **crates/ps-vectors** = Batch 3C 首选 FlatExact 真值后端：
    - 追加式磁盘文件（header PSVEC01\0|dim|reserved + 行 id+f32×dim），

@@ -54,7 +54,7 @@ pub const DEFAULT_CAPTION_PROMPT: &str = "为搜索索引客观描述画面：�
 
 /// DeepVision lane face. Engines hold session/runtime state, so use is
 /// `&mut self`; callers serialize through the ModelPool exactly like the
-/// OCR/BGE sessions.
+/// OCR/text-embed sessions.
 pub trait VlmDescriber: Send {
     /// One caption for one bounded JPEG frame. Returns the trimmed
     /// answer; any engine/runtime failure is a structured error (the

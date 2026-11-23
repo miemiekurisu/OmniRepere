@@ -49,18 +49,19 @@ fn model_session_load_costs() {
     };
     eprintln!("baseline rss: {}MiB", rss_mib());
 
-    // BGE (quantized) — file-body + query embedding
-    let bge = dl.join("bge-small-zh-v1.5");
-    let bge_model = bge.join("onnx_model_quantized.onnx");
-    let bge_tokenizer = bge.join("tokenizer.json");
-    if all_present(&[bge_model.clone(), bge_tokenizer.clone()]) {
+    // multilingual-e5-small (quantized int8) — file-body + query embedding
+    let e5 = dl.join("e5small");
+    let e5_model = e5.join("model_quantized.onnx");
+    let e5_tokenizer = e5.join("tokenizer.json");
+    if all_present(&[e5_model.clone(), e5_tokenizer.clone()]) {
         let t = Instant::now();
         let rss = rss_mib();
-        let session = ps_model::BgeSmallZh::open(&bge_model, &bge_tokenizer, 1).expect("bge opens");
-        report("BGE-small-zh quant", t, rss);
+        let session = ps_model::BertMeanPoolEmbedder::open_e5_small(&e5_model, &e5_tokenizer, 1)
+            .expect("e5 opens");
+        report("multilingual-e5-small int8", t, rss);
         drop(session);
     } else {
-        eprintln!("skip: bge-small-zh-v1.5 artifacts absent");
+        eprintln!("skip: multilingual-e5-small artifacts absent");
     }
 
     // PP-OCRv4 det/cls/rec (three sessions)
