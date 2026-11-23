@@ -61,6 +61,9 @@ fn feature_hash(bytes: &[u8]) -> u64 {
 /// 5-grams. Bounded output; the stride kicks in above MAX_FEATURES.
 pub fn shingles(body: &str) -> Vec<u64> {
     let mut features: Vec<u64> = Vec::new();
+    // NOTE: deliberately keeps plain `to_lowercase` (no ps_text::fold) so
+    // existing simhash fingerprints stay byte-stable across the fold
+    // rollout; changing it would re-shape every stored content fingerprint.
     let lower: Vec<char> = body
         .chars()
         .flat_map(|c| c.to_lowercase())

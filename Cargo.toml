@@ -18,6 +18,7 @@ members = [
     "crates/ps-ocr-bench",
     "crates/ps-asr",
     "crates/ps-search",
+    "crates/ps-text",
     "apps/ps-daemon",
     "apps/ps-queryd",
     "apps/ps-indexd",
@@ -72,6 +73,7 @@ ps-engine-state = { path = "crates/ps-engine-state" }
 ps-model = { path = "crates/ps-model" }
 ps-vectors = { path = "crates/ps-vectors" }
 ps-search = { path = "crates/ps-search" }
+ps-text = { path = "crates/ps-text" }
 ps-fs = { path = "crates/ps-fs" }
 ps-eval = { path = "crates/ps-eval" }
 

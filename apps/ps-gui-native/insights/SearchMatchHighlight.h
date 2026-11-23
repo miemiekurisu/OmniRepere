@@ -39,6 +39,11 @@ namespace omni::insights
     // bounded while still covering any file-name-sized phrase.
     inline constexpr std::size_t MaxHighlightNeedleUnits = 64;
     inline constexpr std::size_t MinHighlightNgram = 2;
+    // The substring floor is per script: ASCII needs two units because a single letter paints
+    // almost every word, while the engine tokenizes a CJK run as one code point per token, so a
+    // single hanzi/kana/hangul syllable is the smallest query it answers. Mirrors ps-search's
+    // `MIN_CJK_UNITS`; this is a script rule, not a list of special characters.
+    inline constexpr std::size_t MinCjkHighlightUnits = 1;
     inline constexpr std::size_t MaxHighlightNgram = 8;
     // Two-letter ASCII query tokens never paint blue: one edit turns almost any of them into
     // almost any other ("ok"/"on", "ai"/"an"), so a two-letter query would tint half the path
@@ -165,6 +170,21 @@ namespace omni::insights
             ++points;
         }
         return points;
+    }
+
+    inline std::size_t MinimumNeedleUnits(bool ascii) noexcept
+    {
+        return ascii ? MinHighlightNgram : MinCjkHighlightUnits;
+    }
+
+    // Floor check for a whole term that may mix runs (quoted input). The first unit decides the
+    // script, exactly as AddTermToPlan classifies its runs.
+    inline bool MeetsNeedleFloor(std::wstring_view text) noexcept
+    {
+        if (text.empty()) {
+            return false;
+        }
+        return CodePointLength(text) >= MinimumNeedleUnits(IsAsciiAlnum(text.front()));
     }
 
     inline bool FoldEquals(std::wstring_view left, std::wstring_view right) noexcept
@@ -365,7 +385,7 @@ namespace omni::insights
         if (runs.size() == 1) {
             const HighlightRun& run = runs.front();
             const std::size_t points = CodePointLength(body.substr(run.start, run.length));
-            if (points < MinHighlightNgram) {
+            if (points < MinimumNeedleUnits(run.ascii)) {
                 return;
             }
             if (points > MaxHighlightNgram) {
@@ -389,7 +409,7 @@ namespace omni::insights
                 joined.append(body.substr(run.start, run.length));
             }
             const std::size_t points = CodePointLength(joined);
-            if (points >= MinHighlightNgram && points <= MaxHighlightNgram) {
+            if (points >= MinimumNeedleUnits(runs.front().ascii) && points <= MaxHighlightNgram) {
                 AddExactNeedle(plan, joined, false);
                 return;
             }
@@ -401,7 +421,7 @@ namespace omni::insights
 
         for (auto const& run : runs) {
             const std::size_t points = CodePointLength(body.substr(run.start, run.length));
-            if (points < MinHighlightNgram) {
+            if (points < MinimumNeedleUnits(run.ascii)) {
                 continue;
             }
             if (points > MaxHighlightNgram) {
@@ -481,7 +501,7 @@ namespace omni::insights
                 while (!inner.empty() && IsQuerySpace(inner.back())) {
                     inner.remove_suffix(1);
                 }
-                if (inner.size() >= MinHighlightNgram && inner.size() <= MaxFuzzyWordUnits) {
+                if (MeetsNeedleFloor(inner) && inner.size() <= MaxFuzzyWordUnits) {
                     AddExactNeedle(plan, inner, false);
                 }
                 AddTermToPlan(plan, inner);

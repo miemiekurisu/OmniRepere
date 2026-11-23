@@ -79,7 +79,7 @@ impl QueryExpr {
     fn walk_positive(&self, out: &mut Vec<String>) {
         match self {
             Self::Term(text) | Self::Phrase(text) => {
-                out.extend(crate::memory_backend::tokenize(&text.to_lowercase()));
+                out.extend(crate::memory_backend::tokenize(&ps_text::fold_str(text)));
             }
             Self::And { children, .. } | Self::Or(children) => {
                 for child in children {

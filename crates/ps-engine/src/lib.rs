@@ -505,7 +505,9 @@ fn concept_body_multiplier_from(store: Option<&ps_concepts::ConceptStore>, query
         .split_whitespace()
         .take(ps_concepts::MAX_TERMS_PER_QUERY)
     {
-        let term = term.to_lowercase();
+        // Same fold as the lexical planes: fullwidth/latin/TS chars all
+        // reduce before concept slug lookup.
+        let term = ps_text::fold_str(term);
         let slug = slugs
             .iter()
             .find(|slug| slug.as_str() == term)

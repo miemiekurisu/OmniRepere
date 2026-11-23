@@ -12050,6 +12050,43 @@ namespace omni::diagnostics
                 L"hl.cjk_exact_is_red");
         }
         {
+            // Single-character CJK is the engine's smallest query: `ps_simple` emits one token
+            // per code point, so a lone hanzi is reachable and must be painted. The ASCII floor
+            // stays at two units because one letter would paint almost every word.
+            const auto single = spans(L"\u732b\u72d7.jpg", L"\u732b");
+            CheckCount(single.size(), 1u, L"hl.single_hanzi_is_one_span");
+            Check(single.size() == 1u && single[0].start == 0 && single[0].length == 1
+                && single[0].kind == MatchHighlightKind::Exact,
+                L"hl.single_hanzi_range_and_kind");
+            Check(spans(L"\u732b\u72d7.jpg", L"\u9c7c").empty(),
+                L"hl.single_hanzi_absent_is_empty");
+            Check(spans(L"cat.jpg", L"c").empty(),
+                L"hl.single_ascii_stays_below_floor");
+            Check(spans(L"c.txt", L"c").empty(),
+                L"hl.single_ascii_whole_word_stays_below_floor");
+        }
+        {
+            // The rule is script-wide, not a hanzi list: kana and hangul syllables are one
+            // code point each and follow the same path.
+            const auto kana = spans(L"\u306d\u3053.txt", L"\u306d");
+            Check(kana.size() == 1u && kana[0].start == 0 && kana[0].length == 1,
+                L"hl.single_kana_matches");
+            const auto hangul = spans(L"\ud55c\uad6d.txt", L"\ud55c");
+            Check(hangul.size() == 1u && hangul[0].start == 0 && hangul[0].length == 1,
+                L"hl.single_hangul_matches");
+        }
+        {
+            // A quoted single-character CJK term takes the phrase branch; it used the same
+            // 2-unit floor and must follow the script rule too.
+            const auto quoted = BuildMatchHighlightPlan(L"\"\u732b\"");
+            CheckCount(FindMatchHighlights(L"\u732b\u72d7.jpg", quoted).size(), 1u,
+                L"hl.quoted_single_hanzi_builds_a_needle");
+            Check(BuildMatchHighlightPlan(L"\"c\"").Empty(),
+                L"hl.quoted_single_ascii_stays_below_floor");
+            Check(CropToFirstMatch(L"head \u732b tail", L"\u732b").matched,
+                L"hl.single_hanzi_crop_matches");
+        }
+        {
             // The row surfaced because the folder above it contains the query.  The title itself
             // does not spell the term, so a paint pass against the title must produce nothing:
             // a non-empty span here is exactly how a recycled row's previous query used to land
@@ -12199,7 +12236,12 @@ namespace omni::diagnostics
         }
         {
             const auto out = spans(L"\u62a5.txt", L"\u62a5");
-            Check(out.empty(), L"hl.single_cjk_is_below_ngram_floor");
+            // The floor is per script: a lone CJK code point is the engine's smallest legal
+            // query, so it must paint.  Only the ASCII floor stays at two units.
+            CheckCount(out.size(), 1u, L"hl.single_cjk_is_within_script_floor");
+            Check(out.size() == 1u && out[0].start == 0 && out[0].length == 1
+                && out[0].kind == MatchHighlightKind::Exact,
+                L"hl.single_cjk_range_and_kind");
         }
         {
             const std::wstring nine =

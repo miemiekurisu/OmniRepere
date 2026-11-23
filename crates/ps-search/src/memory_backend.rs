@@ -25,7 +25,7 @@ struct State {
     commit_id: u64,
 }
 
-/// ASCII word building + per-CJK-char tokens; lowercased. Good enough to
+/// ASCII word building + per-CJK-char tokens; folded by `ps-text`. Good enough to
 /// define contract semantics deterministically (engines may differ in scoring
 /// details, not in match/no-match).
 pub fn tokenize(text: &str) -> Vec<String> {
@@ -51,6 +51,24 @@ pub const MIN_NGRAM: usize = 2;
 /// flank. Both backends read this one constant so the contract cannot drift.
 pub const MAX_NGRAM: usize = 8;
 
+/// Smallest substring-matchable CJK unit: one code point. `ps_simple` keeps a
+/// whole CJK run as one word token and the n-gram dictionary starts at
+/// [`MIN_NGRAM`], so a lone hanzi, kana or hangul syllable can only be
+/// reached by substring containment. ASCII keeps the n-gram floor because one
+/// letter would match almost every name. This is a per-script rule shared by
+/// both backends and mirrored by the GUI highlighter; it is not a list of
+/// special characters.
+pub const MIN_CJK_UNITS: usize = 1;
+
+/// True when `token` is exactly one non-ASCII code point. Every caller that
+/// needs the single-character rule uses this predicate instead of repeating
+/// the length and ASCII checks, so the rule has one definition.
+#[must_use]
+pub fn is_lone_cjk(token: &str) -> bool {
+    let mut chars = token.chars();
+    matches!((chars.next(), chars.next()), (Some(ch), None) if !ch.is_ascii())
+}
+
 /// A.5.4 combined CJK bigram: overlapping character pairs across every
 /// maximal run of byte-adjacent non-ASCII characters, emitted WITH the
 /// per-character unigrams (never replacing them) so precision improves while
@@ -63,20 +81,15 @@ pub const MAX_NGRAM: usize = 8;
 /// `ab北` (ASCII adjacent) never fuse.
 pub fn cjk_bigram_spans(spans: &[(String, usize, usize)]) -> Vec<(String, usize, usize, usize)> {
     let mut out = Vec::new();
-    for pair in spans.windows(2) {
+    for (index, pair) in spans.windows(2).enumerate() {
         let (a, a_from, a_to) = &pair[0];
         let (b, _, b_to) = &pair[1];
         let single_non_ascii = |t: &String| t.chars().count() == 1 && !t.is_ascii();
         if single_non_ascii(a) && single_non_ascii(b) && a_to == &pair[1].1 {
             let mut bigram = a.clone();
             bigram.push_str(b);
-            let pos = spans
-                .iter()
-                .position(|(_, from, _)| from == a_from)
-                .unwrap_or(0);
-            out.push((bigram, pos, *a_from, *b_to));
+            out.push((bigram, index, *a_from, *b_to));
         }
-        let _ = b_to;
     }
     out
 }
@@ -110,32 +123,34 @@ pub fn query_bigrams(query_lower: &str) -> Vec<String> {
 
 /// `tokenize` plus byte spans, one shared driver so the tantivy body
 /// tokenizer and the reference semantics can never drift apart.
-/// Span = byte range of the original run/char (before lowercasing).
+/// Span = byte range of the original run/char in the source text (folded
+/// code points inherit the source span, expansions share one).
 pub fn tokenize_spans(text: &str) -> Vec<(String, usize, usize)> {
     let mut out: Vec<(String, usize, usize)> = Vec::new();
     let mut current = String::new();
     let mut current_start = 0usize;
-    for (offset, ch) in text.char_indices() {
-        if ch.is_ascii_alphanumeric() {
+    let mut current_end = 0usize;
+    for (folded, from, to) in ps_text::fold_chars(text) {
+        if folded.is_ascii_alphanumeric() {
             if current.is_empty() {
-                current_start = offset;
+                current_start = from;
             }
-            current.push(ch.to_lowercase().next().unwrap_or(ch));
+            current.push(folded);
+            current_end = to;
         } else {
             if !current.is_empty() {
-                out.push((std::mem::take(&mut current), current_start, offset));
+                out.push((std::mem::take(&mut current), current_start, current_end));
             }
-            let size = ch.len_utf8();
-            // non-ASCII alphanumeric (CJK etc.) becomes a standalone token
-            if ch.is_alphanumeric() {
-                let lower = ch.to_lowercase().next().unwrap_or(ch).to_string();
-                out.push((lower, offset, offset + size));
+            // Non-ASCII alphanumeric (CJK etc.) becomes a standalone token.
+            // The fold already applied lowercase/full-width/diacritic/
+            // traditional-Chinese rules, so both sides share one alphabet.
+            if folded.is_alphanumeric() {
+                out.push((folded.to_string(), from, to));
             }
         }
     }
     if !current.is_empty() {
-        let end = text.len();
-        out.push((current, current_start, end));
+        out.push((current, current_start, current_end));
     }
     out
 }
@@ -246,7 +261,7 @@ impl MemoryBackend {
         if !field_filters_match(doc, &request.filters) {
             return None;
         }
-        let query_lower = request.query.to_lowercase();
+        let query_lower = ps_text::fold_str(&request.query);
         if query_lower.is_empty() {
             // empty query matches nothing (searchable index has no "all docs"
             // wildcard in the lexical contract)
@@ -276,7 +291,7 @@ impl MemoryBackend {
             let Some(text) = field_terms(doc, field) else {
                 continue;
             };
-            let text_lower = text.to_lowercase();
+            let text_lower = ps_text::fold_str(text);
             let terms = tokenize(&text_lower);
             let hit = if request.and_terms
                 && query_tokens.len() > 1
@@ -310,30 +325,41 @@ impl MemoryBackend {
                 false
             } else if matches!(field, LexicalField::Name | LexicalField::Path)
                 && query_tokens.len() == 1
-                && query_tokens[0].chars().count() < MIN_NGRAM
             {
-                // A.5.4 min_gram 1→2 keeps the ngram flank at two chars, so
-                // a lone ASCII character must not match ("p" must never hit
-                // "presentation"). A lone CJK hanzi is a different case:
-                // `ps_simple` keeps a whole CJK run as ONE word token, so
-                // "猫" can never be a token of "猫狗.jpg" and was silently
-                // unreachable. One character is the smallest meaningful CJK
-                // query, so answer it by substring containment - the exact
-                // analogue of the tantivy `RegexQuery(".*X.*")` over the
-                // word field (ADR-SEARCH-001 addendum). Multi-character
-                // substrings and the ASCII floor are unchanged.
-                !query_tokens[0].is_ascii() && text_lower.contains(query_tokens[0].as_str())
-            } else if matches!(field, LexicalField::Name | LexicalField::Path)
-                && query_tokens.len() == 1
-            {
-                // substring flank (ngram) semantics: substring of length ≥
-                // MIN_NGRAM matches, exact word token also matches (keeps
-                // "report" hitting "report.txt").
-                text_lower.contains(query_tokens[0].as_str())
-                    || terms.iter().any(|t| t == &query_tokens[0])
+                // Per-script substring floor: a lone ASCII character stays
+                // below the n-gram floor and must not match ("p" must never
+                // hit "presentation"), while a lone CJK/kana/hangul code
+                // point is a whole token under `ps_simple` and is answered by
+                // containment - the analogue of tantivy's word-field
+                // RegexQuery (ADR-SEARCH-001 addendum). The predicate is the
+                // same one the GUI highlighter uses.
+                let token = &query_tokens[0];
+                if is_lone_cjk(token) {
+                    text_lower.contains(token.as_str())
+                } else if token.chars().count() < MIN_NGRAM {
+                    false
+                } else {
+                    text_lower.contains(token.as_str()) || terms.iter().any(|term| term == token)
+                }
             } else if query_tokens.len() > 1 {
-                // phrase: contiguous TOKEN subsequence (separators invisible)
-                terms.windows(query_tokens.len()).any(|w| w == query_tokens)
+                // phrase: contiguous TOKEN subsequence (separators invisible).
+                // Name/Path also answer a contiguous substring of any length:
+                // the tantivy backend routes a >MAX_NGRAM all-CJK needle to a
+                // word-field RegexQuery, so this reference backend must mirror
+                // it with plain containment (F-M1 follow-up).
+                let long_cjk = matches!(field, LexicalField::Name | LexicalField::Path)
+                    && query_tokens.iter().all(|t| is_lone_cjk(t))
+                    && query_tokens
+                        .iter()
+                        .map(|t| t.chars().count())
+                        .sum::<usize>()
+                        > MAX_NGRAM;
+                if long_cjk {
+                    let concat = query_tokens.concat();
+                    text_lower.contains(concat.as_str()) || terms.iter().any(|term| term == &concat)
+                } else {
+                    terms.windows(query_tokens.len()).any(|w| w == query_tokens)
+                }
             } else {
                 let q = &query_tokens[0];
                 terms.iter().any(|t| t == q) || terms.iter().any(|t| t.starts_with(q))
@@ -477,7 +503,7 @@ impl MemoryBackend {
         request: &LexicalRequest,
         text: &str,
     ) -> Option<(f64, Vec<LexicalField>)> {
-        let query_lower = text.to_lowercase();
+        let query_lower = ps_text::fold_str(text);
         let tokens = tokenize(&query_lower);
         if tokens.is_empty() {
             return None;
@@ -516,7 +542,7 @@ impl MemoryBackend {
         query_lower: &str,
     ) -> Option<f64> {
         let text = field_terms(doc, field)?;
-        let text_lower = text.to_lowercase();
+        let text_lower = ps_text::fold_str(text);
         let terms = tokenize(&text_lower);
         let boost = self_boost(request, field);
         let cjk_multi = tokens.len() > 1 && has_non_ascii(tokens);
@@ -567,7 +593,7 @@ impl MemoryBackend {
         request: &LexicalRequest,
         text: &str,
     ) -> Option<(f64, Vec<LexicalField>)> {
-        let tokens = tokenize(&text.to_lowercase());
+        let tokens = tokenize(&ps_text::fold_str(text));
         if tokens.is_empty() {
             return None;
         }
@@ -577,7 +603,7 @@ impl MemoryBackend {
         // as one word token, so a token-window phrase can never match it.
         // Answer it with substring containment on name/path - the same rule
         // as the unquoted single-hanzi arm and tantivy's RegexQuery.
-        let single_cjk = tokens.len() == 1 && !tokens[0].is_ascii();
+        let single_cjk = tokens.len() == 1 && is_lone_cjk(&tokens[0]);
         for field in Self::allowed_fields(
             request,
             &[
@@ -592,7 +618,7 @@ impl MemoryBackend {
                 let Some(text) = field_terms(doc, field) else {
                     continue;
                 };
-                if !text.to_lowercase().contains(tokens[0].as_str()) {
+                if !ps_text::fold_str(text).contains(tokens[0].as_str()) {
                     continue;
                 }
                 let boost = self_boost(request, field);
@@ -603,7 +629,7 @@ impl MemoryBackend {
             let Some(text) = field_terms(doc, field) else {
                 continue;
             };
-            let text_lower = text.to_lowercase();
+            let text_lower = ps_text::fold_str(text);
             let terms = tokenize(&text_lower);
             if !terms.windows(tokens.len()).any(|window| window == tokens) {
                 continue;
@@ -624,7 +650,7 @@ impl MemoryBackend {
         let mut tokens: Vec<String> = Vec::new();
         for child in children {
             match child {
-                QueryExpr::Term(text) => tokens.extend(tokenize(&text.to_lowercase())),
+                QueryExpr::Term(text) => tokens.extend(tokenize(&ps_text::fold_str(text))),
                 _ => return 0.0,
             }
         }
@@ -645,7 +671,7 @@ impl MemoryBackend {
             let Some(text) = field_terms(doc, field) else {
                 continue;
             };
-            let terms = tokenize(&text.to_lowercase());
+            let terms = tokenize(&ps_text::fold_str(text));
             if terms.windows(tokens.len()).any(|window| window == tokens) {
                 total += self_boost(request, field) * request.and_terms_phrase_boost;
             }
@@ -701,13 +727,14 @@ pub fn name_path_term_match_with_terms(
     let cjk_multi = tokens.len() > 1 && has_non_ascii(tokens);
     if cjk_multi {
         let concat = tokens.concat();
-        let length = concat.chars().count();
-        ((MIN_NGRAM..=MAX_NGRAM).contains(&length) && text_lower.contains(concat.as_str()))
-            || terms.iter().any(|term| term == &concat)
+        text_lower.contains(concat.as_str()) || terms.iter().any(|term| term == &concat)
+    } else if tokens.len() == 1 && is_lone_cjk(&tokens[0]) {
+        // Lone CJK/kana/hangul code point: substring containment, matching
+        // tantivy's word-field RegexQuery and the GUI highlighter.
+        text_lower.contains(tokens[0].as_str())
     } else if tokens.len() == 1 && tokens[0].chars().count() < MIN_NGRAM {
-        // Lone hanzi: substring containment (tantivy RegexQuery analogue).
         // A lone ASCII char stays rejected by the ngram floor.
-        !tokens[0].is_ascii() && text_lower.contains(tokens[0].as_str())
+        false
     } else {
         tokens.iter().all(|token| {
             (token.chars().count() >= MIN_NGRAM
@@ -851,7 +878,7 @@ impl SearchBackend for MemoryBackend {
                 hits: Vec::new(),
             });
         }
-        let query_lower = request.query.to_lowercase();
+        let query_lower = ps_text::fold_str(&request.query);
         // §37.3 stays ASCII-only (§`fuzzy_eligible`): single CJK characters
         // are one edit away from every other character, so the fallback would
         // otherwise recall the whole index for any missed Chinese query.
@@ -891,7 +918,7 @@ impl SearchBackend for MemoryBackend {
                     let Some(text) = field_terms(doc_data, field) else {
                         continue;
                     };
-                    let terms = tokenize(&text.to_lowercase());
+                    let terms = tokenize(&ps_text::fold_str(text));
                     let mut hit = false;
                     for term in &terms {
                         let mut term_hit = false;
@@ -994,6 +1021,34 @@ mod tests {
 
     fn spans(text: &str) -> Vec<(String, usize, usize)> {
         tokenize_spans(text)
+    }
+
+    /// Fold expansions must keep one source byte range: an ASCII run that
+    /// grew or shrank during folding still points at the original bytes.
+    #[test]
+    fn folded_expansions_keep_source_spans() {
+        let s = spans("café Straße ＡＢ");
+        assert_eq!(s[0], ("cafe".to_owned(), 0, 5));
+        assert_eq!(s[1], ("strasse".to_owned(), 6, 13));
+        assert_eq!(s[2], ("ab".to_owned(), 14, 20));
+        for (_, from, to) in &s {
+            assert!(from < to, "span must be non-empty");
+            assert!(*to <= "café Straße ＡＢ".len());
+        }
+    }
+
+    /// Folding happens before bigram construction, so traditional and
+    /// simplified spellings share one bigram alphabet and a folded
+    /// expansion cannot invent a CJK adjacency.
+    #[test]
+    fn cjk_bigram_spans_use_folded_characters() {
+        let grams: Vec<String> = cjk_bigram_spans(&spans("臺灣北京"))
+            .into_iter()
+            .map(|(t, _, _, _)| t)
+            .collect();
+        assert_eq!(grams, ["台湾", "湾北", "北京"]);
+        // `Straße` folds into one ASCII run and never fuses with a hanzi.
+        assert!(cjk_bigram_spans(&spans("Straße北京")).len() == 1);
     }
 
     #[test]
@@ -1134,8 +1189,68 @@ mod tests {
     }
 
     #[test]
+    fn is_lone_cjk_covers_every_single_non_ascii_code_point() {
+        // The rule is script-wide, not a character list: any one non-ASCII
+        // code point is a complete token under `ps_simple`.
+        assert!(is_lone_cjk("猫"));
+        assert!(is_lone_cjk("の"));
+        assert!(is_lone_cjk("한"));
+        assert!(!is_lone_cjk("a"));
+        assert!(!is_lone_cjk(""));
+        assert!(!is_lone_cjk("电脑"));
+        assert!(!is_lone_cjk("a猫"));
+        assert_eq!(MIN_CJK_UNITS, 1);
+    }
+
+    #[test]
+    fn body_single_code_point_matches_every_cjk_script() {
+        assert!(try_match(&doc(LexicalField::Body, "这里有猫"), &req("猫")).is_some());
+        assert!(try_match(&doc(LexicalField::Body, "这里有猫"), &req("狗")).is_none());
+        assert!(try_match(&doc(LexicalField::Body, "ねこが好き"), &req("ね")).is_some());
+        assert!(try_match(&doc(LexicalField::Body, "한국어 문서"), &req("한")).is_some());
+    }
+
+    #[test]
+    fn path_single_hanzi_matches_the_same_component() {
+        assert!(name_path_term_match("d:/照片/猫.jpg", &tokenize("猫")));
+        assert!(!name_path_term_match("d:/照片/狗.jpg", &tokenize("猫")));
+        // The ASCII floor is unchanged on the shared helper as well.
+        assert!(!name_path_term_match("d:/photos/cat.jpg", &tokenize("c")));
+    }
+
+    #[test]
     fn name_multichar_substring_hits() {
         assert!(try_match(&doc(LexicalField::Name, "北京大学.txt"), &req("北京")).is_some());
+    }
+
+    #[test]
+    fn name_long_cjk_substring_matches_any_length() {
+        // MAX_NGRAM boundary -1 / boundary / +1 / +2: 7 and 8 chars are in
+        // the ngram dictionary, 9 and 10 need the substring fallback that
+        // mirrors tantivy's `long_substring_query`.
+        let name = "一二三四五六七八九十.txt";
+        for needle in [
+            "一二三四五六七",
+            "一二三四五六七八",
+            "一二三四五六七八九",
+            "一二三四五六七八九十",
+        ] {
+            assert!(
+                try_match(&doc(LexicalField::Name, name), &req(needle)).is_some(),
+                "missed {needle}"
+            );
+        }
+        // Above the boundary but absent: containment must not invent a hit.
+        assert!(try_match(&doc(LexicalField::Name, name), &req("一二三四五六七八一")).is_none());
+        // Path components share the same arms through the folder fold helper.
+        assert!(name_path_term_match(
+            "d:/资料/一二三四五六七八九十.pdf",
+            &tokenize("三四五六七八九十")
+        ));
+        assert!(!name_path_term_match(
+            "d:/资料/一二三四五六七八九十.pdf",
+            &tokenize("三四五六七八九一")
+        ));
     }
 
     #[test]

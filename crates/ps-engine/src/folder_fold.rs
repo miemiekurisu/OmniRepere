@@ -78,7 +78,7 @@ pub fn folder_query_leaves(query: &str) -> Option<Vec<Vec<String>>> {
     }
     let mut leaves = Vec::with_capacity(raw.len());
     for text in raw {
-        let tokens = tokenize(&text.to_lowercase());
+        let tokens = tokenize(&ps_text::fold_str(text));
         if tokens.is_empty() || tokens.len() > MAX_FOLDER_LEAF_TOKENS {
             return None;
         }
@@ -87,9 +87,13 @@ pub fn folder_query_leaves(query: &str) -> Option<Vec<Vec<String>>> {
     Some(leaves)
 }
 
-/// True when one lowercased directory component satisfies one query leaf,
+/// True when one folded directory component satisfies one query leaf,
 /// using exactly the backend's Name/Path substring rule so a folder row can
 /// never appear for a component the lexical plane would not have matched.
+///
+/// `component_lower` must already be [`ps_text::fold_str`]-ed by the caller;
+/// folding is 1:1 for the CJK/simplified forms this module sees, so byte-based
+/// name/path spans stay aligned.
 #[must_use]
 pub fn component_matches_leaf(component_lower: &str, leaf_tokens: &[String]) -> bool {
     let component_tokens = tokenize(component_lower);
@@ -120,7 +124,7 @@ pub fn matched_ancestor(path: &Path, leaves: &[Vec<String>]) -> Option<(PathBuf,
             // must never become a folder row.
             continue;
         };
-        let lower = name.to_lowercase();
+        let lower = ps_text::fold_str(name);
         let mut matched = false;
         for (index, leaf) in leaves.iter().enumerate() {
             if component_matches_leaf(&lower, leaf) {
@@ -234,7 +238,7 @@ mod tests {
     }
 
     fn leaf(text: &str) -> Vec<String> {
-        tokenize(&text.to_lowercase())
+        tokenize(&ps_text::fold_str(text))
     }
 
     fn hits(rows: &[(&str, f64)]) -> Vec<SearchHit> {
@@ -572,5 +576,43 @@ mod tests {
         let out = fold_path_only_hits(hits(&[("/lib/小母狗/a.mp4", 1.0)]), "母狗", 10);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].kind, "folder");
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    fn leaf(text: &str) -> Vec<String> {
+        tokenize(&ps_text::fold_str(text))
+    }
+
+    #[test]
+    fn traditional_folder_matches_simplified_query() {
+        let path = Path::new("/lib/繁體資料夾/file.mp4");
+        let got = matched_ancestor(path, &[leaf("繁体资料夹")]).expect("folded folder matches");
+        assert_eq!(got.1, "繁體資料夾", "display keeps the original component");
+    }
+
+    #[test]
+    fn simplified_folder_matches_traditional_query() {
+        let path = Path::new("/lib/繁体资料夹/file.mp4");
+        let got = matched_ancestor(path, &[leaf("繁體資料夾")]).expect("folded query matches");
+        assert_eq!(got.0, PathBuf::from("/lib/繁体资料夹"));
+    }
+
+    #[test]
+    fn full_width_component_matches_ascii_query() {
+        let folded = ps_text::fold_str("ＡＢＣ资料");
+        assert!(component_matches_leaf(&folded, &leaf("abc")));
+        assert!(component_matches_leaf(&folded, &leaf("ABC资料")));
+    }
+
+    #[test]
+    fn folder_query_leaves_fold_every_leaf() {
+        assert_eq!(
+            folder_query_leaves("貓咪 臺灣"),
+            Some(vec![leaf("貓咪"), leaf("臺灣")])
+        );
     }
 }

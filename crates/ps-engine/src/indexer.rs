@@ -10235,7 +10235,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             assert!(
                 concept_segs
                     .iter()
-                    .any(|seg| seg.to_lowercase().contains(&seg_token)),
+                    .any(|seg| ps_text::fold_str(seg).contains(&seg_token)),
                 "row slug {:?} must project into concept segments {concept_segs:?}",
                 row.concept
             );

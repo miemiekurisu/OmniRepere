@@ -1,0 +1,10 @@
+[package]
+name = "ps-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest = "1"

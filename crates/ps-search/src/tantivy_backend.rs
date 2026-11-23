@@ -31,9 +31,7 @@ use tantivy::schema::{
     IndexRecordOption, NumericOptions, Schema, SchemaBuilder, TextFieldIndexing, TextOptions,
     Value as _,
 };
-use tantivy::tokenizer::{
-    LowerCaser, NgramTokenizer, RemoveLongFilter, SimpleTokenizer, TextAnalyzer,
-};
+use tantivy::tokenizer::{RemoveLongFilter, SimpleTokenizer, TextAnalyzer};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Term};
 
 use crate::backend::{
@@ -41,7 +39,7 @@ use crate::backend::{
     LexicalHit, LexicalRequest, LexicalResult, LexicalTopK, MAX_BATCH_OPS, MAX_TOP_K,
     SearchBackend, SearchDoc, SearchStats, fuzzy_eligible, normalize_raw_path,
 };
-use crate::memory_backend::{MAX_NGRAM, MIN_NGRAM, query_bigrams, tokenize};
+use crate::memory_backend::{MAX_NGRAM, MIN_NGRAM, is_lone_cjk, query_bigrams, tokenize};
 use crate::merge_meter::MergeRun;
 use crate::query_expr::{QueryExpr, parse_query};
 
@@ -273,10 +271,73 @@ fn configure_merge_policy(writer: &mut IndexWriter) {
     writer.set_merge_policy(Box::new(NoMergePolicy));
 }
 
+/// Whole-token `ps-text::fold` filter. `SimpleTokenizer` emits one token per
+/// alphanumeric run, so folding the finished token is exactly the reference
+/// `tokenize` alphabet (lowercase + full-width + diacritic + traditional
+/// Chinese), and the token byte offsets stay the source offsets.
+#[derive(Clone, Default)]
+struct FoldFilter;
+
+#[derive(Clone)]
+struct FoldFilterTokenizer<T> {
+    tokenizer: T,
+    buffer: String,
+}
+
+pub struct FoldFilterTokenStream<'a, T> {
+    tail: T,
+    buffer: &'a mut String,
+}
+
+impl tantivy::tokenizer::TokenFilter for FoldFilter {
+    type Tokenizer<T: tantivy::tokenizer::Tokenizer> = FoldFilterTokenizer<T>;
+
+    fn transform<T: tantivy::tokenizer::Tokenizer>(self, tokenizer: T) -> FoldFilterTokenizer<T> {
+        FoldFilterTokenizer {
+            tokenizer,
+            buffer: String::new(),
+        }
+    }
+}
+
+impl<T: tantivy::tokenizer::Tokenizer> tantivy::tokenizer::Tokenizer for FoldFilterTokenizer<T> {
+    type TokenStream<'a> = FoldFilterTokenStream<'a, T::TokenStream<'a>>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        self.buffer.clear();
+        FoldFilterTokenStream {
+            tail: self.tokenizer.token_stream(text),
+            buffer: &mut self.buffer,
+        }
+    }
+}
+
+impl<T: tantivy::tokenizer::TokenStream> tantivy::tokenizer::TokenStream
+    for FoldFilterTokenStream<'_, T>
+{
+    fn advance(&mut self) -> bool {
+        if !self.tail.advance() {
+            return false;
+        }
+        self.buffer.clear();
+        ps_text::fold_into(self.buffer, &self.tail.token().text);
+        std::mem::swap(&mut self.tail.token_mut().text, self.buffer);
+        true
+    }
+
+    fn token(&self) -> &tantivy::tokenizer::Token {
+        self.tail.token()
+    }
+
+    fn token_mut(&mut self) -> &mut tantivy::tokenizer::Token {
+        self.tail.token_mut()
+    }
+}
+
 fn simple_analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(SimpleTokenizer::default())
         .filter(RemoveLongFilter::limit(64))
-        .filter(LowerCaser)
+        .filter(FoldFilter)
         .build()
 }
 
@@ -332,6 +393,89 @@ impl tantivy::tokenizer::TokenStream for ListNodeTokenStream {
     }
 }
 
+/// Folding n-gram tokenizer: fold the whole field first, then emit every
+/// 2..=8 **folded** character n-gram. This is the substring flank the query
+/// side mirrors (`memory_backend::name_path_term_match`), so `café`/`cafe`,
+/// `Ａ１`/`a1` and traditional/simplified spellings all produce the same
+/// grams. Offsets map each gram back to the source byte range of its first
+/// and last source character (an expansion such as `ß` -> `ss` shares one
+/// source range).
+#[derive(Clone)]
+struct FoldedNgramTokenizer {
+    min_gram: usize,
+    max_gram: usize,
+}
+
+struct FoldedNgramTokenStream {
+    chars: Vec<(char, usize, usize)>,
+    start: usize,
+    gram_len: usize,
+    min_gram: usize,
+    max_gram: usize,
+    token: tantivy::tokenizer::Token,
+}
+
+impl FoldedNgramTokenizer {
+    fn new(min_gram: usize, max_gram: usize) -> Self {
+        Self { min_gram, max_gram }
+    }
+}
+
+impl tantivy::tokenizer::Tokenizer for FoldedNgramTokenizer {
+    type TokenStream<'a> = FoldedNgramTokenStream;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
+        FoldedNgramTokenStream {
+            chars: ps_text::fold_chars(text),
+            start: 0,
+            gram_len: self.min_gram,
+            min_gram: self.min_gram,
+            max_gram: self.max_gram,
+            token: tantivy::tokenizer::Token::default(),
+        }
+    }
+}
+
+impl tantivy::tokenizer::TokenStream for FoldedNgramTokenStream {
+    fn advance(&mut self) -> bool {
+        let total = self.chars.len();
+        loop {
+            if self.start >= total {
+                return false;
+            }
+            let end = self.start + self.gram_len;
+            if end > total {
+                self.start += 1;
+                self.gram_len = self.min_gram;
+                continue;
+            }
+            self.token.text.clear();
+            for (ch, _, _) in &self.chars[self.start..end] {
+                self.token.text.push(*ch);
+            }
+            self.token.offset_from = self.chars[self.start].1;
+            self.token.offset_to = self.chars[end - 1].2;
+            // NgramTokenizer keeps every gram at position 0; the ngram field
+            // is only ever queried by term, never by phrase.
+            self.token.position = 0;
+            if self.gram_len == self.max_gram {
+                self.start += 1;
+                self.gram_len = self.min_gram;
+            } else {
+                self.gram_len += 1;
+            }
+            return true;
+        }
+    }
+
+    fn token(&self) -> &tantivy::tokenizer::Token {
+        &self.token
+    }
+
+    fn token_mut(&mut self) -> &mut tantivy::tokenizer::Token {
+        &mut self.token
+    }
+}
 fn register_tokenizers(index: &Index) {
     index.tokenizers().register("ps_simple", simple_analyzer());
     index.tokenizers().register(
@@ -343,12 +487,13 @@ fn register_tokenizers(index: &Index) {
     // min_gram 1→2 (doc 附录 A.5.4): a single character on the name/path
     // substring flank is too noisy (e.g. one hanzi matching every filename),
     // so the smallest indexed n-gram is 2. errs only when min > max; 2 <= 8.
-    // LowerCaser matches the query-side tokenize() contract: mixed-case
-    // names ("TV26") must be found by lowercase substring queries.
-    if let Ok(ngrams) = NgramTokenizer::all_ngrams(MIN_NGRAM, MAX_NGRAM) {
+    // FoldedNgramTokenizer applies `ps-text::fold` (lowercase + full-width +
+    // diacritic + traditional Chinese) so mixed-case or accented names are
+    // found by the same folded substring query.
+    if MIN_NGRAM > 0 && MIN_NGRAM <= MAX_NGRAM {
         index.tokenizers().register(
             "ps_ngram",
-            TextAnalyzer::builder(ngrams).filter(LowerCaser).build(),
+            TextAnalyzer::builder(FoldedNgramTokenizer::new(MIN_NGRAM, MAX_NGRAM)).build(),
         );
     }
 }
@@ -566,7 +711,7 @@ fn ensure_schema_matches(stored: &Schema, holder: &mut SchemaHolder) -> LexicalR
 /// every open rejects a mismatch as an explicit reindex request instead of
 /// silently serving degraded results. Value `1` = pre-A.5.4 (missing here).
 const CODEC_MARKER: &str = "ps_codec.version";
-const CODEC_VERSION: &str = "2";
+const CODEC_VERSION: &str = "3";
 
 fn codec_marker_path(dir: &Path) -> std::path::PathBuf {
     dir.join(CODEC_MARKER)
@@ -584,7 +729,7 @@ fn verify_codec(dir: &Path) -> LexicalResult<()> {
     match std::fs::read_to_string(codec_marker_path(dir)) {
         Ok(text) if text.trim() == CODEC_VERSION => Ok(()),
         Ok(text) => Err(LexicalError::VersionMismatch(format!(
-            "search codec marker is `{}` but this build requires `{CODEC_VERSION}` — reindex required (A.5.4 CJK bigram + ngram min_gram 1\u{2192}2)",
+            "search codec marker is `{}` but this build requires `{CODEC_VERSION}` — reindex required (A.5.4 CJK bigram + ngram min_gram 1\u{2192}2 + ps-text fold normalization)",
             text.trim()
         ))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -785,10 +930,28 @@ fn single_cjk_substring_query(
     field: tantivy::schema::Field,
     token: &str,
 ) -> Option<Box<dyn Query>> {
-    if token.chars().count() != 1 || token.is_ascii() {
+    if !is_lone_cjk(token) {
         return None;
     }
     let pattern = format!(".*{token}.*");
+    RegexQuery::from_pattern(&pattern, field)
+        .ok()
+        .map(|query| Box::new(query) as Box<dyn Query>)
+}
+
+/// Long all-`is_alphanumeric` needle (more than [`MAX_NGRAM`] characters)
+/// matched as a substring of a word field. The n-gram dictionary tops out at
+/// `MAX_NGRAM` characters and the word field holds whole runs, so neither
+/// exact-term clause can find a longer run: a 12-hanzi fragment would miss a
+/// longer file name. One regex scan over the word dictionary fixes that with
+/// the same cost class as the lone-hanzi clause (12-22 ms/field, measured on
+/// the 1.29M-doc staging index). `tokenize` only emits alphanumeric runs, so
+/// the concatenated needle can never contain a regex metacharacter.
+fn long_substring_query(field: tantivy::schema::Field, needle: &str) -> Option<Box<dyn Query>> {
+    if needle.chars().count() <= MAX_NGRAM {
+        return None;
+    }
+    let pattern = format!(".*{needle}.*");
     RegexQuery::from_pattern(&pattern, field)
         .ok()
         .map(|query| Box::new(query) as Box<dyn Query>)
@@ -934,11 +1097,16 @@ fn field_clause(
                 }
                 LexicalField::Name | LexicalField::Path => {
                     let concat = tokens.concat();
-                    Box::new(BooleanQuery::new(vec![
-                        (Occur::Should, term_query(ngram_field, &concat)),
-                        (Occur::Should, term_query(word_field, &concat)),
-                    ]
-                        as Vec<(Occur, Box<dyn Query>)>))
+                    match long_substring_query(word_field, &concat) {
+                        // Longer than the n-gram dictionary: only one regex
+                        // scan can find a substring of a longer run.
+                        Some(regex) => Box::new(ConstScoreQuery::new(regex, 1.0)),
+                        None => Box::new(BooleanQuery::new(vec![
+                            (Occur::Should, term_query(ngram_field, &concat)),
+                            (Occur::Should, term_query(word_field, &concat)),
+                        ]
+                            as Vec<(Occur, Box<dyn Query>)>)),
+                    }
                 }
                 LexicalField::SourceOcr
                 | LexicalField::SourceAsr
@@ -1012,7 +1180,7 @@ fn root_query(
     request: &LexicalRequest,
     tokens: &[String],
 ) -> LexicalResult<Option<Box<dyn Query>>> {
-    let query_lower = request.query.to_lowercase();
+    let query_lower = ps_text::fold_str(&request.query);
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for field in search_fields(schema, request) {
         if let Some(clause) = field_clause(
@@ -1139,7 +1307,7 @@ fn compile_term(
     request: &LexicalRequest,
     text: &str,
 ) -> Option<Box<dyn Query>> {
-    let lower = text.to_lowercase();
+    let lower = ps_text::fold_str(text);
     let tokens = tokenize(&lower);
     if tokens.is_empty() {
         return None;
@@ -1160,7 +1328,7 @@ fn compile_phrase(
     request: &LexicalRequest,
     text: &str,
 ) -> Option<Box<dyn Query>> {
-    let tokens = tokenize(&text.to_lowercase());
+    let tokens = tokenize(&ps_text::fold_str(text));
     if tokens.is_empty() {
         return None;
     }
@@ -1186,13 +1354,15 @@ fn compile_phrase(
             | LexicalField::SourceImageSemantic => continue,
             LexicalField::Name | LexicalField::Path => match &cjk_concat {
                 Some(concat) => {
-                    if concat.chars().count() < MIN_NGRAM {
-                        // `cjk_concat` is Some only when a token is
-                        // non-ASCII, so a one-char concat is a lone hanzi.
+                    if is_lone_cjk(concat) {
                         match single_cjk_substring_query(word_field, concat) {
                             Some(query) => query,
                             None => continue,
                         }
+                    } else if let Some(regex) = long_substring_query(word_field, concat) {
+                        // Quoted 9+-hanzi phrase: the n-gram dictionary has no
+                        // such token, so fall back to one word-dictionary scan.
+                        regex
                     } else {
                         term_query(ngram_field, concat)
                     }
@@ -1219,7 +1389,7 @@ fn proximity_clause(
     let mut tokens: Vec<String> = Vec::new();
     for child in children {
         match child {
-            QueryExpr::Term(text) => tokens.extend(tokenize(&text.to_lowercase())),
+            QueryExpr::Term(text) => tokens.extend(tokenize(&ps_text::fold_str(text))),
             _ => return None,
         }
     }
@@ -2209,7 +2379,7 @@ impl SearchBackend for TantivyBackend {
                 (root, expr.positive_tokens())
             }
             None => {
-                let tokens = tokenize(&request.query);
+                let tokens = tokenize(&ps_text::fold_str(&request.query));
                 if tokens.is_empty() {
                     return Ok(LexicalTopK {
                         generation_id: self.generation.load(Ordering::Relaxed),
@@ -2257,7 +2427,7 @@ impl SearchBackend for TantivyBackend {
         if parsed.explicit {
             return Ok(empty(self));
         }
-        let tokens = tokenize(&request.query);
+        let tokens = tokenize(&ps_text::fold_str(&request.query));
         if tokens.is_empty() {
             return Ok(empty(self));
         }
@@ -4182,5 +4352,70 @@ mod search_fields_tests {
                 .is_some(),
             "the default allowlist keeps the Name/Path typo envelope alive"
         );
+    }
+}
+
+#[cfg(test)]
+mod fold_tokenizer_tests {
+    use super::*;
+    use tantivy::tokenizer::{TextAnalyzer, TokenStream, Tokenizer};
+
+    fn collect<T: Tokenizer>(tokenizer: &mut T, text: &str) -> Vec<(String, usize, usize)> {
+        let mut stream = tokenizer.token_stream(text);
+        let mut out = Vec::new();
+        while stream.advance() {
+            let token = stream.token();
+            out.push((token.text.clone(), token.offset_from, token.offset_to));
+        }
+        out
+    }
+
+    fn collect_analyzer(analyzer: &mut TextAnalyzer, text: &str) -> Vec<(String, usize, usize)> {
+        let mut stream = analyzer.token_stream(text);
+        let mut out = Vec::new();
+        while stream.advance() {
+            let token = stream.token();
+            out.push((token.text.clone(), token.offset_from, token.offset_to));
+        }
+        out
+    }
+
+    #[test]
+    fn fold_filter_folds_tokens_and_keeps_source_offsets() {
+        let text = "Café ＡＢＣ１２３ 繁體";
+        let mut analyzer = simple_analyzer();
+        let got = collect_analyzer(&mut analyzer, text);
+        assert_eq!(got[0].0, "cafe");
+        assert_eq!((got[0].1, got[0].2), (0, 5));
+        assert_eq!(got[1].0, "abc123");
+        assert_eq!(got[2].0, "繁体");
+        for (_, from, to) in &got {
+            assert!(from < to, "empty token span");
+            assert!(*to <= text.len(), "span escaped the source text");
+        }
+    }
+
+    #[test]
+    fn folded_ngram_offsets_stay_in_source_text() {
+        let text = "ßＡé";
+        let mut tokenizer = FoldedNgramTokenizer::new(2, 2);
+        let got = collect(&mut tokenizer, text);
+        assert_eq!(got[0], ("ss".to_owned(), 0, 2));
+        assert_eq!(got[1], ("sa".to_owned(), 0, 5));
+        assert_eq!(got[2], ("ae".to_owned(), 2, 7));
+        for (_, from, to) in &got {
+            assert!(from < to, "empty gram span");
+            assert!(*to <= text.len(), "gram span escaped the source text");
+        }
+    }
+
+    #[test]
+    fn long_substring_query_engages_only_above_max_ngram() {
+        // MAX_NGRAM boundary: the ngram dictionary already covers 8 chars,
+        // so the regex fallback must stay off there and turn on at 9.
+        let (_schema, holder) = build_schema();
+        let (word_field, _) = holder.pair(LexicalField::Name);
+        assert!(long_substring_query(word_field, "一二三四五六七八").is_none());
+        assert!(long_substring_query(word_field, "一二三四五六七八九").is_some());
     }
 }

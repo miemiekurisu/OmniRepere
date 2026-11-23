@@ -132,7 +132,7 @@ const SINGLE_CJK_TIER_NONE: u8 = 8;
 pub(crate) fn tokens_of(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut word = String::new();
-    for ch in text.chars() {
+    for ch in ps_text::folded(text).chars() {
         if ch.is_ascii_alphanumeric() {
             word.push(ch.to_ascii_lowercase());
         } else if ch as u32 >= 0x2E80 {
@@ -170,6 +170,7 @@ struct QueryFeatures {
 /// is 1..=MAX_EXT_LEN ascii alphanumerics. A bare dot, a dot with no
 /// trailing alnum, or an over-long tail is not an extension.
 fn extension_of(query: &str) -> Option<String> {
+    let query = ps_text::folded(query);
     let tail = query
         .rsplit('.')
         .next()
@@ -188,7 +189,7 @@ fn extension_of(query: &str) -> Option<String> {
 fn cjk_substrings(query: &str) -> Vec<String> {
     let mut runs: Vec<String> = Vec::new();
     let mut run = String::new();
-    for ch in query.chars() {
+    for ch in ps_text::folded(query).chars() {
         if ch as u32 >= 0x2E80 {
             run.push(ch);
         } else {
@@ -208,7 +209,8 @@ fn cjk_substrings(query: &str) -> Vec<String> {
 /// `0x2E80` floor is the same CJK-and-neighbours boundary `tokens_of` uses,
 /// so the classifier and the tokenizer agree on "one CJK unit".
 pub(crate) fn single_cjk_char(query: &str) -> Option<char> {
-    let mut chars = query.trim().chars();
+    let folded = ps_text::folded(query.trim());
+    let mut chars = folded.chars();
     let ch = chars.next()?;
     if chars.next().is_some() || ch.is_ascii() || ch.is_whitespace() || (ch as u32) < 0x2E80 {
         return None;
@@ -295,6 +297,8 @@ fn char_occurrence_suppressed(text: &str, index: usize, ch: char) -> bool {
 /// table, so the work per occurrence is constant.
 #[must_use]
 pub(crate) fn has_free_char_occurrence(text: &str, ch: char) -> bool {
+    let text = ps_text::folded(text);
+    let text = text.as_ref();
     let mut from = 0usize;
     while let Some(relative) = text[from..].find(ch) {
         let index = from + relative;
@@ -338,6 +342,10 @@ fn fragmentation_ratio(name: &str) -> f64 {
 /// Quality in 0..=1 for one hit against a single-hanzi query. Pure and
 /// allocation-free; callers cap the name they hand in.
 fn single_cjk_quality(ch: char, name: &str, path: &str) -> f64 {
+    let name_owned = ps_text::folded(name);
+    let path_owned = ps_text::folded(path);
+    let name = name_owned.as_ref();
+    let path = path_owned.as_ref();
     let mut occurrences = 0usize;
     let mut first_index = None;
     for (index, (byte_index, candidate)) in name.char_indices().enumerate() {
@@ -414,13 +422,18 @@ const SINGLE_CJK_WEAK_NAME_TOKENS: &[&str] = &[
 /// CJK-and-neighbour character count, matching `tokens_of`'s floor. Full
 /// width punctuation is counted too; it only makes a shelf title longer.
 fn cjk_like_char_count(text: &str) -> usize {
-    text.chars().filter(|ch| (*ch as u32) >= 0x2E80).count()
+    ps_text::folded(text)
+        .chars()
+        .filter(|ch| (*ch as u32) >= 0x2E80)
+        .count()
 }
 
 /// Is a free occurrence of `ch` inside `name` a topic label the user would
 /// recognise? Short names and names without marketing vocabulary qualify.
 /// The check is allocation-free apart from one bounded ASCII lowercase copy.
 pub(crate) fn single_cjk_name_is_strong(name: &str, ch: char) -> bool {
+    let owned = ps_text::folded(name);
+    let name = owned.as_ref();
     if !has_free_char_occurrence(name, ch) {
         return false;
     }
@@ -455,6 +468,8 @@ fn name_has_extension(name: &str, ext: &str) -> bool {
 /// Best bonus for one hit name — the strongest single signal, never the
 /// sum: substring > extension > exact > prefix.
 fn name_bonus(features: &QueryFeatures, name: &str) -> f64 {
+    let owned = ps_text::folded(name);
+    let name = owned.as_ref();
     for run in &features.substrings {
         if name.contains(run.as_str()) {
             return BONUS_SUBSTRING;
@@ -606,6 +621,8 @@ fn sort_window_single_cjk(merged: &mut Vec<MergedHit>, ch: char) {
 /// multiplied by the floor, which sank real `两只猫...` captions below
 /// folder-name debris.
 fn single_cjk_evidence_quality(ch: char, name: &str, path: &str, evidence: &HitEvidence) -> f64 {
+    let path = ps_text::folded(path);
+    let path = path.as_ref();
     let geometric = single_cjk_quality(ch, name, path);
     if evidence.semantic_caption {
         return geometric.max(SINGLE_CJK_SEMANTIC);
@@ -656,6 +673,10 @@ pub(crate) fn single_cjk_tier(
     vector_only: bool,
     evidence: &HitEvidence,
 ) -> u8 {
+    let name_owned = ps_text::folded(name);
+    let path_owned = ps_text::folded(path);
+    let name = name_owned.as_ref();
+    let path = path_owned.as_ref();
     // A vector-only row carries no lexical evidence at all in production
     // (`HitEvidence::default()`), so it owns exactly one tier and may never
     // claim a caption/name/body tier even if a future merge attaches a flag.
@@ -1699,5 +1720,81 @@ mod tests {
         let mut empty = vec![hit(9, 1.0, "x", false), hit(3, 1.0, "x", false)];
         sort_window(&mut empty, "   ");
         assert_eq!(empty.iter().map(|row| row.0).collect::<Vec<_>>(), [3, 9]);
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::*;
+
+    fn hit(id: u64, score: f64, name: &str, vector_only: bool) -> MergedHit {
+        (
+            id,
+            (
+                score,
+                name.to_owned(),
+                format!("/p/{name}"),
+                vector_only,
+                HitEvidence::default(),
+            ),
+        )
+    }
+
+    #[test]
+    fn tokens_of_folds_latin_diacritics_and_traditional_cjk() {
+        assert_eq!(
+            tokens_of("Café 貓咪"),
+            vec!["cafe".to_owned(), "猫".to_owned(), "咪".to_owned()]
+        );
+        assert_eq!(tokens_of("ＡＢＣ１２３"), vec!["abc123".to_owned()]);
+        assert_eq!(tokens_of("Straße"), vec!["strasse".to_owned()]);
+    }
+
+    #[test]
+    fn cjk_substrings_folds_traditional_and_full_width() {
+        assert_eq!(
+            cjk_substrings("找 貓咪 照片"),
+            vec!["猫咪".to_owned(), "照片".to_owned()]
+        );
+        assert_eq!(cjk_substrings("臺灣"), vec!["台湾".to_owned()]);
+        assert!(cjk_substrings("ＡＢＣ.ＴＸＴ").len() <= MAX_SUBSTRINGS);
+    }
+
+    #[test]
+    fn extension_of_folds_full_width_and_case() {
+        assert_eq!(extension_of("report.ＴＸＴ"), Some("txt".to_owned()));
+        assert_eq!(extension_of("ÄRGER.PDF"), Some("pdf".to_owned()));
+        assert_eq!(extension_of("plain"), None);
+    }
+
+    #[test]
+    fn single_cjk_char_folds_traditional_to_simplified() {
+        assert_eq!(single_cjk_char("貓"), Some('猫'));
+        assert_eq!(single_cjk_char(" 狗 "), Some('狗'));
+        assert_eq!(single_cjk_char("狗猫"), None);
+        assert_eq!(single_cjk_char("a"), None);
+    }
+
+    #[test]
+    fn traditional_query_matches_simplified_name_evidence() {
+        let merged = vec![
+            hit(1, 1.0, "猫咪.jpg", false),
+            hit(2, 1.0, "furniture.jpg", false),
+        ];
+        let ranked = rerank_merged(merged, "貓咪");
+        assert_eq!(
+            ranked[0].0, 1,
+            "folded traditional query must credit the simplified name"
+        );
+    }
+
+    #[test]
+    fn latin_accent_query_matches_unaccented_name() {
+        let merged = vec![
+            hit(1, 1.0, "cafe-menu.pdf", false),
+            hit(2, 1.0, "other.pdf", false),
+        ];
+        let ranked = rerank_merged(merged, "café");
+        assert_eq!(ranked[0].0, 1);
     }
 }

@@ -6,8 +6,11 @@ Workspace in-code third-party dependency inventory.
   over the full workspace dependency graph.
 - Runtime models (code/weights/redistribution) live separately in
   `MODEL_BOM.json`.
-- Vendored code under `third_party/` keeps its upstream license
-  (currently vendored Tantivy 0.26.1, MIT, unmodified).
+- Vendored code/data under `third_party/` keeps its upstream license
+  (currently vendored Tantivy 0.26.1, MIT, unmodified; OpenCC
+  `TSCharacters.txt` traditional->simplified character table, Apache-2.0,
+  unmodified, compiled into `crates/ps-text` as a generated static table
+  with no runtime native dependency; generator `tools/ps-text/gen_ts_characters.py`).
 - Gates: `deny.toml` (licenses/bans/sources/advisories); `cargo deny --offline check`
   all-green on 2026-10-18 (advisories/bans/licenses/sources ok). Pre-existing duplicate-version
   warnings remain and are not gating.

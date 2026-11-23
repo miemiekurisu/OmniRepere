@@ -1083,6 +1083,118 @@ fn search_fields_allowlist_restricts_matching<B: SearchBackend>(
     assert!(ids(Some(vec![LexicalField::SourceOcr])).is_empty());
     assert!(ids(Some(vec![LexicalField::SourceAsr])).is_empty());
 }
+/// Folding must be symmetric: query and index sides both pass through
+/// `ps-text::fold` (lowercase, full-width, diacritics, traditional Chinese),
+/// so any of those spellings has to reach the same document on both backends.
+fn fold_equivalence<B: SearchBackend>(open: fn(&Path) -> Result<B, LexicalError>) {
+    let backend = open(&unique_test_dir("s-fold")).unwrap();
+    backend
+        .apply_batch(&[
+            IndexOp::Upsert(doc(50, &[(LexicalField::Name, "繁體電腦學說.txt".into())])),
+            IndexOp::Upsert(doc(
+                51,
+                &[(LexicalField::Body, "ＡＢＣ１２３ 全形資料".into())],
+            )),
+            IndexOp::Upsert(doc(
+                52,
+                &[(LexicalField::Name, "Café_Über_Straße.txt".into())],
+            )),
+            IndexOp::Upsert(doc(53, &[(LexicalField::Body, "cafe\u{301} naive".into())])),
+            IndexOp::Upsert(doc(54, &[(LexicalField::Name, "ひらがな曲.txt".into())])),
+            IndexOp::Upsert(doc(55, &[(LexicalField::Body, "한글 문서".into())])),
+            IndexOp::Upsert(doc(56, &[(LexicalField::Name, "🙂rocket.txt".into())])),
+            IndexOp::Upsert(doc(
+                57,
+                &[(LexicalField::Body, "plain english text".into())],
+            )),
+            IndexOp::Upsert(doc(58, &[(LexicalField::Name, "简体电脑学说.txt".into())])),
+            IndexOp::Upsert(doc(
+                59,
+                &[(LexicalField::Name, "一二三四五六七八九十.txt".into())],
+            )),
+            IndexOp::Upsert(doc(60, &[(LexicalField::Path, "D:/繁體資料夾".into())])),
+        ])
+        .unwrap();
+
+    let ids = |query: &str| {
+        let mut got: Vec<u64> = backend
+            .search(&request(query, 20))
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| hit.object_id.0)
+            .collect();
+        got.sort_unstable();
+        got
+    };
+    let name_only = |query: &str| {
+        let mut req = request(query, 20);
+        req.search_fields = Some(vec![LexicalField::Name]);
+        let mut got: Vec<u64> = backend
+            .search(&req)
+            .unwrap()
+            .hits
+            .iter()
+            .map(|hit| hit.object_id.0)
+            .collect();
+        got.sort_unstable();
+        got
+    };
+
+    // F-O2: traditional document, simplified query, and the reverse.
+    assert!(
+        ids("电脑").contains(&50),
+        "simplified query misses traditional name"
+    );
+    assert!(
+        ids("電腦").contains(&58),
+        "traditional query misses simplified name"
+    );
+    // Full-width document reached by half-width queries in both spellings.
+    assert!(ids("ABC123").contains(&51));
+    assert!(ids("ａｂｃ１２３").contains(&51));
+    assert!(
+        ids("全形资料").contains(&51),
+        "traditional query misses folded body"
+    );
+    // F-N1: diacritics, ligatures and NFD input collapse onto one form.
+    assert!(ids("cafe").contains(&52));
+    assert!(ids("CAFÉ").contains(&52));
+    assert!(ids("uber").contains(&52));
+    assert!(ids("strasse").contains(&52));
+    assert!(ids("café").contains(&53));
+    assert!(ids("cafe\u{301}").contains(&53));
+    // Kana and hangul are identity folds and stay searchable.
+    assert!(ids("ひらがな").contains(&54));
+    assert!(ids("한글").contains(&55));
+    // Four-byte characters are safe query terms: no panic, no stray hit.
+    assert!(
+        !ids("🙂").contains(&57),
+        "emoji query must not match sibling rows"
+    );
+    assert!(!ids("🙂").contains(&51));
+    assert!(!ids("🚀").contains(&57));
+    // MIN_NGRAM - 1: a lone ASCII character stays below the Name/Path ngram
+    // floor. The legacy body path still treats it as a token prefix
+    // (`cafe` starts with `c`), which is long-standing semantics shared by
+    // both backends' legacy matcher; pin only that unrelated bodies stay out.
+    assert!(
+        !ids("c").contains(&57),
+        "lone ASCII char recalled an unrelated body"
+    );
+    // F-M1 boundary: a contiguous CJK Name substring recalls at 7, 8, 9 and
+    // 10 characters. 7 and 8 are in the ngram dictionary; 9 and 10 go
+    // through the word-field regex fallback on both backends. A needle above
+    // the boundary that is not present must still miss.
+    assert_eq!(name_only("一二三四五六七"), vec![59]);
+    assert_eq!(name_only("一二三四五六七八"), vec![59]);
+    assert_eq!(name_only("一二三四五六七八九"), vec![59]);
+    assert_eq!(name_only("一二三四五六七八九十"), vec![59]);
+    assert!(name_only("一二三四五六七八一").is_empty());
+    // Path fields fold exactly like names.
+    assert!(ids("繁体资料夹").contains(&60));
+}
+
 // ---------- per-backend wrappers (contract macro result) ----------
 
 macro_rules! contract_suite {
@@ -1138,6 +1250,11 @@ macro_rules! contract_suite {
             #[test]
             fn chinese_terms_hit() {
                 super::chinese_terms_hit::<$backend>(<$backend>::open);
+            }
+
+            #[test]
+            fn fold_equivalence() {
+                super::fold_equivalence::<$backend>(<$backend>::open);
             }
 
             #[test]
