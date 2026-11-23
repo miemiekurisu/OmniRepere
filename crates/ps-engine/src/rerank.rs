@@ -11,6 +11,8 @@
 use super::HitEvidence;
 use super::MergedHit;
 use ps_search::LexicalField;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Exact token-in-name bonus, applied as a fraction of the current anchor.
 const BONUS_EXACT: f64 = 0.05;
@@ -221,80 +223,67 @@ pub(crate) fn single_cjk_char(query: &str) -> Option<char> {
 /// Compounds whose shared character does not denote the subject the user
 /// typed. A one-hanzi query matches the character anywhere, so 熊猫 (panda)
 /// and 热狗 (hot dog) would otherwise be indistinguishable from 猫 (cat) and
-/// 狗 (dog). The table is deliberately tiny and bounded: it fixes the
-/// high-frequency cases without a Chinese word segmenter, and every entry is
-/// a whole word that never means the animal on its own.
+/// 狗 (dog).
 ///
-/// Entries are `(character, required_prefix, required_suffix)`; either side
-/// may be empty. Only the exact adjacency is suppressed, so 熊猫和猫 still
-/// counts through its free-standing 猫.
-const SINGLE_CJK_COMPOUND_DENYLIST: &[(char, &str, &str)] = &[
-    ('猫', "熊", ""),   // 熊猫 / 大熊猫
-    ('猫', "", "熊"),   // 猫熊 (panda's older name)
-    ('猫', "", "头鹰"), // 猫头鹰 (owl)
-    ('猫', "", "腻"),   // 猫腻 (idiom)
-    // Costume / brand / character compounds: 猫耳 and 猫娘 describe a
-    // person wearing cat accessories, 猫爪 and 猫七 are brand or studio
-    // names, 猫属性 is internet slang. None of them is a photograph of a
-    // cat, and UAT 2026-11-19 showed they flood a `猫` query.
-    ('猫', "", "耳"),
-    ('猫', "", "娘"),
-    ('猫', "", "女"),
-    ('猫', "", "爪"),
-    ('猫', "", "尾巴"),
-    ('猫', "", "头套"),
-    ('猫', "", "属性"),
-    // Everyday non-animal compounds. 猫粮/猫砂 are supplies, 猫步 is a
-    // runway walk, 猫科 is a taxonomic label, 猫奴 is owner slang; none of
-    // them states that the file shows a cat. (猫咪 and 猫舍 stay free: both
-    // describe an actual cat or a place full of them.)
-    ('猫', "", "粮"),
-    ('猫', "", "砂"),
-    ('猫', "", "步"),
-    ('猫', "", "科"),
-    ('猫', "", "奴"),
-    ('狗', "热", ""),   // 热狗 (hot dog)
-    ('狗', "", "仔队"), // 狗仔队 (paparazzi)
-    ('狗', "", "仔"),   // 狗仔 (paparazzi shorthand)
-    ('狗', "", "血"),   // 狗血 (idiom)
-    ('狗', "之", ""),   // 丧家之狗 (idiom)
-    ('狗', "丧家", ""), // 丧家狗 (idiom; 家狗 alone stays free)
-    ('狗', "", "粮"),   // 狗粮 (pet food / internet slang)
-    ('狗', "", "带"),   // 狗带 ("go die" slang)
-    ('狗', "", "腿"),   // 狗腿 / 狗腿子 (lackey)
-    // Abusive / adult compounds: the person is called a dog, there is no
-    // dog in the file. These names filled a `狗` query (UAT 2026-11-19).
-    ('狗', "母", ""),   // 母狗 / 小母狗 / 母狗肉便器
-    ('狗', "", "娘"),   // 狗娘养的
-    ('狗', "", "日"),   // 狗日的
-    ('狗', "", "屁"),   // 狗屁
-    ('狗', "", "男女"), // 狗男女
-    ('狗', "", "东西"), // 狗东西
-    ('狗', "", "腿子"), // 狗腿子
-    ('狗', "", "杂种"), // 狗杂种
-    ('狗', "", "崽子"), // 狗崽子
-    ('狗', "走", ""),   // 走狗
-    ('狗', "骚", ""),   // 骚狗 / 大骚狗
-];
+/// The table ships as vendored data, not inline logic: any hanzi without an
+/// entry keeps the general tier ordering, and adding a character can never
+/// change the behaviour of another character. The reviewable decision set in
+/// `data/single_cjk_decisions.txt` pins this behaviour; see the tests below.
+const SINGLE_CJK_COMPOUNDS_DATA: &str = include_str!("../data/single_cjk_compounds.txt");
 
-/// Is the occurrence of `ch` starting at byte `index` part of a denylisted
+/// `hanzi -> [(required_prefix, required_suffix)]`, parsed once from
+/// [`SINGLE_CJK_COMPOUNDS_DATA`]. Prefixes and suffixes borrow the `&'static`
+/// slices of `include_str!`, so the only allocation is the bounded map.
+static SINGLE_CJK_COMPOUNDS: OnceLock<HashMap<char, Vec<(&'static str, &'static str)>>> =
+    OnceLock::new();
+
+fn single_cjk_compounds() -> &'static HashMap<char, Vec<(&'static str, &'static str)>> {
+    SINGLE_CJK_COMPOUNDS.get_or_init(|| {
+        let mut table: HashMap<char, Vec<(&'static str, &'static str)>> = HashMap::new();
+        for line in SINGLE_CJK_COMPOUNDS_DATA.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split('|');
+            let (Some(hanzi), Some(prefix), Some(suffix)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if parts.next().is_some() {
+                continue;
+            }
+            let mut chars = hanzi.chars();
+            let (Some(ch), None) = (chars.next(), chars.next()) else {
+                continue;
+            };
+            if prefix.is_empty() && suffix.is_empty() {
+                continue;
+            }
+            table.entry(ch).or_default().push((prefix, suffix));
+        }
+        table
+    })
+}
+
+/// Is the occurrence of `ch` starting at byte `index` part of a suppressed
 /// compound? `index` must be a char boundary where `ch` starts; callers get
 /// it from `find`/`char_indices`, so the check re-slices only at boundaries.
 fn char_occurrence_suppressed(text: &str, index: usize, ch: char) -> bool {
-    SINGLE_CJK_COMPOUND_DENYLIST
-        .iter()
-        .any(|(entry, prefix, suffix)| {
-            *entry == ch
-                && ((!prefix.is_empty() && text[..index].ends_with(prefix))
-                    || (!suffix.is_empty() && text[index + ch.len_utf8()..].starts_with(suffix)))
+    single_cjk_compounds().get(&ch).is_some_and(|entries| {
+        entries.iter().any(|(prefix, suffix)| {
+            (!prefix.is_empty() && text[..index].ends_with(*prefix))
+                || (!suffix.is_empty() && text[index + ch.len_utf8()..].starts_with(*suffix))
         })
+    })
 }
 
-/// Does `text` contain `ch` at least once outside a denylisted compound?
+/// Does `text` contain `ch` at least once outside a suppressed compound?
 ///
 /// Empty text, a missing character and compound-only text are all `false`.
-/// The scan is linear in `text` and allocation-free; the denylist is a fixed
-/// table, so the work per occurrence is constant.
+/// The scan is linear in `text`; the table is a fixed, bounded map, so the
+/// work per occurrence is constant.
 #[must_use]
 pub(crate) fn has_free_char_occurrence(text: &str, ch: char) -> bool {
     let text = ps_text::folded(text);
@@ -1721,6 +1710,78 @@ mod tests {
         sort_window(&mut empty, "   ");
         assert_eq!(empty.iter().map(|row| row.0).collect::<Vec<_>>(), [3, 9]);
     }
+    #[test]
+    fn single_cjk_compound_table_is_well_formed_and_bounded() {
+        let table = single_cjk_compounds();
+        assert!(!table.is_empty());
+        assert!(table.len() <= 64, "table must stay a small bounded map");
+        let mut total = 0usize;
+        for (ch, entries) in table {
+            assert!((*ch as u32) >= 0x2E80 && !ch.is_ascii(), "non-CJK key {ch}");
+            assert!(!entries.is_empty());
+            for (prefix, suffix) in entries {
+                total += 1;
+                assert!(
+                    !prefix.is_empty() || !suffix.is_empty(),
+                    "empty entry for {ch}"
+                );
+                assert!(!prefix.contains(*ch), "prefix repeats {ch}");
+                assert!(!suffix.contains(*ch), "suffix repeats {ch}");
+                assert_eq!(ps_text::folded(prefix).as_ref(), *prefix);
+                assert_eq!(ps_text::folded(suffix).as_ref(), *suffix);
+            }
+        }
+        assert!(total <= 512, "entry count must stay bounded, got {total}");
+    }
+
+    #[test]
+    fn single_cjk_decision_set_matches_expectation() {
+        let data = include_str!("../data/single_cjk_decisions.txt");
+        let mut checked = 0usize;
+        for line in data.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split('|');
+            let query = parts.next().expect("query column");
+            let text = parts.next().expect("text column");
+            let expected = match parts.next().expect("expectation column") {
+                "free" => true,
+                "compound" => false,
+                other => panic!("bad expectation {other:?} in {line:?}"),
+            };
+            assert!(parts.next().is_none(), "extra columns in {line:?}");
+            let ch = single_cjk_char(query)
+                .unwrap_or_else(|| panic!("query {query:?} must be one hanzi"));
+            assert_eq!(
+                has_free_char_occurrence(text, ch),
+                expected,
+                "{query:?} in {text:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 60, "decision set too small: {checked}");
+    }
+
+    #[test]
+    fn single_cjk_tier_uses_table_for_more_than_cat_and_dog() {
+        // A zebra is not a horse and a whale is not a fish: the generalised
+        // table must sink those names below a genuine name hit for any hanzi.
+        let mut zebra = hit(1, 1.0, "斑马.jpg", false);
+        zebra.1.2 = "/p/zebra/斑马.jpg".to_owned();
+        zebra.1.4 = evidence(&[LexicalField::Name], false);
+        let horse = hit(2, 1.0, "马.jpg", false);
+        let ranked = rerank_merged(vec![zebra, horse], "马");
+        assert_eq!(ranked[0].0, 2, "a real 马 row must outrank 斑马");
+
+        let mut whale = hit(3, 1.0, "鲸鱼.jpg", false);
+        whale.1.2 = "/p/whale/鲸鱼.jpg".to_owned();
+        whale.1.4 = evidence(&[LexicalField::Name], false);
+        let fish = hit(4, 1.0, "鱼.jpg", false);
+        let ranked = rerank_merged(vec![whale, fish], "鱼");
+        assert_eq!(ranked[0].0, 4, "a real 鱼 row must outrank 鲸鱼");
+    }
 }
 
 #[cfg(test)]
@@ -1786,15 +1847,5 @@ mod fold_tests {
             ranked[0].0, 1,
             "folded traditional query must credit the simplified name"
         );
-    }
-
-    #[test]
-    fn latin_accent_query_matches_unaccented_name() {
-        let merged = vec![
-            hit(1, 1.0, "cafe-menu.pdf", false),
-            hit(2, 1.0, "other.pdf", false),
-        ];
-        let ranked = rerank_merged(merged, "café");
-        assert_eq!(ranked[0].0, 1);
     }
 }

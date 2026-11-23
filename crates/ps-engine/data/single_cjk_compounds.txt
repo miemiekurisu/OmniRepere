@@ -1,0 +1,97 @@
+# Single-hanzi query shaping: compounds whose shared hanzi is not the subject
+# the user typed. A one-hanzi query is a launcher-style substring probe, so
+# 熊猫 (panda) and 热狗 (hot dog) would otherwise be indistinguishable from a
+# real 猫 / 狗.
+#
+# This is DATA, not logic. Characters with no entry here keep the general
+# single-hanzi tier ordering untouched; adding a character never changes the
+# behaviour of any other character.
+#
+# Format: hanzi|required-prefix|required-suffix
+#   Either side may be empty (but not both). A match is suppressed only when
+#   the exact prefix immediately precedes the hanzi OR the exact suffix
+#   immediately follows it, so 熊猫和猫 still counts through its free 猫.
+# All text is folded (simplified, halfwidth, latin marks removed) before this
+# table is consulted, so entries must be written in folded form.
+
+# 猫 / cat
+猫|熊|
+猫||熊
+猫||头鹰
+猫||腻
+猫||耳
+猫||娘
+猫||女
+猫||爪
+猫||尾巴
+猫||头套
+猫||属性
+猫||粮
+猫||砂
+猫||步
+猫||科
+猫||奴
+
+# 狗 / dog
+狗|热|
+狗||仔队
+狗||仔
+狗||血
+狗|之|
+狗|丧家|
+狗||粮
+狗||带
+狗||腿
+狗||娘
+狗||日
+狗||屁
+狗||男女
+狗||东西
+狗||腿子
+狗||杂种
+狗||崽子
+狗|走|
+狗|骚|
+狗|母|
+
+# 马 / horse -- zebra, hippo, seahorse and road/toilet are not horses
+马|斑|
+马|河|
+马|海|
+马|木|
+马||桶
+马||路
+马|立|
+马|罗|
+马||拉松
+马||赛克
+马||力
+马||甲
+
+# 鱼 / fish -- whale, octopus, squid and crocodile are not fish
+鱼|鲸|
+鱼|章|
+鱼|鱿|
+鱼|鳄|
+鱼|甲|
+鱼|鲍|
+鱼|墨|
+鱼|木|
+鱼||香肉丝
+鱼||龙混杂
+鱼||死网破
+
+# 鸟 / bird -- stadium, aerial view and slang are not birds
+鸟||巢
+鸟||瞰
+鸟||人
+鸟||语
+鸟||枪
+
+# 牛 / cattle -- market, Newton and slang are not cattle
+牛||市
+牛||顿
+牛||郎
+牛||逼
+牛||人
+牛||气
