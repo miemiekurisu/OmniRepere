@@ -144,6 +144,8 @@ namespace winrt::OmniRepere::implementation
         void OnSaveAnalysisPromptClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSaveVlmSettingsClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnRefreshModelStatusClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnModelDownloadAllClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnModelDownloadRefreshClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceControlClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceRestartClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -199,6 +201,15 @@ namespace winrt::OmniRepere::implementation
         // Six-channel model status is query-on-click, never polled, so the worker thread only
         // answers the exact question the operator asked and no idle traffic reaches the daemon.
         void SubmitRefreshModelStatus();
+        // Download plane.  The daemon accepts a bounded id list plus a source; the panel
+        // persists its own source/mirror choice first so the next open shows what the user
+        // last picked even if the request is rejected.
+        void SubmitModelDownloadStart(std::vector<std::wstring> ids, std::wstring sourceKind,
+            std::wstring mirror);
+        void SubmitModelDownloadCancel(std::vector<std::wstring> ids);
+        // quiet is used by the 1 Hz probe: it must not overwrite the action line while the
+        // user is watching something else, and it never parks the page.
+        void SubmitModelDownloadStatus(bool quiet);
         void SubmitServiceProbe();
         // Two operator controls: the primary button means start while disconnected and
         // stop while connected; the restart button is only offered while connected and
@@ -215,6 +226,11 @@ namespace winrt::OmniRepere::implementation
         // vector with a non-empty failure renders the failure sentence instead of six zeros,
         // because a daemon that did not answer is not a daemon with six missing models.
         void RenderModelStatus(std::vector<omni::ipc::ModelLane> const& lanes,
+            std::wstring const& failure);
+        // One row per downloadable artifact, plus a cancel button only while that row is
+        // active.  Rows are rebuilt rather than mutated so a shrinking status answer cannot
+        // leave a stale button behind.
+        void RenderDownloadRows(std::vector<omni::ipc::ModelDownloadRow> const& rows,
             std::wstring const& failure);
         // Builds the official-download buttons once at construction.  Buttons are created here
         // rather than in XAML so the catalog stays a plain array LogicProbe can reason about and

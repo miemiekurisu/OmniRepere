@@ -16,6 +16,7 @@
 #include "insights/Insights.h"
 #include "insights/KeyState.h"
 #include "insights/KindGlyph.h"
+#include "insights/ModelDownload.h"
 #include "insights/LaunchStatus.h"
 #include "insights/Marquee.h"
 #include "insights/LauncherGeometry.h"
@@ -13343,6 +13344,315 @@ namespace omni::diagnostics
         }
     }
 
+    // Settings > Model download plane.  Everything here is header-only arithmetic and
+    // text, so the probe pins the catalog mirror (same ids, same order, same sizes as
+    // ps-model/src/catalog.rs), the mirror-template grammar the daemon also enforces,
+    // the wire-state mapping, and the progress arithmetic at its overflow boundary.
+    void RunModelDownload()
+    {
+        namespace md = insights;
+
+        wchar_t const* const expectedIds[] = {
+            L"bge_model", L"bge_tokenizer", L"ocr_det", L"ocr_rec", L"ocr_cls",
+            L"ocr_dict", L"picodet", L"clip_vision", L"clip_tokenizer", L"clip_text",
+            L"clip_text_dense", L"vlm_q4", L"vlm_q8", L"vlm_mmproj", L"silero",
+            L"dolphin_model", L"dolphin_tokens",
+        };
+        CheckCount(sizeof(expectedIds) / sizeof(expectedIds[0]), md::ModelDownloadArtifactCount,
+            L"modeldownload.catalog_count");
+        std::set<std::wstring> distinctIds;
+        for (std::size_t index = 0; index < md::ModelDownloadArtifactCount; ++index) {
+            const auto& artifact = md::ModelDownloadArtifacts[index];
+            Check(std::wstring{ artifact.id } == expectedIds[index],
+                L"modeldownload.catalog_order", L"index=" + std::to_wstring(index));
+            distinctIds.insert(artifact.id);
+            Check(md::FindDownloadArtifact(artifact.id) == &artifact,
+                L"modeldownload.catalog_find_is_unique", L"index=" + std::to_wstring(index));
+            Check(artifact.display != nullptr && artifact.lane != nullptr
+                    && artifact.display[0] != L'\0' && artifact.lane[0] != L'\0',
+                L"modeldownload.catalog_text_present", L"index=" + std::to_wstring(index));
+            Check(artifact.id[0] != L'\0' && md::DownloadArtifactName(artifact.id)
+                    == std::wstring{ artifact.display },
+                L"modeldownload.catalog_name_is_display", L"index=" + std::to_wstring(index));
+        }
+        CheckCount(distinctIds.size(), md::ModelDownloadArtifactCount,
+            L"modeldownload.catalog_ids_distinct");
+        Check(md::FindDownloadArtifact(L"llama_cpp") == nullptr,
+            L"modeldownload.catalog_excludes_bundled_runtime");
+        Check(md::FindDownloadArtifact(L"") == nullptr, L"modeldownload.find_empty_id_missing");
+        Check(md::FindDownloadArtifact(L"BGE_MODEL") == nullptr,
+            L"modeldownload.find_is_case_sensitive");
+        // Sizes mirror catalog.rs exactly; a drift here would show a wrong total before
+        // the first status frame arrives.
+        Check(md::ModelDownloadArtifacts[0].expectedBytes == 118308185ULL,
+            L"modeldownload.size_bge_model");
+        Check(md::ModelDownloadArtifacts[9].expectedBytes == 135336307ULL,
+            L"modeldownload.size_clip_text");
+        Check(md::ModelDownloadArtifacts[12].expectedBytes == 811843840ULL,
+            L"modeldownload.size_vlm_q8");
+        Check(md::ModelDownloadArtifacts[15].expectedBytes == 103729802ULL,
+            L"modeldownload.size_dolphin_model");
+
+        // Source keys are what the panel persists and what the daemon accepts.
+        Check(md::DownloadSourceFromKey(L"modelscope").value_or(md::DownloadSource::HuggingFace)
+                == md::DownloadSource::ModelScope,
+            L"modeldownload.source_modelscope_key");
+        Check(md::DownloadSourceFromKey(L"huggingface").value_or(md::DownloadSource::ModelScope)
+                == md::DownloadSource::HuggingFace,
+            L"modeldownload.source_huggingface_key");
+        Check(md::DownloadSourceFromKey(L"hf").value_or(md::DownloadSource::ModelScope)
+                == md::DownloadSource::HuggingFace,
+            L"modeldownload.source_hf_alias");
+        Check(!md::DownloadSourceFromKey(L"").has_value(),
+            L"modeldownload.source_empty_rejected");
+        Check(!md::DownloadSourceFromKey(L"ModelScope").has_value(),
+            L"modeldownload.source_key_case_sensitive");
+        Check(!md::DownloadSourceFromKey(L" huggingface").has_value(),
+            L"modeldownload.source_untrimmed_rejected");
+        CheckCount(md::DownloadSourceCount, 2u, L"modeldownload.source_count");
+        Check(md::DownloadSourceIndex(md::DownloadSource::ModelScope) == 0
+                && md::DownloadSourceIndex(md::DownloadSource::HuggingFace) == 1,
+            L"modeldownload.source_index");
+        Check(md::DownloadSourceFromIndex(0).value_or(md::DownloadSource::HuggingFace)
+                == md::DownloadSource::ModelScope,
+            L"modeldownload.source_from_index_zero");
+        Check(md::DownloadSourceFromIndex(1).value_or(md::DownloadSource::ModelScope)
+                == md::DownloadSource::HuggingFace,
+            L"modeldownload.source_from_index_one");
+        Check(!md::DownloadSourceFromIndex(-1).has_value(),
+            L"modeldownload.source_from_index_negative");
+        Check(!md::DownloadSourceFromIndex(2).has_value(),
+            L"modeldownload.source_from_index_above");
+        Check(std::wstring{ md::DownloadSourceKey(md::DownloadSource::ModelScope) } == L"modelscope"
+                && std::wstring{ md::DownloadSourceKey(md::DownloadSource::HuggingFace) }
+                    == L"huggingface",
+            L"modeldownload.source_key_roundtrip");
+        Check(std::wstring{ md::DownloadSourceLabel(md::DownloadSource::ModelScope) }.size() != 0
+                && std::wstring{ md::DownloadSourceLabel(md::DownloadSource::HuggingFace) }.size()
+                    != 0,
+            L"modeldownload.source_labels_present");
+
+        // ASCII-space trim only: the template grammar is ASCII, so a Unicode space is
+        // part of the template and must survive to the daemon.
+        CheckEq(md::TrimAsciiSpace(L"  \t\r\nhttps://x  "), L"https://x",
+            L"modeldownload.trim_ascii_edges");
+        CheckEq(md::TrimAsciiSpace(L" \t\r\n"), L"", L"modeldownload.trim_all_space");
+        CheckEq(md::TrimAsciiSpace(L"a b"), L"a b", L"modeldownload.trim_keeps_inner");
+        CheckEq(md::TrimAsciiSpace(L"\u3000x"), L"\u3000x",
+            L"modeldownload.trim_keeps_unicode_space");
+
+        // validate_template compares UTF-8 bytes; a wide-string size would disagree for
+        // any non-ASCII template and let the panel accept text the daemon rejects.
+        CheckCount(md::Utf8ByteLength(L""), 0u, L"modeldownload.utf8_empty");
+        CheckCount(md::Utf8ByteLength(L"a"), 1u, L"modeldownload.utf8_ascii");
+        CheckCount(md::Utf8ByteLength(L"\u00e9"), 2u, L"modeldownload.utf8_two_byte");
+        CheckCount(md::Utf8ByteLength(L"\u4e2d"), 3u, L"modeldownload.utf8_three_byte");
+        CheckCount(md::Utf8ByteLength(L"\U0001F600"), 4u, L"modeldownload.utf8_surrogate_pair");
+        CheckCount(md::Utf8ByteLength(L"a\u4e2d\u00e9"), 6u, L"modeldownload.utf8_mixed");
+        CheckCount(md::Utf8ByteLength(L"\xD800"), 3u, L"modeldownload.utf8_lone_surrogate");
+        CheckCount(md::Utf8ByteLength(L"\xD800" L"a"), 4u,
+            L"modeldownload.utf8_lone_surrogate_then_ascii");
+
+        using md::MirrorTemplateVerdict;
+        Check(md::ValidateMirrorTemplate(md::DefaultHfMirrorTemplate) == MirrorTemplateVerdict::Ok,
+            L"modeldownload.template_default_ok");
+        Check(md::ValidateMirrorTemplate(md::ModelScopeTemplate) == MirrorTemplateVerdict::Ok,
+            L"modeldownload.template_modelscope_ok");
+        Check(md::ValidateMirrorTemplate(L"") == MirrorTemplateVerdict::NotHttp,
+            L"modeldownload.template_empty_not_http");
+        Check(md::ValidateMirrorTemplate(L"ftp://x/{repo}/{revision}/{path}")
+                == MirrorTemplateVerdict::NotHttp,
+            L"modeldownload.template_ftp_rejected");
+        Check(md::ValidateMirrorTemplate(L"Https://x/{repo}/{revision}/{path}")
+                == MirrorTemplateVerdict::NotHttp,
+            L"modeldownload.template_scheme_case_sensitive");
+        Check(md::ValidateMirrorTemplate(L"https://x/{repo}/{revision}")
+                == MirrorTemplateVerdict::MissingPlaceholder,
+            L"modeldownload.template_missing_path");
+        Check(md::ValidateMirrorTemplate(L"https://x/{repo}/{revision}/{path}/{path}")
+                == MirrorTemplateVerdict::DuplicatePlaceholder,
+            L"modeldownload.template_duplicate_path");
+        Check(md::ValidateMirrorTemplate(L"https://x/{repo}/{revision}/{path}/{oops")
+                == MirrorTemplateVerdict::UnclosedPlaceholder,
+            L"modeldownload.template_unclosed");
+        Check(md::ValidateMirrorTemplate(L"https://x/{repo}/{revision}/{path}/{other}")
+                == MirrorTemplateVerdict::UnknownPlaceholder,
+            L"modeldownload.template_unknown");
+        Check(md::ValidateMirrorTemplate(L"https://x/{repo}/{revision}/{path}/{}")
+                == MirrorTemplateVerdict::UnknownPlaceholder,
+            L"modeldownload.template_empty_name_unknown");
+        // Extra closing braces are ignored by both sides; they never open a placeholder.
+        Check(md::ValidateMirrorTemplate(L"https://x/{repo}/{revision}/{path}}")
+                == MirrorTemplateVerdict::Ok,
+            L"modeldownload.template_stray_close_ignored");
+
+        std::wstring const templateBase = L"https://x/{repo}/{revision}/{path}";
+        CheckCount(md::Utf8ByteLength(templateBase), 34u, L"modeldownload.template_base_bytes");
+        std::wstring atLimit = templateBase;
+        atLimit.append(md::MaxMirrorTemplateChars - templateBase.size(), L'a');
+        CheckCount(atLimit.size(), md::MaxMirrorTemplateChars,
+            L"modeldownload.template_at_limit_size");
+        Check(md::ValidateMirrorTemplate(atLimit) == MirrorTemplateVerdict::Ok,
+            L"modeldownload.template_at_limit_ok");
+        atLimit.append(1, L'a');
+        Check(md::ValidateMirrorTemplate(atLimit) == MirrorTemplateVerdict::TooLong,
+            L"modeldownload.template_above_limit_rejected");
+        std::wstring multibyte = templateBase;
+        multibyte.append(159, L'\u4e2d');
+        CheckCount(md::Utf8ByteLength(multibyte), 511u,
+            L"modeldownload.template_multibyte_bytes_below_limit");
+        Check(md::ValidateMirrorTemplate(multibyte) == MirrorTemplateVerdict::Ok,
+            L"modeldownload.template_multibyte_ok");
+        multibyte.append(1, L'\u4e2d');
+        CheckCount(md::Utf8ByteLength(multibyte), 514u,
+            L"modeldownload.template_multibyte_bytes_above_limit");
+        Check(md::ValidateMirrorTemplate(multibyte) == MirrorTemplateVerdict::TooLong,
+            L"modeldownload.template_multibyte_rejected_by_bytes");
+
+        CheckEq(std::wstring{ md::MirrorTemplateMessage(MirrorTemplateVerdict::Ok) }, L"",
+            L"modeldownload.message_ok_is_empty");
+        Check(md::MirrorTemplateMessage(MirrorTemplateVerdict::TooLong)[0] != L'\0'
+                && md::MirrorTemplateMessage(MirrorTemplateVerdict::NotHttp)[0] != L'\0'
+                && md::MirrorTemplateMessage(MirrorTemplateVerdict::MissingPlaceholder)[0] != L'\0'
+                && md::MirrorTemplateMessage(MirrorTemplateVerdict::DuplicatePlaceholder)[0] != L'\0'
+                && md::MirrorTemplateMessage(MirrorTemplateVerdict::UnclosedPlaceholder)[0] != L'\0'
+                && md::MirrorTemplateMessage(MirrorTemplateVerdict::UnknownPlaceholder)[0] != L'\0',
+            L"modeldownload.message_every_verdict_present");
+
+        // Wire ordinals are postcard order in ps-engine::model_download.
+        using md::DownloadState;
+        Check(md::DownloadStateFromOrdinal(0).value_or(DownloadState::Failed) == DownloadState::Queued,
+            L"modeldownload.state_ordinal_queued");
+        Check(md::DownloadStateFromOrdinal(1).value_or(DownloadState::Failed)
+                == DownloadState::Downloading,
+            L"modeldownload.state_ordinal_downloading");
+        Check(md::DownloadStateFromOrdinal(2).value_or(DownloadState::Failed)
+                == DownloadState::Verifying,
+            L"modeldownload.state_ordinal_verifying");
+        Check(md::DownloadStateFromOrdinal(3).value_or(DownloadState::Failed) == DownloadState::Done,
+            L"modeldownload.state_ordinal_done");
+        Check(md::DownloadStateFromOrdinal(4).value_or(DownloadState::Done) == DownloadState::Failed,
+            L"modeldownload.state_ordinal_failed");
+        Check(md::DownloadStateFromOrdinal(5).value_or(DownloadState::Failed)
+                == DownloadState::Cancelled,
+            L"modeldownload.state_ordinal_cancelled");
+        Check(!md::DownloadStateFromOrdinal(6).has_value(),
+            L"modeldownload.state_ordinal_six_unknown");
+        Check(!md::DownloadStateFromOrdinal(255).has_value(),
+            L"modeldownload.state_ordinal_max_unknown");
+        Check(md::IsDownloadActive(DownloadState::Queued)
+                && md::IsDownloadActive(DownloadState::Downloading)
+                && md::IsDownloadActive(DownloadState::Verifying),
+            L"modeldownload.active_states");
+        Check(!md::IsDownloadActive(DownloadState::Done)
+                && !md::IsDownloadActive(DownloadState::Failed)
+                && !md::IsDownloadActive(DownloadState::Cancelled),
+            L"modeldownload.inactive_states");
+        std::set<std::wstring> stateTexts;
+        for (std::uint8_t ordinal = 0; ordinal <= 5; ++ordinal) {
+            const DownloadState state = *md::DownloadStateFromOrdinal(ordinal);
+            const std::wstring text{ md::DownloadStateText(state) };
+            Check(!text.empty(), L"modeldownload.state_text_present",
+                L"ordinal=" + std::to_wstring(ordinal));
+            stateTexts.insert(text);
+        }
+        CheckCount(stateTexts.size(), 6u, L"modeldownload.state_texts_distinct");
+
+        using md::ProgressPermille;
+        CheckCount(ProgressPermille(0, 0), 0u, L"modeldownload.permille_zero_total");
+        CheckCount(ProgressPermille(0, 1000), 0u, L"modeldownload.permille_zero_done");
+        CheckCount(ProgressPermille(1, 3), 333u, L"modeldownload.permille_one_third");
+        CheckCount(ProgressPermille(2, 3), 666u, L"modeldownload.permille_two_thirds");
+        CheckCount(ProgressPermille(999, 1000), 999u, L"modeldownload.permille_below_done");
+        CheckCount(ProgressPermille(1000, 1000), 1000u, L"modeldownload.permille_at_done");
+        CheckCount(ProgressPermille(1001, 1000), 1000u, L"modeldownload.permille_above_done");
+        CheckCount(ProgressPermille(500, 1000), 500u, L"modeldownload.permille_half");
+        // The product (done % total) * 1000 fits only up to u64::MAX / 1000; both sides
+        // of that boundary must stay inside [0, 1000] instead of wrapping.
+        const std::uint64_t safeTotal = (std::numeric_limits<std::uint64_t>::max)() / 1000u;
+        CheckCount(ProgressPermille(safeTotal - 1, safeTotal), 999u,
+            L"modeldownload.permille_at_safe_total_boundary");
+        CheckCount(ProgressPermille(safeTotal, safeTotal * 2), 500u,
+            L"modeldownload.permille_guard_branch_half");
+        CheckCount(ProgressPermille(0, (std::numeric_limits<std::uint64_t>::max)()), 0u,
+            L"modeldownload.permille_extreme_zero");
+        CheckCount(ProgressPermille((std::numeric_limits<std::uint64_t>::max)(),
+                (std::numeric_limits<std::uint64_t>::max)()), 1000u,
+            L"modeldownload.permille_extreme_equal");
+        CheckCount(ProgressPermille((std::numeric_limits<std::uint64_t>::max)() - 1,
+                (std::numeric_limits<std::uint64_t>::max)()), 1000u,
+            L"modeldownload.permille_extreme_near_equal");
+        std::uint32_t previous = 0;
+        bool monotonic = true;
+        for (std::uint64_t done = 0; done <= 100; ++done) {
+            const std::uint32_t current = ProgressPermille(done, 100);
+            if (current < previous || current > 1000u) {
+                monotonic = false;
+            }
+            previous = current;
+        }
+        Check(monotonic && previous == 1000u, L"modeldownload.permille_monotonic_sweep");
+
+        CheckEq(md::FormatBytes(0), L"0 B", L"modeldownload.bytes_zero");
+        CheckEq(md::FormatBytes(1023), L"1023 B", L"modeldownload.bytes_below_kib");
+        CheckEq(md::FormatBytes(1024), L"1.0 KB", L"modeldownload.bytes_one_kib");
+        CheckEq(md::FormatBytes(1536), L"1.5 KB", L"modeldownload.bytes_one_and_half_kib");
+        CheckEq(md::FormatBytes(1048576), L"1.0 MB", L"modeldownload.bytes_one_mib");
+        CheckEq(md::FormatBytes(1073741824), L"1.0 GB", L"modeldownload.bytes_one_gib");
+
+        md::ModelDownloadRow row;
+        row.id = L"bge_model";
+        row.state = DownloadState::Downloading;
+        row.done = 500;
+        row.total = 1000;
+        const std::wstring downloading = md::FormatDownloadRow(row);
+        Check(downloading.find(L"50%") != std::wstring::npos,
+            L"modeldownload.row_downloading_percent", downloading);
+        Check(downloading.find(L"\u6587\u672c\u5411\u91cf") != std::wstring::npos,
+            L"modeldownload.row_known_lane");
+        row.state = DownloadState::Done;
+        Check(md::FormatDownloadRow(row).find(L"%") == std::wstring::npos,
+            L"modeldownload.row_done_has_no_percent");
+        row.state = DownloadState::Downloading;
+        row.resumeBytes = 512;
+        Check(md::FormatDownloadRow(row).find(L"512 B") != std::wstring::npos,
+            L"modeldownload.row_resume_visible_when_active");
+        row.state = DownloadState::Done;
+        Check(md::FormatDownloadRow(row).find(L"512 B") == std::wstring::npos,
+            L"modeldownload.row_resume_hidden_when_done");
+        row.state = DownloadState::Failed;
+        row.message = L"boom";
+        Check(md::FormatDownloadRow(row).find(L"boom") != std::wstring::npos,
+            L"modeldownload.row_message_appended");
+        md::ModelDownloadRow unknown;
+        unknown.id = L"future_model";
+        unknown.state = DownloadState::Queued;
+        Check(md::FormatDownloadRow(unknown).find(L"future_model") != std::wstring::npos,
+            L"modeldownload.row_unknown_id_verbatim");
+        Check(md::FormatDownloadRow(unknown).find(L" MB") == std::wstring::npos,
+            L"modeldownload.row_unknown_id_has_no_size");
+
+        const md::DownloadSummary emptySummary = md::SummariseDownloads({});
+        CheckCount(emptySummary.total, 0u, L"modeldownload.summary_empty_total");
+        std::vector<md::ModelDownloadRow> mixed;
+        mixed.push_back({ L"bge_model", DownloadState::Done, 0, 0, 0, L"" });
+        mixed.push_back({ L"ocr_det", DownloadState::Done, 0, 0, 0, L"" });
+        mixed.push_back({ L"ocr_rec", DownloadState::Downloading, 1, 2, 0, L"" });
+        mixed.push_back({ L"picodet", DownloadState::Queued, 0, 0, 0, L"" });
+        mixed.push_back({ L"vlm_q4", DownloadState::Failed, 0, 0, 0, L"denied" });
+        mixed.push_back({ L"silero", DownloadState::Cancelled, 0, 0, 0, L"" });
+        const md::DownloadSummary summary = md::SummariseDownloads(mixed);
+        CheckCount(summary.total, 6u, L"modeldownload.summary_total");
+        CheckCount(summary.ready, 2u, L"modeldownload.summary_ready");
+        CheckCount(summary.active, 2u, L"modeldownload.summary_active");
+        CheckCount(summary.failed, 1u, L"modeldownload.summary_failed");
+        CheckEq(md::FormatDownloadSummary({}), L"尚未读取下载状态",
+            L"modeldownload.summary_empty_text");
+        CheckEq(md::FormatDownloadSummary(mixed),
+            L"已就绪 2/6 · 进行中 2 · 失败 1", L"modeldownload.summary_text");
+        CheckEq(md::FormatDownloadSummary({ mixed[0] }), L"已就绪 1/1",
+            L"modeldownload.summary_all_ready_text");
+    }
     void RunResultContextMenu()
     {
         namespace resultmenu = insights::resultmenu;
@@ -13717,6 +14027,7 @@ namespace omni::diagnostics
         matched = run(L"launchersession", RunLauncherSession) || matched;
         matched = run(L"prompt", RunAnalysisPrompt) || matched;
         matched = run(L"vlmruntime", RunVlmRuntimeSettings) || matched;
+        matched = run(L"modeldownload", RunModelDownload) || matched;
         matched = run(L"rownavigation", RunResultRowNavigation) || matched;
         matched = run(L"resultmenu", RunResultContextMenu) || matched;
         if (arguments.caseName == L"all") {
@@ -13773,6 +14084,7 @@ namespace omni::diagnostics
             RunLauncherSession();
             RunAnalysisPrompt();
             RunVlmRuntimeSettings();
+            RunModelDownload();
             RunResultRowNavigation();
             RunResultContextMenu();
             matched = true;

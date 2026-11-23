@@ -4418,4 +4418,70 @@ mod fold_tokenizer_tests {
         assert!(long_substring_query(word_field, "一二三四五六七八").is_none());
         assert!(long_substring_query(word_field, "一二三四五六七八九").is_some());
     }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-search/evidence")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// F-M1 end-to-end: the helper test above proves the predicate, this one
+    /// proves the real index answers a Name/Path substring longer than the
+    /// 8-char ngram window.  Boundary -1 / boundary / boundary + 1 / +2.
+    #[test]
+    fn long_cjk_name_and_path_substrings_hit_the_real_index() {
+        let backend = TantivyBackend::open(&scratch("long-cjk")).unwrap();
+        let name = "一二三四五六七八九十.txt";
+        let path = "D:/资料/一二三四五六七八九十/一二三四五六七八九十.txt";
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(LexicalField::Name, name.into());
+        fields.insert(LexicalField::Path, path.into());
+        fields.insert(LexicalField::Extension, "txt".into());
+        backend
+            .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(4242),
+                parent_object_id: None,
+                fields,
+            })])
+            .unwrap();
+
+        for needle in [
+            "一二三四五六七",
+            "一二三四五六七八",
+            "一二三四五六七八九",
+            "一二三四五六七八九十",
+        ] {
+            let hits = backend
+                .search(&LexicalRequest {
+                    query: needle.into(),
+                    top_k: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(hits.hits.len(), 1, "missed {needle}: {hits:?}");
+            let matched = &hits.hits[0].matched;
+            assert!(
+                matched.contains(&LexicalField::Name),
+                "{needle} did not report Name: {matched:?}"
+            );
+            assert!(
+                matched.contains(&LexicalField::Path),
+                "{needle} did not report Path: {matched:?}"
+            );
+        }
+
+        // Above the boundary but absent: the regex fallback must not invent a
+        // hit from a non-contiguous sequence.
+        let miss = backend
+            .search(&LexicalRequest {
+                query: "一二三四五六七八一".into(),
+                top_k: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(miss.hits.is_empty(), "invented a hit: {miss:?}");
+    }
 }

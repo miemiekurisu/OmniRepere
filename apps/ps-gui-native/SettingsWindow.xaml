@@ -775,11 +775,52 @@
                                 Content="保存 llama-server 参数"
                                 Click="OnSaveVlmSettingsClick" />
 
-                            <TextBlock Text="模型清单与官方下载" FontWeight="SemiBold" />
+                            <TextBlock Text="模型下载" FontWeight="SemiBold" />
                             <TextBlock
                                 TextWrapping="Wrap"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                Text="仅提供官方页面链接，由系统浏览器打开；本程序不在应用内下载模型。缺失的模型会在上方状态中显示为红灯。" />
+                                Text="选择下载站点与镜像后点击按钮补齐缺失模型；按钮显示进度，支持断点续传与 SHA-256 校验。llama.cpp 随程序打包，无需下载。" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock VerticalAlignment="Center" Text="下载站点" />
+                                <ComboBox
+                                    x:Name="ModelDownloadSourceCombo"
+                                    AutomationProperties.AutomationId="ModelDownloadSourceCombo"
+                                    AutomationProperties.Name="模型下载站点"
+                                    Width="180" />
+                                <TextBlock VerticalAlignment="Center" Text="镜像模板" />
+                                <TextBox
+                                    x:Name="ModelDownloadMirrorBox"
+                                    AutomationProperties.AutomationId="ModelDownloadMirrorBox"
+                                    AutomationProperties.Name="模型下载镜像 URL 模板"
+                                    Width="560"
+                                    Text="" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button
+                                    x:Name="ModelDownloadAllButton"
+                                    AutomationProperties.AutomationId="ModelDownloadAllButton"
+                                    AutomationProperties.Name="下载或补齐全部模型"
+                                    Content="下载/补齐全部模型"
+                                    Click="OnModelDownloadAllClick" />
+                                <Button
+                                    x:Name="ModelDownloadRefreshButton"
+                                    AutomationProperties.AutomationId="ModelDownloadRefreshButton"
+                                    AutomationProperties.Name="刷新模型下载状态"
+                                    Content="刷新下载状态"
+                                    Click="OnModelDownloadRefreshClick" />
+                                <TextBlock
+                                    x:Name="ModelDownloadSummaryText"
+                                    AutomationProperties.AutomationId="ModelDownloadSummaryText"
+                                    VerticalAlignment="Center"
+                                    Text="尚未读取" />
+                            </StackPanel>
+                            <StackPanel x:Name="ModelDownloadPanel" Spacing="6" />
+
+                            <TextBlock Text="官方页面（参考）" FontWeight="SemiBold" />
+                            <TextBlock
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="以下页面仅作为参考；日常安装请使用上面的下载按钮。" />
                             <StackPanel x:Name="ModelLinksPanel" Spacing="6" />
 
                             <TextBlock Text="六通道实时状态" FontWeight="SemiBold" />

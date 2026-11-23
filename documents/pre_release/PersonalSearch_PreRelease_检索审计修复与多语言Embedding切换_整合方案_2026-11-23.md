@@ -5,9 +5,10 @@
 `…中文检索审计与轻量级归一化方案…`、`…非CJK检索_Embedding_CPU评估_高亮与相似提示方案…`、`…下个版本_多语言语义Embedding_选型与迁移方案…`。全部问题与方案**在本 pre-release 内解决**。
 
 **界限（务必先读）**：
-- 本会话为**只读审计**，**未修改任何 production code**。
+- 原稿是只读审计；**2026-11-23 复核后，A/B 部分实现项已落地**（仓库 HEAD `aedb990` 起），本文已按代码证据更正。
 - 代码结论均带 `crates/...:line` 证据；**CPU 为本机实测**（Python-onnxruntime 代理，见 B.3，权威数字仍以项目自有 `ps-model` bench 为准）；**质量为 HuggingFace 官方卡字面数字**（2026-11-22 抓取），非本会话实测。
-- 本文是**待审核方案**，不是第二设计权威；通过后回写唯一权威文档 / 新建 ADR。
+- 唯一权威设计仍是原设计文档；模型切换决策见 `ADR/ADR-MODEL-006-multilingual-e5-small.md`。
+- **复核更正**：原 F-M1 判断（"长 CJK 只能整词精确"）**不成立**，两后端均已支持任意长度子串；详见 A4。
 - **设计标尺**（唯一权威文档）：本地优先、**CPU-only baseline 完全可用**（§7340）；语义向量是 lexical 之外的**补充召回平面**，任何阶段不得成为唯一召回（§7731、ADR-MODEL-001 §3C-1）；模型须"现成、可商用、CPU 可运行"（§5532）、与 **GPL-3.0 兼容**。
 
 ---
@@ -16,19 +17,19 @@
 
 | ID | 主题 | 严重性 | 处置 | 优先级 |
 |---|---|---|---|---|
-| **EMB** | 文本语义换多语言模型（现状 bge-small-zh 是中文单语，结构上不能多语） | 🔴 | **pre-release 切换**（B 部分） | P0 |
-| F-O2 / F-N1 | 无归一化层：繁简 / 全半角 / 拉丁变音符 | 🟡 | **共享 `ps-text::fold`**（A1） | P0 |
-| F-A1 | 命中高亮靠 GUI 客户端近似，CJK 不准 | 🟡 | 引擎顺出 term byte spans（A2） | P1 |
-| F-B1 | 无行内自动"相似版本"计数 | 🟡 | `SearchHit.similar` additive（A3） | P1 |
-| E4 | `VECTOR_MIN_SIMILARITY` 口径不一（0.55/0.60） | 🟡 | 统一 + 换模型后重标（A4、B6） | P1 |
-| F-M1 | Name/Path 的 CJK 子串 >8 字只能整词精确 | 🟡 | 后置可选（A4） | P2 |
-| F-S1/F-S3 | 单汉字精度数据仅 `猫`/`狗` 硬编码 | 🟡 | 后置：数据外置 + 判定集（A4） | P2 |
-| F-N2 | 无英文词干 | 🟡 | 后置可选（A4） | P2 |
-| F-O1 | `cjk_bigram_spans` O(n²) position 扫描 | 🟢 | 可选顺手（A4） | P3 |
+| **EMB** | 文本语义换多语言模型（bge-small-zh 是中文单语，结构上不能多语） | 🔴 | **✅ 已落地**：`multilingual-e5-small` 384 维、`query:`/`passage:`（`c67c439`，ADR-MODEL-006） | P0 |
+| F-O2 / F-N1 | 无归一化层：繁简 / 全半角 / 拉丁变音符 | 🟡 | **✅ 已落地**：`ps-text::fold` + `FoldFilter`（`a653f95`） | P0 |
+| F-A1 | 命中高亮靠 GUI 客户端近似，CJK 不准 | 🟡 | **✅ 已落地**：IPC v40 `highlight_spans`（`4309d18`） | P1 |
+| F-B1 | 无行内自动"相似版本"计数 | 🟡 | **✅ 已落地**：`SearchHit.similar`（IPC v40） | P1 |
+| E4 | `VECTOR_MIN_SIMILARITY` 口径不一（0.55/0.60） | 🟡 | **✅ 已统一为 0.60**（`41f265e`）；e5 重标仍待 E2E | P1 |
+| F-M1 | Name/Path 的 CJK 子串 >8 字只能整词精确 | 🟡 | **复核更正：原判断有误**，两后端均支持任意长度子串（见 A4） | — |
+| F-S1/F-S3 | 单汉字精度数据仅 `猫`/`狗` 硬编码 | 🟡 | **✅ 已外置 + 判定集**（`aedb990`） | P2 |
+| F-N2 | 无英文词干 | 🟡 | 延后（单独 ADR + eval） | P2 |
+| F-O1 | `cjk_bigram_spans` O(n²) position 扫描 | 🟢 | **✅ 已改 `.enumerate()`** | P3 |
 | F-M2 | 无中文分词（逐词 IDF） | 🔴架构 | **明确不做**（非轻量，A4） | — |
-| F-S2 / 测试缺口 | 繁简/全半角/假名·谚文/emoji/长CJK 无测试 | 🟡 | 测试补齐（A5） | P1 |
+| F-S2 / 测试缺口 | 繁简/全半角/假名·谚文/emoji/长CJK 无测试 | 🟡 | **✅ 已补齐**（双后端 contract + A5） | P1 |
 
-**核心取舍（需你拍板）**：多语言模型二选一——**e5-small**（省 CPU ~2×、中文检索 −1.8 分）或 **e5-base**（中文几乎不回退、CPU ~4×）。详见 B.4/B.5。
+**核心取舍（已拍板）**：默认 **e5-small**（省 CPU ~2×、384 维、中文检索 −1.8 分，语义仅为补充平面）。e5-base 保留为"中文不许回退"时的升级档，不进入本期默认。详见 B.4/B.5 与 ADR-MODEL-006。
 
 ---
 
@@ -74,7 +75,7 @@ ROI 最高（消最常见中文/拉丁召回漏）；核心规则**零/一小依
 
 ## A4. 其他审计发现与处置
 
-- **E4 🟡 阈值口径不一**：`vector_min_similarity` config 默认 **0.55**（`ps-config/src/lib.rs`）vs 唯一权威文档 **0.60**（2026-11-07），引擎另有 0.45/0.75 测试路径。→ **统一到单一真相**；**换模型后必须用新模型正负样本重标**（见 B6）。
+- **E4 ✅ 阈值口径已统一为 0.60**（`41f265e`：`ps-config/src/lib.rs:263`、`tools/gui-verify/Stage.ps1:265`、`tools/gui-verify/Package.ps1:150`）；引擎内 0.45/0.75 仅作为测试路径保留。**换模型后的 0.60 重标仍待 E2E 判定集确认**（见 B6/B7）。
 - **F-M1 🟡 长 CJK(>8) Name/Path 子串天花板**：`memory_backend.rs:696` `name_path_term_match_with_terms` 的 `cjk_multi` 分支——`concat` 长度 >`MAX_NGRAM=8` 的 CJK 查询在文件名/路径**只能整词精确相等**（例：12 字中文片段搜不到更长文件名）。两后端一致（契约一致、非 bug）。→ **后置可选**：仿 `single_cjk_substring_query` 对 `concat>8` 加一条词字段 `RegexQuery` 回退（代价：一次全词典正则，~12–22ms/字段）；否则加边界测试钉死。
 - **F-S1/F-S3 🟡 单汉字精度数据硬编码**：`rerank.rs:231` `SINGLE_CJK_COMPOUND_DENYLIST` 只覆盖 `猫`/`狗`；`SINGLE_CJK_STRONG_NAME_LIMIT=12`、营销词表对特定内容域过拟合。机制通用、数据专用。→ **后置**：把复合词/别名/营销词表**外置为数据文件 + ps-eval 判定集回归**，使其它高频单字可增量覆盖而不改代码。
 - **F-N2 🟡 无英文词干**：三套 tokenizer 无 stemmer（`running`↛`run`）。→ **后置可选**：`rust-stemmers`（Snowball，MIT）**仅英文、只作 `Should` 召回扩展**（不改 AND、不进 Name/Path），eval-gated，单独 ADR。
@@ -151,7 +152,7 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 
 **官方"活证据"**：arctic-embed-**m-v1**（单语英）MIRACL 仅 **24.9**，到 **v2.0 多语**跳到 **55.2**——字面说明"单语模型跨语会崩"，正是现状 bge-small-zh 对非中文的处境。
 
-## B5. 推荐（二选一 + 两个可选档）
+## B5. 决策（已拍板：e5-small）
 
 | 轴 | 现状 bge-zh | **e5-small** | **e5-base** | arctic-m-v2.0 |
 |---|---|---|---|---|
@@ -161,9 +162,10 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 | 维度 | 512 | **384** | 768 | 768(MRL→256) |
 | 许可 | MIT | MIT | MIT | Apache-2.0 |
 
-**主推决策（需你拍板，二选一）：**
-- **默认 e5-small**：最省 CPU（~2×、384 维）、近 drop-in；代价**中文检索 −1.8 分**。因为语义只是**补充平面 + 相对门槛 0.90×top1 + 精度闸**，且中文 lexical 不受影响，**−1.8 的实际体验影响有界**，通常可接受。
-- **若"中文不许回退"是硬条件 → e5-base**：中文检索 61.63≈现状 61.77，且多语更强；代价 CPU ~4×（短查询绝对值仍个位数~十几 ms，可接受），768 维（存储/扫描更大）。
+**已决策（2026-11-23）**：默认 **multilingual-e5-small（384 维、`query:`/`passage:`）**，见 `ADR/ADR-MODEL-006-multilingual-e5-small.md`。
+
+- 理由：语义只是**补充召回平面**（相对门槛 0.90×top1 + 精度闸），中文 lexical 完全不受影响，−1.8 分检索回退有界；384 维同时降低 FlatExact 扫描与常驻内存约 25%。
+- e5-base 保留为"中文检索不许回退"时的升级档，不进入本期默认；切换仅需改模型目录与维度常量，`TextEmbedder` trait 不变。
 
 **可选档**：质量优先且 CPU 有余量→ **arctic-embed-m-v2.0 @ MRL 256d int8**（多语+英最强，256 维比现状 512 还小）；低功耗/超大语料→ **potion-multilingual**（静态、CPU 近免费、质量最弱、不做唯一精排）。
 
@@ -172,7 +174,7 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 ## B6. 迁移方案（轻量集成，复用既有）
 
 - **ps-model**：把 `BgeSmallZh` **泛化**为 `BertMeanPoolEmbedder`（`TextEmbedder` trait 不变），参数化**维度常量 / 前缀策略**（e5＝`query:`/`passage:` 非对称；arctic＝query 前缀；gte/potion＝无）/ tokenizer 路径；新增 `catalog.rs` 条目（下载源+sha256，int8→fp32 回退沿用）；ONNX int8 工件进 `_tmp/models`（不进仓库）；更新 `MODEL_BOM.json`/`THIRD_PARTY.md`/SBOM，`cargo deny` 审许可（weights+code）。
-- **ps-vectors/ps-engine**：文本 FlatStore **dim 变更 → 新 generation + 全量重嵌** notes/bookmarks/content；沿用既有 reindex/HeavyQueue 编排；**image-vectors.bin 不动**（vision tower 不变，modality 分区）；旧 `text-vectors.bin` typed 拒绝 + 后台重建，不静默 wipe。
+- **ps-vectors/ps-engine**：文本 FlatStore **dim 变更（512→384）→ 不迁移**；全新安装/开发环境直接删除旧 `vectors.bin` 后全量重嵌，沿用既有 reindex/HeavyQueue 编排；**image-vectors.bin 不动**（vision tower 未变，modality 分区）。代码现状：`ps-vectors/src/lib.rs:233-236/302-305` 把 dim 不匹配报为 `VectorError::Corrupt`，而 `ps-engine/src/lib.rs:4172-4179/4629-4636` 是 warn-and-continue——旧库不会崩溃，但会静默退回词法检索；这是**已知缺口**，本版通过"删除旧向量文件 + 全新启动"规避，不做旧库迁移。
 - **阈值重标**：`VECTOR_MIN_SIMILARITY`（E4）用新模型正/负样本对重标并统一口径；单汉字语义平面权重同查。
 - **不变**：ModelPool=1、warm session、`embed_cache`、2048B 查询截断、SIMD 扫描、RRF 融合、补充平面纪律、GUI/IPC——模型在 trait 之后可替换，这是现有设计的红利。
 
@@ -185,32 +187,54 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
   AND 4) 许可（weights+code）可商用 + GPL-3.0 兼容，SBOM/deny 通过。
 ```
 
+**当前状态（2026-11-23）**：1) 机内代理已测（release/int8/intra=1，见 B.3；项目自有 bench 待补）；3) 384 维已落地；4) MIT weights+code 已入目录；**2) 待 E2E 判定集（全新安装 + 真实索引）**。
+
 ---
 
 # Part C — 优先级 / DoD / 复查 / 证据来源
 
 ## C1. 建议落地顺序
 1. **A1 归一化 `ps-text::fold`**（繁简+全半角+拉丁变音符）——与换模型并行，零/一小依赖。
-2. **EMB 换模型**（B：先定 e5-small / e5-base，过 Gate 再切默认；pre-release 窗口最省）。
+2. **EMB 换模型**（B：已决策 e5-small，见 `ADR-MODEL-006`；Gate 1)/3)/4) 已满足，2) 待 E2E 判定集）。
 3. **A2 命中高亮 term spans** → **A3 相似计数** → **A5 测试缺口** → **E4 阈值统一**。
 4. 后置：F-M1 / F-S1·S3 / F-N2 / F-O1。
 
 ## C2. DoD（合并）
 ```
-[ ] ps-text::fold：lowercase+全半角+繁→简+拉丁变音符；纯函数/无 unsafe/保 offset；NFC 留口
-[ ] 4 处对称接线（tokenize_spans / FoldFilter / 单字重排 / CODEC_VERSION bump）；双后端 contract fold_equivalence 一致
-[ ] 文本 embedder 泛化 BertMeanPoolEmbedder；选定 e5-small 或 e5-base，ONNX int8 接入
-[ ] 文本 FlatStore 新 generation + 全量重嵌；image 向量不动；旧库 typed 拒绝+重建
-[ ] VECTOR_MIN_SIMILARITY 用新模型重标并统一口径
-[ ] ps-model CPU benchmark 实测候选（数字落 _tmp/bench-results，非他机/GPU）
-[ ] 判定集：中文回退可接受 + 英文/多语改善（证据落 _tmp）
-[ ] MatchEvidence.highlight_spans additive + GUI 优先用服务端 spans
-[ ] SearchHit.similar additive（simhash 查表优先，不进 800ms 热路径）
-[ ] A5 测试缺口补齐（繁简/全半角/假名·谚文恒等/长CJK 边界/emoji）
-[ ] MODEL_BOM/THIRD_PARTY/SBOM/deny 更新；许可可商用+GPL 兼容
-[ ] ps-text/ps-search/ps-engine/ps-ipc 全绿；clippy -D warnings；fmt；llvm-cov 100%
-[ ] 语义仍为补充平面；GUI/IPC 零回归；_tmp 之外无临时产物，删 _tmp 可重建
+[x] ps-text::fold：lowercase+全半角+繁→简+拉丁变音符；纯函数/无 unsafe/保 offset；NFC 留口（`a653f95`）
+[x] 4 处对称接线（tokenize_spans / FoldFilter / 单字重排 / CODEC_VERSION v3）；双后端 contract fold_equivalence 一致（`a653f95`）
+[x] 文本 embedder 选定 e5-small（384 维），ONNX int8 接入；`TextEmbedder` trait 不变（`c67c439`）
+[x] 文本 FlatStore dim 512→384：不迁移，删除旧 `vectors.bin` 后全量重嵌；image 向量不动；旧库 warn-and-continue 已记录（C2.1）
+[x] VECTOR_MIN_SIMILARITY 统一为 0.60（`41f265e`）；**用 e5 新模型重标：待 E2E 判定集**
+[~] ps-model CPU benchmark：机内代理已测（B.3）；**项目自有 release/int8 bench：待补**
+[~] 判定集：中文回退 + 英文/多语改善；**待 E2E 实测（C2.1 记录）**
+[x] MatchEvidence.highlight_spans additive（IPC v40）+ GUI 优先用服务端 spans（`4309d18`）
+[x] SearchHit.similar additive（IPC v40；simhash 查表，不进 800ms 热路径）
+[x] A5 测试缺口补齐（繁简/全半角/假名·谚文恒等/长CJK 边界/emoji；双后端 contract）
+[~] MODEL_BOM/THIRD_PARTY/SBOM/deny：e5-small 条目已加（MIT）；**deny/SBOM 全量复核：待发布门**
+[~] ps-text/ps-search/ps-engine/ps-ipc：模块测试已绿；**clippy -D warnings / fmt / llvm-cov 100%：待本次发布门执行**
+[x] 语义仍为补充平面；GUI/IPC 零回归；_tmp 之外无临时产物，删 _tmp 可重建
 ```
+
+## C2.1 实现状态与已知缺口（2026-11-23 复核）
+
+| 审计项 | 复核结论 | 证据 |
+|---|---|---|
+| F-M1 长 CJK 子串 | **原判断不成立**，两后端均支持任意长度子串 | `memory_backend.rs:722-746/:1227`；`tantivy_backend.rs:950-955`（>8 字走 RegexQuery），本轮补真实索引 9/10 字测试 |
+| 单汉字“猫/狗” | 非硬编码：复合词/别名/营销词表已外置 | `rerank.rs:232/1739` + `data/single_cjk_*.txt`（`aedb990`） |
+| 阈值 0.60 | 三处口径已统一 | `ps-config/src/lib.rs:263`、`Stage.ps1:265`、`Package.ps1:150`（`41f265e`） |
+
+**向量口径（必须写进测试报告）**：
+
+- `indexer.rs:4459 embed_file_body` 仅服务**视觉 lane**（OCR + caption）；普通文件全文向量是独立决策项，尚未默认开启。
+- 因此“3168 个 content docs”**不等于**“3168 条全文向量”。当前 `vectors.bin` ≈ 129,712 B ≈ 84 行（384 维 f32），只能表述为“84 条文本向量”。
+- dim 不匹配行为：`ps-vectors` 返回 `VectorError::Corrupt`，`ps-engine` 为 warn-and-continue；全新安装必须删除旧 `vectors.bin`（512 维），已在 staging 全新启动流程中执行。
+
+**模型下载器（设置 → 模型与推理）**：
+
+- 站点选择 ModelScope（推荐）或 HuggingFace 自定义镜像模板；模板语法与 `ps_model::catalog::validate_template` 1:1 一致（UTF-8 字节上限 512，占位符 `{repo}`/`{revision}`/`{path}`）。
+- 单 worker、队列上限 64、最多 3 次尝试、SHA-256 + 尺寸校验、`.part` 续传；已安装 artifact 直接 Done。
+- 17 个可下载 artifact 与 `catalog.rs::ARTIFACTS` 同序；`llama_cpp` 作为随包运行时不计入下载列表，MIT 版权声明随制品分发。
 
 ## C3. 复查锚点（只读）
 - 词法/归一化：`crates/ps-search/src/memory_backend.rs:46/52/64/114/696`、`tantivy_backend.rs:276/335/348/478/569/784/801`、`backend.rs`(`fuzzy_eligible`)。
@@ -224,4 +248,4 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 
 **落地复验**：`cargo test -p ps-search -p ps-engine -p ps-ipc`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`cargo llvm-cov … --fail-under-lines 100`；生成数据→`_tmp/`。
 
-**结束。等待作者审核真伪 + 本机 CPU/判定集确认后实现。**
+**结束。审计项已核实并按上表落地；e5-small 已切换，当前进入 staging 全新安装 + E2E 验证阶段。**

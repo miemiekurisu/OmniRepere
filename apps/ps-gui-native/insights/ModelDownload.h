@@ -1,0 +1,480 @@
+#pragma once
+
+// In-app model download plane (Settings > Models).
+//
+// The daemon owns the destination directory and the transport; this header
+// owns only what the panel must agree with before a request leaves the GUI:
+//
+//   * the catalog of downloadable artifact ids (crates/ps-model/src/catalog.rs
+//     ARTIFACTS minus the bundled llama.cpp runtime),
+//   * the download source spelling ("modelscope" / "huggingface"),
+//   * the mirror template grammar, mirrored 1:1 from
+//     ps_model::catalog::validate_template so a template the GUI accepts is a
+//     template the daemon accepts,
+//   * row and summary text for the progress list.
+//
+// Nothing here touches WinUI or IPC, so LogicProbe exercises every boundary
+// without a window or a daemon.
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace omni::insights
+{
+    // Keys the panel persists its own choices under.  The daemon never reads
+    // them: they are GUI preferences, like gui.theme.
+    inline constexpr wchar_t ModelDownloadSourceSetting[] = L"gui.model_download_source";
+    inline constexpr wchar_t ModelDownloadMirrorSetting[] = L"gui.model_download_mirror";
+
+    // ps_model::catalog::DEFAULT_HF_TEMPLATE / MODELSCOPE_TEMPLATE.
+    inline constexpr wchar_t DefaultHfMirrorTemplate[] =
+        L"https://hf-mirror.com/{repo}/resolve/{revision}/{path}";
+    inline constexpr wchar_t ModelScopeTemplate[] =
+        L"https://modelscope.cn/api/v1/models/{repo}/repo?Revision={revision}&FilePath={path}";
+
+    // ps_model::catalog::validate_template.
+    inline constexpr std::size_t MaxMirrorTemplateChars = 512;
+
+    enum class DownloadSource
+    {
+        ModelScope,
+        HuggingFace,
+    };
+
+    // ModelScope's endpoint is stable, so its template is not user-editable;
+    // only HuggingFace gets a configurable mirror.
+    inline constexpr wchar_t const* DownloadSourceKey(DownloadSource source) noexcept
+    {
+        return source == DownloadSource::ModelScope ? L"modelscope" : L"huggingface";
+    }
+
+    inline constexpr wchar_t const* DownloadSourceLabel(DownloadSource source) noexcept
+    {
+        return source == DownloadSource::ModelScope ? L"ModelScope（推荐）" : L"HuggingFace 镜像";
+    }
+
+    inline constexpr std::size_t DownloadSourceCount = 2;
+
+    inline constexpr std::optional<DownloadSource> DownloadSourceFromIndex(int index) noexcept
+    {
+        if (index == 0) {
+            return DownloadSource::ModelScope;
+        }
+        if (index == 1) {
+            return DownloadSource::HuggingFace;
+        }
+        return std::nullopt;
+    }
+
+    inline constexpr int DownloadSourceIndex(DownloadSource source) noexcept
+    {
+        return source == DownloadSource::ModelScope ? 0 : 1;
+    }
+
+    inline constexpr std::optional<DownloadSource> DownloadSourceFromKey(
+        std::wstring_view key) noexcept
+    {
+        if (key == L"modelscope") {
+            return DownloadSource::ModelScope;
+        }
+        if (key == L"huggingface" || key == L"hf") {
+            return DownloadSource::HuggingFace;
+        }
+        return std::nullopt;
+    }
+
+    struct ModelDownloadArtifact
+    {
+        wchar_t const* id;
+        wchar_t const* display;
+        wchar_t const* lane;
+        std::uint64_t expectedBytes;
+    };
+
+    // ps_model::catalog::ARTIFACTS, same order, same ids.  llama_cpp is absent
+    // because it ships with the product (BUNDLED_IDS) and is deliberately not
+    // downloadable.
+    inline constexpr ModelDownloadArtifact ModelDownloadArtifacts[] = {
+        { L"bge_model", L"multilingual-e5-small 文本向量（100 语言）", L"文本向量", 118'308'185 },
+        { L"bge_tokenizer", L"multilingual-e5-small 分词器", L"文本向量", 17'082'730 },
+        { L"ocr_det", L"PP-OCRv4 检测", L"OCR", 4'745'517 },
+        { L"ocr_rec", L"PP-OCRv4 识别", L"OCR", 10'857'958 },
+        { L"ocr_cls", L"PP-OCR 方向分类", L"OCR", 585'532 },
+        { L"ocr_dict", L"PP-OCR 字典", L"OCR", 26'250 },
+        { L"picodet", L"PicoDet-S 概念识别", L"目标检测", 4'810'592 },
+        { L"clip_vision", L"CLIP 图像塔", L"CLIP 语义", 351'685'709 },
+        { L"clip_tokenizer", L"CLIP 多语言分词器", L"CLIP 语义", 1'961'847 },
+        { L"clip_text", L"CLIP 多语言文本塔", L"CLIP 语义", 135'336'307 },
+        { L"clip_text_dense", L"CLIP 文本投影层", L"CLIP 语义", 1'572'984 },
+        { L"vlm_q4", L"Qwen3.5-0.8B Q4_K_M", L"图片/视频描述", 532'517'120 },
+        { L"vlm_q8", L"Qwen3.5-0.8B Q8_0", L"图片/视频描述", 811'843'840 },
+        { L"vlm_mmproj", L"VLM 视觉投影 (F16)", L"图片/视频描述", 204'987'232 },
+        { L"silero", L"Silero VAD", L"语音识别", 2'243'022 },
+        { L"dolphin_model", L"Dolphin 多语言语音模型", L"语音识别", 103'729'802 },
+        { L"dolphin_tokens", L"Dolphin 词表", L"语音识别", 504'662 },
+    };
+
+    inline constexpr std::size_t ModelDownloadArtifactCount =
+        sizeof(ModelDownloadArtifacts) / sizeof(ModelDownloadArtifacts[0]);
+
+    inline constexpr ModelDownloadArtifact const* FindDownloadArtifact(
+        std::wstring_view id) noexcept
+    {
+        // Bounded: the catalog is a fixed array, so this loop cannot grow with
+        // user input.
+        for (std::size_t index = 0; index < ModelDownloadArtifactCount; ++index) {
+            if (id == ModelDownloadArtifacts[index].id) {
+                return &ModelDownloadArtifacts[index];
+            }
+        }
+        return nullptr;
+    }
+
+    inline std::wstring DownloadArtifactName(std::wstring_view id)
+    {
+        if (ModelDownloadArtifact const* artifact = FindDownloadArtifact(id); artifact != nullptr) {
+            return artifact->display;
+        }
+        // An id this build does not know is still shown verbatim: the daemon is
+        // allowed to add a catalog entry before the GUI catches up, and a blank
+        // row would look like a download that silently vanished.
+        return std::wstring{ id };
+    }
+
+    // ASCII-space trim.  The template grammar is ASCII; non-ASCII whitespace is
+    // left untouched rather than guessed at.
+    inline std::wstring TrimAsciiSpace(std::wstring_view value)
+    {
+        std::size_t begin = 0;
+        while (begin < value.size() && (value[begin] == L' ' || value[begin] == L'\t'
+            || value[begin] == L'\r' || value[begin] == L'\n')) {
+            ++begin;
+        }
+        std::size_t end = value.size();
+        while (end > begin && (value[end - 1] == L' ' || value[end - 1] == L'\t'
+            || value[end - 1] == L'\r' || value[end - 1] == L'\n')) {
+            --end;
+        }
+        return std::wstring{ value.substr(begin, end - begin) };
+    }
+
+    enum class MirrorTemplateVerdict
+    {
+        Ok,
+        TooLong,
+        NotHttp,
+        MissingPlaceholder,
+        DuplicatePlaceholder,
+        UnclosedPlaceholder,
+        UnknownPlaceholder,
+    };
+
+    inline std::size_t CountOccurrences(std::wstring_view haystack, std::wstring_view needle) noexcept
+    {
+        if (needle.empty() || needle.size() > haystack.size()) {
+            return 0;
+        }
+        std::size_t count = 0;
+        std::size_t position = 0;
+        while ((position = haystack.find(needle, position)) != std::wstring_view::npos) {
+            ++count;
+            position += needle.size();
+        }
+        return count;
+    }
+
+    // ps_model::catalog::validate_template measures str::len(), which is UTF-8 bytes.
+    // A wide string is not that, so count bytes here: the panel must accept exactly the
+    // templates the daemon accepts, including the 512 limit for non-ASCII text.
+    inline std::size_t Utf8ByteLength(std::wstring_view text) noexcept
+    {
+        std::size_t bytes = 0;
+        for (std::size_t index = 0; index < text.size(); ++index) {
+            const std::uint32_t unit = static_cast<std::uint32_t>(text[index]);
+            if (unit < 0x80u) {
+                ++bytes;
+            }
+            else if (unit < 0x800u) {
+                bytes += 2;
+            }
+            else if (unit >= 0xD800u && unit <= 0xDBFFu && index + 1 < text.size()
+                && text[index + 1] >= 0xDC00 && text[index + 1] <= 0xDFFF) {
+                // A UTF-16 surrogate pair encodes one four-byte code point.
+                bytes += 4;
+                ++index;
+            }
+            else {
+                bytes += 3;
+            }
+        }
+        return bytes;
+    }
+
+    // Mirrors ps_model::catalog::validate_template exactly (same checks, same
+    // order) so the GUI cannot accept a template the daemon rejects.
+    inline MirrorTemplateVerdict ValidateMirrorTemplate(std::wstring_view templateText) noexcept
+    {
+        if (Utf8ByteLength(templateText) > MaxMirrorTemplateChars) {
+            return MirrorTemplateVerdict::TooLong;
+        }
+        const bool http = templateText.starts_with(L"https://")
+            || templateText.starts_with(L"http://");
+        if (!http) {
+            return MirrorTemplateVerdict::NotHttp;
+        }
+        constexpr std::wstring_view placeholders[] = { L"{repo}", L"{revision}", L"{path}" };
+        for (std::wstring_view placeholder : placeholders) {
+            const std::size_t count = CountOccurrences(templateText, placeholder);
+            if (count == 0) {
+                return MirrorTemplateVerdict::MissingPlaceholder;
+            }
+            if (count > 1) {
+                return MirrorTemplateVerdict::DuplicatePlaceholder;
+            }
+        }
+        // Walk every brace pair.  The three required placeholders are already
+        // known present exactly once, so anything left is either unknown or
+        // unterminated.
+        std::size_t position = 0;
+        while (true) {
+            const std::size_t start = templateText.find(L'{', position);
+            if (start == std::wstring_view::npos) {
+                break;
+            }
+            const std::size_t end = templateText.find(L'}', start + 1);
+            if (end == std::wstring_view::npos) {
+                return MirrorTemplateVerdict::UnclosedPlaceholder;
+            }
+            const std::wstring_view name = templateText.substr(start + 1, end - start - 1);
+            if (name != L"repo" && name != L"revision" && name != L"path") {
+                return MirrorTemplateVerdict::UnknownPlaceholder;
+            }
+            position = end + 1;
+        }
+        return MirrorTemplateVerdict::Ok;
+    }
+
+    inline wchar_t const* MirrorTemplateMessage(MirrorTemplateVerdict verdict) noexcept
+    {
+        switch (verdict) {
+        case MirrorTemplateVerdict::Ok:
+            return L"";
+        case MirrorTemplateVerdict::TooLong:
+            return L"镜像模板超过 512 个字符，没有保存。";
+        case MirrorTemplateVerdict::NotHttp:
+            return L"镜像模板必须以 http:// 或 https:// 开头。";
+        case MirrorTemplateVerdict::MissingPlaceholder:
+            return L"镜像模板必须包含 {repo}、{revision}、{path} 三个占位符。";
+        case MirrorTemplateVerdict::DuplicatePlaceholder:
+            return L"镜像模板的占位符不能重复。";
+        case MirrorTemplateVerdict::UnclosedPlaceholder:
+            return L"镜像模板的占位符未闭合。";
+        case MirrorTemplateVerdict::UnknownPlaceholder:
+            return L"镜像模板包含未知占位符。";
+        }
+        return L"镜像模板无效。";
+    }
+
+    // messages.rs ModelDownloadState, declaration order preserved because the
+    // wire carries the postcard ordinal rather than a name.
+    enum class DownloadState
+    {
+        Queued,
+        Downloading,
+        Verifying,
+        Done,
+        Failed,
+        Cancelled,
+    };
+
+    inline constexpr std::optional<DownloadState> DownloadStateFromOrdinal(
+        std::uint8_t ordinal) noexcept
+    {
+        switch (ordinal) {
+        case 0:
+            return DownloadState::Queued;
+        case 1:
+            return DownloadState::Downloading;
+        case 2:
+            return DownloadState::Verifying;
+        case 3:
+            return DownloadState::Done;
+        case 4:
+            return DownloadState::Failed;
+        case 5:
+            return DownloadState::Cancelled;
+        default:
+            return std::nullopt;
+        }
+    }
+
+    inline constexpr bool IsDownloadActive(DownloadState state) noexcept
+    {
+        return state == DownloadState::Queued || state == DownloadState::Downloading
+            || state == DownloadState::Verifying;
+    }
+
+    inline constexpr wchar_t const* DownloadStateText(DownloadState state) noexcept
+    {
+        switch (state) {
+        case DownloadState::Queued:
+            return L"排队";
+        case DownloadState::Downloading:
+            return L"下载中";
+        case DownloadState::Verifying:
+            return L"校验中";
+        case DownloadState::Done:
+            return L"已就绪";
+        case DownloadState::Failed:
+            return L"失败";
+        case DownloadState::Cancelled:
+            return L"已取消";
+        }
+        return L"未知";
+    }
+
+    // One row as the panel needs it, independent of the IPC projection so
+    // LogicProbe can build rows without a client.
+    struct ModelDownloadRow
+    {
+        std::wstring id;
+        DownloadState state{ DownloadState::Queued };
+        std::uint64_t done{};
+        std::uint64_t total{};
+        std::uint64_t resumeBytes{};
+        std::wstring message;
+    };
+
+    // Permille rather than percent keeps the arithmetic integer-only and
+    // bounded; callers that want percent divide by 10.
+    inline constexpr std::uint32_t ProgressPermille(std::uint64_t done,
+        std::uint64_t total) noexcept
+    {
+        if (total == 0) {
+            return 0;
+        }
+        if (done >= total) {
+            return 1000;
+        }
+        // `(done % total) * 1000` only fits while total <= u64::MAX / 1000.  Rows
+        // arrive over IPC, so an oversized total must not wrap the product; fold both
+        // operands into the safe range.  Relative error is below 2^-32, far inside
+        // what a progress display can show.
+        if (total > (std::numeric_limits<std::uint64_t>::max)() / 1000u) {
+            return ProgressPermille(done >> 32u, total >> 32u);
+        }
+        // done < total, and done < 2^64; the split keeps the product in range.
+        const std::uint64_t whole = (done / total) * 1000;
+        const std::uint64_t remainder = ((done % total) * 1000) / total;
+        const std::uint64_t permille = whole + remainder;
+        return static_cast<std::uint32_t>(permille > 1000 ? 1000 : permille);
+    }
+
+    inline std::wstring FormatBytes(std::uint64_t bytes)
+    {
+        constexpr std::uint64_t KiB = 1024;
+        constexpr std::uint64_t MiB = KiB * 1024;
+        constexpr std::uint64_t GiB = MiB * 1024;
+        auto tenths = [](std::uint64_t value, std::uint64_t unit) -> std::wstring
+        {
+            const std::uint64_t whole = value / unit;
+            const std::uint64_t tenth = ((value % unit) * 10) / unit;
+            return std::to_wstring(whole) + L"." + std::to_wstring(tenth);
+        };
+        if (bytes >= GiB) {
+            return tenths(bytes, GiB) + L" GB";
+        }
+        if (bytes >= MiB) {
+            return tenths(bytes, MiB) + L" MB";
+        }
+        if (bytes >= KiB) {
+            return tenths(bytes, KiB) + L" KB";
+        }
+        return std::to_wstring(bytes) + L" B";
+    }
+
+    inline std::wstring FormatDownloadRow(ModelDownloadRow const& row)
+    {
+        std::wstring text = DownloadArtifactName(row.id);
+        if (ModelDownloadArtifact const* artifact = FindDownloadArtifact(row.id);
+            artifact != nullptr) {
+            text += L" · ";
+            text += artifact->lane;
+        }
+        std::uint64_t size = row.total;
+        if (size == 0) {
+            if (ModelDownloadArtifact const* artifact = FindDownloadArtifact(row.id);
+                artifact != nullptr) {
+                size = artifact->expectedBytes;
+            }
+        }
+        if (size != 0) {
+            text += L" · ";
+            text += FormatBytes(size);
+        }
+        if (row.state == DownloadState::Downloading || row.state == DownloadState::Verifying) {
+            text += L" · ";
+            text += std::to_wstring(ProgressPermille(row.done, size) / 10);
+            text += L"%";
+        }
+        text += L" · ";
+        text += DownloadStateText(row.state);
+        if (row.resumeBytes != 0 && IsDownloadActive(row.state)) {
+            text += L" · 复用 ";
+            text += FormatBytes(row.resumeBytes);
+        }
+        if (!row.message.empty()) {
+            text += L" · ";
+            text += row.message;
+        }
+        return text;
+    }
+
+    struct DownloadSummary
+    {
+        std::size_t total{};
+        std::size_t ready{};
+        std::size_t active{};
+        std::size_t failed{};
+    };
+
+    inline DownloadSummary SummariseDownloads(std::vector<ModelDownloadRow> const& rows) noexcept
+    {
+        DownloadSummary summary;
+        summary.total = rows.size();
+        for (ModelDownloadRow const& row : rows) {
+            if (row.state == DownloadState::Done) {
+                ++summary.ready;
+            }
+            else if (IsDownloadActive(row.state)) {
+                ++summary.active;
+            }
+            else if (row.state == DownloadState::Failed) {
+                ++summary.failed;
+            }
+        }
+        return summary;
+    }
+
+    inline std::wstring FormatDownloadSummary(std::vector<ModelDownloadRow> const& rows)
+    {
+        if (rows.empty()) {
+            return L"尚未读取下载状态";
+        }
+        const DownloadSummary summary = SummariseDownloads(rows);
+        std::wstring text = L"已就绪 " + std::to_wstring(summary.ready) + L"/"
+            + std::to_wstring(summary.total);
+        if (summary.active != 0) {
+            text += L" · 进行中 " + std::to_wstring(summary.active);
+        }
+        if (summary.failed != 0) {
+            text += L" · 失败 " + std::to_wstring(summary.failed);
+        }
+        return text;
+    }
+}
