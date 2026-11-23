@@ -258,8 +258,11 @@ poll_interval_secs = 300
 
 # Pinned so a UAT run is judged against one fixed retrieval threshold and a
 # later change to the compiled-in default cannot silently move the goalposts.
+# 0.60 is the multilingual-e5-small provisional floor: e5 cosine scores sit on
+# a different distribution than BGE-zh, so the old 0.55 was re-standardised in
+# the same change that switched the text embedding model (ADR-MODEL-006).
 [search]
-vector_min_similarity = 0.55
+vector_min_similarity = 0.60
 clip_min_similarity = 0.3
 "@
 [System.IO.File]::WriteAllText(

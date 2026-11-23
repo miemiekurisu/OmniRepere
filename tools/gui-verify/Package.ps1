@@ -147,7 +147,7 @@ watch = "journal"
 poll_interval_secs = 300
 
 [search]
-vector_min_similarity = 0.55
+vector_min_similarity = 0.60
 clip_min_similarity = 0.3
 "@
     [System.IO.File]::WriteAllText(
