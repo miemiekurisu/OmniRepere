@@ -85,6 +85,12 @@ pub struct Signals {
     pub on_battery: Option<bool>,
     /// Available RAM bytes; `None` = unknown.
     pub mem_available: Option<u64>,
+    /// Commit headroom in bytes: how much more virtual memory the system
+    /// (or this process, whichever is smaller) can still commit. This is
+    /// the signal that actually predicts `bad_alloc` aborts -- physical
+    /// `mem_available` can look healthy while the commit limit is
+    /// exhausted by the page file. `None` = platform cannot answer.
+    pub commit_available: Option<u64>,
     /// `Some(true)` when the Shell reports fullscreen/presentation/locked
     /// use; `None` = platform cannot answer.
     pub user_uninterruptible: Option<bool>,
@@ -101,6 +107,7 @@ impl Signals {
             cpu_pressure: CpuPressure::Unknown,
             on_battery: None,
             mem_available: None,
+            commit_available: None,
             user_uninterruptible: None,
             foreground_queries: 0,
         }
@@ -318,13 +325,22 @@ impl CpuHysteresis {
 /// Below this much available RAM the machine is under pressure → Eco.
 pub const MEM_PRESSURE_MIN_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Below this much commit headroom the machine is one allocation away from
+/// `bad_alloc`. Physical RAM can still look healthy while the commit limit is
+/// exhausted by the page file, so this is the signal that has to stop
+/// background work: measured 2026-11-23, `personal-indexd` aborted
+/// (`0xC0000409`) four times with ONNX reporting `bad allocation` at 1.8 GiB
+/// of commit headroom while 63.6 GiB of RAM existed.
+pub const MEM_COMMIT_MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Suggests the effective mode from signals. `user_override` wins over
 /// everything; `Aggressive` is only ever reachable through it. The auto
 /// tier starts at Balanced and downgrades to Eco on: a user who cannot be
 /// interrupted (busy / presentation / fullscreen), discharging battery,
 /// sustained CPU pressure (`CpuPressure::High`, latched by
-/// [`CpuHysteresis`] — never a single sample), or available memory under
-/// `MEM_PRESSURE_MIN_BYTES`. An absent user and unknown signals never
+/// [`CpuHysteresis`] — never a single sample), available memory under
+/// `MEM_PRESSURE_MIN_BYTES`, or commit headroom under
+/// `MEM_COMMIT_MIN_BYTES`. An absent user and unknown signals never
 /// downgrade.
 #[must_use]
 pub fn effective_mode(user_override: Option<GovernorMode>, signals: &Signals) -> GovernorMode {
@@ -338,6 +354,9 @@ pub fn effective_mode(user_override: Option<GovernorMode>, signals: &Signals) ->
         || signals
             .mem_available
             .is_some_and(|mem| mem < MEM_PRESSURE_MIN_BYTES)
+        || signals
+            .commit_available
+            .is_some_and(|commit| commit < MEM_COMMIT_MIN_BYTES)
     {
         mode = GovernorMode::Eco;
     }
@@ -361,6 +380,19 @@ pub fn effective_mode(user_override: Option<GovernorMode>, signals: &Signals) ->
 pub fn decide(mode: GovernorMode, signals: &Signals, pool: Pool) -> Decision {
     if pool == Pool::Query {
         return Decision::Run;
+    }
+    // Hard safety gate, deliberately ahead of the mode matrix and immune to
+    // the user's Aggressive override: when the machine cannot commit another
+    // couple of GiB, starting an ONNX session is how the process aborts
+    // instead of waiting. Background pools park (their work stays queued and
+    // durable); the watcher pump keeps draining its bounded queue and the
+    // query pool is untouched, so search stays live at zero commit cost.
+    if pool != Pool::IO
+        && signals
+            .commit_available
+            .is_some_and(|commit| commit < MEM_COMMIT_MIN_BYTES)
+    {
+        return Decision::Defer;
     }
     if mode != GovernorMode::Aggressive && signals.foreground_queries > 0 {
         return Decision::Defer;
@@ -460,6 +492,26 @@ mod imp {
         None
     }
 
+    /// Commit headroom in bytes from /proc/meminfo: `CommitLimit - Committed_AS`.
+    pub fn read_commit_available() -> Option<u64> {
+        read_commit_available_from(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+
+    /// Pure core (testable): parse the two commit fields (reported in KiB).
+    /// Either field absent or malformed → unknown, never a guess.
+    pub(crate) fn read_commit_available_from(text: &str) -> Option<u64> {
+        let mut limit_kib: Option<u64> = None;
+        let mut committed_kib: Option<u64> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("CommitLimit:") {
+                limit_kib = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            } else if let Some(rest) = line.strip_prefix("Committed_AS:") {
+                committed_kib = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            }
+        }
+        limit_kib?.saturating_sub(committed_kib?).checked_mul(1024)
+    }
+
     /// Auxiliary priority (§49.4): nice +5 on the CALLING thread (Linux
     /// setpriority targets the tid). Unprivileged may only lower priority
     /// (increase nice) — that is all we ever do, so failure keeps the
@@ -519,6 +571,31 @@ mod imp {
         // SAFETY: FFI out-parameter with dwLength preset per MSDN contract.
         let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
         (ok != 0).then_some(mem.ullAvailPhys)
+    }
+
+    /// Commit headroom in bytes via GlobalMemoryStatusEx.
+    ///
+    /// MSDN defines `ullAvailPageFile` as the commit limit minus the
+    /// committed total, for whichever is smaller between the system and the
+    /// current process — exactly the headroom whose exhaustion turns a normal
+    /// allocation into `handle_alloc_error` + abort. The same struct fill is
+    /// reused, so this costs one FFI call per sample window.
+    pub fn read_commit_available() -> Option<u64> {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            dwMemoryLoad: 0,
+            ullTotalPhys: 0,
+            ullAvailPhys: 0,
+            ullTotalPageFile: 0,
+            ullAvailPageFile: 0,
+            ullTotalVirtual: 0,
+            ullAvailVirtual: 0,
+            ullAvailExtendedVirtual: 0,
+        };
+        // SAFETY: FFI out-parameter with dwLength preset per MSDN contract.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+        (ok != 0).then_some(mem.ullAvailPageFile)
     }
 
     /// Auxiliary priority: BELOW_NORMAL on the calling thread.
@@ -697,6 +774,13 @@ mod imp {
         pages.checked_mul(page)
     }
 
+    /// macOS has no cheap equivalent of a commit limit (its "commitment" is
+    /// swap-backed and reported per-process); unknown is the honest answer and
+    /// keeps the auto tier at Balanced.
+    pub fn read_commit_available() -> Option<u64> {
+        None
+    }
+
     /// Auxiliary priority: QoS UTILITY on the calling thread. The call
     /// only ever lowers this thread's own tier (unprivileged, reversible),
     /// so failure keeps the thread at its current tier and returns false.
@@ -719,12 +803,16 @@ mod imp {
         None
     }
 
+    pub fn read_commit_available() -> Option<u64> {
+        None
+    }
+
     pub fn lower_thread_priority() -> bool {
         false
     }
 }
 
-pub use imp::{lower_thread_priority, read_mem_available, read_on_battery};
+pub use imp::{lower_thread_priority, read_commit_available, read_mem_available, read_on_battery};
 
 #[cfg(target_os = "windows")]
 mod fullscreen_imp {
@@ -973,6 +1061,83 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// Process-wide decode budget (OOM elimination).
+// ---------------------------------------------------------------------------
+//
+// Per-call admission alone does NOT bound the process: two lanes can read the
+// same commit snapshot, each prove its own `need`, and then consume twice the
+// proven headroom. The ledger charges every in-flight decode so the aggregate
+// is the quantity compared against the OS reading, and the reserve is what
+// stays untouched for everything outside this process.
+
+/// Outstanding decode bytes charged to the process-wide ledger.
+///
+/// A mutex, not an atomic CAS loop: decodes start a few times per second, so
+/// the lock is free, and every branch stays deterministically testable.
+static DECODE_INFLIGHT: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// Commit headroom that must remain after *every* in-flight decode combined.
+pub const DECODE_BUDGET_RESERVE: u64 = 512 * 1024 * 1024;
+
+/// One admitted decode's charge. Dropping it returns the bytes to the ledger.
+#[derive(Debug)]
+pub struct DecodeBudgetGuard {
+    bytes: u64,
+}
+
+impl DecodeBudgetGuard {
+    /// Bytes kept charged while the decode is in flight.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for DecodeBudgetGuard {
+    fn drop(&mut self) {
+        let mut ledger = DECODE_INFLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ledger = ledger.saturating_sub(self.bytes);
+    }
+}
+
+/// Bytes currently charged by in-flight decodes (diagnostics + tests).
+#[must_use]
+pub fn decode_bytes_inflight() -> u64 {
+    *DECODE_INFLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Charges `need` bytes only if the aggregate of every in-flight decode would
+/// still leave [`DECODE_BUDGET_RESERVE`] untouched.
+///
+/// `commit_available == None` means the platform cannot answer; that must not
+/// disable the lane, so the charge is taken but nothing is rejected (the
+/// decode still reserves its buffer fallibly and reports a deferral on
+/// allocation failure).
+#[must_use]
+pub fn try_charge_decode_budget(
+    need: u64,
+    commit_available: Option<u64>,
+) -> Option<DecodeBudgetGuard> {
+    let mut ledger = DECODE_INFLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(available) = commit_available {
+        let aggregate = ledger
+            .saturating_add(need)
+            .saturating_add(DECODE_BUDGET_RESERVE);
+        if aggregate > available {
+            return None;
+        }
+    }
+    *ledger = ledger.saturating_add(need);
+    Some(DecodeBudgetGuard { bytes: need })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1087,6 +1252,7 @@ mod tests {
             cpu_pressure: CpuPressure::Normal,
             on_battery: Some(false),
             mem_available: Some(16 * 1024 * 1024 * 1024),
+            commit_available: Some(16 * 1024 * 1024 * 1024),
             user_uninterruptible: uninterruptible_from_signals(Some(false), || Some(true)),
             foreground_queries: 0,
         };
@@ -1137,6 +1303,7 @@ mod tests {
             cpu_pressure: CpuPressure::Normal,
             on_battery: Some(false),
             mem_available: Some(22 * 1024 * 1024 * 1024),
+            commit_available: Some(22 * 1024 * 1024 * 1024),
             user_uninterruptible: Some(false),
             foreground_queries: 0,
         };
@@ -1157,6 +1324,20 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_commit_headroom_is_readable() {
+        // Real platform path: the FFI struct fill must produce a byte count,
+        // not a sentinel. A 63.6 GiB box with a 76.8 GiB page file can never
+        // report a terabyte of headroom, so that bound catches unit mixups.
+        let commit =
+            super::read_commit_available().expect("GlobalMemoryStatusEx answers on live Windows");
+        assert!(
+            commit < 1024 * 1024 * 1024 * 1024,
+            "commit headroom {commit} is not a plausible byte count"
+        );
+    }
+
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn unsupported_shell_states_remain_unknown() {
@@ -1173,6 +1354,7 @@ mod tests {
             cpu_pressure: CpuPressure::Unknown,
             on_battery: battery,
             mem_available: mem,
+            commit_available: None,
             user_uninterruptible: None,
             foreground_queries: fg,
         }
@@ -1254,6 +1436,74 @@ mod tests {
         assert_eq!(
             effective_mode(None, &sig(Some(1.0), Some(true), Some(0), 0)),
             GovernorMode::Eco
+        );
+    }
+
+    // ---- commit headroom: the OOM abort gate -----------------------------
+
+    fn with_commit(mut signals: Signals, commit: u64) -> Signals {
+        signals.commit_available = Some(commit);
+        signals
+    }
+
+    #[test]
+    fn commit_floor_parks_every_background_pool_but_keeps_search_live() {
+        // 2026-11-23 staging aborts: ONNX reported `bad allocation` with
+        // ~1.8 GiB of commit headroom left while 63.6 GiB of RAM existed.
+        // One byte under the floor must park parser/model/maintenance BEFORE
+        // an allocation is attempted, in every mode -- including a user
+        // Aggressive override, because this gate is safety, not preference.
+        let starved = with_commit(Signals::idle(), MEM_COMMIT_MIN_BYTES - 1);
+        for mode in [
+            GovernorMode::Paused,
+            GovernorMode::Eco,
+            GovernorMode::Balanced,
+            GovernorMode::Aggressive,
+        ] {
+            for pool in [Pool::Parser, Pool::Model, Pool::Maintenance] {
+                assert_eq!(
+                    decide(mode, &starved, pool),
+                    Decision::Defer,
+                    "{mode:?}/{pool:?}"
+                );
+            }
+            // Search and the watcher pump cost no session allocation.
+            assert_eq!(decide(mode, &starved, Pool::Query), Decision::Run);
+            assert_eq!(decide(mode, &starved, Pool::IO), Decision::Run);
+        }
+    }
+
+    #[test]
+    fn commit_floor_exact_and_unknown_do_not_park() {
+        // Exactly at the floor is not starvation (Boundary vs Boundary - 1).
+        let floor = with_commit(Signals::idle(), MEM_COMMIT_MIN_BYTES);
+        assert_eq!(
+            decide(GovernorMode::Balanced, &floor, Pool::Parser),
+            Decision::Run
+        );
+        assert_eq!(
+            decide(GovernorMode::Balanced, &floor, Pool::Model),
+            Decision::Run
+        );
+        // Unknown commit (macOS, old kernels) never parks: the governor only
+        // stops on evidence, it never invents pressure.
+        assert_eq!(
+            decide(GovernorMode::Balanced, &Signals::idle(), Pool::Model),
+            Decision::Run
+        );
+    }
+
+    #[test]
+    fn commit_starvation_reads_as_eco_tier() {
+        let starved = with_commit(Signals::idle(), MEM_COMMIT_MIN_BYTES - 1);
+        assert_eq!(effective_mode(None, &starved), GovernorMode::Eco);
+        let floor = with_commit(Signals::idle(), MEM_COMMIT_MIN_BYTES);
+        assert_eq!(effective_mode(None, &floor), GovernorMode::Balanced);
+        // A user override still wins for the tier readout; the pool gate is
+        // what keeps the machine safe.
+        assert_eq!(
+            effective_mode(Some(GovernorMode::Aggressive), &starved),
+            GovernorMode::Aggressive
         );
     }
 
@@ -1633,6 +1883,31 @@ mod tests {
             Some(2048 * 1024)
         );
         assert_eq!(read_mem_available_from("MemTotal: 1 kB\n"), None);
+        use super::imp::read_commit_available_from;
+        assert_eq!(
+            read_commit_available_from("CommitLimit: 4096 kB\nCommitted_AS: 1024 kB\n"),
+            Some(3072 * 1024)
+        );
+        // Boundary: commit already over the limit saturates at zero, never wraps.
+        assert_eq!(
+            read_commit_available_from("CommitLimit: 1024 kB\nCommitted_AS: 2048 kB\n"),
+            Some(0)
+        );
+        // An exact fit is zero headroom, still a definite answer.
+        assert_eq!(
+            read_commit_available_from("CommitLimit: 1024 kB\nCommitted_AS: 1024 kB\n"),
+            Some(0)
+        );
+        assert_eq!(read_commit_available_from("CommitLimit: 1024 kB\n"), None);
+        assert_eq!(read_commit_available_from("Committed_AS: 1024 kB\n"), None);
+        assert_eq!(
+            read_commit_available_from("CommitLimit: banana kB\nCommitted_AS: 1 kB\n"),
+            None
+        );
+        assert_eq!(
+            read_commit_available_from("CommitLimit: kB\nCommitted_AS: kB\n"),
+            None
+        );
         assert_eq!(read_mem_available_from("MemAvailable: banana"), None);
         // huge KiB value saturates instead of overflowing
         assert_eq!(
@@ -1982,5 +2257,115 @@ mod tests {
             ps_config::MAX_IDLE_PROBE_INTERVAL_SECS
         );
         assert_eq!(IDLE_ONLY_CPU_CEILING, ps_config::IDLE_ONLY_CPU_CEILING);
+    }
+
+    /// Serializes the ledger tests: `DECODE_INFLIGHT` is process-wide, and
+    /// these cases assert exact totals. No other test in the ps-exec binary
+    /// touches the ledger, so an empty ledger at acquisition is the honest
+    /// precondition.
+    static DECODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_decode_ledger() -> std::sync::MutexGuard<'static, ()> {
+        let guard = DECODE_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert_eq!(decode_bytes_inflight(), 0, "ledger must start drained");
+        guard
+    }
+
+    #[test]
+    fn decode_budget_reserve_boundary_is_exact() {
+        let _serial = lock_decode_ledger();
+        let need = 4 * 1024 * 1024;
+        // Boundary - 1: one byte short of leaving the reserve intact.
+        assert!(try_charge_decode_budget(need, Some(need + DECODE_BUDGET_RESERVE - 1)).is_none());
+        assert_eq!(decode_bytes_inflight(), 0, "a refusal must not charge");
+        // Boundary: exactly enough headroom.
+        let guard = try_charge_decode_budget(need, Some(need + DECODE_BUDGET_RESERVE))
+            .expect("boundary admits");
+        assert_eq!(guard.bytes(), need);
+        assert_eq!(decode_bytes_inflight(), need);
+        // Boundary + 1 adds one more byte under the aggregate.
+        let second = try_charge_decode_budget(1, Some(need + 1 + DECODE_BUDGET_RESERVE))
+            .expect("boundary+1 admits");
+        assert_eq!(decode_bytes_inflight(), need + 1);
+        drop(second);
+        drop(guard);
+        assert_eq!(decode_bytes_inflight(), 0);
+    }
+
+    #[test]
+    fn decode_budget_unknown_commit_charges_without_disabling_the_lane() {
+        let _serial = lock_decode_ledger();
+        // An unknown platform reading must never veto: it charges so the
+        // aggregate stays honest, and the decode's own fallible reservation
+        // is what reports starvation.
+        let guard = try_charge_decode_budget(1234, None).expect("unknown commit must admit");
+        assert_eq!(guard.bytes(), 1234);
+        assert_eq!(decode_bytes_inflight(), 1234);
+        drop(guard);
+        assert_eq!(decode_bytes_inflight(), 0);
+    }
+
+    #[test]
+    fn decode_budget_guard_drop_returns_every_byte() {
+        let _serial = lock_decode_ledger();
+        {
+            let _guard =
+                try_charge_decode_budget(7, Some(7 + DECODE_BUDGET_RESERVE)).expect("tiny charge");
+            assert_eq!(decode_bytes_inflight(), 7);
+        }
+        assert_eq!(decode_bytes_inflight(), 0, "drop must discharge the guard");
+    }
+
+    #[test]
+    fn decode_budget_aggregates_every_inflight_lane() {
+        let _serial = lock_decode_ledger();
+        let held = try_charge_decode_budget(64 * 1024 * 1024, Some(1 << 40))
+            .expect("first lane fits the headroom");
+        // The second lane proved the same reading on its own; adding it would
+        // eat the reserve, so the aggregate is what refuses it.
+        assert!(
+            try_charge_decode_budget(1, Some(64 * 1024 * 1024 + DECODE_BUDGET_RESERVE)).is_none()
+        );
+        assert_eq!(decode_bytes_inflight(), 64 * 1024 * 1024);
+        drop(held);
+        let second_lane =
+            try_charge_decode_budget(1, Some(64 * 1024 * 1024 + DECODE_BUDGET_RESERVE))
+                .expect("drained ledger admits the queued lane");
+        assert_eq!(decode_bytes_inflight(), 1);
+        drop(second_lane);
+        assert_eq!(decode_bytes_inflight(), 0);
+    }
+
+    #[test]
+    fn decode_budget_saturates_instead_of_wrapping() {
+        let _serial = lock_decode_ledger();
+        // A saturated aggregate is not greater than the largest possible
+        // reading, so it admits; the ledger saturates and the drop discharges.
+        let guard =
+            try_charge_decode_budget(u64::MAX, Some(u64::MAX)).expect("saturated sum admits");
+        assert_eq!(decode_bytes_inflight(), u64::MAX);
+        drop(guard);
+        assert_eq!(decode_bytes_inflight(), 0);
+    }
+
+    #[test]
+    fn decode_budget_recovers_from_a_poisoned_ledger() {
+        let _serial = lock_decode_ledger();
+        let poisoner = std::thread::spawn(|| {
+            let _held = DECODE_INFLIGHT.lock().expect("first lock is clean");
+            panic!("poison the process-wide ledger on purpose");
+        });
+        assert!(poisoner.join().is_err(), "poisoner must panic");
+        assert!(DECODE_INFLIGHT.is_poisoned());
+        // Every accessor recovers the inner value; a panicked decode must not
+        // turn the budget into a process-wide panic.
+        assert_eq!(decode_bytes_inflight(), 0);
+        let guard = try_charge_decode_budget(9, Some(9 + DECODE_BUDGET_RESERVE))
+            .expect("recovered ledger still admits");
+        assert_eq!(decode_bytes_inflight(), 9);
+        drop(guard);
+        assert_eq!(decode_bytes_inflight(), 0);
     }
 }
