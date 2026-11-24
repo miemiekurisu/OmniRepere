@@ -187,7 +187,7 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
   AND 4) 许可（weights+code）可商用 + GPL-3.0 兼容，SBOM/deny 通过。
 ```
 
-**当前状态（2026-11-23）**：1) 机内代理已测（release/int8/intra=1，见 B.3；项目自有 bench 待补）；3) 384 维已落地；4) MIT weights+code 已入目录；**2) 待 E2E 判定集（全新安装 + 真实索引）**。
+**当前状态（2026-11-24 复核）**：1) **已满足**——项目自有 release/int8/intra=1 bench 实测 e2e p95 133.75 ms ≪ 800 ms（C2 / C4）；3) 384 维已落地；4) **MIT weights+code 已入目录，SBOM 365 组件 0 无许可、deny 全绿**；**2) 待 E2E 判定集（全新安装 + 真实索引）**。
 
 ---
 
@@ -206,13 +206,13 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 [x] 文本 embedder 选定 e5-small（384 维），ONNX int8 接入；`TextEmbedder` trait 不变（`c67c439`）
 [x] 文本 FlatStore dim 512→384：不迁移，删除旧 `vectors.bin` 后全量重嵌；image 向量不动；旧库 warn-and-continue 已记录（C2.1）
 [x] VECTOR_MIN_SIMILARITY 统一为 0.60（`41f265e`）；**用 e5 新模型重标：待 E2E 判定集**
-[~] ps-model CPU benchmark：机内代理已测（B.3）；**项目自有 release/int8 bench：待补**
+[x] ps-model CPU benchmark：`crates/ps-model/benches/embed_cpu_bench.rs`（release / int8 / `intra=1`，`harness = false`，零新增依赖，扫描走真实 `ps_vectors::FlatStore` 流式路径）实测 2026-11-24 本机：`embed_query` p50 **4.76** / p95 **6.13** ms；FlatExact 10 万×384d 扫描 p50 **116.15** / p95 **130.19** ms；**embed+scan 端到端 p50 115.83 / p95 133.75 ms ≪ 800 ms 预算**（命令见 C4）
 [~] 判定集：中文回退 + 英文/多语改善；**待 E2E 实测（C2.1 记录）**
 [x] MatchEvidence.highlight_spans additive（IPC v40）+ GUI 优先用服务端 spans（`4309d18`）
 [x] SearchHit.similar additive（IPC v40；simhash 查表，不进 800ms 热路径）
 [x] A5 测试缺口补齐（繁简/全半角/假名·谚文恒等/长CJK 边界/emoji；双后端 contract）
-[~] MODEL_BOM/THIRD_PARTY/SBOM/deny：e5-small 条目已加（MIT）；**deny/SBOM 全量复核：待发布门**
-[~] ps-text/ps-search/ps-engine/ps-ipc：模块测试已绿；**clippy -D warnings / fmt / llvm-cov 100%：待本次发布门执行**
+[x] MODEL_BOM/THIRD_PARTY/SBOM/deny：e5-small 条目已加（MIT）；`cargo deny --offline check` advisories/bans/licenses/sources 全绿；SBOM 已生成 `_tmp/sbom/omni-daemon-sbom.json`（CycloneDX 1.3，365 组件，**0 个无许可**；生成命令见 C4）
+[~] ps-text/ps-search/ps-engine/ps-ipc：模块测试已绿；`cargo fmt --all -- --check` 通过、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；**llvm-cov 100% 仍待执行（剩余发布门项）**
 [x] 语义仍为补充平面；GUI/IPC 零回归；_tmp 之外无临时产物，删 _tmp 可重建
 ```
 
@@ -235,6 +235,7 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 - 站点选择 ModelScope（推荐）或 HuggingFace 自定义镜像模板；模板语法与 `ps_model::catalog::validate_template` 1:1 一致（UTF-8 字节上限 512，占位符 `{repo}`/`{revision}`/`{path}`）。
 - 单 worker、队列上限 64、最多 3 次尝试、SHA-256 + 尺寸校验、`.part` 续传；已安装 artifact 直接 Done。
 - 17 个可下载 artifact 与 `catalog.rs::ARTIFACTS` 同序；`llama_cpp` 作为随包运行时不计入下载列表，MIT 版权声明随制品分发。
+- **交互待改（仅记录，未实现）**：下载页须内置 ModelScope/HuggingFace 基础地址、站点选择 + 自定义镜像 URL、按钮即进度条；先按 macOS `omlx`/Ollama 的下载交互取经再改。见 `documents/audit/KNOWN_ISSUES.md` **KI-2026-11-24-01**。
 
 ## C3. 复查锚点（只读）
 - 词法/归一化：`crates/ps-search/src/memory_backend.rs:46/52/64/114/696`、`tantivy_backend.rs:276/335/348/478/569/784/801`、`backend.rs`(`fuzzy_eligible`)。
@@ -243,9 +244,62 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 - 高亮/相似：`apps/ps-gui-native/insights/SearchMatchHighlight.h`、`MainWindow.cpp:1103`、`crates/ps-ipc/src/messages.rs`、`crates/ps-engine/src/identity.rs`、`segmentmap.rs`。
 
 ## C4. 证据来源
-- **CPU 实测**（本机，2026-11-23）：`_tmp/scripts/embed_cpu_bench.py`；模型 `_tmp/models/onnx_model_quantized.onnx`(现状 BGE int8)、`_tmp/downloads/e5small/model_quantized.onnx`(e5-small int8)。
+- **项目自有 bench**（本机，2026-11-24，release/int8/intra=1）：
+  `PS_BENCH_RUN=1 cargo bench -p ps-model --bench embed_cpu_bench`（`PS_BENCH_VECTORS` 默认 100000；输出 p50/p95，超过 `PS_BENCH_MAX_P95_MS`(800) 即非零退出）。
+- **CPU 实测**（本机，2026-11-23，Python 代理）：`_tmp/scripts/embed_cpu_bench.py`；模型 `_tmp/models/onnx_model_quantized.onnx`(现状 BGE int8)、`_tmp/downloads/e5small/model_quantized.onnx`(e5-small int8)。
 - **质量官方卡**（2026-11-22 抓取）：`huggingface.co/BAAI/bge-small-zh-v1.5`（C-MTEB 表 + MTEB 英文表）、`huggingface.co/intfloat/multilingual-e5-small`（Mr.TyDi 表）、`huggingface.co/Alibaba-NLP/gte-multilingual-base`、`huggingface.co/Snowflake/snowflake-arctic-embed-m-v2.0`（对照表）、`huggingface.co/minishlab/potion-multilingual-128M`。
 
 **落地复验**：`cargo test -p ps-search -p ps-engine -p ps-ipc`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all -- --check`、`cargo llvm-cov … --fail-under-lines 100`；生成数据→`_tmp/`。
+
+---
+
+# Part D — OOM / 内存边界证据（2026-11-24 逐行复核）
+
+> 强制原则（用户指令）：**不是"拦住 OOM"，而是不允许 OOM 存在。** 每一项分配必须能证明有界——常量上限、受限输入、或可失败预留（`try_reserve*` 且映射为 `ResourceLimit`）。仅"准入检查"不算证明。
+
+## D1. 已修复的真实 OOM 路径
+
+| 路径 | 缺陷（根因） | 修复 | 证据 |
+|---|---|---|---|
+| JPEG 整图解码 | `DynamicImage::from_decoder` 内 `vec![0; total]` 不可失败；2448×2448×3 = 17,978,112 B 处 abort `0xc0000409` | 解码前准入 + 进程级 `DECODE_INFLIGHT` 预算账本（`ps-exec`）；JPEG `read_to_end` 的 `OutOfMemory` 归类为可重试 `ResourceLimit` | `crates/ps-media/src/photo.rs`、`crates/ps-exec/src/governor.rs`；测试 `payload_read_out_of_memory_is_a_retryable_resource_limit` |
+| 扩展 XMP APP1 | 声明 `total_size = u32::MAX` 诱导二次整段缓冲复制（重复计入解码预算） | vendored `zune-jpeg` 补丁：仅 `peek` 16 B 头后 `skip(length)`，零分配；`reassemble_extended_xmp()` 提前返回 | `third_party/zune-jpeg-0.5.15/src/headers.rs`、`OMNIREPERE_PATCH.md`；测试 `extended_xmp_declared_size_cannot_drive_the_decode_budget` |
+| OCR det 预处理 | 2000 px 上限 → 97 MiB 卷积缓冲 | `DET_MAX_SIDE = 1280`（≈39 MiB） | `crates/ps-model/src/ocr.rs:663` |
+| 视频关键帧 / 扫描 PDF | 无上限整帧解码 | `FRAME_JPEG_MAX_BYTES=512 KiB`、`FRAME_JPEG_MAX_SIDE=1024`、`FRAMES_OUTPUT_CAP=4 MiB`、`VIDEO_FRAMES_MAX=8`、`PDF_MAX_PAGES=512`、`PDF_IMAGE_BUDGET_BYTES=16 MiB` | `crates/ps-media/src/frames.rs:17/20/23`、PDF 适配器 |
+| engine-state 重放 | `read_to_end` 无界 | 流式 `PUMP_CHUNK=64 KiB` + `MAX_RECORD_BYTES=16 MiB` 格式上限 | `crates/ps-engine-state/src/journal.rs:35/176/237` |
+| embed / CLIP / OCR 批缓冲 | `vec![0f32; ...]` 不可失败 | 全部 `try_reserve_exact` / `try_zeroed_f32`，失败返回 `ResourceLimit` | `ps-model/src/lib.rs:41/48`、`clip.rs`、`resample.rs:72/109`、`ocr.rs:245-315` |
+| `OCR_BATCH_MODE` | 绕过 `ResourceGovernor` | 通道删除 | engine/daemon 配置 |
+| 整图 OCR 通道复制 | 多份 RGB→CHW 副本 | 合并为 `rgb_to_chw_bgr` 单次转换 | `ps-model/src/ocr.rs` |
+
+## D2. 复核结论：已有界，不改代码（含"Superseded"更正）
+
+| 位置 | 分配 | 上界 | 结论 |
+|---|---|---|---|
+| `ps-model/src/resample.rs:218` | `with_capacity(w*h*3)` | 仅测试用 `fn frame`（`#[cfg(test)]`） | 非生产路径 |
+| `ps-model/src/resample.rs:246` | `vec![0f32; 3*plane]` | **测试数值 oracle** `legacy_chw`，`#[cfg(test)]` | **原"生产路径需改"的注记已被本复核取代（Superseded）** |
+| `ps-model/src/resample.rs:381` | `vec![0u8]` | 测试用 | 非生产路径 |
+| `ps-model/src/clip.rs:186` / `:222` | `with_capacity(texts.len())` / `(bs)` | ≤ `MAX_CLIP_TEXT_BATCH = 16`（`clip.rs:32`） | 有界 |
+| `ps-model/src/clip.rs:299/356` | `with_capacity`/`vec!` | 测试模块内 | 非生产路径 |
+| `ps-model/src/lib.rs:306` | `with_capacity(bs)` | ≤ `MAX_EMBED_BATCH = 32`（`lib.rs:61`） | 有界 |
+| `ps-model/src/lib.rs:311` | 逐行 mask `collect` | 单行 ≤ `MAX_SEQ_LEN = 512` | 有界 |
+| `ps-media/src/photo.rs:237` | `vec![0u8; IMAGE_HEAD_BYTES]` | 固定 256 KiB | 常量 |
+| `ps-media/src/photo.rs:572` | `with_capacity(count)` | ≤ `EXIF_IFD_MAX_ENTRIES = 1024`（`photo.rs:268`） | 有界 |
+| `ps-media/src/frames.rs:150-151` | `with_capacity(64 KiB)` / `vec![0u8; 64 KiB]` | 常量 | 常量 |
+| `image 0.25.10` `JpegDecoder::new` | `read_to_end` | Rust 1.98 下**可失败**；已映射为 `ResourceLimit` | 已闭环（新测试覆盖） |
+| `zune-jpeg` `mcu.rs:164/183`、`mcu_prog.rs:105/530` | 内部 MCU 缓冲 | 无 OOM 错误变体 → 由**准入**保证（12 B/px 最坏模型 + 512 MiB 提交预留） | 有界（记录为设计约束） |
+
+**禁止事项**：不得调用 `zune_jpeg::JpegDecoder::decode()`（`decoder.rs:218` `vec![0; size]` 不可失败）；全仓当前 **0 处调用点**。
+
+## D3. 解码预算模型（准入参数）
+
+```
+need = pixels × PHOTO_DECODE_WORST_BYTES_PER_PIXEL(12) + PHOTO_DECODE_FIXED_OVERHEAD(8 MiB)
+admit ⇔ available_commit ≥ need + PHOTO_DECODE_COMMIT_RESERVE(512 MiB)
+```
+
+外加 `PHOTO_DECODE_MAX_PIXELS = 24,000,000`、`PHOTO_DECODE_MAX_AXIS = 8,192`、`PHOTO_DECODE_MAX_JPEG_BYTES = 64 MiB`；多平面并发由 `DECODE_INFLIGHT` 账本聚合限流（单次准入 ≠ 总量有界，故必须有账本）。
+
+## D4. 结论
+
+主进程与子平面的所有解码/缓冲入口均有明确上界或可失败预留；崩溃链（commit 耗尽 → ORT bad allocation ×25 → `DynamicImage` 不可失败分配 → `0xc0000409`）已从结构上关闭。剩余未闭环项：`PhotoAnalyze → force_rescan` 的语义段解耦（功能项，见 KNOWN_ISSUES）、以及 E2E 判定集。
 
 **结束。审计项已核实并按上表落地；e5-small 已切换，当前进入 staging 全新安装 + E2E 验证阶段。**
