@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -22,6 +22,15 @@ const INDEXD_RETRY_BACKOFF: Duration = Duration::from_millis(400);
 // pair of constants keeps the worst case bounded well inside the GUI's readiness probe.
 const INDEXD_FIRST_READY_TIMEOUT: Duration = Duration::from_secs(90);
 const INDEXD_RETRY_READY_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// One child plane's captured stderr: the only place a native library explains
+/// a hard failure. Tracing writes to the plane's own rolling file, but the
+/// 2026-11-23 aborts (`0xC0000409`) came from ONNX (`bad allocation`) and from
+/// the Rust allocation-failure handler, which write only to stderr and never
+/// produce a tracing record. A plane that can log normally leaves this file
+/// empty, so the cap is generous and the truncation rule keeps it bounded to
+/// one launcher generation instead of growing across restarts.
+const CHILD_STDERR_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 fn load_config() -> anyhow::Result<Config> {
     load_config_from(std::env::args_os().skip(1))
@@ -98,6 +107,7 @@ fn spawn_sibling(
     name: &str,
     config_args: &[std::ffi::OsString],
     ingest_endpoint: &str,
+    data_dir: &std::path::Path,
 ) -> anyhow::Result<Child> {
     let mut cmd = Command::new(sibling_path(name)?);
     cmd.args(config_args)
@@ -109,7 +119,36 @@ fn spawn_sibling(
     // KI-2026-11-21-11: the packaged supervisor is started detached, so a
     // console subsystem child would open its own black window at launch.
     ps_exec::hide_console(&mut cmd);
+    // Detached means no console owns either stream: without this, a native
+    // `bad allocation` (or a Rust panic) is written to a handle nobody reads.
+    let stderr = child_stderr_file(data_dir, name)?;
+    cmd.stdout(Stdio::from(stderr.try_clone()?))
+        .stderr(Stdio::from(stderr));
     cmd.spawn().with_context(|| format!("spawn {name}"))
+}
+
+/// Opens the bounded stderr capture for one sibling plane. Appends across
+/// restarts so the newest failure survives, but truncates first when the file
+/// outgrew [`CHILD_STDERR_MAX_BYTES`], so a runaway plane cannot fill the disk.
+fn child_stderr_file(data_dir: &std::path::Path, name: &str) -> anyhow::Result<std::fs::File> {
+    let path = ps_log::log_file_path(data_dir, &format!("{name}.stderr"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create stderr log dir {}", parent.display()))?;
+    }
+    let oversized = std::fs::metadata(&path)
+        .map(|meta| meta.len() > CHILD_STDERR_MAX_BYTES)
+        .unwrap_or(false);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if oversized {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+    options
+        .open(&path)
+        .with_context(|| format!("open stderr capture {}", path.display()))
 }
 
 fn wait_for_indexd(child: &mut Child, endpoint: &str, timeout: Duration) -> anyhow::Result<()> {
@@ -290,11 +329,14 @@ fn main() -> anyhow::Result<()> {
     // agree, and a differently-configured second launcher resolves a
     // different endpoint.
     let ingest_endpoint = ps_engine::indexd_endpoint_or(&config.ipc.endpoint_name);
+    // Resolved once: the retry closure and the queryd spawn must capture the
+    // same directory the logging subscriber opened its rolling files in.
+    let data_dir = config.data.data_dir.clone();
     let mut children = ChildPair::default();
     let indexd = match start_with_retries(
         INDEXD_START_ATTEMPTS,
         INDEXD_RETRY_BACKOFF,
-        || spawn_sibling(INDEXD_NAME, &config_args, &ingest_endpoint),
+        || spawn_sibling(INDEXD_NAME, &config_args, &ingest_endpoint, &data_dir),
         |child, attempt| {
             let timeout = if attempt == 1 {
                 INDEXD_FIRST_READY_TIMEOUT
@@ -317,7 +359,7 @@ fn main() -> anyhow::Result<()> {
         }
     };
     children.insert(ProcessKind::Indexd, indexd);
-    match spawn_sibling(QUERYD_NAME, &config_args, &ingest_endpoint) {
+    match spawn_sibling(QUERYD_NAME, &config_args, &ingest_endpoint, &data_dir) {
         Ok(child) => {
             children.insert(ProcessKind::Queryd, child);
         }
@@ -399,6 +441,43 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let err = load_config_from(std::iter::once(dir)).unwrap_err();
         assert!(err.to_string().contains("load config"));
+    }
+
+    #[test]
+    fn child_stderr_capture_appends_and_truncates_only_past_the_cap() {
+        use std::io::Write as _;
+
+        let dir = tmp_dir("stderr");
+        // The data/logs directory does not exist yet: opening must create it,
+        // exactly as it does on a first launch of a packaged install.
+        let mut file = child_stderr_file(&dir, INDEXD_NAME).unwrap();
+        file.write_all(b"first\n").unwrap();
+        drop(file);
+        // A restart appends, so the newest failure keeps the earlier text.
+        let mut file = child_stderr_file(&dir, INDEXD_NAME).unwrap();
+        file.write_all(b"second\n").unwrap();
+        drop(file);
+        let path = ps_log::log_file_path(&dir, "personal-indexd.stderr");
+        assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
+
+        // Boundary: exactly at the cap is kept, one byte over is dropped.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(CHILD_STDERR_MAX_BYTES).unwrap();
+        drop(file);
+        let reopened = child_stderr_file(&dir, INDEXD_NAME).unwrap();
+        drop(reopened);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            CHILD_STDERR_MAX_BYTES
+        );
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(CHILD_STDERR_MAX_BYTES + 1).unwrap();
+        drop(file);
+        let truncated = child_stderr_file(&dir, INDEXD_NAME).unwrap();
+        drop(truncated);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), Vec::<u8>::new());
     }
 
     #[test]
