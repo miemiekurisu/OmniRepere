@@ -157,11 +157,21 @@ function Install-StagingPayload {
     }
 }
 
+# `OmniRepereNoHeap.*` are not payload: they are hard links onto `OmniRepere.*`
+# synthesised after the payload copy.  While a staged GUI runs Windows refuses
+# to unlink any hard link that points at a live image, so the pre-clean has to
+# leave them alone.  The alias step below re-verifies their bytes against the
+# freshly staged primary and still fails loudly on a stale alias, so the tree
+# can never claim to be built from code it does not contain.
+$aliasNames = @('OmniRepereNoHeap.exe', 'OmniRepereNoHeap.pri')
+$aliasPrimaries = @('OmniRepere.exe', 'OmniRepere.pri')
+
 if (Test-Path -LiteralPath $out) {
     foreach ($child in Get-ChildItem -LiteralPath $out -Force) {
         # `data` holds the index, databases and logs.  Rebuilding binaries and
         # assets must never discard the user's index, so it survives staging.
         if ($child.Name -eq 'data') { continue }
+        if ($child.Name -in $aliasNames) { continue }
         Remove-StagingEntry -Path $child.FullName
     }
 }
@@ -215,15 +225,20 @@ public static extern bool CreateHardLink(string fileName, string existingFileNam
 "@ -PassThru
 }
 
-$secondaryNames = @('OmniRepereNoHeap.exe', 'OmniRepereNoHeap.pri')
-$primaryNames = @('OmniRepere.exe', 'OmniRepere.pri')
-for ($i = 0; $i -lt $secondaryNames.Length; $i++) {
-    $link = Join-Path $out $secondaryNames[$i]
-    $primary = Join-Path $out $primaryNames[$i]
+for ($i = 0; $i -lt $aliasNames.Length; $i++) {
+    $link = Join-Path $out $aliasNames[$i]
+    $primary = Join-Path $out $aliasPrimaries[$i]
     if (-not (Test-Path -LiteralPath $primary -PathType Leaf)) {
         throw ('cannot hard link staging alias, primary missing: ' + $primary)
     }
-    if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
+    if (Test-Path -LiteralPath $link -PathType Leaf) {
+        # The pre-clean leaves a live alias in place, so re-derive it here:
+        # keeping it is only honest when it already carries the exact bytes of
+        # the freshly staged primary, otherwise it is replaced or the build
+        # stops rather than ship a GUI alias pointing at previous code.
+        if (Test-StagingPayloadIdentical -Path $link -Source $primary) { continue }
+        Remove-Item -LiteralPath $link -Force
+    }
     if (-not $nativeLink::CreateHardLink($link, $primary, [IntPtr]::Zero)) {
         throw ('failed to create staging alias ' + $link + ' (Win32 error ' +
             [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() + ')')
