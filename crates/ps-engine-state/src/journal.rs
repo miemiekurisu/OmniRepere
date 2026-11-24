@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use super::{EngineStateStore, Result, StateError};
@@ -24,6 +24,20 @@ const DELETE_SENTINEL: u32 = u32::MAX;
 const RECORD_HEADER_LEN: usize = 12;
 const WAL_INDEX_MAGIC: [u8; 4] = *b"PWI1";
 const WAL_INDEX_RECORD_LEN: usize = 16;
+
+/// Fixed streaming-replay buffer: replay I/O never scales with file size.
+const WAL_STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Per-record payload ceiling for replay. Engine-state records are metadata
+/// (identity rows, content-group member lists, small structured values); no
+/// legitimate record approaches this, so a larger declared length is refused
+/// instead of materialised.
+const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Floor for the committed-length index read ceiling. The index holds
+/// `WAL_INDEX_RECORD_LEN` bytes per commit, so a legitimate file is far
+/// smaller than twice `compact_after_bytes`.
+const WAL_INDEX_MIN_READ_CEILING: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct JournalConfig {
@@ -143,6 +157,127 @@ fn record_len(key: &[u8], value: Option<&[u8]>) -> u64 {
     (RECORD_HEADER_LEN + key.len() + value.map_or(0, <[u8]>::len)) as u64
 }
 
+/// Fallibly zeroed buffer. Replay buffers are sized from on-wire lengths, so
+/// the reservation must fail as a typed error rather than abort the process.
+fn try_zeroed_u8(len: usize) -> Result<Vec<u8>> {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
+        StateError::ResourceLimit(format!(
+            "cannot reserve {len} bytes to replay a journal record"
+        ))
+    })?;
+    buf.resize(len, 0u8);
+    Ok(buf)
+}
+
+/// Rejects a record the replay path would refuse: the writer must never emit
+/// bytes its own reader cannot replay.
+fn ensure_record_fits(len: u64) -> Result<()> {
+    if len > MAX_RECORD_BYTES {
+        return Err(StateError::ResourceLimit(format!(
+            "journal record of {len} bytes exceeds the {MAX_RECORD_BYTES}-byte format ceiling"
+        )));
+    }
+    Ok(())
+}
+
+/// Replays a record stream without ever buffering the whole artifact.
+///
+/// Peak allocation is one record buffer (bounded by [`MAX_RECORD_BYTES`]) plus
+/// the decoded key and value, independent of file size. The buffer length is
+/// the validated on-wire header length and is reserved fallibly, so neither a
+/// corrupt length nor a large-but-valid artifact can turn replay into an
+/// infallible allocator abort.
+///
+/// `limit` caps how many physical bytes may be consumed; `Some(committed_len)`
+/// replays exactly the committed prefix. Returns
+/// `(complete_record_bytes, saw_cut_tail)`.
+fn replay_stream(
+    reader: &mut impl Read,
+    limit: Option<u64>,
+    map: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+) -> Result<(u64, bool)> {
+    let mut good = 0u64;
+    loop {
+        let mut header = [0u8; RECORD_HEADER_LEN];
+        let mut filled = 0usize;
+        while filled < RECORD_HEADER_LEN {
+            let room = match limit {
+                Some(limit) => limit.saturating_sub(good.saturating_add(filled as u64)),
+                None => u64::MAX,
+            };
+            if room == 0 {
+                break;
+            }
+            let take =
+                (RECORD_HEADER_LEN - filled).min(usize::try_from(room).unwrap_or(usize::MAX));
+            let read = reader.read(&mut header[filled..filled + take])?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            return Ok((good, false));
+        }
+        if filled < RECORD_HEADER_LEN {
+            return Ok((good, true));
+        }
+        let key_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let raw_value_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+        let value_len = if raw_value_len == DELETE_SENTINEL {
+            0u64
+        } else {
+            u64::from(raw_value_len)
+        };
+        let total = (RECORD_HEADER_LEN as u64)
+            .checked_add(u64::from(key_len))
+            .and_then(|sum| sum.checked_add(value_len))
+            .ok_or_else(|| StateError::Corrupt("journal record length overflow".into()))?;
+        if total > MAX_RECORD_BYTES {
+            // `write_record_locked` refuses to emit a record above this
+            // ceiling, so a stream that declares one is not a journal this
+            // store wrote: corruption, not a resource limit.
+            return Err(StateError::Corrupt(format!(
+                "journal record declares {total} bytes, above the {MAX_RECORD_BYTES}-byte format ceiling"
+            )));
+        }
+        let total_len = usize::try_from(total).map_err(|_| {
+            StateError::ResourceLimit(format!(
+                "journal record of {total} bytes exceeds the addressable buffer size"
+            ))
+        })?;
+        let mut record = try_zeroed_u8(total_len)?;
+        record[..RECORD_HEADER_LEN].copy_from_slice(&header);
+        let mut body = RECORD_HEADER_LEN;
+        while body < record.len() {
+            let room = match limit {
+                Some(limit) => limit.saturating_sub(good.saturating_add(body as u64)),
+                None => u64::MAX,
+            };
+            if room == 0 {
+                return Ok((good, true));
+            }
+            let take = (record.len() - body).min(usize::try_from(room).unwrap_or(usize::MAX));
+            let read = reader.read(&mut record[body..body + take])?;
+            if read == 0 {
+                return Ok((good, true));
+            }
+            body += read;
+        }
+        match decode_record(&record) {
+            DecodeOutcome::Record(key, value) => {
+                map.insert(key, value);
+                good = good.checked_add(total).ok_or_else(|| {
+                    StateError::Other("journal replay byte offset overflow".into())
+                })?;
+            }
+            DecodeOutcome::CutTail => return Ok((good, true)),
+            DecodeOutcome::Corrupt(reason) => return Err(StateError::Corrupt(reason.into())),
+        }
+    }
+}
+
 fn wal_index_crc(wal_len: u64) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&WAL_INDEX_MAGIC);
@@ -171,9 +306,31 @@ fn parse_wal_index_record(record: &[u8]) -> Option<u64> {
 /// Reads the committed WAL-length index and selects the longest CRC-valid,
 /// monotonic length that still exists physically. A torn or stale tail is
 /// removed; a corrupted record between valid records is fatal.
-fn read_wal_index(path: &Path, actual_wal_len: u64) -> Result<(u64, usize)> {
+fn read_wal_index(path: &Path, actual_wal_len: u64, read_ceiling: u64) -> Result<(u64, usize)> {
+    let mut file = File::open(path)?;
+    let physical = file.metadata()?.len();
+    if physical > read_ceiling {
+        return Err(StateError::ResourceLimit(format!(
+            "journal WAL index is {physical} bytes, above the {read_ceiling}-byte ceiling"
+        )));
+    }
+    let reserve = usize::try_from(physical).map_err(|_| {
+        StateError::ResourceLimit(format!(
+            "journal WAL index of {physical} bytes exceeds the addressable buffer size"
+        ))
+    })?;
     let mut data = Vec::new();
-    File::open(path)?.read_to_end(&mut data)?;
+    data.try_reserve_exact(reserve).map_err(|_| {
+        StateError::ResourceLimit(format!(
+            "cannot reserve {physical} bytes to read the journal WAL index"
+        ))
+    })?;
+    (&mut file).take(read_ceiling).read_to_end(&mut data)?;
+    if data.len() as u64 > read_ceiling {
+        return Err(StateError::ResourceLimit(format!(
+            "journal WAL index grew past the {read_ceiling}-byte ceiling during read"
+        )));
+    }
     let mut committed = 0u64;
     let mut valid_len = 0usize;
     let mut offset = 0usize;
@@ -233,8 +390,16 @@ impl JournalState {
         let actual_wal_len = wal.metadata()?.len();
         let index_path = dir.join("state.wal.index");
         let index_exists = index_path.try_exists()?;
+        // The committed-length index holds one fixed-size record per commit and
+        // the WAL compacts at `compact_after_bytes`, so a legitimate index is
+        // far below twice that threshold. Anything larger is refused instead of
+        // read into memory.
+        let index_read_ceiling = config
+            .compact_after_bytes
+            .saturating_mul(2)
+            .max(WAL_INDEX_MIN_READ_CEILING);
         let (mut committed_len, mut valid_index_len) = if index_exists {
-            let (len, valid_len) = read_wal_index(&index_path, actual_wal_len)?;
+            let (len, valid_len) = read_wal_index(&index_path, actual_wal_len, index_read_ceiling)?;
             (len, valid_len)
         } else {
             // First open after the committed-length format was introduced:
@@ -267,7 +432,7 @@ impl JournalState {
         if actual_wal_len < committed_len {
             // Defensive: `read_wal_index` clamps this case, but keep the
             // files physically consistent if the platform metadata races.
-            let (len, valid_len) = read_wal_index(&index_path, actual_wal_len)?;
+            let (len, valid_len) = read_wal_index(&index_path, actual_wal_len, index_read_ceiling)?;
             committed_len = len;
             valid_index_len = valid_len;
             wal_index.set_len(valid_index_len as u64)?;
@@ -299,37 +464,44 @@ impl JournalState {
     }
 
     fn load_snapshot(path: &Path, map: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<()> {
-        let Ok(mut file) = File::open(path) else {
+        let Ok(file) = File::open(path) else {
             return Ok(()); // no snapshot yet
         };
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-        if data.len() < 6 {
+        let mut reader = BufReader::with_capacity(WAL_STREAM_BUFFER_BYTES, file);
+        let mut header = [0u8; 6];
+        let mut filled = 0usize;
+        while filled < header.len() {
+            let read = reader.read(&mut header[filled..])?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled < header.len() {
             return Err(StateError::Corrupt("snapshot truncated header".into()));
         }
-        if data[0..4] != SNAPSHOT_MAGIC {
+        if header[0..4] != SNAPSHOT_MAGIC {
             return Err(StateError::Corrupt("snapshot bad magic".into()));
         }
-        let version = u16::from_le_bytes([data[4], data[5]]);
+        let version = u16::from_le_bytes([header[4], header[5]]);
         if version != SNAPSHOT_FORMAT_VERSION {
             return Err(StateError::Corrupt(format!(
                 "snapshot version {version} unsupported"
             )));
         }
-        let mut cursor = &data[6..];
-        while !cursor.is_empty() {
-            match decode_record(cursor) {
-                DecodeOutcome::Record(key, value) => {
-                    let len = record_len(&key, value.as_deref()) as usize;
-                    map.insert(key, value);
-                    cursor = &cursor[len..];
-                }
-                DecodeOutcome::CutTail | DecodeOutcome::Corrupt(_) => {
-                    // A snapshot is a whole-file artifact produced by a
-                    // fsync'd rename; it is never a cut stream.
-                    return Err(StateError::Corrupt("snapshot cut or corrupt".into()));
-                }
+        let (_, cut) = match replay_stream(&mut reader, None, map) {
+            Ok(outcome) => outcome,
+            // A snapshot is a whole-file artifact, never a cut stream, so any
+            // decode failure is reported as one snapshot-corruption class.
+            Err(StateError::Corrupt(_)) => {
+                return Err(StateError::Corrupt("snapshot cut or corrupt".into()));
             }
+            Err(other) => return Err(other),
+        };
+        if cut {
+            // A snapshot is a whole-file artifact produced by a fsync'd
+            // rename; it is never a cut stream.
+            return Err(StateError::Corrupt("snapshot cut or corrupt".into()));
         }
         Ok(())
     }
@@ -338,22 +510,10 @@ impl JournalState {
     /// length, so a length overflow at the physical end remains ambiguous and
     /// is treated as a torn tail exactly as the original format did.
     fn replay_legacy_wal(path: &Path, map: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Result<u64> {
-        let mut data = Vec::new();
-        File::open(path)?.read_to_end(&mut data)?;
-        let mut cursor: &[u8] = &data;
-        let mut good = 0u64;
-        loop {
-            match decode_record(cursor) {
-                DecodeOutcome::Record(key, value) => {
-                    let len = record_len(&key, value.as_deref()) as usize;
-                    map.insert(key, value);
-                    cursor = &cursor[len..];
-                    good += len as u64;
-                }
-                DecodeOutcome::CutTail => return Ok(good),
-                DecodeOutcome::Corrupt(reason) => return Err(StateError::Corrupt(reason.into())),
-            }
-        }
+        let file = File::open(path)?;
+        let mut reader = BufReader::with_capacity(WAL_STREAM_BUFFER_BYTES, file);
+        let (good, _) = replay_stream(&mut reader, None, map)?;
+        Ok(good)
     }
 
     /// Indexed replay. Every byte up to `committed_len` is a committed record,
@@ -363,44 +523,42 @@ impl JournalState {
         committed_len: u64,
         map: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     ) -> Result<()> {
-        let mut data = Vec::new();
-        File::open(path)?
-            .take(committed_len)
-            .read_to_end(&mut data)?;
-        if u64::try_from(data.len())
-            .map_err(|_| StateError::Corrupt("WAL length overflow".into()))?
-            != committed_len
-        {
+        let file = File::open(path)?;
+        if file.metadata()?.len() < committed_len {
             return Err(StateError::Corrupt(
                 "journal WAL is shorter than its committed length".into(),
             ));
         }
-        let mut cursor: &[u8] = &data;
-        while !cursor.is_empty() {
-            match decode_record(cursor) {
-                DecodeOutcome::Record(key, value) => {
-                    let len = record_len(&key, value.as_deref()) as usize;
-                    map.insert(key, value);
-                    cursor = &cursor[len..];
-                }
-                DecodeOutcome::CutTail => {
-                    return Err(StateError::Corrupt(
-                        "journal committed WAL has a cut record".into(),
-                    ));
-                }
-                DecodeOutcome::Corrupt(reason) => {
-                    return Err(StateError::Corrupt(reason.into()));
-                }
-            }
+        let mut reader = BufReader::with_capacity(WAL_STREAM_BUFFER_BYTES, file);
+        let (good, cut) = replay_stream(&mut reader, Some(committed_len), map)?;
+        if cut {
+            return Err(StateError::Corrupt(
+                "journal committed WAL has a cut record".into(),
+            ));
+        }
+        if good != committed_len {
+            return Err(StateError::Corrupt(
+                "journal WAL is shorter than its committed length".into(),
+            ));
         }
         Ok(())
     }
 
     fn commit(&self, batch: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
         let mut inner = self.inner.lock().map_err(poison)?;
+        // Validate every record before touching either file so an oversized
+        // batch fails without a partial append plus rollback.
+        for (key, value) in batch {
+            ensure_record_fits(record_len(key, value.as_deref()))?;
+        }
         let previous_wal_len = inner.wal_len;
         let previous_index_len = inner.wal_index_len;
-        let appended: u64 = batch.iter().map(|(k, v)| record_len(k, v.as_deref())).sum();
+        let appended = batch
+            .iter()
+            .try_fold(0u64, |acc, (k, v)| {
+                acc.checked_add(record_len(k, v.as_deref()))
+            })
+            .ok_or_else(|| StateError::Other("journal batch byte length overflow".into()))?;
         let new_wal_len = previous_wal_len
             .checked_add(appended)
             .ok_or_else(|| StateError::Other("journal WAL byte offset overflow".into()))?;
@@ -449,6 +607,7 @@ impl JournalState {
     }
 
     fn write_record_locked(w: &mut File, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        ensure_record_fits(record_len(key, value))?;
         let klen = u32::try_from(key.len())
             .map_err(|_| StateError::Other("key too large for journal record".into()))?;
         let vlen = match value {
@@ -456,7 +615,17 @@ impl JournalState {
                 .map_err(|_| StateError::Other("value too large for journal record".into()))?,
             None => DELETE_SENTINEL,
         };
-        let mut record = Vec::with_capacity(record_len(key, value) as usize);
+        let mut record: Vec<u8> = Vec::new();
+        record
+            .try_reserve_exact(usize::try_from(record_len(key, value)).map_err(|_| {
+                StateError::ResourceLimit("journal record length exceeds usize".into())
+            })?)
+            .map_err(|_| {
+                StateError::ResourceLimit(format!(
+                    "cannot reserve {} bytes for a journal record",
+                    record_len(key, value)
+                ))
+            })?;
         record.extend_from_slice(&klen.to_le_bytes());
         record.extend_from_slice(&vlen.to_le_bytes());
         let crc = record_crc(klen, vlen, key, value);
@@ -700,7 +869,10 @@ mod tests {
         bytes.extend_from_slice(&wal_index_record_bytes(132)[..8]);
         std::fs::write(&path, bytes).unwrap();
 
-        assert_eq!(read_wal_index(&path, 88).unwrap(), (88, 32));
+        assert_eq!(
+            read_wal_index(&path, 88, WAL_INDEX_MIN_READ_CEILING).unwrap(),
+            (88, 32)
+        );
     }
 
     #[test]
@@ -711,7 +883,10 @@ mod tests {
         bytes.extend_from_slice(&[0u8; WAL_INDEX_RECORD_LEN]);
         std::fs::write(&path, bytes).unwrap();
 
-        assert_eq!(read_wal_index(&path, 88).unwrap(), (88, 32));
+        assert_eq!(
+            read_wal_index(&path, 88, WAL_INDEX_MIN_READ_CEILING).unwrap(),
+            (88, 32)
+        );
     }
 
     #[test]
@@ -720,7 +895,7 @@ mod tests {
         let path = dir.join("state.wal.index");
         std::fs::write(&path, wal_index_bytes(&[88, 44])).unwrap();
 
-        match read_wal_index(&path, 88) {
+        match read_wal_index(&path, 88, WAL_INDEX_MIN_READ_CEILING) {
             Err(StateError::Corrupt(message)) => assert!(message.contains("backwards")),
             other => panic!("expected backwards index error, got {other:?}"),
         }
@@ -732,7 +907,10 @@ mod tests {
         let path = dir.join("state.wal.index");
         std::fs::write(&path, wal_index_bytes(&[44, 88, 132])).unwrap();
 
-        assert_eq!(read_wal_index(&path, 88).unwrap(), (88, 32));
+        assert_eq!(
+            read_wal_index(&path, 88, WAL_INDEX_MIN_READ_CEILING).unwrap(),
+            (88, 32)
+        );
     }
 
     #[test]
@@ -1059,5 +1237,137 @@ mod tests {
             Err(StateError::Corrupt(message)) => assert!(message.contains(expected)),
             other => panic!("expected snapshot corruption {expected}, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn try_zeroed_u8_handles_empty_and_nonzero() {
+        let empty = try_zeroed_u8(0).unwrap();
+        assert!(empty.is_empty());
+        let small = try_zeroed_u8(7).unwrap();
+        assert_eq!(small.len(), 7);
+        assert!(small.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn ensure_record_fits_accepts_ceiling_and_rejects_above() {
+        assert!(ensure_record_fits(MAX_RECORD_BYTES).is_ok());
+        match ensure_record_fits(MAX_RECORD_BYTES + 1) {
+            Err(StateError::ResourceLimit(message)) => {
+                assert!(message.contains("ceiling"));
+            }
+            other => panic!("expected resource limit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_stream_rejects_record_above_format_ceiling() {
+        let mut bytes = Vec::new();
+        // Header claims 16 MiB + 1 total bytes: the writer can never emit
+        // this, so replay must classify it as corruption before allocating.
+        let claimed_value = u32::try_from(MAX_RECORD_BYTES + 1 - RECORD_HEADER_LEN as u64).unwrap();
+        write_record_for_test_with_claims(&mut bytes, 0, Some(claimed_value));
+        let mut map = BTreeMap::new();
+        let mut reader: &[u8] = bytes.as_slice();
+        match replay_stream(&mut reader, None, &mut map) {
+            Err(StateError::Corrupt(message)) => {
+                assert!(message.contains("format ceiling"));
+            }
+            other => panic!("expected format-ceiling corruption, got {other:?}"),
+        }
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn commit_rejects_oversized_value_before_touching_wal() {
+        let dir = tmp_case("commit-oversize");
+        let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+        let before = store.wal_bytes_since_compact().unwrap();
+        let oversize = vec![0u8; MAX_RECORD_BYTES as usize + 1];
+        let batch = vec![(b"k".to_vec(), Some(oversize))];
+        match store.commit(&batch) {
+            Err(StateError::ResourceLimit(message)) => assert!(message.contains("ceiling")),
+            other => panic!("expected resource limit, got {other:?}"),
+        }
+        assert_eq!(store.wal_bytes_since_compact().unwrap(), before);
+        assert!(store.get(b"k").unwrap().is_none());
+    }
+
+    #[test]
+    fn read_wal_index_rejects_file_above_ceiling() {
+        let dir = tmp_case("index-ceiling");
+        let path = dir.join("state.wal.index");
+        let mut bytes = wal_index_bytes(&[16]);
+        bytes.push(0);
+        std::fs::write(&path, &bytes).unwrap();
+        let ceiling = bytes.len() as u64 - 1;
+        match read_wal_index(&path, 16, ceiling) {
+            Err(StateError::ResourceLimit(message)) => assert!(message.contains("ceiling")),
+            other => panic!("expected resource limit over ceiling, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replay_stream_reports_clean_eof_and_mid_header_cut() {
+        let mut clean = Vec::new();
+        write_record_for_test(&mut clean, b"k", Some(b"v"));
+        let record_total = clean.len() as u64;
+        let mut map = BTreeMap::new();
+        let mut reader: &[u8] = clean.as_slice();
+        let (good, cut) = replay_stream(&mut reader, None, &mut map).unwrap();
+        assert_eq!(good, record_total);
+        assert!(!cut);
+        assert_eq!(map.get(b"k".as_slice()), Some(&Some(b"v".to_vec())));
+
+        let partial = [0u8; 5];
+        let mut cut_map = BTreeMap::new();
+        let mut partial_reader: &[u8] = partial.as_slice();
+        let (good_cut, saw_cut) = replay_stream(&mut partial_reader, None, &mut cut_map).unwrap();
+        assert_eq!(good_cut, 0);
+        assert!(saw_cut);
+        assert!(cut_map.is_empty());
+    }
+
+    #[test]
+    fn replay_stream_zero_budget_reads_nothing() {
+        let mut bytes = Vec::new();
+        write_record_for_test(&mut bytes, b"k", Some(b"v"));
+        let whole = bytes.clone();
+        let mut map = BTreeMap::new();
+        let mut reader: &[u8] = bytes.as_slice();
+        let (good, cut) = replay_stream(&mut reader, Some(0), &mut map).unwrap();
+        assert_eq!(good, 0);
+        assert!(!cut, "a zero committed budget is a clean stop, not a cut");
+        assert!(map.is_empty());
+        assert_eq!(reader, whole.as_slice(), "budget zero must consume nothing");
+    }
+
+    #[test]
+    fn replay_stream_budget_ending_on_record_boundary_is_clean() {
+        let mut bytes = Vec::new();
+        write_record_for_test(&mut bytes, b"a", Some(b"1"));
+        let first_len = bytes.len() as u64;
+        write_record_for_test(&mut bytes, b"b", Some(b"2"));
+        let mut map = BTreeMap::new();
+        let mut reader: &[u8] = bytes.as_slice();
+        let (good, cut) = replay_stream(&mut reader, Some(first_len), &mut map).unwrap();
+        assert_eq!(good, first_len);
+        assert!(!cut);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(b"a".as_slice()), Some(&Some(b"1".to_vec())));
+    }
+
+    #[test]
+    fn replay_stream_budget_inside_record_reports_cut_and_drops_it() {
+        let mut bytes = Vec::new();
+        write_record_for_test(&mut bytes, b"a", Some(b"1"));
+        let first_len = bytes.len() as u64;
+        write_record_for_test(&mut bytes, b"b", Some(b"2"));
+        let mut map = BTreeMap::new();
+        let mut reader: &[u8] = bytes.as_slice();
+        let (good, cut) = replay_stream(&mut reader, Some(first_len + 3), &mut map).unwrap();
+        assert_eq!(good, first_len);
+        assert!(cut, "a budget ending mid-record must report a cut tail");
+        assert_eq!(map.len(), 1);
+        assert!(!map.contains_key(b"b".as_slice()));
     }
 }

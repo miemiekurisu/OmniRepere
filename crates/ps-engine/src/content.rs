@@ -41,6 +41,19 @@ pub fn supported_extensions() -> Vec<&'static str> {
 /// re-parse lane; one constant keeps the two paths from drifting apart.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 
+/// Hard ceiling for [`ContentLimits::max_file_bytes`].
+///
+/// Text extraction holds the capped file plus at least one converted copy
+/// (lossy UTF-8 text, office XML, PDF text) live at once, so `max_file_bytes`
+/// is a direct multiplier on peak heap. A limit without a ceiling is an
+/// unbounded allocation with extra steps: a 4 GiB value would let one
+/// document request 4 GiB. 64 MiB is far past the largest real-world document
+/// we index (the default stays 25 MiB) while keeping the worst case inside
+/// the commit budget of an 8 GB machine. `read_prefix` also clamps to this
+/// constant, so a caller that skips [`ContentLimits::validate`] still cannot
+/// read past it.
+pub const CONTENT_MAX_FILE_BYTES_CEILING: u64 = 64 * 1024 * 1024;
+
 /// Default segment size in chars for extraction.
 pub const DEFAULT_CHUNK_CHARS: usize = 1_200;
 
@@ -63,6 +76,15 @@ impl ContentLimits {
     fn validate(&self) -> Result<(), ContentError> {
         if self.chunk_chars == 0 {
             return Err(ContentError::Config("chunk_chars must be > 0".into()));
+        }
+        if self.max_file_bytes == 0 {
+            return Err(ContentError::Config("max_file_bytes must be > 0".into()));
+        }
+        if self.max_file_bytes > CONTENT_MAX_FILE_BYTES_CEILING {
+            return Err(ContentError::Config(format!(
+                "max_file_bytes {} exceeds the {CONTENT_MAX_FILE_BYTES_CEILING}-byte ceiling",
+                self.max_file_bytes
+            )));
         }
         Ok(())
     }
@@ -152,16 +174,62 @@ pub fn ext_supported(ext: &str) -> bool {
         || crate::office::format_for(&lowered).is_some()
 }
 
+/// Reads at most `cap + 1` bytes from `file` with explicit, fallible buffer
+/// growth.
+///
+/// `Read::read_to_end` on a bare `Vec` grows geometrically and can end with a
+/// capacity above the cap it was handed; because `cap` comes from limit
+/// config, that would let one oversized document drive an unbounded
+/// allocation and an infallible `raw_vec` abort. Every growth step here is
+/// `try_reserve_exact`, capacity never passes `cap + 1`, and an allocation
+/// failure surfaces as a structured `Config` error (the file re-plans when the
+/// config changes) rather than a process abort. `cap` is clamped to
+/// [`CONTENT_MAX_FILE_BYTES_CEILING`] and to at least one byte, so even a
+/// caller that skipped [`ContentLimits::validate`] cannot exceed the
+/// structural ceiling.
+pub(crate) fn read_prefix<R: Read>(reader: &mut R, cap: u64) -> Result<Vec<u8>, ContentError> {
+    const INITIAL_BYTES: usize = 64 * 1024;
+    let cap = cap.clamp(1, CONTENT_MAX_FILE_BYTES_CEILING);
+    // `cap` is at most 64 MiB, which fits `usize` on every supported target
+    // (32-bit included). `unwrap_or` keeps the function total and failing
+    // instead of panicking should that ever stop being true.
+    let limit = usize::try_from(cap).unwrap_or(usize::MAX).saturating_add(1);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut want = limit.min(INITIAL_BYTES);
+    let mut filled = 0usize;
+    loop {
+        buf.try_reserve_exact(want.saturating_sub(buf.len()))
+            .map_err(|_| {
+                ContentError::Config(format!("cannot allocate {want} bytes to read a file"))
+            })?;
+        buf.resize(want, 0);
+        while filled < want {
+            match reader.read(&mut buf[filled..want]) {
+                Ok(0) => {
+                    buf.truncate(filled);
+                    return Ok(buf);
+                }
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(ContentError::Io(error)),
+            }
+        }
+        if filled >= limit {
+            buf.truncate(limit);
+            return Ok(buf);
+        }
+        want = limit.min(want.saturating_mul(2));
+    }
+}
+
 /// Extracts bounded text chunks from the file at `path`.
 pub fn extract(path: &Path, ext: &str, limits: &ContentLimits) -> Result<Extracted, ContentError> {
     limits.validate()?;
     let mut file = File::open(path)?;
-    // take(limit+1): one extra byte detects truncation; reading stays
-    // input-capped at max_file_bytes+1, never attacker-controlled (doc §58).
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(limits.max_file_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    // Capped at max_file_bytes + 1 (the extra byte detects truncation) and
+    // never attacker-controlled (doc §58); see `read_prefix` for why buffer
+    // growth is explicit and fallible here.
+    let mut bytes = read_prefix(&mut file, limits.max_file_bytes)?;
     let truncated = u64::try_from(bytes.len())
         .map_err(|_| ContentError::Config("file exceeds usize".into()))?
         > limits.max_file_bytes;
@@ -1243,6 +1311,120 @@ mod tests {
         assert!(matches!(
             extract(&file, "txt", &limits(64, 0)),
             Err(ContentError::Config(_))
+        ));
+    });
+    // ---- input caps: the structural ceiling and the fallible reader ------
+
+    timed_test!(zero_max_file_bytes_rejected, 30, {
+        let file = tmp_file("zero-cap.txt", b"x");
+        assert!(matches!(
+            extract(&file, "txt", &limits(0, 16)),
+            Err(ContentError::Config(_))
+        ));
+    });
+
+    timed_test!(max_file_bytes_ceiling_boundaries, 30, {
+        let file = tmp_file("ceiling.txt", b"x");
+        assert!(
+            extract(&file, "txt", &limits(CONTENT_MAX_FILE_BYTES_CEILING, 16)).is_ok(),
+            "the ceiling itself is a legal configuration"
+        );
+        assert!(matches!(
+            extract(
+                &file,
+                "txt",
+                &limits(CONTENT_MAX_FILE_BYTES_CEILING.saturating_add(1), 16)
+            ),
+            Err(ContentError::Config(_))
+        ));
+    });
+
+    timed_test!(read_prefix_longer_input_keeps_one_truncation_byte, 30, {
+        let mut source = std::io::repeat(b'x');
+        let bytes = read_prefix(&mut source, 3).expect("read");
+        assert_eq!(bytes.len(), 4, "cap + 1 carries the truncation evidence");
+    });
+
+    timed_test!(read_prefix_stops_at_eof_below_cap, 30, {
+        let mut source = std::io::Cursor::new(vec![b'a'; 10]);
+        assert_eq!(
+            read_prefix(&mut source, 1024).expect("read"),
+            vec![b'a'; 10]
+        );
+    });
+
+    timed_test!(read_prefix_cap_equal_to_input_is_exact, 30, {
+        let mut source = std::io::Cursor::new(vec![b'a'; 64]);
+        assert_eq!(read_prefix(&mut source, 64).expect("read").len(), 64);
+    });
+
+    timed_test!(read_prefix_cap_one_below_input_and_extract_truncates, 30, {
+        let mut source = std::io::Cursor::new(vec![b'a'; 64]);
+        assert_eq!(read_prefix(&mut source, 63).expect("read").len(), 64);
+        let file = tmp_file("cap-63.txt", &[b'a'; 64]);
+        let got = extract(&file, "txt", &limits(63, 16)).expect("extract");
+        assert!(got.truncated);
+        assert_eq!(got.segments.concat().len(), 63);
+    });
+
+    timed_test!(read_prefix_zero_cap_is_clamped_to_one_byte, 30, {
+        let mut source = std::io::repeat(b'x');
+        // `cap` clamps up to 1, and the read still keeps the +1 truncation
+        // sentinel byte, so an infinite source yields exactly 2 bytes.
+        assert_eq!(read_prefix(&mut source, 0).expect("read").len(), 2);
+    });
+
+    timed_test!(read_prefix_cap_is_clamped_to_the_ceiling, 120, {
+        let mut source = std::io::repeat(0u8);
+        let bytes = read_prefix(&mut source, u64::MAX).expect("read");
+        assert_eq!(
+            u64::try_from(bytes.len()).expect("len"),
+            CONTENT_MAX_FILE_BYTES_CEILING + 1
+        );
+    });
+
+    struct InterruptOnce<'a> {
+        body: &'a [u8],
+        pos: usize,
+        interrupted: bool,
+    }
+
+    impl std::io::Read for InterruptOnce<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            let n = out.len().min(self.body.len() - self.pos);
+            out[..n].copy_from_slice(&self.body[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    timed_test!(read_prefix_retries_interrupted_reads, 30, {
+        let body = b"hello";
+        let mut source = InterruptOnce {
+            body,
+            pos: 0,
+            interrupted: false,
+        };
+        assert_eq!(read_prefix(&mut source, 64).expect("read"), body.to_vec());
+    });
+
+    struct FailingReader;
+
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _out: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk fell over"))
+        }
+    }
+
+    timed_test!(read_prefix_io_error_is_structured, 30, {
+        let mut source = FailingReader;
+        assert!(matches!(
+            read_prefix(&mut source, 64),
+            Err(ContentError::Io(_))
         ));
     });
 

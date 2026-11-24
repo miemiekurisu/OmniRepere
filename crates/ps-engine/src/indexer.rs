@@ -17,7 +17,6 @@
 //! memory proportional to ScanLimits.max_files row tuples (~60 B each).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -91,16 +90,21 @@ const SAMPLE_BACKFILL_CHUNK: usize = 256;
 /// `2 × SAMPLE_WINDOW_BYTES` (128 KiB), keeping the lane far below a cold
 /// scan and well under the interactive-search budget.
 const SAMPLE_BACKFILL_ROWS: usize = 32;
-/// Lazy batch-size probe: the first OCR_BATCH_MIN plans of an upsert pass
-/// raise the OCR idle-band hint (mass ingest = use the 4-thread session);
-/// the drop path always clears it, including error returns, so the band
-/// sampler re-takes over after the pass. Watcher trickle passes stay
+/// Lazy batch-size probe: the first `OCR_BATCH_MIN` plans of an upsert pass
+/// raise THIS indexer's mass-ingest hint, which clamps its OCR runs to the
+/// 2-thread tier. The drop path always clears it, including error returns, so
+/// the band sampler re-takes over after the pass. Watcher trickle passes stay
 /// under the threshold and keep CPU-banded yielding.
-struct OcrBatchGuard;
+///
+/// The hint used to be one process-wide `AtomicBool`: any root's large batch
+/// then widened every root's OCR to 4 threads for the whole ingest, bypassing
+/// the load-band governor and the commit gate — one of the links in the OOM
+/// chain. It is per indexer now, and it never bypasses the commit gate.
+struct OcrBatchGuard<'a>(&'a AtomicBool);
 
-impl Drop for OcrBatchGuard {
+impl Drop for OcrBatchGuard<'_> {
     fn drop(&mut self) {
-        crate::OCR_BATCH_MODE.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 /// Declares this thread as an `upsert_lock` waiter so an in-flight light
@@ -333,7 +337,9 @@ const PICO_CLASSES: usize = ps_model::det::PICO_DET_LABELS.len();
 /// Merge-join joins the sorted state prefix in bounded chunks; memory stays
 /// around rows × (17-byte key + 28-byte value + tuple overhead).
 pub const DIFF_CHUNK_ROWS: usize = 65_536;
-use crate::{MIN_SPEECH_WINDOW_SAMPLES, SPEECH_DECODE_CAP_SAMPLES, SPEECH_WINDOW_SAMPLES_CAP};
+use crate::{
+    MIN_SPEECH_WINDOW_SAMPLES, OcrRun, SPEECH_DECODE_CAP_SAMPLES, SPEECH_WINDOW_SAMPLES_CAP,
+};
 
 /// Attempts one heavy job gets before its durable pending row is released.
 /// A container the pipeline cannot read does not become readable by retrying,
@@ -413,6 +419,63 @@ pub(crate) enum ExtractVerdict {
     Parsed,
     /// The parser ran and failed; the §59 failure row now holds the cause.
     Failed,
+}
+
+/// Why one plan was deliberately left uncommitted.
+///
+/// A deferred plan writes nothing: no object doc, no segments, no state row,
+/// no identity delta and no progress credit. Its old state row stays stale,
+/// which is exactly what makes the next pass re-plan it (the same idempotent
+/// repair path a crash mid-pass relies on). The reason is only for logs and
+/// counters; correctness never depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferReason {
+    /// The photo's worst-case decode did not fit the commit headroom.
+    PhotoDecode,
+    /// The OCR run was refused: the commit budget was below
+    /// `OCR_COMMIT_MIN_BYTES`, so the ONNX session's per-run buffers could not
+    /// be proven allocatable. Nothing was allocated and nothing was written.
+    Ocr,
+    /// A scanned-PDF page could not be decoded within the commit budget.
+    ScannedPdf,
+    /// A video keyframe could not be decoded within the commit budget. The
+    /// plan is withheld whole: committing now would freeze an incomplete
+    /// pHash identity tail into the state row and a later pass would treat
+    /// the file as done, so the keyframes are re-sampled when memory frees.
+    FrameDecode,
+}
+/// One model pass over a decoded photo/frame. Field order: OCR segments,
+/// concept aliases, L2 captions, structured concept rows (70A §5.1; the
+/// video route drops them), and the commit-gate defer reason (`Some` = the
+/// plan must stay uncommitted and be retried).
+type OcrLaneOut = (
+    Vec<OcrSegText>,
+    Vec<String>,
+    Vec<String>,
+    Vec<ps_concepts::ConceptHit>,
+    Option<DeferReason>,
+);
+
+/// Structured rescan failure.
+///
+/// Retryable means the plan was deliberately left uncommitted (commit
+/// pressure withheld the decode): the durable heavy pending row is kept and
+/// the bounded failure budget is NOT charged, because the same file will
+/// succeed once memory frees up. Permanent is a real fault and follows the
+/// existing retry-then-abandon tail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RescanError {
+    Retryable(String),
+    Permanent(String),
+}
+
+impl std::fmt::Display for RescanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(message) => write!(f, "retryable rescan deferral: {message}"),
+            Self::Permanent(message) => write!(f, "rescan failed: {message}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -759,11 +822,23 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3D OCR fault counter: session/decode failures degrade a photo to
     /// metadata-only, this counts them (bounded visibility for status).
     ocr_errors: AtomicU64,
+    /// This indexer's mass-ingest hint (see `OcrBatchGuard`): raised after
+    /// `OCR_BATCH_MIN` plans in one upsert pass, cleared on pass exit.
+    ocr_batch_hint: AtomicBool,
+    /// OCR runs withheld because the commit budget was below
+    /// `crate::OCR_COMMIT_MIN_BYTES`. Not a fault and not a policy refusal:
+    /// the plan keeps its old state row and is retried by a later pass.
+    ocr_resource_deferred: AtomicU64,
     /// Photos whose shared plane decode was declined by the ps-media
     /// candidate caps (axis/pixels). These are legitimate header-only
     /// degradations, kept apart from `ocr_errors` so lane-fault counts
     /// stay truthful when a very large image is skipped.
     photo_decode_refused: AtomicU64,
+    /// Plans whose photo decode was withheld because the system commit
+    /// budget could not carry the worst-case decode. Such a plan is never
+    /// committed (no state row, no segments, no identity delta), so the next
+    /// pass re-plans the file and the durable heavy pending row survives.
+    photo_decode_resource_deferred: AtomicU64,
     /// §52 hard-budgeted decoded-metadata cache: stat-identical re-upserts
     /// (heavy-worker forced rescans) skip the audio probe / video ffprobe /
     /// photo decode entirely.
@@ -787,6 +862,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// KI-2026-11-01-06 counter: keyframes that skipped the model lane
     /// because their pHash matched the last captioned frame.
     frame_skips: AtomicU64,
+    /// Keyframe decodes withheld because the commit budget could not carry
+    /// them. Deliberate deferral, never a lane fault: the plan (or the heavy
+    /// visual rewrite) stays uncommitted and a later pass retries it.
+    frame_resource_deferred: AtomicU64,
     /// 4B-2 bounded keyframe extractor, discovered once at construction
     /// (`None` = lane unavailable; videos degrade subtitle/facts-only).
     frames_backend: Option<ps_media::frames::FfmpegFrames>,
@@ -993,7 +1072,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             include_hidden: AtomicBool::new(config.include_hidden),
             exclusions: config.exclusions.clone(),
             ocr_errors: AtomicU64::new(0),
+            ocr_batch_hint: AtomicBool::new(false),
+            ocr_resource_deferred: AtomicU64::new(0),
             photo_decode_refused: AtomicU64::new(0),
+            photo_decode_resource_deferred: AtomicU64::new(0),
             meta_cache: crate::decoded_meta::DecodedMetaCache::new(),
             l1_errors: AtomicU64::new(0),
             clip_errors: AtomicU64::new(0),
@@ -1005,6 +1087,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             frames_backend: ps_media::frames::FfmpegFrames::discover(),
             frame_errors: AtomicU64::new(0),
             frame_skips: AtomicU64::new(0),
+            frame_resource_deferred: AtomicU64::new(0),
             // 4B-4: binary for bounded video-track decodes; a shared
             // discovery with the other ffmpeg lanes keeps cold cost low.
             video_track_binary: if config.speech_index {
@@ -1129,6 +1212,32 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         self.photo_decode_refused.load(Ordering::Relaxed)
     }
 
+    /// Plans withheld under commit pressure, not faults and not policy
+    /// refusals: the file keeps its old state row and is retried by the next
+    /// pass. A non-zero value means the pass deliberately traded throughput
+    /// for a bounded peak instead of aborting the process.
+    pub fn photo_decode_resource_deferred(&self) -> u64 {
+        self.photo_decode_resource_deferred.load(Ordering::Relaxed)
+    }
+
+    /// OCR runs withheld because the commit budget was below
+    /// `crate::OCR_COMMIT_MIN_BYTES`. Same contract as
+    /// [`Self::photo_decode_resource_deferred`]: the plan stays uncommitted
+    /// and a later pass retries it.
+    pub fn ocr_resource_deferred(&self) -> u64 {
+        self.ocr_resource_deferred.load(Ordering::Relaxed)
+    }
+
+    /// Sum of every plan withheld under commit pressure. orce_rescan is a
+    /// single-plan pass under the upsert lock, so a delta across one call is
+    /// exactly "this plan was deferred".
+    fn commit_deferred_total(&self) -> u64 {
+        self.photo_decode_resource_deferred
+            .load(Ordering::Relaxed)
+            .saturating_add(self.ocr_resource_deferred.load(Ordering::Relaxed))
+            .saturating_add(self.frame_resource_deferred.load(Ordering::Relaxed))
+    }
+
     /// Classifies one shared-decode failure: policy refusals get their own
     /// counter and an info line (they are invisible otherwise - the photo
     /// keeps only header facts); real faults count against the OCR lane
@@ -1190,6 +1299,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// observability for the caption-efficiency gate.
     pub fn frame_skips(&self) -> u64 {
         self.frame_skips.load(Ordering::Relaxed)
+    }
+
+    /// Keyframe decodes withheld under commit pressure. Same contract as
+    /// [`Self::photo_decode_resource_deferred`]: the plan stays uncommitted
+    /// and a later pass retries it, so this counter rising is the engine
+    /// trading throughput for a bounded peak instead of aborting.
+    pub fn frame_resource_deferred(&self) -> u64 {
+        self.frame_resource_deferred.load(Ordering::Relaxed)
     }
 
     /// Batch 2F: (digest reuses, digest computes) — the CPU-hours-saved
@@ -2166,6 +2283,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             ps_media::photo::PHOTO_DECODE_MAX_AXIS,
         ) {
             Ok(frame) => frame,
+            Err(ps_media::frames::FrameError::ResourceLimit { need, available }) => {
+                // Presentation sugar only. It never defers a plan, and it is
+                // not a lane fault: the pass that owns the plan decides on
+                // its own decode whether to retry.
+                self.frame_resource_deferred.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    need,
+                    available,
+                    "video cover deferred under commit pressure"
+                );
+                return;
+            }
             Err(e) => {
                 self.frame_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(error = %e, "video cover decode degraded");
@@ -2184,7 +2313,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// fresh-state short circuit and drives the FULL existing upsert
     /// (decode → OCR/L1/L2 fan-out → segments/textstore/ledger) with the
     /// injected plane. Identity digest reuse keeps unchanged files cheap.
-    pub(crate) fn force_rescan(&self, path: &Path) -> Result<(), String> {
+    pub(crate) fn force_rescan(&self, path: &Path) -> Result<(), RescanError> {
         self.force_rescan_verdict(path).map(|_| ())
     }
 
@@ -2196,7 +2325,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// class window without the parser ever running, and the re-analysis row
     /// falsely landed on `done`. The bypass is scoped to this entry point: an
     /// ordinary upsert pass still honours the gate.
-    pub(crate) fn force_rescan_verdict(&self, path: &Path) -> Result<ExtractVerdict, String> {
+    pub(crate) fn force_rescan_verdict(&self, path: &Path) -> Result<ExtractVerdict, RescanError> {
         // Announce the wait before blocking: the light pass checks this
         // count at every committed chunk and hands the lock over instead of
         // running the whole sweep first (KI-2026-11-09-04).
@@ -2214,7 +2343,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let object_id = path_object_id(path);
         let old = self
             .state_record(object_id)
-            .map_err(|e| format!("engine state: {e}"))?;
+            .map_err(|e| RescanError::Permanent(format!("engine state: {e}")))?;
+        let deferred_before = self.commit_deferred_total();
         // One plan is below ADAPTIVE_MIN_PASS, so the body never yields:
         // the guard is held start to finish, exactly as before.
         let mut verdict = ExtractVerdict::NotAttempted;
@@ -2230,7 +2360,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut guard,
             true,
             &mut verdict,
-        )?;
+        )
+        .map_err(RescanError::Permanent)?;
+        // A withheld plan wrote nothing. Report it as retryable so the heavy
+        // tail keeps the durable pending row and does not charge its bounded
+        // failure budget: the file is not broken, memory was.
+        if self.commit_deferred_total() > deferred_before {
+            return Err(RescanError::Retryable(format!(
+                "commit budget withheld the rescan of {}",
+                path.display()
+            )));
+        }
         Ok(verdict)
     }
 
@@ -2272,7 +2412,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// block that the light pass left empty and (b) the pHash identity tail;
     /// the object's TextStore body and FileRecord stay untouched. Idempotent:
     /// reruns just overwrite the same bounded block/identity rows.
-    pub(crate) fn video_heavy_rescan(&self, path: &Path) -> Result<(), String> {
+    pub(crate) fn video_heavy_rescan(&self, path: &Path) -> Result<(), RescanError> {
         // Serialize against light upserts on the same root: visual-block
         // writes must not interleave with a resample/reconcile. The waiter
         // count makes the light pass hand the lock over at its next chunk
@@ -2310,13 +2450,24 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.store_video_cover(object_id, frames);
         }
         let plane = self.video_analysis_plane_snapshot();
-        let (frame_segs, phashes) = match keyframes.as_ref() {
+        let (frame_segs, phashes, frame_deferred) = match keyframes.as_ref() {
             Some(frames) => {
-                let (segs, phashes) = self.video_frame_lanes(frames, plane.as_ref(), object_id);
-                (segs, Some(phashes))
+                let (segs, phashes, deferred) =
+                    self.video_frame_lanes(frames, plane.as_ref(), object_id);
+                (segs, Some(phashes), deferred)
             }
-            None => (None, None),
+            None => (None, None, false),
         };
+        if frame_deferred {
+            // Nothing for this job has been written yet: the visual block,
+            // the caption sidecar and the pHash tail all come after this
+            // point. Retryable keeps the durable pending row without
+            // charging the bounded failure budget - the file is fine.
+            return Err(RescanError::Retryable(format!(
+                "commit budget withheld the keyframe decode of {}",
+                path.display()
+            )));
+        }
         let caption_texts = frame_segs.unwrap_or_default();
 
         // Merge into the light pass projection instead of rebuilding it:
@@ -2329,7 +2480,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut object_fields = self
             .object_backend
             .get(ObjectId(object_id))
-            .map_err(|e| format!("object projection read: {e}"))?
+            .map_err(|e| RescanError::Permanent(format!("object projection read: {e}")))?
             .map(|doc| doc.fields)
             .unwrap_or_else(HashMap::new);
         object_fields.insert(LexicalField::Name, name);
@@ -2383,7 +2534,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 fields,
             }));
         }
-        apply_bounded(self.content_backend.as_ref(), &ops, "video visual block")?;
+        apply_bounded(self.content_backend.as_ref(), &ops, "video visual block")
+            .map_err(RescanError::Permanent)?;
         apply_bounded(
             self.object_backend.as_ref(),
             &[IndexOp::Upsert(SearchDoc {
@@ -2392,7 +2544,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 fields: object_fields,
             })],
             "video object projection",
-        )?;
+        )
+        .map_err(RescanError::Permanent)?;
 
         // P1 caption sidecar: the visual segment docs above keep `Body`
         // index-only, so the query path has nothing to quote for a
@@ -2421,7 +2574,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if let Some(phashes) = phashes {
             let stored =
                 crate::identity::identity_get(self.state.as_ref(), self.root_id, object_id)
-                    .map_err(|e| format!("identity read: {e}"))?;
+                    .map_err(|e| RescanError::Permanent(format!("identity read: {e}")))?;
             if let Some(mut rec) = stored
                 && let Some(tail) = rec.video.as_mut()
                 && tail.phashes != phashes
@@ -2436,7 +2589,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         crate::identity::identity_key(self.root_id, object_id),
                         rec.encode().to_vec(),
                     )])
-                    .map_err(|e| format!("identity video tail write: {e}"))?;
+                    .map_err(|e| {
+                        RescanError::Permanent(format!("identity video tail write: {e}"))
+                    })?;
             }
         }
         Ok(())
@@ -2775,8 +2930,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Failures are now counted and bounded; at the limit the row is released
     /// with a `warn`, and only a reconcile (watcher event, rescan, doctor)
     /// re-arms the job with a fresh budget.
-    fn finish_heavy_job(&self, job: &crate::heavy::HeavyJob, result: Result<(), String>) {
-        if let Err(error) = result {
+    fn finish_heavy_job(&self, job: &crate::heavy::HeavyJob, result: Result<(), RescanError>) {
+        // A retryable deferral is not a fault: keep the durable pending row and
+        // leave the bounded failure ledger untouched, so a file that merely met
+        // commit pressure is not abandoned after three unlucky attempts.
+        if let Err(RescanError::Retryable(message)) = &result {
+            tracing::info!(
+                root = job.root_id,
+                kind = job.kind.as_str(),
+                object = job.object_id,
+                path = %job.path.display(),
+                error = %message,
+                "heavy rescan deferred; durable pending row kept"
+            );
+            return;
+        }
+        if let Err(RescanError::Permanent(error)) = result {
             let attempts = self.record_heavy_failure(job.object_id);
             if attempts >= HEAVY_FAILURE_LIMIT {
                 tracing::warn!(
@@ -3364,7 +3533,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         force_extract: bool,
         verdict: &mut ExtractVerdict,
     ) -> Result<u64, String> {
-        let _ocr_batch_end = OcrBatchGuard;
+        let _ocr_batch_end = OcrBatchGuard(&self.ocr_batch_hint);
         // bug #21: a mass pass with more plans than the configured thresholds
         // used to buffer the entire root and commit only once at the very end,
         // which froze that root for the whole pass. Scale the commit cadence to
@@ -3408,14 +3577,32 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut in_flight_bytes: u64 = 0;
         let mut applied = 0u64;
         let mut progress_batch = 0u64;
+        let mut deferred_plans = 0u64;
         for plan in upserts {
             // Cancellation is checked per FILE, before any decode/probe work:
             // unregister must not wait for a whole media pass to finish.
             self.abort_if_cancelled()?;
             seen += 1;
             if seen == OCR_BATCH_MIN {
-                crate::OCR_BATCH_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.ocr_batch_hint.store(true, Ordering::Relaxed);
             }
+            // Snapshot every shared buffer so a deferred plan can be rolled
+            // back completely. Only the plan-local tuple is allowed to carry
+            // state into the commit lanes.
+            let marks = (
+                obj_ops.len(),
+                content_ops.len(),
+                state_rows.len(),
+                text_ops.len(),
+                timeline_ops.len(),
+                segment_ops.len(),
+                concept_rows.len(),
+                heavy_state_rows.len(),
+                heavy_state_removes.len(),
+                heavy_enqueues.len(),
+                group_deltas.len(),
+            );
+            let mut deferred: Option<DeferReason> = None;
             let (
                 object_doc,
                 file_ops,
@@ -3434,7 +3621,29 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 &mut segment_ops,
                 force_extract,
                 verdict,
+                &mut deferred,
             );
+            if let Some(reason) = deferred {
+                obj_ops.truncate(marks.0);
+                content_ops.truncate(marks.1);
+                state_rows.truncate(marks.2);
+                text_ops.truncate(marks.3);
+                timeline_ops.truncate(marks.4);
+                segment_ops.truncate(marks.5);
+                concept_rows.truncate(marks.6);
+                heavy_state_rows.truncate(marks.7);
+                heavy_state_removes.truncate(marks.8);
+                heavy_enqueues.truncate(marks.9);
+                group_deltas.truncate(marks.10);
+                *verdict = ExtractVerdict::NotAttempted;
+                deferred_plans = deferred_plans.saturating_add(1);
+                tracing::debug!(
+                    path = %plan.path.display(),
+                    reason = ?reason,
+                    "plan deferred; no state written, retried by the next pass"
+                );
+                continue;
+            }
             applied += 1;
             progress_batch = progress_batch.saturating_add(1);
             obj_ops.push(IndexOp::Upsert(object_doc));
@@ -3556,6 +3765,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.indexed_files
                 .fetch_add(progress_batch, Ordering::Relaxed);
         }
+        if deferred_plans > 0 {
+            tracing::warn!(
+                root = self.root_id,
+                seen,
+                deferred = deferred_plans,
+                "pass left plans uncommitted under commit pressure; the next pass retries them"
+            );
+        }
         Ok(applied)
     }
 
@@ -3585,6 +3802,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         segment_ops: &mut Vec<(ContentId, TextOutcome)>,
         force_extract: bool,
         verdict: &mut ExtractVerdict,
+        deferred: &mut Option<DeferReason>,
     ) -> (
         SearchDoc,
         Vec<IndexOp>,
@@ -3604,6 +3822,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // Reset first: every media/binary/gated return below leaves the
         // verdict at `NotAttempted` without touching it again.
         *verdict = ExtractVerdict::NotAttempted;
+        *deferred = None;
         let display_path: String = plan.path.to_string_lossy().into_owned();
         let file_name_os = plan.path.file_name();
         let file_name =
@@ -3725,6 +3944,23 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
                 let rgb_frame = match ps_media::photo::PhotoFrame::decode(&plan.path) {
                     Ok(frame) => Some(frame),
+                    Err(ps_media::photo::PhotoError::ResourceLimit { need, available }) => {
+                        // The commit budget cannot carry this decode right
+                        // now. This is neither a policy refusal nor a lane
+                        // fault: the plan is left uncommitted so a later pass
+                        // retries it, and the durable heavy pending row (when
+                        // one exists) keeps the job alive.
+                        self.photo_decode_resource_deferred
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::info!(
+                            path = %plan.path.display(),
+                            need,
+                            available,
+                            "photo decode deferred under commit pressure; plan stays uncommitted"
+                        );
+                        *deferred = Some(DeferReason::PhotoDecode);
+                        None
+                    }
                     Err(e) => {
                         let lanes_live = analysis_plane.as_ref().is_some_and(|m| {
                             (self.config.ocr && m.ocr.is_some())
@@ -3747,8 +3983,31 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     // Structured concept rows ride the full pipeline call
                     // (photo ledger scope, 70A §5.1); segments mirror it
                     // lexically as before.
-                    let (ocr_segs, concept_segs, caption_segs, concept_rows) = self
+                    let (ocr_segs, concept_segs, caption_segs, concept_rows, ocr_deferred) = self
                         .photo_segments_rowed(&ext, frame, analysis_plane.as_ref(), plan.object_id);
+                    if let Some(reason) = ocr_deferred {
+                        // The OCR lane could not obtain its allocation within
+                        // the commit budget (or the batch gate refused a
+                        // 4-thread run). Write nothing: the plan is retried by
+                        // the next pass and the caller rolls the shared
+                        // buffers back.
+                        *deferred = Some(reason);
+                        let text = if old_seg_count > 0 {
+                            TextOutcome::Remove
+                        } else {
+                            TextOutcome::Nothing
+                        };
+                        return (
+                            object_doc,
+                            content_ops,
+                            text,
+                            metadata_record(0),
+                            None,
+                            None,
+                            None,
+                            Vec::new(),
+                        );
+                    }
                     if !(ocr_segs.is_empty() && concept_segs.is_empty() && caption_segs.is_empty())
                     {
                         let segments = photo_lane_segments(&ocr_segs, &concept_segs, &caption_segs);
@@ -3899,7 +4158,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     .unwrap_or_else(|poison| poison.into_inner())
                     .is_some_and(|object_id| object_id == plan.object_id);
                 let injected = keyframe_plane.is_some() || heavy_running;
-                let deferred =
+                // Named apart from the plan-deferral parameter of the same
+                // name below so `*deferred = Some(..)` stays reachable.
+                let heavy_deferred =
                     self.config.video_heavy_async && !injected && self.config.heavy.is_some();
                 // ONE ffmpeg fan-out per video: keyframes + embedded subtitles
                 // + bounded audio head come from a single decode. An injected
@@ -3910,7 +4171,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 } else {
                     self.pipeline_bundle_for_job(&plan.path)
                 };
-                if deferred {
+                if heavy_deferred {
                     // Same ordering contract as the photo lane: durable
                     // pending row first, queue push after the state commit.
                     heavy_state_rows.push((
@@ -3935,7 +4196,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // pass hands the sample to the worker instead of decoding
                 // again; only a bundle-less pass falls back to a second
                 // ffmpeg invocation.
-                let keyframes = if deferred {
+                let keyframes = if heavy_deferred {
                     if let Some(frames) = bundle.as_mut().and_then(|bundle| bundle.keyframes.take())
                     {
                         if frames.is_empty() {
@@ -3994,21 +4255,45 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // ONE bounded decode per keyframe feeds BOTH lanes: the DCT
                 // pHash identity tail and, when the visual models are live,
                 // the L1/L2 concept + caption segments.
-                let (frame_segs, video_phashes) = if deferred {
-                    (None, None)
+                let (frame_segs, video_phashes, frame_deferred) = if heavy_deferred {
+                    (None, None, false)
                 } else {
                     match keyframes.as_ref() {
                         Some(frames) => {
-                            let (segs, phashes) = self.video_frame_lanes(
+                            let (segs, phashes, deferred_frames) = self.video_frame_lanes(
                                 frames,
                                 keyframe_plane.as_ref(),
                                 plan.object_id,
                             );
-                            (segs, Some(phashes))
+                            (segs, Some(phashes), deferred_frames)
                         }
-                        None => (None, None),
+                        None => (None, None, false),
                     }
                 };
+                if frame_deferred {
+                    // A keyframe decode did not fit the commit budget.
+                    // Committing now would freeze an incomplete pHash
+                    // identity tail into the state row, and the next pass
+                    // would see the file as done and never re-sample it.
+                    // Withhold the plan whole; it is re-planned when memory
+                    // frees up. Nothing below has been written yet.
+                    *deferred = Some(DeferReason::FrameDecode);
+                    let text = if old_seg_count > 0 {
+                        TextOutcome::Remove
+                    } else {
+                        TextOutcome::Nothing
+                    };
+                    return (
+                        object_doc,
+                        content_ops,
+                        text,
+                        metadata_record(0),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                    );
+                }
                 let mut visual_captions: Option<Vec<String>> = None;
                 if let Some(frame_segs) = frame_segs {
                     engaged = true;
@@ -4265,7 +4550,26 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     path: plan.path.clone(),
                 });
             } else {
-                segments = self.scanned_pdf_segments(plan);
+                segments = self.scanned_pdf_segments(plan, deferred);
+                if deferred.is_some() {
+                    // Nothing is committed for this file; the caller rolls the
+                    // shared buffers back and a later pass retries.
+                    let text = if old_seg_count > 0 {
+                        TextOutcome::Remove
+                    } else {
+                        TextOutcome::Nothing
+                    };
+                    return (
+                        object_doc,
+                        content_ops,
+                        text,
+                        metadata_record(0),
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                    );
+                }
             }
         }
         let out = self.segment_docs_tail(
@@ -4531,7 +4835,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // Segment-only view (tests + lane probes); the structured ledger
         // rows belong to the upsert path, not this display projection.
         let plane = self.analysis_plane_snapshot();
-        let (ocr, concepts, captions, _rows) =
+        let (ocr, concepts, captions, _rows, _deferred) =
             self.photo_frame_pipeline(frame, true, plane.as_ref(), 0);
         (ocr, concepts, captions)
     }
@@ -4544,14 +4848,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         frame: &ps_media::photo::PhotoFrame,
         plane_arg: Option<&Arc<crate::ModelPlane>>,
         object_id: u64,
-    ) -> (
-        Vec<OcrSegText>,
-        Vec<String>,
-        Vec<String>,
-        Vec<ps_concepts::ConceptHit>,
-    ) {
+    ) -> OcrLaneOut {
         if !ps_media::photo::is_photo_ext(ext) {
-            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
         }
         self.photo_frame_pipeline(frame, true, plane_arg, object_id)
     }
@@ -4569,54 +4868,75 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     ///
     /// The fourth element is the structured concept row set (70A §5.1):
     /// the photo upsert mirrors it into the ledger; the video-keyframe
-    /// route drops it (ledger scope stays photos).
+    /// route drops it (ledger scope stays photos). The fifth element is the
+    /// defer reason: `Some` means the OCR lane was refused by the commit
+    /// gate, so the caller leaves the plan uncommitted and retries later.
     fn photo_frame_pipeline(
         &self,
         frame: &ps_media::photo::PhotoFrame,
         with_ocr: bool,
         plane_arg: Option<&Arc<crate::ModelPlane>>,
         object_id: u64,
-    ) -> (
-        Vec<OcrSegText>,
-        Vec<String>,
-        Vec<String>,
-        Vec<ps_concepts::ConceptHit>,
-    ) {
+    ) -> OcrLaneOut {
+        // `Some` in the fifth element means the OCR lane was refused by the
+        // commit gate and the whole plan must stay uncommitted. Nothing is
+        // allocated for the run and nothing is written; the L1/L2 lanes are
+        // skipped too because the plan will be redone from scratch once
+        // memory frees up.
         let _phase = crate::index_timing::start("lane.photo_pipeline").object(object_id);
         let Some(models) = plane_arg else {
-            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
         };
         let ocr_live = with_ocr && self.config.ocr && models.ocr.is_some();
         let l1_live = self.config.l1 && models.det.is_some();
         let l2_live = self.l2.load(Ordering::SeqCst) && models.vlm.is_some();
         if !ocr_live && !l1_live && !l2_live {
-            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
         }
         let (w, h, rgb) = (frame.width(), frame.height(), frame.rgb());
         let ocr_segs = if ocr_live {
             let _phase = crate::index_timing::start("lane.ocr").object(object_id);
-            // Tier pick samples CPU at this instant (4/2/1 bands, ADR). A
-            // Dead tier falls back to the validated seed inside pick; a
-            // poisoned guard counts as an ocr error and degrades this
-            // photo's text lane only.
-            let lines = match models.ocr.as_ref().and_then(|ocr| {
-                ocr.with_session(|session| {
+            // Tier pick samples CPU at this instant (4/2/1 bands, ADR). The
+            // mass-ingest hint is this indexer own flag and clamps the run to
+            // the 2-thread tier; it cannot bypass the commit gate. A refused
+            // gate returns `Deferred` having allocated nothing, so the caller
+            // leaves the plan uncommitted instead of aborting the daemon
+            // inside the ORT allocator.
+            let run = models.ocr.as_ref().map_or(OcrRun::Unavailable, |ocr| {
+                ocr.with_session(self.ocr_batch_hint.load(Ordering::Relaxed), |session| {
                     session.recognize(
                         usize::try_from(h).unwrap_or(0),
                         usize::try_from(w).unwrap_or(0),
                         rgb,
                     )
                 })
-            }) {
-                Some(Ok(lines)) => Some(lines),
-                Some(Err(e)) => {
+            });
+            let lines = match run {
+                OcrRun::Ran(Ok(lines)) => Some(lines),
+                OcrRun::Ran(Err(e)) => {
                     self.ocr_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(error = %e, "ocr recognize failed");
                     None
                 }
-                None => {
+                OcrRun::Unavailable => {
                     self.ocr_errors.fetch_add(1, Ordering::Relaxed);
                     None
+                }
+                OcrRun::Deferred { need, available } => {
+                    self.ocr_resource_deferred.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        object_id,
+                        need,
+                        available,
+                        "ocr run deferred under commit pressure; plan stays uncommitted"
+                    );
+                    return (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some(DeferReason::Ocr),
+                    );
                 }
             };
             Self::ocr_admitted_with_boxes(
@@ -4639,19 +4959,27 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         } else {
             Vec::new()
         };
-        (ocr_segs, concept_segs, caption_segs, concept_rows)
+        (ocr_segs, concept_segs, caption_segs, concept_rows, None)
     }
 
     /// Scanned-PDF OCR lane (doc §28 Tier 0, zero renderer / zero new native
     /// deps): pulls each page's DCTDecode JPEG (pure lopdf stream extract),
-    /// decodes it to a bounded RGB plane with the same `image` crate the photo
-    /// lane uses, and reuses the OCR tier pick + `ocr_body_admitted` floor.
+    /// decodes it to a bounded RGB plane through `rgb_plane_from_encoded`
+    /// (header probe -> axis/area caps -> commit budget -> fallible-reserve
+    /// plane), and reuses the OCR tier pick + `ocr_body_admitted` floor.
     /// Only called for a PDF whose born-digital text lane came up EMPTY, so a
     /// text-layer-present file short-circuits upstream. Every failure degrades
     /// that page (and a missing/gated plane the whole file) to metadata-only;
     /// pages are bounded by `PDF_MAX_PAGES`, each image by
-    /// `PDF_IMAGE_BUDGET_BYTES`, each decode by the photo pixel cap.
-    fn scanned_pdf_segments(&self, plan: &PlanUpsert) -> Vec<LaneSeg> {
+    /// `PDF_IMAGE_BUDGET_BYTES`, each decode by the photo pixel cap. A decode
+    /// or OCR allocation that the commit budget cannot back returns early with
+    /// `*deferred` set, so the caller leaves the whole file uncommitted and
+    /// retries later instead of aborting the process on an OOM.
+    fn scanned_pdf_segments(
+        &self,
+        plan: &PlanUpsert,
+        deferred: &mut Option<DeferReason>,
+    ) -> Vec<LaneSeg> {
         let plane = match self.analysis_plane_snapshot() {
             Some(plane) if self.config.ocr && plane.ocr.is_some() => plane,
             _ => return Vec::new(),
@@ -4661,14 +4989,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             Ok(file) => file,
             Err(_) => return Vec::new(),
         };
-        let mut bytes = Vec::new();
-        if (&mut file)
-            .take(max_file_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .is_err()
-        {
-            return Vec::new();
-        }
+        // Same fallible, ceiling-clamped reader as `content::extract`: the
+        // cap is config-derived, so every growth step must be able to fail
+        // instead of aborting the process.
+        let mut bytes = match crate::content::read_prefix(&mut file, max_file_bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => return Vec::new(),
+        };
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_file_bytes {
             bytes.truncate(usize::try_from(max_file_bytes).unwrap_or(usize::MAX));
         }
@@ -4687,36 +5014,72 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         for page in pages {
             page_no = page_no.saturating_add(1);
             let Some(jpeg) = page else { continue };
-            let rgb = match image::load_from_memory(&jpeg) {
-                Ok(img) => img.to_rgb8(),
-                Err(_) => {
+            // Bounded in-memory decode. The old path called
+            // `image::load_from_memory(..).to_rgb8()`, which allocated the
+            // decoded container AND a second full RGB copy with no `Limits`
+            // and no commit admission at all (the scanned-PDF twin of the
+            // photo OOM). `rgb_plane_from_encoded` probes the header first,
+            // enforces the same axis/area caps, applies the commit budget and
+            // converts through a fallible-reserve plane.
+            let rgb = match ps_media::photo::rgb_plane_from_encoded(&jpeg) {
+                Ok(rgb) => rgb,
+                Err(ps_media::photo::PhotoError::ResourceLimit { need, available }) => {
+                    self.ocr_resource_deferred.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        path = %plan.path.display(),
+                        page = page_no,
+                        need,
+                        available,
+                        "scanned-pdf page decode deferred under commit pressure; plan stays uncommitted"
+                    );
+                    *deferred = Some(DeferReason::ScannedPdf);
+                    return Vec::new();
+                }
+                Err(e) => {
+                    // TooLarge (policy) and Unsupported (broken DCT stream)
+                    // degrade THIS page only; the file keeps its other pages.
+                    tracing::debug!(
+                        path = %plan.path.display(),
+                        page = page_no,
+                        error = %e,
+                        "scanned-pdf page decode failed"
+                    );
                     self.ocr_errors.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
             };
             let (w, h) = (rgb.width(), rgb.height());
-            if u64::from(w).saturating_mul(u64::from(h)) > ps_media::photo::PHOTO_DECODE_MAX_PIXELS
-            {
-                self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let lines = match plane.ocr.as_ref().and_then(|ocr| {
-                ocr.with_session(|session| {
+            let run = plane.ocr.as_ref().map_or(OcrRun::Unavailable, |ocr| {
+                ocr.with_session(self.ocr_batch_hint.load(Ordering::Relaxed), |session| {
                     session.recognize(
                         usize::try_from(h).unwrap_or(0),
                         usize::try_from(w).unwrap_or(0),
                         rgb.as_raw(),
                     )
                 })
-            }) {
-                Some(Ok(lines)) => lines,
-                Some(Err(_)) => {
+            });
+            let lines = match run {
+                OcrRun::Ran(Ok(lines)) => lines,
+                OcrRun::Ran(Err(e)) => {
+                    self.ocr_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(error = %e, "scanned-pdf ocr failed");
+                    continue;
+                }
+                OcrRun::Unavailable => {
                     self.ocr_errors.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                None => {
-                    self.ocr_errors.fetch_add(1, Ordering::Relaxed);
-                    continue;
+                OcrRun::Deferred { need, available } => {
+                    self.ocr_resource_deferred.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        path = %plan.path.display(),
+                        page = page_no,
+                        need,
+                        available,
+                        "scanned-pdf ocr run deferred under commit pressure; plan stays uncommitted"
+                    );
+                    *deferred = Some(DeferReason::Ocr);
+                    return Vec::new();
                 }
             };
             let admitted = Self::ocr_admitted_with_boxes(
@@ -5139,12 +5502,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// (4B-1) or the audio ASR lane (4B-4); hard subtitles defeat low-res
     /// keyframe OCR anyway. `None` segments = no live visual models (caller
     /// falls through); decode problems degrade per-frame, never panic.
+    ///
+    /// The third element reports a decode that the commit budget could not
+    /// carry. It is deliberately NOT folded into `frame_errors`: the caller
+    /// must withhold the whole plan rather than commit an incomplete pHash
+    /// identity tail, and a later pass re-samples the same keyframes.
     fn video_frame_lanes(
         &self,
         frames: &[ps_media::frames::FrameJpeg],
         plane_arg: Option<&Arc<crate::ModelPlane>>,
         object_id: u64,
-    ) -> (Option<Vec<String>>, Vec<u64>) {
+    ) -> (Option<Vec<String>>, Vec<u64>, bool) {
         // Frames engage only for the visual lanes — OCR lives in the
         // subtitle/ASR/text lanes.
         let models_live = plane_arg.is_some_and(|models| {
@@ -5160,6 +5528,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // (identity evidence is unchanged); only the PicoDet + VLM pass is
         // gated.
         let mut gate = KeyframeCaptionGate::new(KEYFRAME_CAPTION_MIN_HAMMING);
+        let mut frame_deferred = false;
         for frame in frames {
             // bounded decode: the caps mirror the photo header guards
             let decoded = match ps_media::frames::decode_rgb_frame(
@@ -5168,6 +5537,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 ps_media::photo::PHOTO_DECODE_MAX_AXIS,
             ) {
                 Ok(decoded) => decoded,
+                Err(ps_media::frames::FrameError::ResourceLimit { need, available }) => {
+                    // Commit pressure, not a broken frame. Stop probing: the
+                    // next allocation would fail the same way, and the caller
+                    // is deferring this plan anyway.
+                    self.frame_resource_deferred.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        need,
+                        available,
+                        object_id,
+                        "keyframe decode deferred under commit pressure"
+                    );
+                    frame_deferred = true;
+                    break;
+                }
                 Err(e) => {
                     self.frame_errors.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(error = %e, "keyframe decode degraded");
@@ -5193,7 +5576,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
             // Ledger scope stays photos (70A §5.1): keyframe concept rows
             // are deliberate noise for a per-visual-entity ledger.
-            let (ocr_segs, concept_segs, caption_segs, _concept_rows) =
+            let (ocr_segs, concept_segs, caption_segs, _concept_rows, _no_defer) =
                 self.photo_frame_pipeline(&decoded, false, plane_arg, object_id);
             debug_assert!(ocr_segs.is_empty());
             segments.extend(concept_segs);
@@ -5205,7 +5588,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 break;
             }
         }
-        (models_live.then_some(segments), phashes)
+        (models_live.then_some(segments), phashes, frame_deferred)
     }
 
     /// Speech admission gate for one ASR window: a pure wrapper over
@@ -5684,7 +6067,12 @@ where
                     // breaks it must still reach the bounded failure tail:
                     // returning here left the durable `b'h'` row alive while
                     // the refill tick re-queued the same job forever.
-                    self.finish_heavy_job(job, Err("photo analysis plane unavailable".into()));
+                    self.finish_heavy_job(
+                        job,
+                        Err(RescanError::Permanent(
+                            "photo analysis plane unavailable".into(),
+                        )),
+                    );
                     return;
                 };
                 let plane_guard = self.arm_heavy_plane(Some(Arc::clone(plane)));
@@ -5710,7 +6098,7 @@ where
                     self.root_id,
                     job.object_id,
                 ) {
-                    Err(error) => Err(format!("identity read: {error}")),
+                    Err(error) => Err(RescanError::Permanent(format!("identity read: {error}"))),
                     // The light pass already committed subtitle/ASR and the
                     // FileRecord; re-running the whole upsert here would fan
                     // the video out twice (ASR, VLM, PicoDet, doc build).
@@ -5917,7 +6305,9 @@ pub(crate) fn path_extension(path: &Path) -> String {
 fn photo_decode_is_policy_refusal(err: &ps_media::photo::PhotoError) -> bool {
     matches!(
         err,
-        ps_media::photo::PhotoError::TooLarge(_) | ps_media::photo::PhotoError::Skipped
+        ps_media::photo::PhotoError::TooLarge(_)
+            | ps_media::photo::PhotoError::EncodedTooLarge(_)
+            | ps_media::photo::PhotoError::Skipped
     )
 }
 
@@ -6398,6 +6788,9 @@ mod tests {
         ));
         assert!(photo_decode_is_policy_refusal(
             &ps_media::photo::PhotoError::Skipped
+        ));
+        assert!(photo_decode_is_policy_refusal(
+            &ps_media::photo::PhotoError::EncodedTooLarge(64)
         ));
         assert!(!photo_decode_is_policy_refusal(
             &ps_media::photo::PhotoError::Unsupported
@@ -9186,7 +9579,13 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     // process-wide `set_vlm_override` slot never races other tests:
     // gate off → zero VLM touches; gate on → caption flows; stub error →
     // photo degrades caption-free; memoized failure → no respawn loop.
-    timed_test!(l2_caption_lane_gates_flows_and_degrades, 30, {
+    // Six real ORT model sets (OCR det/cls/rec + BGE + PicoDet) open
+    // across the phases below, so the watchdog budget is sized for a
+    // loaded box, not an idle one: 8-way parallel `cargo test` measured
+    // this test above the old 30 s budget and a slow lane then became a
+    // process-wide abort(0xC0000409) that killed every sibling test.
+    // The bound stays hard; it is only no longer idle-machine tight.
+    timed_test!(l2_caption_lane_gates_flows_and_degrades, 180, {
         use crate::indexer::L2_CAPTION_MAX_BYTES;
 
         let root = tmp_dir("l2-caption", "root");
@@ -9854,19 +10253,21 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // A recognizable token from the highest-confidence line must be
         // lexically searchable in the content plane with parent folding.
         let (w, h, rgb) = ps_media::photo::photo_rgb_frame(&photo).expect("frame");
-        let mut lines = model_plane
+        let ocr_run = model_plane
             .ocr
             .as_ref()
             .expect("ocr session present")
-            .with_session(|session| {
+            .with_session(false, |session| {
                 session.recognize(
                     usize::try_from(h).unwrap_or(0),
                     usize::try_from(w).unwrap_or(0),
                     &rgb,
                 )
-            })
-            .expect("tier session")
-            .expect("recognize");
+            });
+        let OcrRun::Ran(lines) = ocr_run else {
+            panic!("ocr session unavailable under the test seed: {ocr_run:?}");
+        };
+        let mut lines = lines.expect("recognize");
         lines.sort_by(|a, b| b.1.conf.total_cmp(&a.1.conf));
         let best = &lines[0].1.text;
         let token = best
@@ -10108,7 +10509,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     // and over-pixel decode all land empty (metadata-only).
     timed_test!(scanned_pdf_segments_degrades_gracefully, 240, {
         let root = tmp_dir("pdf-ocr-degrade", "root");
-        let Some((indexer, _plane)) =
+        let Some((mut indexer, _plane)) =
             make_ocr_indexer("pdf-ocr-degrade", &root, true, false, None, None, None)
         else {
             eprintln!("skip: ppocr/bge artifacts missing");
@@ -10126,6 +10527,13 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             mtime_ms: 0,
             old: None,
         };
+        macro_rules! run {
+            ($plan:expr) => {{
+                let mut deferred = None;
+                let segments = indexer.scanned_pdf_segments($plan, &mut deferred);
+                (segments, deferred)
+            }};
+        }
         // happy path: the same scan the integration test rides
         let good_file = root.join("good.pdf");
         std::fs::write(
@@ -10133,51 +10541,46 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(&jpeg)]),
         )
         .expect("write");
-        assert!(
-            !indexer
-                .scanned_pdf_segments(&plan(good_file.clone()))
-                .is_empty(),
-            "real scan produces OCR segments"
-        );
+        let (segments, deferred) = run!(&plan(good_file.clone()));
+        assert!(!segments.is_empty(), "real scan produces OCR segments");
+        assert!(deferred.is_none(), "healthy commit: no deferral");
         // unreadable source
-        assert!(
-            indexer
-                .scanned_pdf_segments(&plan(root.join("missing.pdf")))
-                .is_empty(),
-            "missing source degrades to empty"
-        );
+        let (segments, deferred) = run!(&plan(root.join("missing.pdf")));
+        assert!(segments.is_empty(), "missing source degrades to empty");
+        assert!(deferred.is_none(), "missing source is not a deferral");
         // read error: a directory opens but cannot be read
+        let (segments, deferred) = run!(&plan(root.clone()));
         assert!(
-            indexer.scanned_pdf_segments(&plan(root.clone())).is_empty(),
+            segments.is_empty(),
             "directory read error degrades to empty"
         );
+        assert!(deferred.is_none(), "read error is not a deferral");
         // corrupt page image (DCTDecode stream that is not a JPEG)
         let corrupt =
             crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(b"not a jpeg")]);
         let corrupt_file = root.join("corrupt.pdf");
         std::fs::write(&corrupt_file, &corrupt).expect("write");
-        assert!(
-            indexer.scanned_pdf_segments(&plan(corrupt_file)).is_empty(),
-            "corrupt page image degrades to empty"
-        );
+        let (segments, deferred) = run!(&plan(corrupt_file));
+        assert!(segments.is_empty(), "corrupt page image degrades to empty");
+        assert!(deferred.is_none(), "corrupt page is not a deferral");
         // over-pixel page image (fixture side derived just above the pixel cap)
         let big = crate::pdf::test_scanned_pdf(&[crate::pdf::ScanPageSpec::Jpeg(
             &crate::pdf::test_big_jpeg(),
         )]);
         let big_file = root.join("big.pdf");
         std::fs::write(&big_file, &big).expect("write");
+        let (segments, deferred) = run!(&plan(big_file));
+        assert!(segments.is_empty(), "over-pixel page degrades to empty");
         assert!(
-            indexer.scanned_pdf_segments(&plan(big_file)).is_empty(),
-            "over-pixel page degrades to empty"
+            deferred.is_none(),
+            "over-pixel page is a policy refusal, not a deferral"
         );
         // budget truncation: a tiny max_file_bytes cuts the read; the
         // truncated bytes must not panic the extractor
-        let mut indexer = indexer;
         indexer.config.content.max_file_bytes = 512;
-        assert!(
-            indexer.scanned_pdf_segments(&plan(good_file)).is_empty(),
-            "truncated pdf degrades to empty"
-        );
+        let (segments, deferred) = run!(&plan(good_file));
+        assert!(segments.is_empty(), "truncated pdf degrades to empty");
+        assert!(deferred.is_none(), "truncation is not a deferral");
     });
 
     // 70A §5.1 ledger wiring (real L1 lane): one photo upsert mirrors
@@ -10225,7 +10628,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // aggregates that point back at every best score.
         let decoded = ps_media::photo::PhotoFrame::decode(&photo).expect("pipeline frame decode");
         let plane = indexer.analysis_plane_snapshot();
-        let (_, concept_segs, _, lanes) =
+        let (_, concept_segs, _, lanes, _no_defer) =
             indexer.photo_frame_pipeline(&decoded, true, plane.as_ref(), 7);
         assert!(!lanes.is_empty(), "living room has detectable objects");
         for row in &lanes {
@@ -12958,12 +13361,13 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             tail.phashes
         );
         // The updater must have made the L1 concept lexically reachable with
+        // The updater must have made the L1 concept lexically reachable with
         // the video object as its parent. The expected concept comes from the
         // live pipeline, so the assertion does not depend on a hard-coded
         // label.
         let decoded =
             ps_media::photo::PhotoFrame::decode(&living_room_frame()).expect("frame decode");
-        let (_, concept_segs, _, _) =
+        let (_, concept_segs, _, _, _no_defer) =
             indexer.photo_frame_pipeline(&decoded, false, Some(&plane), 7);
         assert!(
             !concept_segs.is_empty(),
@@ -13198,7 +13602,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
         // Rescan-failure branch: the Err is logged, never panics, and the
         // durable row is left behind for a later attempt.
-        indexer.finish_heavy_job(&job, Err("video rescan degraded".into()));
+        indexer.finish_heavy_job(
+            &job,
+            Err(RescanError::Permanent("video rescan degraded".into())),
+        );
 
         // Completion-failure branch: a state remove fault must not lose the
         // backlog — the row survives behind the wrapper.
@@ -13234,13 +13641,19 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             revision: 1,
         };
         for attempt in 1..HEAVY_FAILURE_LIMIT {
-            indexer.finish_heavy_job(&job, Err("unreadable container".into()));
+            indexer.finish_heavy_job(
+                &job,
+                Err(RescanError::Permanent("unreadable container".into())),
+            );
             assert!(
                 heavy_pending_exists(&indexer, 11),
                 "attempt {attempt} must keep the durable backlog for a retry"
             );
         }
-        indexer.finish_heavy_job(&job, Err("unreadable container".into()));
+        indexer.finish_heavy_job(
+            &job,
+            Err(RescanError::Permanent("unreadable container".into())),
+        );
         assert!(
             !heavy_pending_exists(&indexer, 11),
             "reaching the retry limit must release the single heavy lane"

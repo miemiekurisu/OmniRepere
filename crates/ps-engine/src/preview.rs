@@ -39,6 +39,10 @@ pub enum PreviewError {
     Unsupported,
     #[error("preview source is too large")]
     TooLarge,
+    /// The system commit budget cannot take this decode right now; the source
+    /// stays retryable instead of being reported as rejected.
+    #[error("preview source deferred: {0}")]
+    ResourceLimit(String),
     #[error("preview entry exceeds its hard size limit")]
     EntryTooLarge,
     #[error("preview cache cannot admit the requested entry")]
@@ -61,7 +65,10 @@ impl From<PhotoError> for PreviewError {
             PhotoError::Io(e) => PreviewError::Io(e.to_string()),
             PhotoError::Unsupported => PreviewError::Unsupported,
             PhotoError::Skipped => PreviewError::Unsupported,
-            PhotoError::TooLarge(_) => PreviewError::TooLarge,
+            PhotoError::TooLarge(_) | PhotoError::EncodedTooLarge(_) => PreviewError::TooLarge,
+            PhotoError::ResourceLimit { need, available } => PreviewError::ResourceLimit(format!(
+                "needs {need} bytes, commit headroom {available}"
+            )),
             PhotoError::Encode(cause) => PreviewError::Encode(cause),
         }
     }
@@ -727,6 +734,15 @@ mod tests {
             (PhotoError::Unsupported, "Unsupported", ""),
             (PhotoError::Skipped, "Unsupported", ""),
             (PhotoError::TooLarge(10), "TooLarge", ""),
+            (PhotoError::EncodedTooLarge(64), "TooLarge", ""),
+            (
+                PhotoError::ResourceLimit {
+                    need: 4096,
+                    available: 1024,
+                },
+                "ResourceLimit",
+                "needs 4096 bytes",
+            ),
             (PhotoError::Encode("bad jpeg".into()), "Encode", "bad jpeg"),
         ];
         for (photo, kind, needle) in mapped {

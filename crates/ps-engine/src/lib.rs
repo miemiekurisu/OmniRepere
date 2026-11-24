@@ -440,12 +440,31 @@ pub const L2_DIR_ENV: &str = "PS_L2_MODEL_DIR";
 /// flattened after 4 (e2e p50 624→416→318→280ms), so 4 is the knee.
 /// Retained as the idle-tier width; the busy tiers are 2 and 1 below.
 const OCR_THREADS_DEFAULT: usize = 4;
-/// Large ingest batches hint the OCR pick to prefer the idle-band session:
-/// the churn itself drives the machine busy, so the CPU-band sampler would
-/// otherwise pin mass indexing to threads=1 (bench: det 1447ms @t1 → 870ms
-/// @t4). Cleared by the batch guard on drop; watcher trickle re-arms by
-/// size (<OCR_BATCH_MIN = band sampling only).
-static OCR_BATCH_MODE: AtomicBool = AtomicBool::new(false);
+/// Commit headroom an OCR run must see before it starts. ORT sizes its
+/// per-session arenas and per-thread scratch from the graph and the intra-op
+/// thread count, and allocates them on the first `Run` — outside every
+/// `image::Limits` guard. Starting a run with less headroom than this is
+/// exactly how the daemon reached 25 consecutive `bad allocation` failures
+/// and then a `raw_vec` abort under commit exhaustion. Below this floor the
+/// run is refused as `OcrRun::Deferred` so the caller leaves the plan
+/// uncommitted and retries it later: no allocation is attempted at all.
+pub const OCR_COMMIT_MIN_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Outcome of one gated OCR run ([`OcrTiers::with_session`]).
+///
+/// The distinction matters to the caller: `Unavailable` is a lane fault (the
+/// artifact set is broken or a lock is poisoned) and counts against the OCR
+/// fault budget, while `Deferred` means the machine cannot commit the run
+/// right now — the plan must stay uncommitted and keep its durable heavy row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrRun<R> {
+    /// The closure ran against a live session.
+    Ran(R),
+    /// No session could be borrowed or opened.
+    Unavailable,
+    /// The commit budget is below [`OCR_COMMIT_MIN_BYTES`]; nothing ran.
+    Deferred { need: u64, available: u64 },
+}
 /// Process-wide OCR dir injection (test support; first writer wins).
 static OCR_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// PP-OCRv4 artifact names (MODEL_BOM.json hashes, ADR-MODEL-002).
@@ -1138,17 +1157,47 @@ impl OcrTiers {
     /// root indexer (OCR sessions are the largest resident model plane).
     /// A tier switch/re-open or a poisoned lock degrades to `None`; the
     /// caller counts an ocr error and the photo keeps its metadata row.
-    pub fn with_session<R>(&self, f: impl FnOnce(&mut ps_model::PaddleOcr) -> R) -> Option<R> {
+    /// Runs `f` against the session for the current load band, gated by the
+    /// system commit budget.
+    ///
+    /// The gate is checked on EVERY call, including when a session is already
+    /// resident: an ORT `Run` allocates det/rec intermediates proportional to
+    /// the input and the intra-op thread count, so a warm session is still an
+    /// allocation event. `batch_hint` is the caller's own mass-ingest signal
+    /// (per indexer, never process-wide) and clamps the width to the 2-thread
+    /// tier; it never bypasses the gate.
+    pub fn with_session<R>(
+        &self,
+        batch_hint: bool,
+        f: impl FnOnce(&mut ps_model::PaddleOcr) -> R,
+    ) -> OcrRun<R> {
         if let Some(seed) = &self.test_seed {
-            let mut session = seed.lock().ok()?;
-            return Some(f(&mut session));
+            let mut session = match seed.lock() {
+                Ok(session) => session,
+                Err(_) => return OcrRun::Unavailable,
+            };
+            return OcrRun::Ran(f(&mut session));
         }
-        let idx = if OCR_BATCH_MODE.load(Ordering::Relaxed) {
-            2
+        if let Some(available) = ps_exec::governor::read_commit_available()
+            .filter(|&available| available < OCR_COMMIT_MIN_BYTES)
+        {
+            return OcrRun::Deferred {
+                need: OCR_COMMIT_MIN_BYTES,
+                available,
+            };
+        }
+        let idx = if batch_hint {
+            // Mass ingest: 2 threads, never the 4-thread idle band. The old
+            // process-wide flag forced tier 2 for every root and skipped the
+            // governor entirely; both were part of the OOM chain.
+            1
         } else {
             Self::tier_index(self.sample_busy()).min(2)
         };
-        let mut slot = self.slot.lock().ok()?;
+        let mut slot = match self.slot.lock() {
+            Ok(slot) => slot,
+            Err(_) => return OcrRun::Unavailable,
+        };
         if slot.tier != Some(idx) {
             // Drop the previous tier before opening the next so the peak
             // never holds two PaddleOcr sets (6 ONNX sessions).
@@ -1156,9 +1205,14 @@ impl OcrTiers {
             slot.tier = Some(idx);
             slot.session = self.open_tier(idx);
         }
-        let session = slot.session.as_ref()?;
-        let mut session = session.lock().ok()?;
-        Some(f(&mut session))
+        let Some(session) = slot.session.as_ref() else {
+            return OcrRun::Unavailable;
+        };
+        let mut session = match session.lock() {
+            Ok(session) => session,
+            Err(_) => return OcrRun::Unavailable,
+        };
+        OcrRun::Ran(f(&mut session))
     }
 }
 
@@ -2420,6 +2474,7 @@ struct SignalSampler {
     hysteresis: ps_exec::governor::CpuHysteresis,
     on_battery: Option<bool>,
     mem_available: Option<u64>,
+    commit_available: Option<u64>,
     user_uninterruptible: Option<bool>,
     last_at: Option<std::time::Instant>,
 }
@@ -2430,6 +2485,7 @@ struct OsSample {
     cpu_busy: Option<f32>,
     on_battery: Option<bool>,
     mem_available: Option<u64>,
+    commit_available: Option<u64>,
     user_uninterruptible: Option<bool>,
 }
 
@@ -2441,6 +2497,7 @@ impl SignalSampler {
             hysteresis: ps_exec::governor::CpuHysteresis::default(),
             on_battery: None,
             mem_available: None,
+            commit_available: None,
             user_uninterruptible: None,
             last_at: None,
         }
@@ -2466,6 +2523,7 @@ impl SignalSampler {
                 cpu_busy,
                 on_battery: ps_exec::governor::read_on_battery(),
                 mem_available: ps_exec::governor::read_mem_available(),
+                commit_available: ps_exec::governor::read_commit_available(),
                 user_uninterruptible: ps_exec::governor::read_user_uninterruptible(),
             }
         });
@@ -2491,6 +2549,7 @@ impl SignalSampler {
             self.hysteresis.observe(self.cpu_busy);
             self.on_battery = sample.on_battery;
             self.mem_available = sample.mem_available;
+            self.commit_available = sample.commit_available;
             self.user_uninterruptible = sample.user_uninterruptible;
         }
         ps_exec::governor::Signals {
@@ -2498,6 +2557,7 @@ impl SignalSampler {
             cpu_pressure: self.hysteresis.pressure(),
             on_battery: self.on_battery,
             mem_available: self.mem_available,
+            commit_available: self.commit_available,
             user_uninterruptible: self.user_uninterruptible,
             foreground_queries: 0,
         }
@@ -2776,6 +2836,7 @@ impl ResourcePolicy {
             cpu_pressure = ?signals.cpu_pressure,
             on_battery = ?signals.on_battery,
             mem_available = ?signals.mem_available,
+            commit_available = ?signals.commit_available,
             user_uninterruptible = ?signals.user_uninterruptible,
             foreground_queries = signals.foreground_queries,
             model_lane = ?model,
@@ -11960,7 +12021,15 @@ impl Engine {
         }
         let verdict = match indexer.force_rescan_verdict(file_path) {
             Ok(verdict) => verdict,
-            Err(e) => {
+            // Commit pressure withheld the plan: nothing was written, so the
+            // row stays pending and the job is retried later. Reporting this
+            // as Failed would burn the file's terminal-error slot for a
+            // transient memory condition.
+            Err(crate::indexer::RescanError::Retryable(e)) => {
+                tracing::info!(root = root_id, object = object_id, error = %e, "re-analysis deferred under commit pressure");
+                return ReanalyzeOutcome::Deferred;
+            }
+            Err(crate::indexer::RescanError::Permanent(e)) => {
                 tracing::warn!(root = root_id, object = object_id, error = %e, "re-analysis rescan failed");
                 return ReanalyzeOutcome::Failed(state::REANALYZE_ERR_RESCAN_FAILED);
             }
@@ -26973,6 +27042,7 @@ mod tests {
                 cpu_busy: Some(cpu_busy),
                 on_battery: Some(false),
                 mem_available: Some(8 << 30),
+                commit_available: Some(16 << 30),
                 user_uninterruptible: Some(false),
             }
         };
@@ -27016,6 +27086,7 @@ mod tests {
             cpu_busy: Some(cpu_busy),
             on_battery: Some(false),
             mem_available: Some(8 << 30),
+            commit_available: Some(16 << 30),
             user_uninterruptible: Some(false),
         };
 

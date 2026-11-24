@@ -19,6 +19,11 @@ pub enum StateError {
     Io(#[from] std::io::Error),
     #[error("state store corrupt: {0}")]
     Corrupt(String),
+    /// A persisted artifact declares more bytes than the replay ceiling
+    /// allows. Distinct from Corrupt because the bytes themselves may be
+    /// intact: the store refuses to materialise them rather than aborting.
+    #[error("state store resource limit: {0}")]
+    ResourceLimit(String),
     #[error("state error: {0}")]
     Other(String),
 }

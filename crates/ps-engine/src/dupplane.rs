@@ -44,6 +44,12 @@ const VERSION: u8 = 2;
 const VERSION_LEGACY: u8 = 1;
 /// Largest snapshot the query mirror will read into memory.
 pub const MAX_MIRROR_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Hard cap on the current.json pointer. The file is a flat object this
+/// module wrote and is normally ~60 bytes; the cap exists so a corrupt or
+/// replaced file can never drive an unbounded s::read (an allocator abort
+/// is an OOM, not an error).
+pub const DUP_POINTER_MAX_BYTES: u64 = 64 * 1024;
 /// Largest group count the decoder accepts.
 pub const MAX_MIRROR_GROUPS: usize = 500_000;
 /// Largest member-meta count the decoder accepts.
@@ -920,7 +926,24 @@ fn sweep_stale_temps_older_than(dir: &Path, max_age: Duration) {
 #[must_use]
 pub fn load_current(data_dir: &Path) -> Option<Arc<DupPlaneSnapshot>> {
     let dir = data_dir.join(DUP_MIRROR_DIR);
-    let pointer = std::fs::read(dir.join(DUP_MIRROR_CURRENT)).ok()?;
+    use std::io::Read as _;
+    // The pointer lives on disk and is therefore untrusted input: read it
+    // under a hard cap so a corrupt or swapped file cannot become an
+    // unbounded allocation.
+    let mut pointer = Vec::new();
+    std::fs::File::open(dir.join(DUP_MIRROR_CURRENT))
+        .ok()?
+        .take(DUP_POINTER_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut pointer)
+        .ok()?;
+    if u64::try_from(pointer.len()).unwrap_or(u64::MAX) > DUP_POINTER_MAX_BYTES {
+        tracing::warn!(
+            bytes = pointer.len(),
+            cap = DUP_POINTER_MAX_BYTES,
+            "dup plane pointer over cap; treating the mirror as absent"
+        );
+        return None;
+    }
     let text = std::str::from_utf8(&pointer).ok()?;
     let revision = json_number(text, "revision")?;
     let name = json_string(text, "file")?;
@@ -943,7 +966,18 @@ pub fn load_current(data_dir: &Path) -> Option<Arc<DupPlaneSnapshot>> {
         );
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
+    // The metadata check above is a cheap reject; the read is capped as well
+    // so a file that grows between `metadata` and `open` (or a swapped-in
+    // symlink) cannot become an unbounded allocation.
+    let mut handle = std::fs::File::open(&path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut handle)
+        .take(MAX_MIRROR_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    // `decode` re-checks the total against the same cap, so a snapshot that
+    // grew past it between `metadata` and `open` is refused there after at
+    // most `MAX_MIRROR_FILE_BYTES + 1` bytes were materialised.
     match DupPlaneSnapshot::decode(&bytes) {
         Ok(snapshot) if snapshot.revision() == revision => Some(Arc::new(snapshot)),
         Ok(_) => {

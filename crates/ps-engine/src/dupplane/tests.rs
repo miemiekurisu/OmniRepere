@@ -1713,3 +1713,22 @@ fn the_state_plane_reports_unreadable_rows_as_unknown() {
     assert_eq!(view.member_mtime(1, 10), None);
     assert_eq!(view.member_path(1, 10), None);
 }
+
+#[test]
+fn load_current_refuses_a_pointer_file_above_its_cap() {
+    with_trace_sink(|| {
+        let dir = data_dir("load-pointer-cap");
+        std::fs::create_dir_all(dir.join(DUP_MIRROR_DIR)).expect("mirror dir");
+        let mut pointer = b"{\"revision\":1,\"file\":\"psdup-1.bin\"}".to_vec();
+        pointer.resize(
+            usize::try_from(DUP_POINTER_MAX_BYTES).expect("cap fits") + 2,
+            b' ',
+        );
+        std::fs::write(dir.join(DUP_MIRROR_DIR).join(DUP_MIRROR_CURRENT), &pointer)
+            .expect("oversized pointer");
+        assert!(
+            load_current(&dir).is_none(),
+            "an oversized pointer is refused"
+        );
+    });
+}

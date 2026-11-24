@@ -14,6 +14,12 @@ use super::textstore::{MAX_RANGE_BYTES, TextResult, TextStore, TextStoreError};
 const SHARD_DIRS: u32 = 256;
 const FILE_SUFFIX: &str = "bin";
 
+/// Hard per-body cap for `get`. Bodies are chunk text written only when
+/// `needed <= max_bytes`, so a stored file past this ceiling is foreign or
+/// corrupt; reading it whole would be exactly the unbounded allocation this
+/// store must never perform.
+const MAX_STORED_BODY_BYTES: u64 = 64 * 1024 * 1024;
+
 struct Inner {
     used: u64,
 }
@@ -139,6 +145,14 @@ impl TextStore for FileTextStore {
         }
         let len = u64::try_from(body.len())
             .map_err(|_| TextStoreError::Other("body length exceeds u64".into()))?;
+        // get refuses bodies above this cap, so accepting one here would
+        // store a body the same store can never return. The pre-check also
+        // keeps the compare-read below bounded.
+        if len > MAX_STORED_BODY_BYTES {
+            return Err(TextStoreError::Other(format!(
+                "body {len} bytes exceeds the {MAX_STORED_BODY_BYTES}-byte cap"
+            )));
+        }
         let mut inner = self.inner.lock().map_err(|_| TextStoreError::poisoned())?;
         let prior = used_of_file(&self.path_of(id).1);
         let needed = inner
@@ -181,6 +195,12 @@ impl TextStore for FileTextStore {
 
     fn get(&self, id: ContentId) -> TextResult<Vec<u8>> {
         let (_, file) = self.path_of(id);
+        let len = fs::metadata(&file).map_err(|e| read_error(id, e))?.len();
+        if len > MAX_STORED_BODY_BYTES {
+            return Err(TextStoreError::Other(format!(
+                "stored body {len} bytes exceeds the {MAX_STORED_BODY_BYTES}-byte cap"
+            )));
+        }
         fs::read(&file).map_err(|e| read_error(id, e))
     }
 
@@ -643,5 +663,19 @@ mod tests {
                 .join(format!("{:016x}.{FILE_SUFFIX}.tmp", 999))
                 .exists()
         );
+    }
+
+    #[test]
+    fn put_rejects_a_body_above_the_stored_body_cap() {
+        let dir = tmp_dir("put-body-cap");
+        let store = FileTextStore::open(&dir, u64::MAX).expect("open");
+        let oversized = vec![7u8; usize::try_from(MAX_STORED_BODY_BYTES).expect("cap fits") + 1];
+        match store.put(ContentId(9), &oversized) {
+            Err(TextStoreError::Other(message)) => {
+                assert!(message.contains("exceeds the"), "got {message}");
+            }
+            other => panic!("expected a cap rejection, got {other:?}"),
+        }
+        assert!(store.get(ContentId(9)).is_err(), "nothing was stored");
     }
 }
