@@ -1,0 +1,30 @@
+# Coverage scope policy for `cargo xtask coverage` / `cargo xtask coverage-audit`.
+# Single source of truth for the quoted coverage numbers (AGENTS 5.1 / 5.4 / 13).
+#
+# min-lines  ratchet floor for the PRODUCTION scope below. CI fails below it,
+#            and it only ever moves up: raise it when a cluster reaches zero
+#            uncovered lines. It is NOT a substitute for the AGENTS 5.1 gate,
+#            which `cargo xtask coverage-audit` enforces as zero uncovered
+#            production lines.
+# exclude-crate <crate> <written reason>   non-production target
+# exception <path> <generated|bindgen|third-party|abi|glue> <written reason>
+#
+min-lines 87
+
+# Benchmark harnesses (AGENTS 14): they measure, they do not ship. Their
+# behaviour is gated by `cargo xtask perf-smoke`, which runs them as binaries.
+exclude-crate ps-bench benchmark harness (AGENTS 14), behaviour gated by xtask perf-smoke
+exclude-crate ps-ocr-bench OCR benchmark harness (AGENTS 14), not shipped in any artifact
+exclude-crate ps-vectors-bench vector scan benchmark harness (AGENTS 14), not shipped
+
+# Release E2E driver: it is the test, not the product; runs end to end via
+# `cargo xtask e2e` and `crates/ps-uat/tests/eval_scenarios.rs`.
+exclude-crate ps-uat release E2E driver, exercised by xtask e2e and eval_scenarios
+
+# Build automation (AGENTS 46): keeps its own unit tests, executed by
+# `cargo test -p xtask`, but it is not part of any shipped binary.
+exclude-crate xtask build automation (AGENTS 46), runs at development time only
+
+# No AGENTS 5.4 exceptions are currently in force: the trace contains no
+# generated, bindgen, vendored, ABI or compiler-glue records. Any entry added
+# here must name a real path, or coverage-audit reports it as a stale exception.

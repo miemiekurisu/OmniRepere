@@ -598,6 +598,23 @@ mod tests {
     }
 
     #[test]
+    fn watch_policy_display_round_trips_through_the_parser() {
+        // `Display` feeds the persisted config and the status line; every arm
+        // must round-trip through the slugs `parse_index` accepts.
+        for (policy, token) in [
+            (WatchPolicy::Auto, "auto"),
+            (WatchPolicy::Poll, "poll"),
+            (WatchPolicy::Slow, "slow"),
+            (WatchPolicy::Journal, "journal"),
+        ] {
+            assert_eq!(policy.to_string(), token);
+            let parsed =
+                Config::parse(&format!("[index]\nwatch = \"{token}\"\n")).expect("token accepted");
+            assert_eq!(parsed.index.watch, policy);
+        }
+    }
+
+    #[test]
     fn parse_defaults_when_empty() {
         assert_eq!(Config::parse("").unwrap(), defaults());
     }

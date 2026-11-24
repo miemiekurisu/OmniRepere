@@ -53,3 +53,9 @@ content_docs=1292980 / pending=0 / heavy=0 / census_settled=true`；空闲 188 s
 - 打包审计：`_tmp/audit/packaging/2026-11-21-package.md`（`_tmp` 临时件，不提交）
 
 要点：仓库 HEAD `d54e6fb`；交付 zip `OmniRepere-1.1.0-beta-win64.zip`，sha256 `400ab32f1c5542c8e78497844d91e333474a977823180d04a2aea2fc6c04bece`，379 files / 1,626,081,120 B；修复 `config.toml` endpoint 与 GUI 回退端点不配对（发布阻断级）；staging `models ready 6/6`、六根保留、`object_docs=141140 / content_docs=1292976 / pending=0`；引擎侧查询 p50 19–26 ms（ASCII/短语）、单汉字稳态 p50 116–152 ms，空闲四进程 Working Set 约 489 MB、Private 约 456 MB；`queryd` 500 次查询后进入约 392 MB WS 平台期（有界，见 KI-2026-11-21-03）。2026-11-21 起打包默认拆为「应用包 + 模型包」，上表数字对应拆包前的单 zip 全量包，修订明细见该报告 §11.6。
+
+## 2026-11-24 — e5 阈值重标、判定集 E2E 与覆盖率实测
+
+- 主报告：`2026-11-24/UAT_E5_Threshold_E2E_Coverage_2026-11-24.md`
+
+要点：仓库 HEAD `d7b684a`（制品 `_tmp/target/release` 2026-11-24 10:25–10:32 构建，16 逻辑 CPU / Windows 11，rustc 1.98.1）。e5-small int8 在 318 条判定 × 133 文档（42,294 对，正例 276）上重标：绝对下限 0.60 实测 TPR=FPR=1.000（形同虚设），保留为跨模型安全下限；真正过滤改为相对门限 **文本 `SEMANTIC_RELATIVE_RATIO_TEXT = 0.98`（TPR 0.909 / FPR 0.080 / 每查询 11.4 行）**，CLIP 通道 `SEMANTIC_RELATIVE_RATIO_CLIP = 0.90` 不变。判定集 E2E：R@5 0.997 / R@20 0.998 / MRR@20 0.812 / nDCG@20 0.860，延迟 p50 8.16 / p95 11.95 / p99 15.00 ms（2,226 样本），三项均优于 2026-11-15 bge 基线。覆盖率（全工作区干净重跑，54 个二进制全绿）：**生产口径行 87.10%（72,380 / 83,098）**，10,718 行未覆盖、分布在 78 个文件，**未达 §5.1 的 100% 门**（`KI-2026-11-24-02`，67% 的缺口在 `ps-engine`）。旧记录的 72.96% 属 `--all-targets` 口径，bench/`xtask` 虚高分母 18,331 行，已修正；门径现由 `xtask/coverage-policy.txt` + `cargo xtask coverage-audit` 复现。同报告 §4 给出 2026-11-23 OOM 的 14 步根因链。

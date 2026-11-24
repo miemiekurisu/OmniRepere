@@ -187,7 +187,7 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
   AND 4) 许可（weights+code）可商用 + GPL-3.0 兼容，SBOM/deny 通过。
 ```
 
-**当前状态（2026-11-24 复核）**：1) **已满足**——项目自有 release/int8/intra=1 bench 实测 e2e p95 133.75 ms ≪ 800 ms（C2 / C4）；3) 384 维已落地；4) **MIT weights+code 已入目录，SBOM 365 组件 0 无许可、deny 全绿**；**2) 待 E2E 判定集（全新安装 + 真实索引）**。
+**当前状态（2026-11-24 复核）**：1) **已满足**——项目自有 release/int8/intra=1 bench 实测 e2e p95 133.75 ms ≪ 800 ms（C2 / C4）；3) 384 维已落地；4) **MIT weights+code 已入目录，SBOM 365 组件 0 无许可、deny 全绿**；**2) 判定集 E2E 已通过 2026-11-24**（R@5 0.997 / R@20 0.998 / MRR@20 0.812 / nDCG@20 0.860，延迟 p95 11.95 ms；见 C2 第 210 行）；剩余“全新安装 + 真实索引”的完整链路验收在 staging 全新启动时复核。
 
 ---
 
@@ -195,7 +195,7 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 
 ## C1. 建议落地顺序
 1. **A1 归一化 `ps-text::fold`**（繁简+全半角+拉丁变音符）——与换模型并行，零/一小依赖。
-2. **EMB 换模型**（B：已决策 e5-small，见 `ADR-MODEL-006`；Gate 1)/3)/4) 已满足，2) 待 E2E 判定集）。
+2. **EMB 换模型**（B：已决策 e5-small，见 `ADR-MODEL-006`；Gate 1)/2)/3)/4) 已满足，5) 许可/SBOM 待发布门）。
 3. **A2 命中高亮 term spans** → **A3 相似计数** → **A5 测试缺口** → **E4 阈值统一**。
 4. 后置：F-M1 / F-S1·S3 / F-N2 / F-O1。
 
@@ -205,14 +205,14 @@ e5-small 在中文**分类/聚类**反而略高（Class 65.85 vs 63.96、Cluster
 [x] 4 处对称接线（tokenize_spans / FoldFilter / 单字重排 / CODEC_VERSION v3）；双后端 contract fold_equivalence 一致（`a653f95`）
 [x] 文本 embedder 选定 e5-small（384 维），ONNX int8 接入；`TextEmbedder` trait 不变（`c67c439`）
 [x] 文本 FlatStore dim 512→384：不迁移，删除旧 `vectors.bin` 后全量重嵌；image 向量不动；旧库 warn-and-continue 已记录（C2.1）
-[x] VECTOR_MIN_SIMILARITY 统一为 0.60（`41f265e`）；**用 e5 新模型重标：待 E2E 判定集**
+[x] VECTOR_MIN_SIMILARITY 统一为 0.60（`41f265e`）；e5 重标完成 2026-11-24：floor 0.60 保留为跨模型安全下限，真正过滤由相对门限 `max(floor, ratio·top1)` 承担 —— 文本通道 `SEMANTIC_RELATIVE_RATIO_TEXT = 0.98`（TPR 0.909 / FPR 0.080 / 11.4 行每查询），CLIP 通道 `SEMANTIC_RELATIVE_RATIO_CLIP = 0.90`（刻度不同，不共用）；证据 `crates/ps-model/benches/e5_threshold_probe.rs` + `_tmp/logs/e5-threshold-probe.log`（318 判定 × 133 文档 = 42,294 对；正例 p5 0.778 / 负例 p99 0.863，说明 0.60 floor 单独使用时 TPR=FPR=1.000）
 [x] ps-model CPU benchmark：`crates/ps-model/benches/embed_cpu_bench.rs`（release / int8 / `intra=1`，`harness = false`，零新增依赖，扫描走真实 `ps_vectors::FlatStore` 流式路径）实测 2026-11-24 本机：`embed_query` p50 **4.76** / p95 **6.13** ms；FlatExact 10 万×384d 扫描 p50 **116.15** / p95 **130.19** ms；**embed+scan 端到端 p50 115.83 / p95 133.75 ms ≪ 800 ms 预算**（命令见 C4）
-[~] 判定集：中文回退 + 英文/多语改善；**待 E2E 实测（C2.1 记录）**
+[x] 判定集 E2E 通过 2026-11-24（`cargo test -p ps-uat --test eval_scenarios -- --test-threads=1 --nocapture`，日志 `_tmp/logs/eval-judgment-2026-11-24.log`）：avg R@5 0.997 / R@20 0.998 / R@50 0.998，MRR@20 0.812，nDCG@20 0.860；延迟 p50 8.16 / p95 11.95 / p99 15.00 ms（2226 样本）；spot check 中文“北京大学”→ `北京大学招生简章.txt` rank 1、英文 `meeting report` rank 1；对比 2026-11-15 bge 基线（R@5 0.840 / MRR@20 0.655 / nDCG@20 0.702）三指标均改善
 [x] MatchEvidence.highlight_spans additive（IPC v40）+ GUI 优先用服务端 spans（`4309d18`）
 [x] SearchHit.similar additive（IPC v40；simhash 查表，不进 800ms 热路径）
 [x] A5 测试缺口补齐（繁简/全半角/假名·谚文恒等/长CJK 边界/emoji；双后端 contract）
 [x] MODEL_BOM/THIRD_PARTY/SBOM/deny：e5-small 条目已加（MIT）；`cargo deny --offline check` advisories/bans/licenses/sources 全绿；SBOM 已生成 `_tmp/sbom/omni-daemon-sbom.json`（CycloneDX 1.3，365 组件，**0 个无许可**；生成命令见 C4）
-[~] ps-text/ps-search/ps-engine/ps-ipc：模块测试已绿；`cargo fmt --all -- --check` 通过、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；**llvm-cov 100% 仍待执行（剩余发布门项）**
+[~] ps-text/ps-search/ps-engine/ps-ipc：模块测试已绿；`cargo fmt --all -- --check` 通过、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过（2026-11-24 复核）；**覆盖率门径已建成且可执行**：`xtask/coverage-policy.txt` 为单一来源（棘轮地板 `min-lines 87` + 逐项写明理由的非生产目标排除），`cargo xtask coverage` 以生产口径产出 lcov，`cargo xtask coverage-audit` 解析后写 `_tmp/coverage/coverage-report.md` 并给出「地板」与「AGENTS §5.1 零未覆盖行」双判定，任一不满足即 `exit 1`。原记录 72.96%（75,561 / 103,562）是 `--all-targets` 口径缺陷：3 个 bench 二进制与 `xtask` 永不执行却虚高分母 18,331 行，该缺陷已根除。**2026-11-24 生产口径实测：行 87.10%（72,380 / 83,098），10,718 行未覆盖、分布在 78 个文件**，其中 `ps-engine` 7,191 行（`ps-engine/src/lib.rs` 6,018 行重型集成分支）、进程入口 1,100 行、`ps-fs` Windows 内核路径 567 行；bench 1,409 行与 `xtask` 228 行按理由移出生产分母；AGENTS §5.4 例外声明 0 条。任何结论必须由 `cargo xtask coverage-audit` 复现，不接受手抄数字；明细与修复方向见 `documents/UAT/2026-11-24/UAT_E5_Threshold_E2E_Coverage_2026-11-24.md` §3.2–3.7；**该门未达成前不得判定发布**（`KI-2026-11-24-02`）
 [x] 语义仍为补充平面；GUI/IPC 零回归；_tmp 之外无临时产物，删 _tmp 可重建
 ```
 

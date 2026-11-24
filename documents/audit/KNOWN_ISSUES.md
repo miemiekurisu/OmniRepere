@@ -4884,3 +4884,38 @@ scan expected_total=141280 skipped_total=144
   - 交互方案须先调研 macOS 上 `omlx`/Ollama 的模型下载 UX（必须 MCP 检索，不得凭记忆臆造）。
   - 保留既有约束：模板语法与 `ps_model::catalog::validate_template` 1:1（512 字节上限、`{repo}`/`{revision}`/`{path}`）、单 worker、队列 64、3 次尝试、SHA-256、`.part` 续传；`llama_cpp` 随包分发不计入下载列表。
 - 关联文档：`documents/pre_release/PersonalSearch_PreRelease_检索审计修复与多语言Embedding切换_整合方案_2026-11-23.md` §C2.1「模型下载器」
+
+---
+
+## KI-2026-11-24-02 — llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门
+
+- 严重性：P1（发布门项；§5.1 要求自有 production Rust code 行/函数/区域覆盖率均为 100%）
+- 发现时间：2026-11-24 11:02 CST（全工作区干净重编译后实测）
+- 状态：**部分处理** —— 门径机制已建成并可执行（`xtask/coverage-policy.txt` + `cargo xtask coverage` /
+  `cargo xtask coverage-audit`），覆盖率本身仍未达标；pre-release C2 第 215 行保持 `[~]`
+- 门径机制（2026-11-24 建成；覆盖率报告按 AGENTS §42 只留在 `_tmp`，不得提交）：`xtask/coverage-policy.txt` 为单一来源
+  （棘轮地板 `min-lines 87` + 逐个写明理由的非生产目标排除）；`cargo xtask coverage` 以生产口径产出 lcov
+  （`--tests`、`--test-threads=1`、按策略排除）；`cargo xtask coverage-audit [--from <lcov>]` 解析 lcov →
+  `_tmp/coverage/coverage-report.md`，同时给出「地板」与「AGENTS §5.1 零未覆盖行」双判定，任一不满足 `exit 1`；
+  排除项在 trace 中无任何记录、或 §5.4 例外匹配不到任何插桩文件，一律记为策略漂移 violation。
+- 口径缺陷（已根除）：先前记录的 72.96%（75,561 / 103,562）是 `--all-targets` 口径 —— 3 个 bench 二进制与 `xtask`
+  从未被执行却以「已插桩/未命中」进入分母，虚高 **18,331** 行；生产口径分母 83,098 = 全 trace 85,231 − 非生产目标 2,133。
+- 实测（`_tmp/coverage/lcov-clean-2026-11-24.info`；54 个测试二进制全部 ok、0 failed）：**生产口径行
+  72,380 / 83,098 = 87.10%** → 地板 `min-lines 87` **PASS**，**AGENTS §5.1 零未覆盖判定 FAIL**；
+  全 trace（含非生产目标）72,816 / 85,231 = 85.43%。
+- 缺口分布：**10,718 行未覆盖，分布在 78 个文件**（生产范围共 96 个文件）。`ps-engine` 7,191 行（其中
+  `crates/ps-engine/src/lib.rs` 6,018 行为重型集成/降级分支、`indexer.rs` 639 行、`query_trace.rs` 65 行）；
+  进程入口 `ps-cli` 816、`ps-daemon` 116、`ps-queryd` 106、`ps-indexd` 62 合计 **1,100** 行；`ps-fs` 567 行
+  （`usn_journal` 131 / `usn` 130 / `journal_watch` 123 / `win_sec` 18）；`ps-media` 562 行（`photo.rs` 217）；
+  `ps-model` 479 行（`ocr.rs` 159）；`ps-ipc` 290 行（`server.rs` 163）；`ps-search` 250 行（`tantivy_backend.rs` 146）。
+  移出生产分母的非生产目标：3 个 bench 1,409 行、`xtask` 228 行、`ps-uat` 60 行（AGENTS §14 / §46 / §12）。
+- §5.4 例外核对：策略声明的 §5.4 例外为 **0 条**，且核对支持这一点 —— lcov 中 `third_party/` 的 `SF:` 记录为 0 条
+  （vendored zune-jpeg 未插桩），生成型 CJK 表与 bindgen/ABI 声明均未进入统计 ⇒ 没有任何一条未覆盖行能用 §5.4 排除。
+- 修复方向（按成本递增；每落地一批就抬高 `xtask/coverage-policy.txt` 的 `min-lines`，地板只允许单向移动）：
+  单行簇（`ps-config`/`ps-eval`/`ps-text` 各 1 行）→ `ps-vectors` 22 → `ps-log` 39 → `ps-exec` 44 →
+  `ps-engine-state` 77 → `ps-business` 94 → `ps-search` 250 → `ps-ipc` 290 → `ps-model` 479 → `ps-media` 562 →
+  `ps-fs` 567 → 三进程入口 1,100 → 最后 `ps-engine/src/lib.rs` 6,018 + `indexer.rs` 639；手段为 model-gated
+  集成测试（真实 ONNX 工件经 `PS_MODEL_DIR`）、三进程生命周期集成测试、USN/ACL 故障注入、`query_trace` JSON 聚合用例。
+- 测量命令：`cargo xtask coverage`（手工等价展开见 UAT 报告 §3.1；`--test-threads=4` 必须，默认 16 会触发
+  `timed_test!` 看门狗 `abort()`，非产品缺陷）
+- 关联：`documents/UAT/2026-11-24/UAT_E5_Threshold_E2E_Coverage_2026-11-24.md` §3.1（命令）与 §3.2–3.7（明细表）
