@@ -226,16 +226,30 @@ const NOTE_CHUNK_CHARS: usize = 1_200;
 /// turn the discipline into a rejected query.
 const LANE_LOOKUP_CHUNK: usize = 512;
 const LANE_RECALL_WINDOW: usize = 256;
-/// Relative admission term shared by both semantic planes. A flat similarity
-/// field (an out-of-vocabulary term still maps somewhere) must not fill the
-/// window with its nearest neighbours, while a genuine long tail whose scores
-/// track the best hit survives. Calibrated on the 703-generation test index.
-const SEMANTIC_RELATIVE_RATIO: f32 = 0.90;
-/// Hard cap on the BGE text-plane rows admitted into fusion. The floor lowered
-/// to 0.55 on 2026-11-21 (single-hanzi recall), so the width discipline has to
-/// come from an explicit row cap as well as the relative term: a flat plateau
-/// must never out-fan the lexical lanes. CLIP has its own plane and is not
-/// capped here.
+/// Relative admission term for the BGE text plane. A flat similarity field (an
+/// out-of-vocabulary term still maps somewhere) must not fill the window with
+/// its nearest neighbours, while a genuine long tail whose scores track the
+/// best hit survives.
+///
+/// Re-calibrated 2026-11-24 on multilingual-e5-small, which replaced BGE: e5
+/// cosine sits on a much flatter scale, so the inherited 0.90 admitted 97 of
+/// 133 corpus rows per query at a 73% false-positive rate (the old constant was
+/// effectively inert). Measured on the 318-judgment corpus
+/// (`crates/ps-model/benches/e5_threshold_probe.rs`): 0.90 -> TPR 1.000 /
+/// FPR 0.728 / 97.1 rows; 0.98 -> TPR 0.909 / FPR 0.080 / 11.4 rows. 0.98 is
+/// the operating point that keeps the plane a supplement without letting the
+/// plateau out-fan the lexical lanes.
+const SEMANTIC_RELATIVE_RATIO_TEXT: f32 = 0.98;
+/// Relative admission term for the CLIP image plane. CLIP keeps its own
+/// calibrated plateau ratio: its cosine scale is unrelated to e5's, so the text
+/// plane's re-calibration must not move photo recall.
+const SEMANTIC_RELATIVE_RATIO_CLIP: f32 = 0.90;
+/// Hard cap on the text-plane rows admitted into fusion. The similarity floor
+/// is config-driven (`SearchConfig::vector_min_similarity`, default 0.60; it was
+/// widened for single-hanzi recall on 2026-11-21), so the width discipline has
+/// to come from an explicit row cap as well as the relative term: a flat
+/// plateau must never out-fan the lexical lanes. CLIP has its own plane and is
+/// not capped here.
 const SEMANTIC_HIT_CAP: usize = 20;
 /// Weight applied to every semantic RRF contribution (BGE text + CLIP image).
 const SEMANTIC_CHANNEL_WEIGHT: f64 = 0.5;
@@ -5392,10 +5406,14 @@ impl Engine {
     /// genuine long tail whose scores track the best hit and drops the flat
     /// plateau an out-of-vocabulary term produces (measured 2026-10-28:
     /// `zzzzqqqq` returned the same 20 nearest images a real query gets).
-    fn admit_semantic_hits(hits: &mut Vec<ps_vectors::VectorHit>, floor: f32) -> usize {
+    fn admit_semantic_hits(
+        hits: &mut Vec<ps_vectors::VectorHit>,
+        floor: f32,
+        relative_ratio: f32,
+    ) -> usize {
         let best = hits.first().map_or(f32::NEG_INFINITY, |hit| hit.similarity);
         let gate = if best.is_finite() && best > 0.0 {
-            floor.max(best * SEMANTIC_RELATIVE_RATIO)
+            floor.max(best * relative_ratio)
         } else {
             floor
         };
@@ -5497,7 +5515,11 @@ impl Engine {
         ) {
             Ok(Ok(mut hits)) => {
                 Self::trace_semantic_gate("clip_gate", &hits, clip_min_similarity);
-                let dropped = Self::admit_semantic_hits(&mut hits, clip_min_similarity);
+                let dropped = Self::admit_semantic_hits(
+                    &mut hits,
+                    clip_min_similarity,
+                    SEMANTIC_RELATIVE_RATIO_CLIP,
+                );
                 if query_trace::enabled() {
                     query_trace::mark(
                         "clip_kept",
@@ -5772,7 +5794,11 @@ impl Engine {
         ) {
             Ok(Ok(mut hits)) => {
                 Self::trace_semantic_gate("bge_gate", &hits, vector_min_similarity);
-                let dropped = Self::admit_semantic_hits(&mut hits, vector_min_similarity);
+                let dropped = Self::admit_semantic_hits(
+                    &mut hits,
+                    vector_min_similarity,
+                    SEMANTIC_RELATIVE_RATIO_TEXT,
+                );
                 let capped = Self::cap_semantic_hits(&mut hits);
                 if query_trace::enabled() {
                     query_trace::mark(
@@ -15612,14 +15638,20 @@ mod tests {
     #[test]
     fn admit_semantic_hits_empty_input_drops_nothing() {
         let mut hits = Vec::new();
-        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 0);
+        assert_eq!(
+            Engine::admit_semantic_hits(&mut hits, 0.60, SEMANTIC_RELATIVE_RATIO_TEXT),
+            0
+        );
         assert!(hits.is_empty());
     }
 
     #[test]
     fn admit_semantic_hits_all_below_floor_are_dropped() {
         let mut hits = vector_hits(&[0.59, 0.58]);
-        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 2);
+        assert_eq!(
+            Engine::admit_semantic_hits(&mut hits, 0.60, SEMANTIC_RELATIVE_RATIO_TEXT),
+            2
+        );
         assert!(hits.is_empty());
     }
 
@@ -15628,20 +15660,27 @@ mod tests {
         // The relative term is stricter than the floor here, and a hit that
         // lands exactly on the gate must survive (`>=`, not `>`).
         let best = 0.90f32;
-        let gate = best * SEMANTIC_RELATIVE_RATIO;
+        let gate = best * SEMANTIC_RELATIVE_RATIO_TEXT;
         assert!(gate > 0.60);
         let mut hits = vector_hits(&[best, gate, gate - 0.001]);
-        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 1);
+        assert_eq!(
+            Engine::admit_semantic_hits(&mut hits, 0.60, SEMANTIC_RELATIVE_RATIO_TEXT),
+            1
+        );
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[1].similarity, gate);
     }
 
     #[test]
     fn admit_semantic_hits_floor_wins_when_relative_gate_is_lower() {
-        // best * SEMANTIC_RELATIVE_RATIO is below the floor, so the absolute
-        // floor must decide.
-        let mut hits = vector_hits(&[0.65, 0.60, 0.5999]);
-        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 1);
+        // best * ratio is below the floor, so the absolute floor must decide.
+        // With the e5 text ratio (0.98) the best must sit just above the floor
+        // for this branch to be reachable at all: 0.61 * 0.98 = 0.5978 < 0.60.
+        let mut hits = vector_hits(&[0.61, 0.60, 0.5999]);
+        assert_eq!(
+            Engine::admit_semantic_hits(&mut hits, 0.60, SEMANTIC_RELATIVE_RATIO_TEXT),
+            1
+        );
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[1].similarity, 0.60);
     }
@@ -15649,7 +15688,10 @@ mod tests {
     #[test]
     fn admit_semantic_hits_non_finite_best_falls_back_to_floor() {
         let mut hits = vector_hits(&[f32::NAN, 0.70, 0.59]);
-        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.60), 2);
+        assert_eq!(
+            Engine::admit_semantic_hits(&mut hits, 0.60, SEMANTIC_RELATIVE_RATIO_TEXT),
+            2
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].similarity, 0.70);
     }
@@ -15658,9 +15700,44 @@ mod tests {
     fn admit_semantic_hits_zero_best_uses_floor_verbatim() {
         // A non-positive best cannot form a meaningful relative gate.
         let mut hits = vector_hits(&[0.0, -0.1]);
-        assert_eq!(Engine::admit_semantic_hits(&mut hits, 0.0), 1);
+        assert_eq!(
+            Engine::admit_semantic_hits(&mut hits, 0.0, SEMANTIC_RELATIVE_RATIO_TEXT),
+            1
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].similarity, 0.0);
+    }
+
+    #[test]
+    fn admit_semantic_hits_text_ratio_cuts_the_inherited_plateau() {
+        // e5 calibration 2026-11-24: unrelated pairs sit near 0.90 * top1, the
+        // ratio the old BGE lane shipped. The text plane must cut that plateau;
+        // a row exactly on the 0.98 boundary still survives (`>=`).
+        let best = 0.90f32;
+        let plateau = best * 0.95;
+        let mut hits = vector_hits(&[best, plateau]);
+        assert_eq!(
+            Engine::admit_semantic_hits(&mut hits, 0.0, SEMANTIC_RELATIVE_RATIO_TEXT),
+            1
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].similarity, best);
+    }
+
+    #[test]
+    fn admit_semantic_hits_clip_ratio_keeps_its_calibrated_plateau() {
+        // The CLIP plane keeps 0.90: a row just inside the ratio survives, one
+        // just outside is dropped, so the parameter really is per-plane.
+        let best = 0.40f32;
+        let inside = best * 0.91;
+        let outside = best * 0.89;
+        let mut hits = vector_hits(&[best, inside, outside]);
+        assert_eq!(
+            Engine::admit_semantic_hits(&mut hits, 0.0, SEMANTIC_RELATIVE_RATIO_CLIP),
+            1
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].similarity, inside);
     }
 
     #[test]

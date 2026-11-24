@@ -37,8 +37,26 @@ Pre-release 阶段允许删除旧向量并全量重嵌，因此这是切换模�
 ## 阈值
 
 `VECTOR_MIN_SIMILARITY` 统一为 0.60（`ps-config`、`Stage.ps1`、`Package.ps1`
-同一口径）。该值是 e5 的 **provisional** 门限：e5 的无关样本余弦平台低于
-BGE，0.60 先作为保守基线，必须由 E2E 判定集重标。
+同一口径）。该值保留为跨模型的安全下限；e5 上真正起作用的旋钮是相对门限（见下）。
+
+**2026-11-24 重标结论（已落地）**：在 318 条判定 × 133 个文档（42,294 对，
+正例 276）上实测，e5 正例余弦 p5 = 0.778、p50 = 0.885，负例 p50 = 0.804、
+p99 = 0.863、max = 0.914。也就是说 0.60 这个绝对下限在 e5 上 **形同虚设**
+（0.60 floor 实测 TPR 1.000 / FPR 1.000）。真正起作用的过滤是相对门限
+`max(floor, ratio * top1)`：
+
+| ratio | floor | TPR | FPR | 每查询行数 |
+|---|---|---|---|---|
+| 0.90 | 0.60 | 1.000 | 0.728 | 97.1（旧值，等同于不过滤） |
+| 0.95 | 0.60 | 0.982 | 0.242 | 32.8 |
+| 0.97 | 0.60 | 0.946 | 0.134 | 18.6 |
+| **0.98** | 0.60 | 0.909 | 0.080 | **11.4（采用）** |
+
+落地方式：文本通道 `SEMANTIC_RELATIVE_RATIO_TEXT = 0.98`；CLIP 通道
+`SEMANTIC_RELATIVE_RATIO_CLIP = 0.90` 保持不变（CLIP 余弦刻度与 e5 不同，
+不共用同一 ratio）。`VECTOR_MIN_SIMILARITY = 0.60` 不改，仅作跨模型的安全下限。
+证据：`crates/ps-model/benches/e5_threshold_probe.rs`，
+日志 `_tmp/logs/e5-threshold-probe.log`。
 
 ## 质量与资源边界
 
@@ -52,10 +70,11 @@ BGE，0.60 先作为保守基线，必须由 E2E 判定集重标。
 
 | Gate | 状态 |
 |---|---|
-| 1) CPU/延迟预算 | 机内 PoC 已测；项目自有 release bench 待补 |
-| 2) 判定集 recall | **待 E2E**（全新安装 + 真实索引） |
-| 3) RAM/存储预算 | 384 维已落地 |
-| 4) 许可/SBOM | MIT 已入目录；`cargo deny`/SBOM 全量复核待发布门 |
+| 1) CPU/延迟预算 | **已满足**（`crates/ps-model/benches/embed_cpu_bench.rs`，release/int8/intra=1：embed_query p95 6.13 ms、10 万×384d FlatExact 扫描 p95 130.19 ms、embed+scan p95 133.75 ms ≪ 800 ms） |
+| 2) 判定集 recall | **已通过**（2026-11-24：R@5 0.997 / R@20 0.998 / MRR@20 0.812 / nDCG@20 0.860，延迟 p95 11.95 ms） |
+| 3) 阈值标定 | **已完成**（见“阈值”一节：floor 0.60 保留，文本 ratio 0.98） |
+| 4) RAM/存储预算 | 384 维已落地 |
+| 5) 许可/SBOM | MIT 已入目录；`cargo deny`/SBOM 全量复核待发布门 |
 
 ## 明确不做
 

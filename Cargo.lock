@@ -2299,6 +2299,7 @@ dependencies = [
  "image",
  "ndarray",
  "ort",
+ "ps-eval",
  "ps-vectors",
  "serde",
  "serde_json",

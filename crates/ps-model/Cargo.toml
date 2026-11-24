@@ -21,8 +21,14 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 # Bench-only: the real FlatExact store, so the scan half of the gate
 # measures production code instead of a re-implementation.
 ps-vectors = { path = "../ps-vectors" }
+# Bench-only: the labelled judgment corpus the threshold gates on.
+ps-eval = { path = "../ps-eval" }
 
 [[bench]]
 name = "embed_cpu_bench"
+harness = false
+
+[[bench]]
+name = "e5_threshold_probe"
 harness = false
 
