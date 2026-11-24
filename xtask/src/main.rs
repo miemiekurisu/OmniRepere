@@ -167,6 +167,17 @@ fn run_checked_vec(args: &[String]) -> i32 {
 /// `strict` is the AGENTS 5.1 gate (zero uncovered production lines); the
 /// measuring command only fails on policy drift plus the ratchet floor, which
 /// `cargo llvm-cov --fail-under-lines` already enforced.
+/// Read a workspace-relative source file for the `#[cfg(test)]` scanner.
+/// Oversized or non-UTF-8 files report `None`, which keeps the file in the
+/// production scope instead of silently shrinking the denominator.
+fn read_source(path: &str) -> Option<String> {
+    let bytes = fs::read(Path::new(path)).ok()?;
+    if bytes.len() > coverage::MAX_SOURCE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn coverage_audit_from(source: &Path, report: &Path, strict: bool) -> i32 {
     let policy = match coverage::parse_policy(COVERAGE_POLICY) {
         Ok(policy) => policy,
@@ -198,8 +209,10 @@ fn coverage_audit_from(source: &Path, report: &Path, strict: bool) -> i32 {
         }
     };
 
-    let audit = coverage::audit(&files, &policy);
-    let rendered = coverage::render_report(&audit, &policy, &source.display().to_string());
+    let scopes = coverage::split_scopes(&files, &read_source);
+    let notes = scopes.notes();
+    let audit = coverage::audit(&scopes.production, &policy);
+    let rendered = coverage::render_report(&audit, &policy, &source.display().to_string(), &notes);
     if let Err(e) = fs::write(report, &rendered) {
         eprintln!(":: cannot write {} ({e})", report.display());
         return 1;
@@ -213,7 +226,24 @@ fn coverage_audit_from(source: &Path, report: &Path, strict: bool) -> i32 {
         audit.scope.files
     );
     println!(
-        ":: whole trace incl. non-production: {} of {} ({})",
+        ":: `#[cfg(test)]` scaffolding excluded from the gate: {} of {} lines ({}) [{} files]",
+        notes.test_code.hit,
+        notes.test_code.found,
+        notes.test_code.percent(),
+        notes.test_code.files
+    );
+    if !notes.unread_sources.is_empty() {
+        println!(
+            ":: {} sources unread, kept in the production scope (first: {})",
+            notes.unread_sources.len(),
+            notes.unread_sources[0]
+        );
+    }
+    for error in &notes.scope_errors {
+        eprintln!(":: cfg(test) scope: {error}");
+    }
+    println!(
+        ":: production + policy-excluded targets: {} of {} ({})",
         audit.all.hit,
         audit.all.found,
         audit.all.percent()

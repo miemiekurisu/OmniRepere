@@ -131,61 +131,73 @@ cargo llvm-cov report --lcov --output-path _tmp\coverage\lcov-clean-2026-11-24.i
 结果：**54 个测试二进制全部 ok、0 failed、54 个 profraw（7,427,536 B）**，
 `_tmp/logs/cov-workspace-clean-2026-11-24.log` 共 3,283 行。
 
-### 3.2 口径缺陷与可执行门（2026-11-24 复核修正）
+### 3.2 口径缺陷（两处，均已根除）与可执行门
 
-先前记录的行 72.96%（75,561 / 103,562）不是生产口径，而是 `--all-targets` 口径：三个 bench 二进制与
-`xtask` 从未被执行，却以「已插桩 / 未命中」的形式进入分母，使分母虚高 18,331 行，缺口同时被这些
-永不执行的 `main` 污染。该口径缺陷已根除，并且**不再依赖任何手抄数字**：
+本轮复核确认覆盖率分母存在**两个独立的口径缺陷**，此前引用的任何百分比都不可再用：
 
-- `xtask/coverage-policy.txt` 是门径的单一来源（`min-lines 87` + 逐个写明理由的非生产目标排除）；
-- `cargo xtask coverage` 以生产口径产出 lcov（`--tests`、`--test-threads=1`）并按策略排除非生产目标；
-- `cargo xtask coverage-audit` 解析 lcov 后写出 `_tmp/coverage/coverage-report.md`，同时给出
-  「棘轮地板」与「AGENTS §5.1 零未覆盖行」两个判定，任一不满足即 `exit 1`（AGENTS §42 禁止提交覆盖率报告，
-  故报告只存在于 `_tmp`，文档中的快照必须标注测量日期）；
-- 策略漂移判失败：排除项在 trace 中没有任何记录、或 §5.4 例外匹配不到任何插桩文件，都记为 violation。
+1. **`--all-targets` 分母**：三个 bench 二进制与 `xtask` 从未执行，却以「已插桩 / 未命中」进入分母，虚高
+   18,331 行；该缺陷由提交 `af136e7` 根除。
+2. **`#[cfg(test)]` 扫描器把字段级属性当成整项起点**：`crates/ps-engine/src/indexer.rs:891` 是
+   `#[cfg(test)] forced: AtomicBool`（结构体字段，以 `,` 结尾）。旧实现「遇到第一个 `{` 或 `;` 即视为定位成功」，
+   于是在任意嵌套深度一路扫到远处真正的 `;`，把 **(891, 6037)** 整段判为测试代码移出分母 —— 单个字段藏起
+   **5,146 行**生产代码。同一缺陷的另一面是：`#[cfg(test)]` 脚手架（40,361 行、命中率 91.82%）被算进生产代码，
+   分子与分母同时被抬高。
 
-### 3.3 全局（生产口径，逐行来自生成报告）
+所以旧记录 **87.10%（72,380 / 83,098）** 与中途出现过的 82.23% 一并作废：所谓 83,098 行「生产分母」中有
+40,361 行是 `#[cfg(test)]` 脚手架。修正后的门控项语义（`xtask/src/coverage.rs::gated_extent`）是：相对属性自身的
+深度 0 上出现 `;` 或 `,` 即该项结束；`}` 之后只接受 `else` 链、`;`、`,` 与续行字符；无法解析一律记 error 并
+**把整个文件留在生产范围**（失败只会让门更严，不会放松）。
+
+门径机制（任何结论必须可复现，不接受手抄数字）：
+
+- `xtask/coverage-policy.txt` 为单一来源：棘轮地板 `min-lines 82` + 逐项写明理由的非生产目标排除 + §5.4 例外清单；
+- `cargo xtask coverage` 以生产口径产出 lcov，`cargo xtask coverage-audit [--from <lcov>]` 解析后写
+  `_tmp/coverage/coverage-report.md`，同时给出「棘轮地板」与「AGENTS §5.1 零未覆盖行」双判定，任一不满足 `exit 1`
+  （AGENTS §42 禁止提交覆盖率报告，故报告只存在于 `_tmp`，文档快照必须标注测量日期）；
+- 策略漂移判失败：排除项在 trace 中无任何记录、或 §5.4 例外匹配不到任何插桩文件，一律记为 violation。
+
+### 3.3 全局（生产口径，逐行来自生成报告，2026-11-24 晚复核）
 
 | 指标 | 数值 |
 |---|---|
-| 策略地板（棘轮） | `min-lines 87` |
-| 生产口径行覆盖 | 72,380 / 83,098 = **87.10%** |
-| 未覆盖行 / 含未覆盖行的文件 | **10,718** 行 / 78 个文件 |
-| 全 trace（含非生产目标） | 72,816 / 85,231 = 85.43%（12,415 行未覆盖） |
+| 策略地板（棘轮） | `min-lines 82`（原 `87` 认证的是被污染的量测，故下修；此后只允许单向抬高） |
+| 生产口径行覆盖 | **35,318 / 42,737 = 82.64%** |
+| 未覆盖行 / 含未覆盖行的文件 | **7,419 行 / 71 个文件**（生产范围共 96 个文件） |
+| `#[cfg(test)]` 脚手架（移出判门，仅供审计） | 37,062 / 40,361 = 91.82%，90 个文件 |
+| 生产范围 + 策略排除目标 | 35,754 / 44,870 = 79.68% |
 | 棘轮地板判定 | PASS |
 | AGENTS §5.1 零未覆盖判定 | **FAIL** |
 
-AGENTS §5.1 的口径是行 / 函数 / 区域三项均 100%；生产口径行 87.10% 已足以说明未达成。
-函数级数字见生成报告 `production functions` 行（合并 trace 的 FN 记录含未展开的内联副本，仅作旁证）。
+符号级 FN 记录为 5,451 / 17,231 命中（31.63%）。这些记录含闭包、async 块与泛型单态化，不能按「源码函数个数」
+理解，只作旁证；§5.1 的判定以行覆盖为准，而行覆盖已经 FAIL。
 
 ### 3.4 按 crate（生产口径，逐行复制自 `_tmp/coverage/coverage-report.md`）
 
 | crate | files | files with uncovered lines | lines | covered | % | uncovered |
 |---|---|---|---|---|---|---|
-| `ps-engine` | 29 | 21 | 43643 | 36452 | 83.52% | 7191 |
-| `ps-cli` | 1 | 1 | 2628 | 1812 | 68.94% | 816 |
-| `ps-fs` | 11 | 11 | 4924 | 4357 | 88.48% | 567 |
-| `ps-media` | 7 | 7 | 5245 | 4683 | 89.28% | 562 |
-| `ps-model` | 8 | 8 | 3880 | 3401 | 87.65% | 479 |
-| `ps-ipc` | 5 | 5 | 5295 | 5005 | 94.52% | 290 |
-| `ps-search` | 12 | 8 | 6743 | 6493 | 96.29% | 250 |
-| `ps-daemon` | 1 | 1 | 451 | 335 | 74.27% | 116 |
-| `ps-queryd` | 1 | 1 | 965 | 859 | 89.01% | 106 |
-| `ps-business` | 1 | 1 | 1880 | 1786 | 95.00% | 94 |
-| `ps-engine-state` | 3 | 3 | 1161 | 1084 | 93.36% | 77 |
-| `ps-indexd` | 1 | 1 | 237 | 175 | 73.83% | 62 |
-| `ps-exec` | 4 | 4 | 1659 | 1615 | 97.34% | 44 |
-| `ps-log` | 1 | 1 | 422 | 383 | 90.75% | 39 |
-| `ps-vectors` | 2 | 2 | 1264 | 1242 | 98.25% | 22 |
-| `ps-config` | 1 | 1 | 558 | 557 | 99.82% | 1 |
-| `ps-eval` | 1 | 1 | 702 | 701 | 99.85% | 1 |
-| `ps-text` | 1 | 1 | 156 | 155 | 99.35% | 1 |
-| `ps-asr` | 4 | 0 | 725 | 725 | 100.00% | 0 |
-| `ps-concepts` | 1 | 0 | 522 | 522 | 100.00% | 0 |
-| `ps-domain` | 1 | 0 | 38 | 38 | 100.00% | 0 |
+| `ps-engine` | 29 | 19 | 23987 | 19568 | 81.57% | 4419 |
+| `ps-cli` | 1 | 1 | 1480 | 675 | 45.60% | 805 |
+| `ps-fs` | 11 | 11 | 2065 | 1556 | 75.35% | 509 |
+| `ps-media` | 7 | 7 | 2831 | 2401 | 84.81% | 430 |
+| `ps-model` | 8 | 8 | 2500 | 2082 | 83.28% | 418 |
+| `ps-search` | 12 | 7 | 3561 | 3356 | 94.24% | 205 |
+| `ps-ipc` | 5 | 5 | 1321 | 1194 | 90.38% | 127 |
+| `ps-daemon` | 1 | 1 | 229 | 117 | 51.09% | 112 |
+| `ps-queryd` | 1 | 1 | 243 | 144 | 59.25% | 99 |
+| `ps-business` | 1 | 1 | 1056 | 964 | 91.28% | 92 |
+| `ps-indexd` | 1 | 1 | 118 | 56 | 47.45% | 62 |
+| `ps-engine-state` | 3 | 2 | 641 | 585 | 91.26% | 56 |
+| `ps-log` | 1 | 1 | 168 | 134 | 79.76% | 34 |
+| `ps-exec` | 4 | 4 | 704 | 673 | 95.59% | 31 |
+| `ps-vectors` | 2 | 2 | 610 | 590 | 96.72% | 20 |
+| `ps-asr` | 4 | 0 | 316 | 316 | 100.00% | 0 |
+| `ps-concepts` | 1 | 0 | 225 | 225 | 100.00% | 0 |
+| `ps-config` | 1 | 0 | 235 | 235 | 100.00% | 0 |
+| `ps-domain` | 1 | 0 | 9 | 9 | 100.00% | 0 |
+| `ps-eval` | 1 | 0 | 365 | 365 | 100.00% | 0 |
+| `ps-text` | 1 | 0 | 73 | 73 | 100.00% | 0 |
 
 排除口径（`xtask/coverage-policy.txt` 逐项写明理由；依据 AGENTS §14 benchmark、§46 xtask、§12 发布 E2E）：
-
 | target | files | lines | covered | % | written reason |
 |---|---|---|---|---|---|
 | `ps-bench` | 1 | 717 | 0 | 0.00% | benchmark harness (AGENTS 14), behaviour gated by xtask perf-smoke |
@@ -194,22 +206,25 @@ AGENTS §5.1 的口径是行 / 函数 / 区域三项均 100%；生产口径行 8
 | `ps-uat` | 1 | 300 | 240 | 80.00% | release E2E driver, exercised by xtask e2e and eval_scenarios |
 | `xtask` | 1 | 424 | 196 | 46.22% | build automation (AGENTS 46), runs at development time only |
 
-### 3.5 最大单文件缺口（生成报告 worst 表前 12 行；另有 18 个文件未列出）
+### 3.5 最大单文件缺口（生成报告 worst 表前 15 行；另有 56 个含未覆盖行的文件未列出）
 
 | file | lines | covered | % | uncovered | first uncovered lines |
 |---|---|---|---|---|---|
-| `crates/ps-engine/src/lib.rs` | 21340 | 15322 | 71.79% | 6018 | 157, 158, 159, 161, 170, 171, 172, 341 |
-| `apps/ps-cli/src/main.rs` | 2628 | 1812 | 68.94% | 816 | 16, 17, 18, 50, 51, 52, 423, 424 |
-| `crates/ps-engine/src/indexer.rs` | 6924 | 6285 | 90.77% | 639 | 473, 474, 475, 476, 478, 1152, 1153, 1154 |
-| `crates/ps-media/src/photo.rs` | 2351 | 2134 | 90.76% | 217 | 218, 219, 220, 273, 277, 302, 306, 309 |
-| `crates/ps-ipc/src/server.rs` | 1038 | 875 | 84.29% | 163 | 238, 239, 242, 243, 256, 395, 396, 397 |
-| `crates/ps-model/src/ocr.rs` | 1036 | 877 | 84.65% | 159 | 48, 49, 50, 138, 139, 140, 141, 155 |
-| `crates/ps-search/src/tantivy_backend.rs` | 3002 | 2856 | 95.13% | 146 | 245, 250, 252, 255, 256, 257, 258, 259 |
-| `crates/ps-fs/src/usn_journal.rs` | 427 | 296 | 69.32% | 131 | 274, 275, 308, 309, 312, 313, 314, 316 |
-| `crates/ps-fs/src/usn.rs` | 469 | 339 | 72.28% | 130 | 183, 191, 241, 247, 256, 257, 258, 261 |
-| `crates/ps-fs/src/journal_watch.rs` | 375 | 252 | 67.20% | 123 | 53, 54, 55, 68, 141, 142, 146, 172 |
-| `apps/ps-daemon/src/main.rs` | 451 | 335 | 74.27% | 116 | 35, 36, 37, 58, 59, 60, 61, 62 |
-| `crates/ps-engine/src/model_download.rs` | 814 | 700 | 85.99% | 114 | 180, 197, 267, 341, 455, 456, 471, 481 |
+| `crates/ps-engine/src/lib.rs` | 11336 | 7835 | 69.11% | 3501 | 157, 158, 159, 161, 170, 171, 172, 341 |
+| `apps/ps-cli/src/main.rs` | 1480 | 675 | 45.60% | 805 | 16, 17, 18, 50, 51, 52, 423, 424 |
+| `crates/ps-engine/src/indexer.rs` | 3732 | 3277 | 87.80% | 455 | 473, 474, 475, 476, 478, 1152, 1153, 1154 |
+| `crates/ps-media/src/photo.rs` | 1322 | 1121 | 84.79% | 201 | 218, 219, 220, 273, 277, 302, 306, 309 |
+| `crates/ps-model/src/ocr.rs` | 855 | 696 | 81.40% | 159 | 48, 49, 50, 138, 139, 140, 141, 155 |
+| `crates/ps-search/src/tantivy_backend.rs` | 1708 | 1569 | 91.86% | 139 | 245, 250, 252, 255, 256, 257, 258, 259 |
+| `crates/ps-fs/src/usn_journal.rs` | 248 | 122 | 49.19% | 126 | 274, 275, 308, 309, 312, 313, 314, 316 |
+| `crates/ps-fs/src/journal_watch.rs` | 226 | 103 | 45.57% | 123 | 53, 54, 55, 68, 141, 142, 146, 172 |
+| `crates/ps-fs/src/usn.rs` | 283 | 168 | 59.36% | 115 | 183, 191, 241, 247, 256, 257, 258, 261 |
+| `apps/ps-daemon/src/main.rs` | 229 | 117 | 51.09% | 112 | 35, 36, 37, 58, 59, 60, 61, 62 |
+| `crates/ps-engine/src/model_download.rs` | 662 | 551 | 83.23% | 111 | 180, 197, 267, 341, 455, 456, 471, 481 |
+| `crates/ps-ipc/src/messages.rs` | 908 | 808 | 88.98% | 100 | 442, 473, 489, 504, 758, 759, 760, 2078 |
+| `apps/ps-queryd/src/main.rs` | 243 | 144 | 59.25% | 99 | 9, 10, 11, 12, 15, 16, 17, 18 |
+| `crates/ps-engine/src/office.rs` | 1592 | 1495 | 93.90% | 97 | 120, 183, 184, 250, 356, 427, 442, 541 |
+| `crates/ps-fs/src/watcher.rs` | 333 | 239 | 71.77% | 94 | 144, 168, 231, 232, 233, 235, 236, 241 |
 
 ### 3.6 AGENTS.md §5.4 例外核对
 
@@ -220,28 +235,41 @@ AGENTS §5.1 的口径是行 / 函数 / 区域三项均 100%；生产口径行 8
 - 生成型 CJK 表不在 `SF:` 列表内；无 bindgen / ABI 声明文件进入统计。
 
 上表排除的 5 个目标不属于 §5.4 例外，而是**非 production 目标**（benchmark / 开发者工具 / 发布 E2E 驱动），
-它们以「写出理由的排除项」进入策略并单独成表，因此不会再混进生产分母。真实缺口按性质归类：
+它们以「写出理由的排除项」进入策略并单独成表，因此不会再混进生产分母。真实缺口按性质归类（7,419 行）：
 
-- **真实缺口（必须补测试）**：`ps-engine` 7,191 行未覆盖，其中 `crates/ps-engine/src/lib.rs` 6,018 行是重型
-  集成与降级分支；进程入口 `ps-cli`/`ps-daemon`/`ps-queryd`/`ps-indexd` 合计 1,100 行；Windows 内核与权限路径
-  `ps-fs` 567 行；模型与媒体运行时 `ps-model` 479 + `ps-media` 562 行；IPC 服务端与帧边界
-  `ps-ipc` 290 行。
-- **非生产目标（按理由排除，不再混入生产分母）**：benchmark 三个二进制 1,409 行（AGENTS §14 的正式 benchmark
-  需 release 构建 + 固定机器，跑它们不属于单元测试覆盖）、`xtask` 228 行（§46 构建自动化，不随制品分发）、
-  `ps-uat` 60 行（§12 发布 E2E 驱动，由 `cargo xtask e2e` 执行）。
+- **重型集成与降级分支**：`ps-engine` 4,419 行，其中 `crates/ps-engine/src/lib.rs` 3,501 行、`indexer.rs` 455 行、
+  `office.rs` 97 行、`model_download.rs` 111 行、`service.rs` 56 行、`query_trace.rs` 65 行。
+- **进程入口**：`ps-cli` 805、`ps-daemon` 112、`ps-queryd` 99、`ps-indexd` 62，合计 **1,078** 行。
+- **Windows 内核与权限路径**：`ps-fs` 509 行（`usn_journal` 126 / `journal_watch` 123 / `usn` 115 / `watcher` 94 /
+  `portable` 31）与 `ps-ipc/src/win_sec.rs` 18 行。
+- **模型与媒体运行时**：`ps-model` 418 行（`ocr.rs` 159 / `vlm.rs` 89 / `vad.rs` 62 / `clip.rs` 40）与
+  `ps-media` 430 行（`photo.rs` 201 / `audio.rs` 54 / `subtitle.rs` 48 / `track.rs` 44 / `frames.rs` 35）。
+- **搜索与 IPC**：`ps-search` 205 行（`tantivy_backend.rs` 139 / `memory_backend.rs` 52）、
+  `ps-ipc` 127 行（`messages.rs` 100）；业务与状态层 `ps-business` 92、`ps-engine-state` 56、`ps-log` 34、
+  `ps-exec` 31、`ps-vectors` 20。
+- **已达 100% 的 crate（6 个）**：`ps-asr` 316、`ps-concepts` 225、`ps-config` 235、`ps-domain` 9、
+  `ps-eval` 365、`ps-text` 73 —— 全部生产行零未覆盖。
+- **非生产目标（按理由排除，不再混入生产分母）**：3 个 bench 1,409 行（AGENTS §14 的正式 benchmark 需
+  release 构建 + 固定机器）、`xtask` 424 行（§46 构建自动化，不随制品分发）、`ps-uat` 300 行（§12 发布 E2E 驱动，
+  由 `cargo xtask e2e` 执行）。
 
 ### 3.7 结论
 
-**未达 AGENTS.md §5.1 的 100% 发布门**：生产口径行 87.10%（72,380 / 83,098），
-仍有 10,718 行未覆盖、分布在 78 个文件中。门径机制已建成且可执行，任何结论必须由
-`cargo xtask coverage-audit` 复现，不接受手抄数字。
+**未达 AGENTS.md §5.1 的 100% 发布门**：生产口径行 **82.64%（35,318 / 42,737）**，仍有 **7,419 行未覆盖、
+分布在 71 个文件**（生产范围 96 个文件）。棘轮地板已从被污染的 `87` 下修到诚实的 `82`，此后只允许单向抬高；
+AGENTS §5.1 的零未覆盖判定仍为 FAIL，**该门未达成前不得判定发布**（`KI-2026-11-24-02`）。
 
-缺口高度集中：`ps-engine` 7,191 行（其中 `crates/ps-engine/src/lib.rs` 6,018 行为重型集成分支）、
-进程入口合计 1,100 行，其余为 Windows 内核路径（`ps-fs` 567）、
-模型与媒体运行时（`ps-model` 479、`ps-media` 562）、IPC 服务端（`ps-ipc` 290）。
-修复方向：model-gated 集成测试（真实 ONNX 工件经 `PS_MODEL_DIR`）、三进程生命周期集成测试、
-USN / ACL 故障注入、`query_trace` JSON 聚合用例；每落地一批就把 `xtask/coverage-policy.txt` 的
-`min-lines` 抬高，使地板只朝一个方向移动。**该门未达成前不得判定发布**（`KI-2026-11-24-02`）。
+缺口高度集中且性质清楚：`ps-engine` 4,419 行（其中 `lib.rs` 3,501 行是重型集成与降级分支）、进程入口合计
+1,078 行、Windows 内核与权限路径 527 行、模型与媒体运行时 848 行、搜索与 IPC 332 行。修复顺序按成本递增：
+单行簇已清零（`ps-config` / `ps-eval` / `ps-text` 现均 100%）→ `ps-vectors` 20 → `ps-log` 34 → `ps-exec` 31 →
+`ps-engine-state` 56 → `ps-business` 92 → `ps-search` 205 → `ps-ipc` 127 → `ps-model` 418 → `ps-media` 430 →
+`ps-fs` 509 → 三进程入口 1,078 → 最后 `ps-engine/src/lib.rs` 3,501 + `indexer.rs` 455。手段为 model-gated
+集成测试（真实 ONNX 工件经 `PS_MODEL_DIR`）、三进程生命周期集成测试、USN / ACL 故障注入、
+`query_trace` JSON 聚合用例；每落地一批就把 `xtask/coverage-policy.txt` 的 `min-lines` 抬高。
+
+**方法学教训（已固化为代码与测试）**：门控项定位必须按 Rust 语法边界收敛，字段级 `#[cfg(test)]` 属性以 `,`
+结束；解析失败一律保留在生产范围。回归测试
+`xtask/src/coverage.rs::scan_test_scope_stops_a_field_attribute_at_its_comma` 钉死这一情形。
 
 ---
 
@@ -272,7 +300,8 @@ USN / ACL 故障注入、`query_trace` JSON 聚合用例；每落地一批就把
 
 - 阈值：已用同一台机器、同一模型、真实判定集重标并落地；文档、ADR、代码三处口径一致。
 - 检索质量：E2E 判定集全部指标超过门槛，且优于旧 bge 基线。
-- 覆盖率：见第 3 节；生产口径 87.10%（72,380 / 83,098），仍有 10,718 行未覆盖、分布在 78 个文件中，
-  未达 AGENTS.md §5.1 的 100% 发布门；AGENTS §5.4 例外声明为 0 条，非生产目标以写明理由的策略排除项单独成表，
+- 覆盖率：见第 3 节；生产口径 **82.64%（35,318 / 42,737）**，仍有 **7,419 行未覆盖、分布在 71 个文件**（生产范围 96 个文件），
+  未达 AGENTS.md §5.1 的 100% 发布门；旧记录 87.10% 与 82.23% 均由口径缺陷产生，已作废（见 §3.2），棘轮地板由此下修到诚实的 `min-lines 82`；
+  AGENTS §5.4 例外声明为 0 条，非生产目标以写明理由的策略排除项单独成表，
   门径机制（`xtask/coverage-policy.txt` + `cargo xtask coverage-audit`）已建成并可复现。
 - 未在本报告内修复、仍记录在 `documents/audit/KNOWN_ISSUES.md` 的项目保持原状（含 `KI-2026-11-24-01` 模型下载交互问题）。

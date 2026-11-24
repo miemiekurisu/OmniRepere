@@ -93,6 +93,9 @@
 | KI-2026-11-21-08 | launcher 子进程死亡后不收敛：索引平面死、查询平面仍在服务 socket，GUI 绿灯但索引不动 | P2 | 已修复（2026-11-21，单一监督循环保留两个 `Child` 句柄，见本节实施记录） |
 | KI-2026-11-21-09 | 应用内模型下载未实现：README 曾承诺“设置 → 模型”tab，beta 实际以独立模型包分发 | P2 | 已记录（未修改；README/发布方案已按实际行为修正，下载 UI 延后到 1.1.1） |
 | KI-2026-11-21-10 | VLM caption 回显操作提示词的中段片段（`可辨认的主体与动作：` 等），污染内容索引 | P2 | 已修复（2026-11-21，`sanitize_caption` 边缘片段剥离 + 5 个单测） |
+| KI-2026-11-22-01 | `ps stop` 返回成功但三进程未在 40 秒内退出，停止语义不可靠 | P2 | 已记录（未修改；修复方向与验收见同节） |
+| KI-2026-11-24-01 | 模型下载页交互不合格（未内置 ModelScope/HF 基础地址与按钮即进度条） | P1 | 已记录（按用户指示本轮仅记录，暂不实现） |
+| KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标 |
 
 ---
 
@@ -4894,27 +4897,41 @@ scan expected_total=141280 skipped_total=144
 - 状态：**部分处理** —— 门径机制已建成并可执行（`xtask/coverage-policy.txt` + `cargo xtask coverage` /
   `cargo xtask coverage-audit`），覆盖率本身仍未达标；pre-release C2 第 215 行保持 `[~]`
 - 门径机制（2026-11-24 建成；覆盖率报告按 AGENTS §42 只留在 `_tmp`，不得提交）：`xtask/coverage-policy.txt` 为单一来源
-  （棘轮地板 `min-lines 87` + 逐个写明理由的非生产目标排除）；`cargo xtask coverage` 以生产口径产出 lcov
+  （棘轮地板 `min-lines 82` + 逐个写明理由的非生产目标排除 + §5.4 例外清单）；`cargo xtask coverage` 以生产口径产出 lcov
   （`--tests`、`--test-threads=1`、按策略排除）；`cargo xtask coverage-audit [--from <lcov>]` 解析 lcov →
   `_tmp/coverage/coverage-report.md`，同时给出「地板」与「AGENTS §5.1 零未覆盖行」双判定，任一不满足 `exit 1`；
   排除项在 trace 中无任何记录、或 §5.4 例外匹配不到任何插桩文件，一律记为策略漂移 violation。
-- 口径缺陷（已根除）：先前记录的 72.96%（75,561 / 103,562）是 `--all-targets` 口径 —— 3 个 bench 二进制与 `xtask`
-  从未被执行却以「已插桩/未命中」进入分母，虚高 **18,331** 行；生产口径分母 83,098 = 全 trace 85,231 − 非生产目标 2,133。
-- 实测（`_tmp/coverage/lcov-clean-2026-11-24.info`；54 个测试二进制全部 ok、0 failed）：**生产口径行
-  72,380 / 83,098 = 87.10%** → 地板 `min-lines 87` **PASS**，**AGENTS §5.1 零未覆盖判定 FAIL**；
-  全 trace（含非生产目标）72,816 / 85,231 = 85.43%。
-- 缺口分布：**10,718 行未覆盖，分布在 78 个文件**（生产范围共 96 个文件）。`ps-engine` 7,191 行（其中
-  `crates/ps-engine/src/lib.rs` 6,018 行为重型集成/降级分支、`indexer.rs` 639 行、`query_trace.rs` 65 行）；
-  进程入口 `ps-cli` 816、`ps-daemon` 116、`ps-queryd` 106、`ps-indexd` 62 合计 **1,100** 行；`ps-fs` 567 行
-  （`usn_journal` 131 / `usn` 130 / `journal_watch` 123 / `win_sec` 18）；`ps-media` 562 行（`photo.rs` 217）；
-  `ps-model` 479 行（`ocr.rs` 159）；`ps-ipc` 290 行（`server.rs` 163）；`ps-search` 250 行（`tantivy_backend.rs` 146）。
-  移出生产分母的非生产目标：3 个 bench 1,409 行、`xtask` 228 行、`ps-uat` 60 行（AGENTS §14 / §46 / §12）。
+- 口径缺陷（**两处**，均已根除；此前引用过的任何覆盖率百分比一律作废）：
+  ① 旧记录 72.96%（75,561 / 103,562）是 `--all-targets` 口径 —— 3 个 bench 二进制与 `xtask` 从未被执行却以
+  「已插桩/未命中」进入分母，虚高 **18,331** 行。
+  ② `#[cfg(test)]` 扫描器「遇到第一个 `{` 或 `;` 即视为定位成功」：`crates/ps-engine/src/indexer.rs:891` 是结构体字段
+  `#[cfg(test)] forced: AtomicBool`（以 `,` 结尾），旧实现在任意嵌套深度一路扫到远处真正的 `;`，把 **(891, 6037)**
+  整段判为测试代码移出分母 —— 单个字段藏起 **5,146 行**生产代码；同一缺陷的另一面是 40,361 行 `#[cfg(test)]` 脚手架
+  （命中率 91.82%、90 个文件）被算进生产分母，分子分母同时抬高。修正后的门控项语义见
+  `xtask/src/coverage.rs::gated_extent`：相对属性自身的深度 0 上出现 `;` 或 `,` 即该项结束；`}` 之后只接受 `else` 链、
+  `;`、`,` 与续行字符；无法解析一律记 error 并**把整个文件留在生产范围**（解析失败只会让门更严，不会放松）。
+  回归测试 `xtask/src/coverage.rs::scan_test_scope_stops_a_field_attribute_at_its_comma` 钉死该情形。
+- 棘轮地板 `87 → 82`：`87` 认证的是被缺陷 ② 污染的量测，不代表代码退化；下修只为让地板重新可验证，此后只允许单向抬高。
+- 实测（`_tmp/coverage/lcov-clean-2026-11-24.info`；54 个测试二进制全部 ok、0 failed；命令
+  `cargo run -p xtask -- coverage-audit --from _tmp/coverage/lcov-clean-2026-11-24.info`）：**生产口径行
+  35,318 / 42,737 = 82.64%**（96 个生产文件）→ 地板 **PASS**、**AGENTS §5.1 零未覆盖判定 FAIL**；
+  生产范围 + 策略排除目标 35,754 / 44,870 = 79.68%。旧记录 **87.10%（72,380 / 83,098）** 与中途出现的 82.23% 一并作废。
+- 缺口分布：**7,419 行未覆盖，分布在 71 个文件**。`ps-engine` 4,419 行 = 59.6%（其中 `crates/ps-engine/src/lib.rs`
+  3,501 行为重型集成/降级分支、`indexer.rs` 455 行、`model_download.rs` 111 行、`office.rs` 97 行、`query_trace.rs` 65 行）；
+  进程入口 `ps-cli` 805、`ps-daemon` 112、`ps-queryd` 99、`ps-indexd` 62 合计 **1,078** 行；`ps-fs` 509 行
+  （`usn_journal` 126 / `journal_watch` 123 / `usn` 115 / `watcher` 94 / `portable` 31）；`ps-media` 430 行
+  （`photo.rs` 201）；`ps-model` 418 行（`ocr.rs` 159）；`ps-search` 205 行（`tantivy_backend.rs` 139）；
+  `ps-ipc` 127 行（`messages.rs` 100）。已达 100% 的 crate 共 6 个（`ps-asr` 316、`ps-concepts` 225、`ps-config` 235、
+  `ps-domain` 9、`ps-eval` 365、`ps-text` 73）。移出生产分母的非生产目标：3 个 bench 1,409 行、`xtask` 424 行、
+  `ps-uat` 300 行（AGENTS §14 / §46 / §12）。
+- 符号级旁证：生产 FN 记录 5,451 / 17,231 命中（31.63%）。全 trace 23,182 条 FN 名称全部唯一（mangled，含闭包、async 块
+  与泛型单态化），不能按「源码函数个数」理解，仅作旁证；§5.1 的判定以行覆盖为准，而行覆盖已经 FAIL。
 - §5.4 例外核对：策略声明的 §5.4 例外为 **0 条**，且核对支持这一点 —— lcov 中 `third_party/` 的 `SF:` 记录为 0 条
   （vendored zune-jpeg 未插桩），生成型 CJK 表与 bindgen/ABI 声明均未进入统计 ⇒ 没有任何一条未覆盖行能用 §5.4 排除。
 - 修复方向（按成本递增；每落地一批就抬高 `xtask/coverage-policy.txt` 的 `min-lines`，地板只允许单向移动）：
-  单行簇（`ps-config`/`ps-eval`/`ps-text` 各 1 行）→ `ps-vectors` 22 → `ps-log` 39 → `ps-exec` 44 →
-  `ps-engine-state` 77 → `ps-business` 94 → `ps-search` 250 → `ps-ipc` 290 → `ps-model` 479 → `ps-media` 562 →
-  `ps-fs` 567 → 三进程入口 1,100 → 最后 `ps-engine/src/lib.rs` 6,018 + `indexer.rs` 639；手段为 model-gated
+  已达 100% 的 6 个 crate 保持 → `ps-vectors` 20 → `ps-log` 34 → `ps-exec` 31 → `ps-engine-state` 56 →
+  `ps-business` 92 → `ps-ipc` 127 → `ps-search` 205 → `ps-model` 418 → `ps-media` 430 → `ps-fs` 509 →
+  三进程入口 1,078 → 最后 `ps-engine/src/lib.rs` 3,501 + `indexer.rs` 455；手段为 model-gated
   集成测试（真实 ONNX 工件经 `PS_MODEL_DIR`）、三进程生命周期集成测试、USN/ACL 故障注入、`query_trace` JSON 聚合用例。
 - 测量命令：`cargo xtask coverage`（手工等价展开见 UAT 报告 §3.1；`--test-threads=4` 必须，默认 16 会触发
   `timed_test!` 看门狗 `abort()`，非产品缺陷）

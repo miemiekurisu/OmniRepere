@@ -9,7 +9,23 @@
 # exclude-crate <crate> <written reason>   non-production target
 # exception <path> <generated|bindgen|third-party|abi|glue> <written reason>
 #
-min-lines 87
+# Denominator history. Both denominator defects are rooted out; every number below is
+# regenerable with `cargo xtask coverage-audit`, never hand-copied.
+#   1. `--all-targets` put 3 bench binaries and `xtask` into the denominator
+#      even though they never execute: 18,331 phantom lines, so the old
+#      72.96% (75,561 / 103,562) was void.
+#   2. the `#[cfg(test)]` scanner used to stop at the first `{` OR `;` at any
+#      depth, so one gated struct FIELD (crates/ps-engine/src/indexer.rs:891,
+#      a `#[cfg(test)]` atomic field ending in `,`) spanned to the next distant
+#      `;` and hid 5,146 production lines behind a range that was dropped from
+#      the gate. Test scaffolding was also counted as production, so the
+#      87.10% (72,380 / 83,098) figure mixed 40,361 lines of `#[cfg(test)]`
+#      scaffolding into the shipped-code denominator.
+# Honest production measurement after fix 2: 35,318 / 42,737 = 82.64%, with
+# 7,419 uncovered lines in 71 files. The floor therefore moves 87 -> 82: the
+# old floor certified an inflated measurement, not real coverage. From here it
+# only ever moves up, one cluster at a time.
+min-lines 82
 
 # Benchmark harnesses (AGENTS 14): they measure, they do not ship. Their
 # behaviour is gated by `cargo xtask perf-smoke`, which runs them as binaries.

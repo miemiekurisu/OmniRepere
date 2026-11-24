@@ -20,6 +20,12 @@ pub const MAX_DIRECTIVE_LEN: usize = 64;
 pub const MAX_MISSING_LISTED: usize = 8;
 pub const MAX_WORST_FILES: usize = 60;
 pub const MAX_REPORTED_VIOLATIONS: usize = 200;
+/// Largest source file the `#[cfg(test)]` scope scanner will read.
+pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+/// Largest number of `#[cfg(test)]` items accepted for one source file.
+pub const MAX_TEST_RANGES: usize = 4_096;
+/// Largest number of functions tracked for one source file.
+pub const MAX_FILE_FNS: usize = 20_000;
 
 /// AGENTS 5.4: the only categories allowed to skip coverage.
 pub const EXCEPTION_CATEGORIES: [&str; 5] = ["generated", "bindgen", "third-party", "abi", "glue"];
@@ -210,9 +216,45 @@ pub struct FileCov {
     /// First `MAX_MISSING_LISTED` uncovered line numbers, ascending.
     pub missing: Vec<u32>,
     pub missing_total: u64,
+    /// Every counted `(source line, hits)` pair, ascending by line. Kept so a
+    /// later pass can re-scope one file without re-reading the trace.
+    pub lines: Vec<(u32, u64)>,
+    /// Every function as `(start line, hits)`, ascending by start line. Start
+    /// line 0 means the trace carried no `FN:` record for that function.
+    pub fns: Vec<(u32, u64)>,
 }
 
 impl FileCov {
+    /// Derive every summary field from raw per-line and per-function records,
+    /// so a re-scoped subset and the whole trace cannot drift apart.
+    #[must_use]
+    pub fn from_records(path: String, lines: Vec<(u32, u64)>, fns: Vec<(u32, u64)>) -> Self {
+        let found = u64::try_from(lines.len()).unwrap_or(u64::MAX);
+        let mut missing: Vec<u32> = Vec::new();
+        let mut hit = 0_u64;
+        for (line, hits) in &lines {
+            if *hits > 0 {
+                hit += 1;
+            } else if missing.len() < MAX_MISSING_LISTED {
+                missing.push(*line);
+            }
+        }
+        let fn_found = u64::try_from(fns.len()).unwrap_or(u64::MAX);
+        let fn_hit =
+            u64::try_from(fns.iter().filter(|(_, hits)| *hits > 0).count()).unwrap_or(u64::MAX);
+        Self {
+            path,
+            found,
+            hit,
+            fn_found,
+            fn_hit,
+            missing,
+            missing_total: found.saturating_sub(hit),
+            lines,
+            fns,
+        }
+    }
+
     #[must_use]
     pub fn missed(&self) -> u64 {
         self.found.saturating_sub(self.hit)
@@ -324,7 +366,8 @@ pub fn parse_lcov(text: &str) -> Result<Vec<FileCov>, Vec<String>> {
 
     let mut order: Vec<String> = Vec::new();
     let mut lines: HashMap<String, BTreeMap<u32, u64>> = HashMap::new();
-    let mut funcs: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut fn_starts: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    let mut fn_hits: HashMap<String, BTreeMap<String, u64>> = HashMap::new();
     let mut current: Option<String> = None;
 
     for (index, raw) in text.lines().enumerate() {
@@ -353,7 +396,8 @@ pub fn parse_lcov(text: &str) -> Result<Vec<FileCov>, Vec<String>> {
             if is_new {
                 order.push(path.clone());
                 lines.insert(path.clone(), BTreeMap::new());
-                funcs.insert(path.clone(), (0, 0));
+                fn_starts.insert(path.clone(), HashMap::new());
+                fn_hits.insert(path.clone(), BTreeMap::new());
             }
             current = Some(path);
             continue;
@@ -371,7 +415,42 @@ pub fn parse_lcov(text: &str) -> Result<Vec<FileCov>, Vec<String>> {
         if record.starts_with("FNF:") || record.starts_with("FNH:") {
             continue;
         }
-        if record.starts_with("FN:") || record.starts_with("BRDA:") {
+        if record.starts_with("BRDA:") {
+            continue;
+        }
+        if let Some(payload) = record.strip_prefix("FN:") {
+            let Some(path) = current.as_ref() else {
+                errors.push(format!("line {line_no}: FN: outside a record"));
+                continue;
+            };
+            // Older traces spell `FN:<line>,<name>`, newer ones
+            // `FN:<start>,<end>,<name>`. Only the start line is needed to map a
+            // function back to the `#[cfg(test)]` ranges it lives in.
+            let fields: Vec<&str> = payload.split(',').collect();
+            let (raw_start, name) = match fields.as_slice() {
+                [start, name] => (*start, *name),
+                [start, _end, name] => (*start, *name),
+                _ => {
+                    errors.push(format!("line {line_no}: malformed FN: {record}"));
+                    continue;
+                }
+            };
+            match raw_start.trim().parse::<u32>() {
+                Ok(start) => {
+                    if let Some(entry) = fn_starts.get_mut(path) {
+                        if !entry.contains_key(name) && entry.len() >= MAX_FILE_FNS {
+                            errors.push(format!(
+                                "line {line_no}: more than {MAX_FILE_FNS} functions in {path}"
+                            ));
+                        } else {
+                            entry.insert(name.to_string(), start);
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!(
+                    "line {line_no}: FN: start line {raw_start:?} is not a u32: {e}"
+                )),
+            }
             continue;
         }
         if record.starts_with("BRF:") || record.starts_with("BRH:") {
@@ -384,16 +463,23 @@ pub fn parse_lcov(text: &str) -> Result<Vec<FileCov>, Vec<String>> {
             };
             let mut fields = payload.splitn(2, ',');
             let hits = fields.next().unwrap_or_default();
-            if fields.next().is_none() || hits == "-" {
+            let Some(name) = fields.next() else {
+                errors.push(format!("line {line_no}: malformed FNDA: {record}"));
+                continue;
+            };
+            if hits == "-" {
                 errors.push(format!("line {line_no}: malformed FNDA: {record}"));
                 continue;
             }
             match hits.parse::<u64>() {
                 Ok(hits) => {
-                    if let Some(entry) = funcs.get_mut(path) {
-                        entry.0 += 1;
-                        if hits > 0 {
-                            entry.1 += 1;
+                    if let Some(entry) = fn_hits.get_mut(path) {
+                        if !entry.contains_key(name) && entry.len() >= MAX_FILE_FNS {
+                            errors.push(format!(
+                                "line {line_no}: more than {MAX_FILE_FNS} functions in {path}"
+                            ));
+                        } else {
+                            *entry.entry(name.to_string()).or_insert(0) += hits;
                         }
                     }
                 }
@@ -455,27 +541,14 @@ pub fn parse_lcov(text: &str) -> Result<Vec<FileCov>, Vec<String>> {
     let mut files = Vec::with_capacity(order.len());
     for path in order {
         let hits = lines.remove(&path).unwrap_or_default();
-        let (fn_found, fn_hit) = funcs.remove(&path).unwrap_or((0, 0));
-        let found = u64::try_from(hits.len()).unwrap_or(u64::MAX);
-        let mut missing: Vec<u32> = Vec::new();
-        let mut hit_count = 0_u64;
-        for (line, hits) in hits {
-            if hits > 0 {
-                hit_count += 1;
-            } else if missing.len() < MAX_MISSING_LISTED {
-                missing.push(line);
-            }
-        }
-        let missing_total = found.saturating_sub(hit_count);
-        files.push(FileCov {
-            path,
-            found,
-            hit: hit_count,
-            fn_found,
-            fn_hit,
-            missing,
-            missing_total,
-        });
+        let starts = fn_starts.remove(&path).unwrap_or_default();
+        let by_name = fn_hits.remove(&path).unwrap_or_default();
+        let mut fns: Vec<(u32, u64)> = by_name
+            .into_iter()
+            .map(|(name, hits)| (starts.get(&name).copied().unwrap_or(0), hits))
+            .collect();
+        fns.sort_by_key(|(start, _)| *start);
+        files.push(FileCov::from_records(path, hits.into_iter().collect(), fns));
     }
     Ok(files)
 }
@@ -646,7 +719,7 @@ pub fn audit(files: &[FileCov], policy: &Policy) -> Audit {
 /// Markdown evidence for the release gate. Everything a human or a document
 /// quotes about coverage must come from here, never from a hand-typed number.
 #[must_use]
-pub fn render_report(audit: &Audit, policy: &Policy, source: &str) -> String {
+pub fn render_report(audit: &Audit, policy: &Policy, source: &str, notes: &ScopeNotes) -> String {
     let mut out = String::with_capacity(16 * 1024);
     out.push_str("# Coverage Gate Report\n\n");
     let _ = writeln!(
@@ -676,12 +749,38 @@ pub fn render_report(audit: &Audit, policy: &Policy, source: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "- whole trace (incl. non-production targets): {} of {} ({}), {} uncovered",
+        "- production scope plus policy-excluded targets (no `#[cfg(test)]` scaffolding): {} of {} ({}), {} uncovered",
         audit.all.hit,
         audit.all.found,
         audit.all.percent(),
         audit.all.missed()
     );
+    let _ = writeln!(
+        out,
+        "- `#[cfg(test)]` scaffolding (excluded from the gate): {} of {} lines ({}), {} files",
+        notes.test_code.hit,
+        notes.test_code.found,
+        notes.test_code.percent(),
+        notes.test_code.files
+    );
+    if !notes.unread_sources.is_empty() {
+        let _ = writeln!(
+            out,
+            "- sources the scanner could not read, kept in the production scope: {} ({})",
+            notes.unread_sources.len(),
+            notes.unread_sources[..notes.unread_sources.len().min(MAX_MISSING_LISTED)].join(", ")
+        );
+    }
+    if !notes.scope_errors.is_empty() {
+        let _ = writeln!(
+            out,
+            "- `#[cfg(test)]` regions the scanner could not locate, kept in the production scope: {}",
+            notes.scope_errors.len()
+        );
+        for error in notes.scope_errors.iter().take(MAX_MISSING_LISTED) {
+            let _ = writeln!(out, "  - {error}");
+        }
+    }
     let _ = writeln!(
         out,
         "- ratchet floor verdict: **{}**",
@@ -796,13 +895,674 @@ fn percent_of(hit: u64, found: u64) -> String {
     format!("{}.{:02}%", points / 100, points % 100)
 }
 
+// ---------------------------------------------------------------------------
+// production code vs `#[cfg(test)]` code
+// ---------------------------------------------------------------------------
+
+/// Largest item head (the text between an attribute and its `{` or `;`) scanned
+/// before the scanner gives up, so a malformed attribute cannot scan a file.
+pub const MAX_ITEM_HEAD_CHARS: usize = 4_096;
+/// Largest module name accepted from a `#[cfg(test)] mod <name>;` declaration.
+pub const MAX_MODULE_NAME: usize = 128;
+/// Nesting limit for `cfg(all(...))` predicates.
+const MAX_CFG_PREDICATE_DEPTH: usize = 8;
+
+/// True when the `'` at `start` opens a char literal; lifetimes return `None`.
+fn char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'\'') {
+        return None;
+    }
+    let mut index = start.checked_add(1)?;
+    if chars.get(index) == Some(&'\\') {
+        index = index.checked_add(1)?;
+        if chars.get(index) == Some(&'u') {
+            index = index.checked_add(1)?;
+            if chars.get(index) != Some(&'{') {
+                return None;
+            }
+            index = index.checked_add(1)?;
+            loop {
+                match chars.get(index) {
+                    Some('}') => break,
+                    Some(c) if c.is_ascii_hexdigit() => {}
+                    _ => return None,
+                }
+                index = index.checked_add(1)?;
+            }
+            index = index.checked_add(1)?;
+        } else {
+            index = index.checked_add(1)?;
+        }
+    } else {
+        index = index.checked_add(1)?;
+    }
+    if chars.get(index) == Some(&'\'') {
+        Some(index.checked_add(1)?)
+    } else {
+        None
+    }
+}
+
+/// End offset of a raw string (`r".."`, `r#".."#`, `br#".."#`) starting at
+/// `start`, or `None` when the prefix does not spell one.
+fn raw_string_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut index = start;
+    if chars.get(index) == Some(&'b') {
+        index = index.checked_add(1)?;
+    }
+    if chars.get(index) != Some(&'r') {
+        return None;
+    }
+    index = index.checked_add(1)?;
+    let mut hashes = 0_usize;
+    while chars.get(index) == Some(&'#') {
+        hashes = hashes.checked_add(1)?;
+        index = index.checked_add(1)?;
+    }
+    if chars.get(index) != Some(&'"') {
+        return None;
+    }
+    index = index.checked_add(1)?;
+    loop {
+        let Some(relative) = chars[index..].iter().position(|c| *c == '"') else {
+            // Unterminated raw string: mask the remainder of the file.
+            return Some(chars.len());
+        };
+        let quote = index.checked_add(relative)?;
+        let mut cursor = quote.checked_add(1)?;
+        let mut matched = 0_usize;
+        while matched < hashes && chars.get(cursor) == Some(&'#') {
+            matched = matched.checked_add(1)?;
+            cursor = cursor.checked_add(1)?;
+        }
+        if matched == hashes {
+            return Some(cursor);
+        }
+        index = quote.checked_add(1)?;
+    }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn mask_span(out: &mut Vec<char>, chars: &[char], from: usize, to: usize) {
+    for c in &chars[from..to] {
+        out.push(if *c == '\n' { '\n' } else { ' ' });
+    }
+}
+
+/// Blank every byte that cannot delimit a Rust item — comments, strings and
+/// char literals — while keeping every newline, so byte offsets and line
+/// numbers survive and braces can be matched mechanically.
+#[must_use]
+pub fn mask_non_code(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out: Vec<char> = Vec::with_capacity(chars.len());
+    let mut index = 0_usize;
+    let mut block_depth = 0_usize;
+    while index < chars.len() {
+        let c = chars[index];
+        if block_depth > 0 {
+            if c == '/' && chars.get(index + 1) == Some(&'*') {
+                block_depth += 1;
+                out.extend([' ', ' ']);
+                index += 2;
+                continue;
+            }
+            if c == '*' && chars.get(index + 1) == Some(&'/') {
+                block_depth -= 1;
+                out.extend([' ', ' ']);
+                index += 2;
+                continue;
+            }
+            out.push(if c == '\n' { '\n' } else { ' ' });
+            index += 1;
+            continue;
+        }
+        if c == '/' && chars.get(index + 1) == Some(&'/') {
+            while index < chars.len() && chars[index] != '\n' {
+                out.push(' ');
+                index += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(index + 1) == Some(&'*') {
+            block_depth += 1;
+            out.extend([' ', ' ']);
+            index += 2;
+            continue;
+        }
+        if (c == 'r' || c == 'b')
+            && !is_ident_char(if index == 0 { '\0' } else { chars[index - 1] })
+            && let Some(end) = raw_string_end(&chars, index)
+        {
+            mask_span(&mut out, &chars, index, end);
+            index = end;
+            continue;
+        }
+        if c == '"' {
+            let mut cursor = index + 1;
+            while cursor < chars.len() {
+                if chars[cursor] == '\\' {
+                    cursor += 2;
+                    continue;
+                }
+                if chars[cursor] == '"' {
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+            mask_span(&mut out, &chars, index, cursor.min(chars.len()));
+            index = cursor;
+            continue;
+        }
+        if c == '\''
+            && let Some(end) = char_literal_end(&chars, index)
+        {
+            mask_span(&mut out, &chars, index, end);
+            index = end;
+            continue;
+        }
+        out.push(c);
+        index += 1;
+    }
+    out.into_iter().collect()
+}
+
+/// Offset of every line start; index 0 is line 1.
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts: Vec<usize> = vec![0];
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+/// 1-based line containing `offset`.
+fn line_of(starts: &[usize], offset: usize) -> u32 {
+    u32::try_from(starts.partition_point(|start| *start <= offset)).unwrap_or(u32::MAX)
+}
+
+/// Index of the `]` closing the `[` at `open`.
+fn matching_bracket(chars: &[char], open: usize) -> Option<usize> {
+    if chars.get(open) != Some(&'[') {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut index = open;
+    while index < chars.len() {
+        match chars[index] {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Index of the `}` closing the `{` at `open`.
+fn matching_brace(chars: &[char], open: usize) -> Option<usize> {
+    if chars.get(open) != Some(&'{') {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut index = open;
+    while index < chars.len() {
+        match chars[index] {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Split a cfg predicate on top-level commas.
+fn split_top_level(expr: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    for (index, c) in expr.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&expr[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&expr[start..]);
+    parts
+}
+
+/// Conservative test-only test: `test` and `all(... test ...)` imply the item is
+/// compiled only for tests. `any(test, ..)` does *not*, so such an item stays in
+/// the production scope, which can only make the gate stricter.
+fn cfg_implies_test(expr: &str, depth: usize) -> bool {
+    if depth > MAX_CFG_PREDICATE_DEPTH {
+        return false;
+    }
+    let expr = expr.trim();
+    if expr == "test" {
+        return true;
+    }
+    if let Some(inner) = expr
+        .strip_prefix("all(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return split_top_level(inner)
+            .iter()
+            .any(|part| cfg_implies_test(part, depth + 1));
+    }
+    false
+}
+
+/// Module name declared by a `#[cfg(test)] mod <name>;` item head.
+fn decl_module_name(head: &str) -> Option<String> {
+    let mut tokens = head.split_whitespace();
+    if !tokens.any(|token| token == "mod") {
+        return None;
+    }
+    let name = tokens.next()?.trim_end_matches(';').trim();
+    if name.is_empty() || name.len() > MAX_MODULE_NAME {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// True when `at` starts the keyword `else` and not a longer identifier.
+fn starts_with_else(chars: &[char], at: usize) -> bool {
+    let word = ['e', 'l', 's', 'e'];
+    for (offset, letter) in word.iter().enumerate() {
+        if chars.get(at + offset) != Some(letter) {
+            return false;
+        }
+    }
+    !chars
+        .get(at + word.len())
+        .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+}
+
+/// Token that continues the same element after a depth-0 `{ ... }` block, so a
+/// gated `match` arm, macro argument or statement keeps its terminator.
+fn is_continuation_char(c: char) -> bool {
+    matches!(c, ';' | ',' | '.' | ')' | ']' | '?' | '+' | '*' | '&' | '|')
+}
+
+/// End of the element gated by a `#[cfg(test)]` attribute, plus the module name
+/// when that element is a `mod <name>;` declaration. Scanning is depth-relative
+/// to the attribute, which is what makes field attributes safe:
+///
+/// - `;` or `,` at depth 0 ends a statement, item, struct field or enum variant,
+///   so `#[cfg(test)] field: AtomicBool,` stops on the field instead of running
+///   on to the next `{`.
+/// - `{` at depth 0 consumes its balanced block; only a continuation token (or
+///   `else`) keeps the element open afterwards, so a trailing tail expression is
+///   never swallowed into the gated scope.
+/// - `}` or `)` at depth 0 means the enclosing scope ended first: the gated
+///   element was a field or trailing expression and ends on the previous line.
+///
+/// Anything it cannot resolve is an error, and `split_scopes` then keeps the
+/// whole file in the production scope, so a resolution failure can only make the
+/// gate stricter.
+fn gated_extent(
+    chars: &[char],
+    from: usize,
+    limit: usize,
+) -> Result<(usize, Option<String>), String> {
+    let mut index = from;
+    let mut depth = 0_usize;
+    while index < limit {
+        match chars[index] {
+            '(' | '[' => depth = depth.checked_add(1).ok_or("depth overflow".to_string())?,
+            ')' | ']' => {
+                if depth == 0 {
+                    return Ok((index.saturating_sub(1), None));
+                }
+                depth -= 1;
+            }
+            '}' if depth == 0 => return Ok((index.saturating_sub(1), None)),
+            '{' if depth == 0 => {
+                let Some(close) = matching_brace(chars, index) else {
+                    return Err("no closing brace for the gated block".to_string());
+                };
+                let mut peek = close + 1;
+                while chars.get(peek).is_some_and(|c| c.is_whitespace()) {
+                    peek += 1;
+                }
+                if starts_with_else(chars, peek) {
+                    index = peek + 4;
+                    continue;
+                }
+                match chars.get(peek) {
+                    Some(';') | Some(',') => {
+                        let head: String = chars[from..=peek].iter().collect();
+                        return Ok((peek, decl_module_name(&head)));
+                    }
+                    Some(c) if is_continuation_char(*c) => {
+                        index = peek + 1;
+                    }
+                    _ => return Ok((close, None)),
+                }
+            }
+            ';' | ',' if depth == 0 => {
+                let head: String = chars[from..=index].iter().collect();
+                return Ok((index, decl_module_name(&head)));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Err("no item head within the scan limit".to_string())
+}
+
+/// Workspace-relative directory that holds the body of `#[cfg(test)] mod <decl>;`
+/// declared in `file`. Rust 2018 path rules: `mod.rs`/`lib.rs`/`main.rs` resolve
+/// a child module next to the directory, every other file resolves it under a
+/// directory named after the file.
+#[must_use]
+pub fn module_decl_prefix(file: &str, decl: &str) -> String {
+    let dir = parent_dir(file);
+    let stem = file
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.strip_suffix(".rs"))
+        .unwrap_or("");
+    let prefix = if matches!(stem, "mod" | "lib" | "main" | "") {
+        dir.to_string()
+    } else {
+        match dir.is_empty() {
+            true => stem.to_string(),
+            false => format!("{dir}/{stem}"),
+        }
+    };
+    match prefix.is_empty() {
+        true => decl.to_string(),
+        false => format!("{prefix}/{decl}"),
+    }
+}
+
+fn parent_dir(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(index) => &path[..index],
+        None => "",
+    }
+}
+
+/// Workspace-relative path for an lcov `SF:` spelling.
+#[must_use]
+pub fn workspace_relative(path: &str) -> String {
+    const ROOTS: [&str; 3] = ["crates", "apps", "xtask"];
+    let normalized = path.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            parts.pop();
+            continue;
+        }
+        parts.push(part);
+    }
+    if let Some(index) = parts.iter().position(|part| ROOTS.contains(part)) {
+        return parts[index..].join("/");
+    }
+    parts.join("/")
+}
+
+/// True when `rel` is the module file or the directory of `<prefix>`.
+#[must_use]
+pub fn is_under_module(rel: &str, prefix: &str) -> bool {
+    rel.strip_prefix(prefix)
+        .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+}
+
+/// True when `line` falls in one of the sorted, non-overlapping `ranges`.
+#[must_use]
+pub fn in_ranges(ranges: &[(u32, u32)], line: u32) -> bool {
+    let index = ranges.partition_point(|(_, end)| *end < line);
+    ranges.get(index).is_some_and(|(start, _)| *start <= line)
+}
+
+/// `#[cfg(test)]` regions of one source file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestScope {
+    /// Inclusive 1-based line ranges, ascending and non-overlapping.
+    pub ranges: Vec<(u32, u32)>,
+    /// Names of `#[cfg(test)] mod <name>;` declarations whose body is elsewhere.
+    pub decls: Vec<String>,
+}
+
+impl TestScope {
+    fn push_range(&mut self, start: u32, end: u32) {
+        let end = end.max(start);
+        if let Some(last) = self.ranges.last_mut()
+            && end >= last.0
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+            return;
+        }
+        self.ranges.push((start, end));
+    }
+}
+
+/// Locate every `#[cfg(test)]` item in `source` (AGENTS 5.4: such code is test
+/// scaffolding, not shipped code, so it must not be part of the gate
+/// denominator, and its `assert!` failure strings are unreachable in a passing
+/// run and therefore can never be covered).
+pub fn scan_test_scope(path: &str, source: &str) -> Result<TestScope, Vec<String>> {
+    let mut errors: Vec<String> = Vec::new();
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(vec![format!(
+            "{path}: source is {} bytes, limit {MAX_SOURCE_BYTES}",
+            source.len()
+        )]);
+    }
+    let masked = mask_non_code(source);
+    let chars: Vec<char> = masked.chars().collect();
+    let starts = line_starts(&masked);
+    let mut scope = TestScope::default();
+    let mut index = 0_usize;
+    while index + 1 < chars.len() {
+        if chars[index] != '#' || chars[index + 1] != '[' {
+            index += 1;
+            continue;
+        }
+        let Some(close) = matching_bracket(&chars, index + 1) else {
+            errors.push(format!(
+                "{path}: unterminated attribute at line {}",
+                line_of(&starts, index)
+            ));
+            break;
+        };
+        let attr: String = chars[index + 2..close].iter().collect();
+        let gated = attr
+            .trim()
+            .strip_prefix("cfg(")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|body| cfg_implies_test(body, 0));
+        if !gated {
+            index = close + 1;
+            continue;
+        }
+        let attr_line = line_of(&starts, index);
+        let head_end = (close + 1 + MAX_ITEM_HEAD_CHARS).min(chars.len());
+        let (end, decl) = match gated_extent(&chars, close + 1, head_end) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                errors.push(format!(
+                    "{path}: cannot resolve the item gated by `#[cfg(test)]` at line {attr_line}: {reason}"
+                ));
+                break;
+            }
+        };
+        if scope.ranges.len() >= MAX_TEST_RANGES {
+            errors.push(format!(
+                "{path}: more than {MAX_TEST_RANGES} cfg(test) items"
+            ));
+            break;
+        }
+        scope.push_range(attr_line, line_of(&starts, end));
+        if let Some(decl) = decl {
+            scope.decls.push(decl);
+        }
+        index = end + 1;
+    }
+    if errors.is_empty() {
+        Ok(scope)
+    } else {
+        Err(errors)
+    }
+}
+
+/// An lcov trace partitioned into shipped code and `#[cfg(test)]` scaffolding.
+#[derive(Debug, Clone, Default)]
+pub struct Scopes {
+    /// Denominator of the release gate.
+    pub production: Vec<FileCov>,
+    /// Excluded from the gate, reported for transparency.
+    pub test_code: Vec<FileCov>,
+    /// Files whose source could not be read: kept in `production`, conservatively.
+    pub unread_sources: Vec<String>,
+    /// Files whose `#[cfg(test)]` regions could not be located: kept in
+    /// `production`, conservatively.
+    pub scope_errors: Vec<String>,
+}
+
+/// What the report must say about the split.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeNotes {
+    pub test_code: Aggregate,
+    pub unread_sources: Vec<String>,
+    pub scope_errors: Vec<String>,
+}
+
+impl Scopes {
+    #[must_use]
+    pub fn notes(&self) -> ScopeNotes {
+        let mut test_code = Aggregate::default();
+        for file in &self.test_code {
+            test_code.merge(file);
+        }
+        ScopeNotes {
+            test_code,
+            unread_sources: self.unread_sources.clone(),
+            scope_errors: self.scope_errors.clone(),
+        }
+    }
+}
+
+/// Partition a trace by `#[cfg(test)]` scope. `read` resolves a workspace-
+/// relative path to its current source; a `None` or a scan error keeps the
+/// whole file in the production scope so the split can only ever raise, never
+/// hide, a coverage gap.
+#[must_use]
+pub fn split_scopes(files: &[FileCov], read: &dyn Fn(&str) -> Option<String>) -> Scopes {
+    let mut scopes = Scopes::default();
+    let mut scanned: HashMap<String, TestScope> = HashMap::new();
+    let mut module_prefixes: Vec<String> = Vec::new();
+
+    for file in files {
+        let rel = workspace_relative(&file.path);
+        if scanned.contains_key(&rel) {
+            continue;
+        }
+        let Some(source) = read(&rel) else {
+            if !scopes.unread_sources.contains(&rel) {
+                scopes.unread_sources.push(rel);
+            }
+            continue;
+        };
+        match scan_test_scope(&rel, &source) {
+            Ok(scope) => {
+                for decl in &scope.decls {
+                    let prefix = module_decl_prefix(&rel, decl);
+                    if !module_prefixes.contains(&prefix) {
+                        module_prefixes.push(prefix);
+                    }
+                }
+                scanned.insert(rel, scope);
+            }
+            Err(errors) => scopes.scope_errors.extend(errors),
+        }
+    }
+
+    for file in files {
+        let rel = workspace_relative(&file.path);
+        if module_prefixes
+            .iter()
+            .any(|prefix| is_under_module(&rel, prefix))
+        {
+            scopes.test_code.push(file.clone());
+            continue;
+        }
+        let Some(scope) = scanned.get(&rel).filter(|scope| !scope.ranges.is_empty()) else {
+            scopes.production.push(file.clone());
+            continue;
+        };
+        let mut prod_lines: Vec<(u32, u64)> = Vec::new();
+        let mut test_lines: Vec<(u32, u64)> = Vec::new();
+        for (line, hits) in &file.lines {
+            if in_ranges(&scope.ranges, *line) {
+                test_lines.push((*line, *hits));
+            } else {
+                prod_lines.push((*line, *hits));
+            }
+        }
+        let mut prod_fns: Vec<(u32, u64)> = Vec::new();
+        let mut test_fns: Vec<(u32, u64)> = Vec::new();
+        for (start, hits) in &file.fns {
+            if *start != 0 && in_ranges(&scope.ranges, *start) {
+                test_fns.push((*start, *hits));
+            } else {
+                prod_fns.push((*start, *hits));
+            }
+        }
+        if !prod_lines.is_empty() || !prod_fns.is_empty() {
+            scopes.production.push(FileCov::from_records(
+                file.path.clone(),
+                prod_lines,
+                prod_fns,
+            ));
+        }
+        if !test_lines.is_empty() || !test_fns.is_empty() {
+            scopes.test_code.push(FileCov::from_records(
+                file.path.clone(),
+                test_lines,
+                test_fns,
+            ));
+        }
+    }
+    scopes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn policy_text() -> Policy {
         parse_policy(
-            "min-lines 87\n\
+            "min-lines 79\n\
              exclude-crate ps-bench benchmark harness\n\
              exception crates/ps-x/bindings third-party vendor binding\n",
         )
@@ -1049,15 +1809,10 @@ mod tests {
     }
 
     fn file(path: &str, found: u64, hit: u64) -> FileCov {
-        FileCov {
-            path: path.to_string(),
-            found,
-            hit,
-            fn_found: 0,
-            fn_hit: 0,
-            missing: if hit < found { vec![1] } else { Vec::new() },
-            missing_total: found - hit,
-        }
+        let lines: Vec<(u32, u64)> = (1..=u32::try_from(found).unwrap_or(u32::MAX))
+            .map(|line| (line, if u64::from(line) <= hit { 1 } else { 0 }))
+            .collect();
+        FileCov::from_records(path.to_string(), lines, Vec::new())
     }
 
     #[test]
@@ -1110,12 +1865,305 @@ mod tests {
             file("apps/ps-bench/src/main.rs", 20, 0),
             file("crates/ps-x/bindings/src/lib.rs", 5, 0),
         ];
-        let report = render_report(&audit(&files, &policy), &policy, "_tmp/coverage/lcov.info");
-        assert!(report.contains("`min-lines 87`"));
+        let report = render_report(
+            &audit(&files, &policy),
+            &policy,
+            "_tmp/coverage/lcov.info",
+            &ScopeNotes::default(),
+        );
+        assert!(report.contains("`min-lines 79`"));
         assert!(report.contains("ps-engine"));
         assert!(report.contains("| `ps-bench` | 1 | 20 | 0 | 0.00% |"));
         assert!(report.contains("AGENTS 5.4 exceptions"));
         assert!(report.contains("zero-miss verdict: **FAIL**"));
         assert!(report.contains("_tmp/coverage/lcov.info"));
+    }
+
+    #[test]
+    fn mask_non_code_blanks_delimiters_but_keeps_line_structure() {
+        let source = r##"fn f() -> char {
+    // } a brace in a line comment
+    /* outer /* nested */ still } comment */
+    let text = "a } \" { b";
+    let raw = r#"raw } { text"#;
+    let byte = b"byte }";
+    let ch = '{';
+    let life = identity::<'a>(x);
+    ';'
+}
+"##;
+        let masked = mask_non_code(source);
+        assert_eq!(masked.len(), source.len());
+        assert_eq!(masked.matches('\n').count(), source.matches('\n').count());
+        assert_eq!(masked.matches('{').count(), 1);
+        assert_eq!(masked.matches('}').count(), 1);
+        assert!(masked.contains("identity::<'a>"), "lifetimes must survive");
+    }
+
+    #[test]
+    fn scan_test_scope_stops_a_field_attribute_at_its_comma() {
+        let source = r##"struct S {
+    real: u8,
+    #[cfg(test)]
+    forced: std::sync::atomic::AtomicBool,
+}
+impl S {
+    pub fn a(&self) -> u8 {
+        self.real
+    }
+    pub fn b(&self) -> bool {
+        true
+    }
+}
+"##;
+        let scope = scan_test_scope("s.rs", source).expect("scan");
+        assert_eq!(scope.ranges, vec![(3, 4)]);
+        assert!(scope.decls.is_empty());
+        assert!(!in_ranges(&scope.ranges, 5));
+        assert!(!in_ranges(&scope.ranges, 8));
+    }
+
+    #[test]
+    fn scan_test_scope_spans_a_mod_block_without_recording_a_decl() {
+        let source = r##"pub fn kept() -> bool {
+    true
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        assert!(super::kept(), "message {0}");
+    }
+}
+"##;
+        let scope = scan_test_scope("m.rs", source).expect("scan");
+        assert_eq!(scope.ranges, vec![(4, 10)]);
+        assert!(scope.decls.is_empty());
+        assert!(!in_ranges(&scope.ranges, 3));
+    }
+
+    #[test]
+    fn scan_test_scope_records_a_module_declaration() {
+        let source = "pub fn kept() {}\n#[cfg(test)]\nmod gated;\n";
+        let scope = scan_test_scope("src/heavy.rs", source).expect("scan");
+        assert_eq!(scope.ranges, vec![(2, 3)]);
+        assert_eq!(scope.decls, vec!["gated".to_string()]);
+    }
+
+    #[test]
+    fn scan_test_scope_gates_all_predicates_but_not_any_or_not() {
+        let source = r##"#[cfg(all(test, unix))]
+fn test_only() {}
+#[cfg(any(test, feature = "extra"))]
+fn shipped_for_tests_too() {}
+#[cfg(not(test))]
+fn shipped() {}
+#[cfg(test)]
+fn also_test_only() {}
+"##;
+        let scope = scan_test_scope("p.rs", source).expect("scan");
+        assert_eq!(scope.ranges, vec![(1, 2), (7, 8)]);
+    }
+
+    #[test]
+    fn scan_test_scope_keeps_a_tail_expression_out_of_a_gated_if() {
+        let source = r##"fn f(c: bool) -> bool {
+    #[cfg(test)]
+    if c {
+        return true;
+    }
+    probe();
+    false
+}
+"##;
+        let scope = scan_test_scope("t.rs", source).expect("scan");
+        assert_eq!(scope.ranges, vec![(2, 5)]);
+        assert!(!in_ranges(&scope.ranges, 6));
+    }
+
+    #[test]
+    fn scan_test_scope_follows_an_else_chain_to_its_terminator() {
+        let source = r##"fn f(c: bool) {
+    #[cfg(test)]
+    if c {
+        a();
+    } else {
+        b();
+    };
+    probe();
+}
+"##;
+        let scope = scan_test_scope("e.rs", source).expect("scan");
+        assert_eq!(scope.ranges, vec![(2, 7)]);
+        assert!(!in_ranges(&scope.ranges, 8));
+    }
+
+    #[test]
+    fn scan_test_scope_rejects_unterminated_and_headless_attributes() {
+        assert!(scan_test_scope("dangling.rs", "fn f() {}\n#[cfg(test)]\n").is_err());
+        assert!(scan_test_scope("unterminated.rs", "#[cfg(test\nfn f() {}\n").is_err());
+        let headless = format!("#[cfg(test)]{}", " ".repeat(MAX_ITEM_HEAD_CHARS + 8));
+        assert!(scan_test_scope("headless.rs", &headless).is_err());
+        assert!(scan_test_scope("unclosed.rs", "#[cfg(test)]\nmod gated {\nfn f() {}\n").is_err());
+    }
+
+    #[test]
+    fn scan_test_scope_bounds_source_size_and_range_count() {
+        let oversized = format!(
+            "// {}\n#[cfg(test)]\nmod gated {{}}",
+            "x".repeat(MAX_SOURCE_BYTES)
+        );
+        let errors = scan_test_scope("big.rs", &oversized).expect_err("oversized source");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("bytes"), "{}", errors[0]);
+        let crowded: String = (0..=MAX_TEST_RANGES)
+            .map(|index| format!("#[cfg(test)]\nconst C{index}: u8 = {index};\n\n"))
+            .collect();
+        let errors = scan_test_scope("many.rs", &crowded).expect_err("too many ranges");
+        assert!(errors[0].contains("cfg(test) items"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn in_ranges_matches_boundaries_and_gaps() {
+        let ranges = [(3_u32, 5_u32), (9_u32, 9_u32)];
+        for line in [0, 1, 2, 6, 7, 8, 10, u32::MAX] {
+            assert!(!in_ranges(&ranges, line), "line {line}");
+        }
+        for line in [3, 4, 5, 9] {
+            assert!(in_ranges(&ranges, line), "line {line}");
+        }
+        assert!(!in_ranges(&[], 1));
+    }
+
+    #[test]
+    fn workspace_relative_normalizes_every_sf_spelling() {
+        assert_eq!(
+            workspace_relative("/repo/crates/ps-engine/src/lib.rs"),
+            "crates/ps-engine/src/lib.rs"
+        );
+        assert_eq!(
+            workspace_relative("D:\\repo\\target\\llvm-cov\\xtask\\src\\main.rs"),
+            "xtask/src/main.rs"
+        );
+        assert_eq!(workspace_relative("./a/../b.rs"), "b.rs");
+        assert_eq!(workspace_relative(""), "");
+    }
+
+    #[test]
+    fn is_under_module_matches_the_directory_and_the_exact_file() {
+        assert!(is_under_module(
+            "crates/a/src/tests/x.rs",
+            "crates/a/src/tests"
+        ));
+        assert!(is_under_module(
+            "crates/a/src/tests.rs",
+            "crates/a/src/tests"
+        ));
+        assert!(!is_under_module(
+            "crates/a/src/tests_x.rs",
+            "crates/a/src/tests"
+        ));
+        assert!(!is_under_module(
+            "crates/a/src/other/x.rs",
+            "crates/a/src/tests"
+        ));
+    }
+
+    #[test]
+    fn module_decl_prefix_follows_rust_2018_path_rules() {
+        assert_eq!(
+            module_decl_prefix("crates/ps-engine/src/heavy.rs", "tests"),
+            "crates/ps-engine/src/heavy/tests"
+        );
+        assert_eq!(
+            module_decl_prefix("crates/ps-engine/src/lib.rs", "tests"),
+            "crates/ps-engine/src/tests"
+        );
+        assert_eq!(
+            module_decl_prefix("xtask/src/main.rs", "gated"),
+            "xtask/src/gated"
+        );
+        assert_eq!(
+            module_decl_prefix("crates/ps-x/src/gate/mod.rs", "tests"),
+            "crates/ps-x/src/gate/tests"
+        );
+        assert_eq!(module_decl_prefix("loose.rs", "tests"), "loose/tests");
+    }
+
+    #[test]
+    fn split_scopes_partitions_traces_and_stays_conservative() {
+        let files = vec![
+            FileCov::from_records(
+                "crates/a/src/heavy.rs".to_string(),
+                vec![(1, 5), (2, 0), (7, 0)],
+                vec![(1, 5), (7, 0)],
+            ),
+            FileCov::from_records(
+                "crates/a/src/heavy/gated.rs".to_string(),
+                vec![(1, 0)],
+                vec![(1, 0)],
+            ),
+            FileCov::from_records("crates/a/src/missing.rs".to_string(), vec![(1, 0)], vec![]),
+            FileCov::from_records(
+                "crates/a/src/plain.rs".to_string(),
+                vec![(1, 0)],
+                vec![(0, 0)],
+            ),
+        ];
+        let read = |path: &str| -> Option<String> {
+            match path {
+                "crates/a/src/heavy.rs" => Some("\n#[cfg(test)]\nmod gated;\n".to_string()),
+                "crates/a/src/heavy/gated.rs" => Some("#[cfg(test)]\nmod other;\n".to_string()),
+                "crates/a/src/plain.rs" => Some("fn f() {}\n".to_string()),
+                _ => None,
+            }
+        };
+        let scopes = split_scopes(&files, &read);
+        let production: Vec<&str> = scopes
+            .production
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            production,
+            vec![
+                "crates/a/src/heavy.rs",
+                "crates/a/src/missing.rs",
+                "crates/a/src/plain.rs"
+            ]
+        );
+        let heavy = &scopes.production[0];
+        assert_eq!((heavy.found, heavy.hit), (2, 1));
+        assert_eq!(heavy.missing, vec![7]);
+        assert_eq!((heavy.fn_found, heavy.fn_hit), (2, 1));
+        let test_code: Vec<&str> = scopes
+            .test_code
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(
+            test_code,
+            vec!["crates/a/src/heavy.rs", "crates/a/src/heavy/gated.rs"]
+        );
+        assert_eq!(scopes.unread_sources, vec!["crates/a/src/missing.rs"]);
+        assert!(scopes.scope_errors.is_empty());
+        let notes = scopes.notes();
+        assert_eq!((notes.test_code.files, notes.test_code.found), (2, 2));
+        assert_eq!(notes.unread_sources, vec!["crates/a/src/missing.rs"]);
+        assert!(notes.scope_errors.is_empty());
+    }
+
+    #[test]
+    fn split_scopes_keeps_unscannable_sources_in_production() {
+        let files = vec![FileCov::from_records(
+            "crates/a/src/broken.rs".to_string(),
+            vec![(1, 0), (2, 0)],
+            vec![(1, 0)],
+        )];
+        let scopes = split_scopes(&files, &|_| Some("#[cfg(test\n".to_string()));
+        assert_eq!(scopes.production.len(), 1);
+        assert_eq!(scopes.production[0].missing, vec![1, 2]);
+        assert!(scopes.test_code.is_empty());
+        assert_eq!(scopes.scope_errors.len(), 1);
     }
 }
