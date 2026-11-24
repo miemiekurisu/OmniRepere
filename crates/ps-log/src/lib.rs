@@ -104,9 +104,7 @@ struct RollingLog {
 
 impl RollingLog {
     fn open(path: PathBuf, limits: RollingLimits) -> io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_parent(&path)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let bytes_written = file.metadata()?.len();
         Ok(Self {
@@ -179,6 +177,23 @@ impl RollingLog {
             .ok_or(io::ErrorKind::InvalidData)?;
         Ok(())
     }
+}
+
+/// Directory [`ensure_parent`] must create, or `None` for a path with no usable
+/// parent component. A bare file name yields either no parent at all or the
+/// empty string depending on the platform, and creating `""` is a pointless
+/// `CreateDirectory("")` call, so both shapes collapse to `None` here.
+fn parent_to_create(path: &Path) -> Option<&Path> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+}
+
+/// Creates the parent directory of `path` unless the path has no parent to make.
+fn ensure_parent(path: &Path) -> io::Result<()> {
+    if let Some(parent) = parent_to_create(path) {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
 }
 
 fn backup_path(path: &Path, index: u32) -> PathBuf {
@@ -490,6 +505,119 @@ mod tests {
         assert_eq!(
             log_file_path(Path::new("D:/idx"), "queryd"),
             PathBuf::from("D:/idx/logs/queryd.log")
+        );
+    }
+    #[test]
+    fn ensure_parent_creates_missing_parents_only_when_there_is_one() {
+        let nested = run_dir("ensure-parent")
+            .join("deep")
+            .join("deeper")
+            .join("queryd.log");
+        ensure_parent(&nested).expect("create the log parent");
+        assert!(
+            nested.parent().expect("nested parent").is_dir(),
+            "a nested log path must get its whole parent chain"
+        );
+        ensure_parent(&nested).expect("creating an existing parent is fine");
+        assert!(parent_to_create(Path::new("queryd.log")).is_none());
+        ensure_parent(Path::new("queryd.log")).expect("a bare name needs no directory");
+    }
+
+    #[test]
+    fn an_empty_write_stops_before_the_rotation_check() {
+        let path = run_dir("empty-write").join("queryd.log");
+        let mut log = RollingLog::open(
+            path.clone(),
+            RollingLimits {
+                max_file_bytes: 8,
+                max_write_bytes: 8,
+                max_backups: 1,
+            },
+        )
+        .expect("open log");
+        log.write_all(b"").expect("an empty write is a no-op");
+        assert_eq!(path.metadata().expect("current metadata").len(), 0);
+    }
+
+    #[test]
+    fn the_default_open_tees_stdout_and_writes_through_the_write_trait() {
+        let path = run_dir("writer-tee").join("queryd.log");
+        let mut writer = RollingLogWriter::open(&path, true);
+        assert_eq!(
+            writer.write(b"tee me\n").expect("write through the trait"),
+            7
+        );
+        writer.flush().expect("flush through the trait");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read the log"),
+            "tee me\n"
+        );
+    }
+
+    #[test]
+    fn a_writer_without_a_backing_file_sinks_every_operation() {
+        let mut writer = RollingLogWriter {
+            inner: None,
+            tee_stdout: false,
+        };
+        writer.write_all(b"discarded").expect("a sink never fails");
+        assert_eq!(writer.write(b"discarded\n").expect("sink write"), 10);
+        writer.flush().expect("sink flush");
+        let mut clone = writer.make_writer();
+        assert!(
+            clone.inner.is_none(),
+            "the tracing clone must keep the sink state, not revive a file"
+        );
+        clone.flush().expect("cloned sink flush");
+        assert!(
+            clone.write_all(b"still discarded").is_ok(),
+            "a cloned sink keeps discarding"
+        );
+    }
+
+    #[test]
+    fn a_poisoned_log_mutex_surfaces_on_write_and_flush() {
+        let path = run_dir("poison").join("queryd.log");
+        let log = RollingLog::open(
+            path,
+            RollingLimits {
+                max_file_bytes: 64,
+                max_write_bytes: 64,
+                max_backups: 1,
+            },
+        )
+        .expect("open log");
+        let inner = Arc::new(Mutex::new(log));
+        let poisoning = Arc::clone(&inner);
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let killer = std::thread::spawn(move || {
+            let _held = poisoning.lock().expect("lock before poisoning");
+            panic!("poison the log mutex on purpose");
+        });
+        let died = killer.join();
+        std::panic::set_hook(previous_hook);
+        assert!(
+            died.is_err(),
+            "the poisoning thread must die holding the lock"
+        );
+        let mut writer = RollingLogWriter {
+            inner: Some(inner),
+            tee_stdout: false,
+        };
+        let write_error = writer
+            .write_all(b"after the poison")
+            .expect_err("a poisoned log must surface as an error");
+        assert!(
+            write_error.to_string().contains("poisoned"),
+            "the write error must name the cause: {write_error}"
+        );
+        let flush_error = writer
+            .flush()
+            .expect_err("flush must surface the same poison");
+        assert!(
+            flush_error.to_string().contains("poisoned"),
+            "the flush error must name the cause: {flush_error}"
         );
     }
 }
