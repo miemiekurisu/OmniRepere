@@ -1058,7 +1058,7 @@ fn raw_string_end(chars: &[char], start: usize) -> Option<usize> {
     }
 }
 
-fn is_ident_char(c: char) -> bool {
+pub(crate) fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

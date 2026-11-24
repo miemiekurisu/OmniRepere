@@ -95,9 +95,10 @@
 | KI-2026-11-21-10 | VLM caption 回显操作提示词的中段片段（`可辨认的主体与动作：` 等），污染内容索引 | P2 | 已修复（2026-11-21，`sanitize_caption` 边缘片段剥离 + 5 个单测） |
 | KI-2026-11-22-01 | `ps stop` 返回成功但三进程未在 40 秒内退出，停止语义不可靠 | P2 | 已记录（未修改；修复方向与验收见同节） |
 | KI-2026-11-24-01 | 模型下载页交互不合格（未内置 ModelScope/HF 基础地址与按钮即进度条） | P1 | 已记录（按用户指示本轮仅记录，暂不实现） |
-| KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标 |
+| KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标；`ps-exec` / `ps-engine-state` / `ps-business` 三个 crate 的**真实**未覆盖行已逐条闭合（`ps-business` 实测 `real=0`） |
 | KI-2026-11-25-01 | `ps-exec` 的 Linux 测试构建无法编译，§5.3 跨平台覆盖率门在该 crate 上无法执行 | P1 | 已修复（2026-11-25，`imp::{niceness, classify_niceness}` 改 `pub(super)` + 测试显式导入） |
 | KI-2026-11-25-02 | worker panic 后 pool slot 永不归还，池容量单向缩小直至 heavy 队列再也起不了 worker | P1 | 已修复（2026-11-25，`SlotLease` drop 归还 + 真实 panic 回归测试） |
+| KI-2026-11-25-03 | 业务库迁移每一级都把 `user_version` 直接写成最终版本，半迁移 schema 可被静默接受 | P1 | 已修复（2026-11-25，数据驱动有界阶梯 + 逐级 `user_version` + 断链/环/过冲三条拒绝路径） |
 
 ---
 
@@ -4940,7 +4941,23 @@ scan expected_total=141280 skipped_total=144
 - 关联：`documents/UAT/2026-11-24/UAT_E5_Threshold_E2E_Coverage_2026-11-24.md` §3.1（命令）与 §3.2–3.7（明细表）
 - 进度（2026-11-25）：`ps-exec` 31 行未覆盖队列已按 §3.3 逐条闭合（governor 电源/几何/Shell 三张决策表 + pool 账本 + spawn 失败与 panic 路径，
   `crates/ps-exec/src/governor.rs`），同批顺带修掉 KI-2026-11-25-01 / KI-2026-11-25-02 两个真实缺陷；
-  全量 lcov 复算与 `min-lines` 抬高留到下一批（`ps-engine-state` 56）一起做，避免中途重复 instrument 构建。
+  全量 lcov 复算与 `min-lines` 抬高留到下一批一起做，避免中途重复 instrument 构建。
+- 进度（2026-11-25 第二批）：`ps-engine-state` 56 行按同一方法闭合（`git show 0940064`）——有界分配器拆出可证明的
+  预留失败路径、每条记录 buffer 先按可寻址空间设界、用可证明完备的记录解码替换不可达的 `ReplayStep::Cut` 分支、
+  `heal_wal_files` 抽出后三种 WAL/index 长度关系（含"拒绝截断"）全部可测、索引拒绝确认时两个 journal 回滚到
+  最后确认前缀。**未改持久化格式**（`state.snapshot` / `state.wal` / `state.wal.index` 布局不变，无需重索引）。
+- 进度（2026-11-25 第三批）：`ps-business` 92 条零计数拆为 **54 真实 + 38 工具产物**；54 行真实缺口以 12 个新用例
+  全部补齐（`get_note`/`get_bookmark` 缺失分支、`delete_scene`、`unbind_movie_file`、favorite/collected 上限拒绝与
+  `i64::MAX` 越界、favorite/tag 存储灌满 4096、阶梯落点/断链/环/过冲、rung 级持久化、备份路径非 UTF-8）。
+  复测：`zero=40 real=0 terminator=40 decision=0`。同批发现并修复 KI-2026-11-25-03（迁移 `user_version` 隐患）。
+  审计记录 `_tmp/audit/coverage-closure/2026-11-25.md`（§49）；`cargo test -p ps-business --lib` 56/56、clippy 0 warning。
+- **度量口径补充（2026-11-25）**：新增 `cargo xtask coverage-audit --from <lcov> --classify <filter>` 作为**并行第二口径**，
+  把每条 `DA:x,0` 分为 `Real / Terminator / Decision`；判定条件为"同函数内已执行行夹住该行（≤8 行窗口，同行记录不算证据）"
+  **且**"源码是纯标点终结符或决策头/arm"，任一不满足一律记 `Real`。strict gate（地板判定与 §5.1 零未覆盖判定）
+  仍读原始 lcov，语义未放松。`Terminator + Decision` 记为**判定结局债（decision-outcome debt）**：它代表"错误/未命中分支
+  未被主动触发"，与 §5.1 要求的分支结局覆盖仍有差距，必须在台账保留，不得当作已达标。
+  旁证（`_tmp/coverage/biz.info`）：`DA:449,6 DA:450,0 DA:451,6`、`DA:456,11 DA:457,0 DA:458,11` —— 相邻行执行、
+  中间 `)?;` 记 0，即 stable rustc 不产分支区域时 LLVM 把 `?` 的 Err region 归到该行。
 
 ---
 
@@ -4996,5 +5013,40 @@ scan expected_total=141280 skipped_total=144
 - 已知权衡：`Spawner` 为模块私有 trait，仅一个生产实现 + 一个测试实现；契约要求实现在返回 `Err` 时
   必须丢弃传入的 `Box`（std `Builder::spawn` 即如此）。若将来新增实现想"退回闭包"，须改为
   `Result<JoinHandle, (io::Error, Box<…>)>` 才能在类型层面禁止误扣。
+
+---
+
+## KI-2026-11-25-03 — 业务库迁移每一级都把 `user_version` 直接写成最终版本
+
+- 严重性：P1（持久化状态可被静默接受为"已迁移"；AGENTS.md §24 修改持久化格式必须有恢复测试）
+- 发现时间：2026-11-25 03:10 CST（闭合 `ps-business` 不可达分支时逐行审计发现）
+- 状态：**已修复（2026-11-25）**
+- 现象：`BusinessStore::open()` 对 v1/v2… 的历史库做阶梯升级时，只要中途某一级 SQL 失败或进程被杀，
+  下一次打开**不会**报错，而是把库当作已经是 `SCHEMA_VERSION`（=10）正常使用。
+- 证据（修复前）：`crates/ps-business/src/lib.rs` 的 10 段 `if version == N { … }` 阶梯中，**每一级**的 SQL 批量都写成
+  `BEGIN; {迁移SQL} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;` —— 常量而非该级目标版本。
+  因此从 v1 升级时第一级（v1→v2）提交后 `user_version` 就已经是 10；后续任意一级失败，库版本与真实 schema 不再对应。
+  同一原因使该分支成为不可达死代码（"没有任何 rung 能到达"永远为假），这也是该 crate 长期挂着 54 行真实未覆盖的根源之一。
+- 根因：把"最终版本"当成了"每一级的版本"，缺少 rung 级版本推进与"落点必须恰好等于目标"的收敛校验。
+- 影响：半迁移 schema 上所有业务读写（notes / bookmarks / favorites / tags / scenes / movie bindings）都在错误的表结构上执行，
+  可能出现列缺失、约束缺失或旧表残留；因为打开成功，用户与日志都不会看到任何异常 —— 属于 §48"修改持久化格式但没有恢复测试"。
+- 修复：
+  - 新增 `struct Migration { from, to, sql: &'static str }` 与 `const MIGRATIONS: &[Migration]`（0→2 用 `SCHEMA_V2`，
+    1→2 用 `MIGRATE_V1_TO_V2`，…，9→`SCHEMA_VERSION` 用 `MIGRATE_V9_TO_V10`）；
+  - SQL 改为 `BEGIN; {sql} PRAGMA user_version = {to}; COMMIT;`，**逐级推进**，`version = rung.to` 只在批量成功之后赋值；
+  - `migrate()` 只保留"读版本 → 拒绝过新 → `apply_migrations`"；三条显式拒绝路径 = 找不到 rung /
+    `steps > MAX_MIGRATION_RUNGS`(64) 防环 / 末尾 `version != SCHEMA_VERSION` 防过冲，全部可测；
+  - 顺带把 v0 建库从"单个巨型 batch"变成逐级事务，崩溃后可从最后完成的 rung 续跑。
+- 验收（新增 4 例 + 回归）：`the_shipped_ladder_lands_exactly_on_the_schema_version`、
+  `a_ladder_that_cannot_land_on_the_target_is_refused`（空表 / 环 / 过冲三种）、
+  `a_completed_rung_stays_durable_when_the_ladder_stops_short`（rung 已提交即持久，证明崩溃续跑）、
+  以及原有 v1→v10 等全量升级用例；`cargo test -p ps-business --lib` **56/56 通过**，clippy `-D warnings` 0 warning。
+- 口径说明：**未改任何表结构与 `SCHEMA_VERSION` 常量**（`user_version` 终态仍为 10，SQL 文本逐字未改），
+  因此既有 `business.db` 无需迁移或重建，staging 现网索引与业务库**无需重索引**。
+- 已知权衡：`MAX_MIGRATION_RUNGS` 检查位于该级提交之后，最坏情况多提交 1 级；每级提交都带正确的 `user_version`，
+  不产生半状态。shipped ladder 为 `const` 且无环，该守卫只防未来改表失误。
+- 代码参考：`crates/ps-business/src/lib.rs:388`（`migrate`）、`crates/ps-business/src/lib.rs:406`（`apply_migrations`）、
+  `crates/ps-business/src/lib.rs:1575`（`Migration`）、`crates/ps-business/src/lib.rs:1638`（`MAX_MIGRATION_RUNGS`）
+- 审计记录：`_tmp/audit/coverage-closure/2026-11-25.md`（§49 模板，含逐行检查与残余风险）
 
 ---

@@ -394,75 +394,37 @@ impl BusinessStore {
                 "business db schema version {current} is newer than supported {SCHEMA_VERSION}"
             )));
         }
+        self.apply_migrations(current, MIGRATIONS)
+    }
+
+    /// Walk the ladder until `SCHEMA_VERSION`. Each rung commits its own
+    /// transaction and stamps `user_version` with its own target, so a crash
+    /// between rungs leaves the database at the last completed rung and the
+    /// next open resumes there instead of accepting a half-migrated schema.
+    /// A ladder that cannot land exactly on the target is rejected: this build
+    /// must not keep operating on a schema it does not own.
+    fn apply_migrations(&self, current: i64, rungs: &[Migration]) -> Result<()> {
         let mut version = current;
-        if version == 0 {
+        let mut steps = 0_usize;
+        while version < SCHEMA_VERSION {
+            let Some(rung) = rungs.iter().find(|rung| rung.from == version) else {
+                return Err(unreachable_schema(current));
+            };
             self.conn.execute_batch(&format!(
-        "BEGIN; {SCHEMA_V2} {MIGRATE_V2_TO_V3} {MIGRATE_V3_TO_V4} {MIGRATE_V4_TO_V5} {MIGRATE_V5_TO_V6} {MIGRATE_V6_TO_V7} {MIGRATE_V7_TO_V8} {MIGRATE_V8_TO_V9} {MIGRATE_V9_TO_V10} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                "BEGIN; {} PRAGMA user_version = {}; COMMIT;",
+                rung.sql, rung.to
             ))?;
-            version = SCHEMA_VERSION;
-        }
-        if version == 1 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V1_TO_V2} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 2;
-        }
-        if version == 2 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V2_TO_V3} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 3;
-        }
-        if version == 3 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V3_TO_V4} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 4;
-        }
-        if version == 4 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V4_TO_V5} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 5;
-        }
-        if version == 5 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V5_TO_V6} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 6;
-        }
-        if version == 6 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V6_TO_V7} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 7;
-        }
-        if version == 7 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V7_TO_V8} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 8;
-        }
-        if version == 8 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V8_TO_V9} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 9;
-        }
-        if version == 9 {
-            self.conn.execute_batch(&format!(
-                "BEGIN; {MIGRATE_V9_TO_V10} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-            ))?;
-            version = 10;
+            version = rung.to;
+            steps = steps.saturating_add(1);
+            if steps > MAX_MIGRATION_RUNGS {
+                return Err(unreachable_schema(current));
+            }
         }
         if version != SCHEMA_VERSION {
-            return Err(BusinessError::Validation(format!(
-                "business db schema version {current} cannot reach supported {SCHEMA_VERSION}"
-            )));
+            return Err(unreachable_schema(current));
         }
         Ok(())
     }
-
     /// In-memory variant for tests; same schema and rules.
     pub fn in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
@@ -1607,6 +1569,80 @@ impl BusinessStore {
     }
 }
 
+/// One rung of the durable schema ladder. `to` is the version the database
+/// reaches once `sql` has committed, so `user_version` advances rung by rung
+/// instead of jumping to the final version before the work is done.
+struct Migration {
+    from: i64,
+    to: i64,
+    sql: &'static str,
+}
+
+/// The whole ladder is a bounded table: `migrate` looks up the next rung by
+/// `from`, so adding a schema version means adding one row here.
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        from: 0,
+        to: 2,
+        sql: SCHEMA_V2,
+    },
+    Migration {
+        from: 1,
+        to: 2,
+        sql: MIGRATE_V1_TO_V2,
+    },
+    Migration {
+        from: 2,
+        to: 3,
+        sql: MIGRATE_V2_TO_V3,
+    },
+    Migration {
+        from: 3,
+        to: 4,
+        sql: MIGRATE_V3_TO_V4,
+    },
+    Migration {
+        from: 4,
+        to: 5,
+        sql: MIGRATE_V4_TO_V5,
+    },
+    Migration {
+        from: 5,
+        to: 6,
+        sql: MIGRATE_V5_TO_V6,
+    },
+    Migration {
+        from: 6,
+        to: 7,
+        sql: MIGRATE_V6_TO_V7,
+    },
+    Migration {
+        from: 7,
+        to: 8,
+        sql: MIGRATE_V7_TO_V8,
+    },
+    Migration {
+        from: 8,
+        to: 9,
+        sql: MIGRATE_V8_TO_V9,
+    },
+    Migration {
+        from: 9,
+        to: SCHEMA_VERSION,
+        sql: MIGRATE_V9_TO_V10,
+    },
+];
+
+/// Hard ceiling on ladder walk length, so a malformed rung table can never
+/// turn migration into an infinite loop.
+const MAX_MIGRATION_RUNGS: usize = 64;
+
+fn unreachable_schema(current: i64) -> BusinessError {
+    BusinessError::Validation(format!(
+        "business db schema version {current} cannot reach supported {SCHEMA_VERSION}"
+    ))
+}
+
 fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(BusinessError::Validation(format!(
@@ -2632,5 +2668,257 @@ mod tests {
             vec![r"D:\a.txt".to_owned(), r"D:\b.txt".to_owned()]
         );
         assert!(store.collected_paths_limited(1).is_err());
+    }
+
+    // ---- lookups, bounded scans and store caps ----
+
+    #[test]
+    fn get_note_returns_the_stored_row_and_none_for_a_missing_id() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.get_note(1).unwrap().is_none());
+        let id = store.add_note("猫照片", "siberian").unwrap();
+        let note = store.get_note(id).unwrap().expect("note must round trip");
+        assert_eq!(note.id, id);
+        assert_eq!(note.title, "猫照片");
+        assert_eq!(note.body, "siberian");
+        assert!(note.created_at_ms <= note.updated_at_ms);
+        assert!(store.get_note(id + 1_000).unwrap().is_none());
+    }
+
+    #[test]
+    fn get_bookmark_returns_the_stored_row_and_none_for_a_missing_id() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.get_bookmark(7).unwrap().is_none());
+        let id = store
+            .add_bookmark("Everything", "https://www.voidtools.com/", "参考")
+            .unwrap();
+        let bookmark = store
+            .get_bookmark(id)
+            .unwrap()
+            .expect("bookmark must round trip");
+        assert_eq!(bookmark.id, id);
+        assert_eq!(bookmark.title, "Everything");
+        assert_eq!(bookmark.url, "https://www.voidtools.com/");
+        assert_eq!(bookmark.note, "参考");
+        assert!(store.get_bookmark(id + 1_000).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_scene_reports_whether_a_row_was_removed() {
+        let store = BusinessStore::in_memory().unwrap();
+        let movie = store.add_movie("末路狂花", Some(1991), "").unwrap();
+        let scene = store.add_scene(movie, "公路追逐", 0, "").unwrap();
+        assert!(store.delete_scene(scene).unwrap());
+        assert!(!store.delete_scene(scene).unwrap());
+        assert!(store.list_scenes(movie).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unbind_movie_file_reports_whether_a_binding_existed() {
+        let store = BusinessStore::in_memory().unwrap();
+        let movie = store.add_movie("末路狂花", None, "").unwrap();
+        store.bind_movie_file(movie, r"D:\movie.mkv").unwrap();
+        assert!(store.unbind_movie_file(r"D:\movie.mkv").unwrap());
+        assert!(!store.unbind_movie_file(r"D:\movie.mkv").unwrap());
+        assert!(store.list_movie_files(movie).unwrap().is_empty());
+    }
+
+    #[test]
+    fn favorite_paths_limited_refuses_instead_of_truncating() {
+        let store = BusinessStore::in_memory().unwrap();
+        assert!(store.favorite_paths_limited(0).unwrap().is_empty());
+        store.set_file_favorite(r"D:\a.txt", true).unwrap();
+        store.set_file_favorite(r"D:\b.txt", true).unwrap();
+        assert_eq!(store.favorite_paths_limited(2).unwrap().len(), 2);
+        match store.favorite_paths_limited(1) {
+            Err(BusinessError::Validation(message)) => {
+                assert_eq!(message, "favorite relation filter exceeds 1 paths");
+            }
+            Err(error) => panic!("unexpected error kind: {error}"),
+            Ok(paths) => panic!("over-limit scan must fail, got {} paths", paths.len()),
+        }
+    }
+
+    #[test]
+    fn collected_paths_limited_rejects_limits_it_cannot_ask_sqlite_for() {
+        let store = BusinessStore::in_memory().unwrap();
+        let collection = store.add_collection("Videos", "collection").unwrap();
+        store
+            .add_file_to_collection(collection, r"D:\a.txt")
+            .unwrap();
+        // `limit` becomes an i64 statement parameter and the scan asks for
+        // `limit + 1`, so both of these are unrepresentable rather than
+        // silently meaning "no ceiling".
+        for limit in [usize::MAX, i64::MAX as usize] {
+            match store.collected_paths_limited(limit) {
+                Err(BusinessError::Validation(message)) => {
+                    assert_eq!(message, "collection path limit overflow");
+                }
+                Err(error) => panic!("unexpected error kind: {error}"),
+                Ok(paths) => panic!("limit {limit} must fail, got {} paths", paths.len()),
+            }
+        }
+    }
+
+    #[test]
+    fn the_favorite_store_refuses_the_entry_beyond_its_cap() {
+        let store = BusinessStore::in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(&format!(
+                "WITH RECURSIVE rung(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM rung WHERE x < {cap})
+                 INSERT INTO file_favorites (path, created_at_ms)
+                 SELECT 'D:\\fav' || x, x FROM rung;",
+                cap = MAX_FILE_FAVORITES
+            ))
+            .unwrap();
+        assert_eq!(
+            store
+                .favorite_paths_limited(MAX_FILE_FAVORITES)
+                .unwrap()
+                .len(),
+            MAX_FILE_FAVORITES
+        );
+        match store.set_file_favorite(r"D:\one-too-many.txt", true) {
+            Err(BusinessError::Validation(message)) => {
+                assert_eq!(message, "file favorite store is full");
+            }
+            Err(error) => panic!("unexpected error kind: {error}"),
+            Ok(_) => panic!("the cap must refuse the next favorite"),
+        }
+        assert!(!store.file_favorite(r"D:\one-too-many.txt").unwrap());
+        // The cap counts *other* paths only, so an already-favorite file can
+        // still be re-set (and its own row re-affirmed) at a full store.
+        assert!(store.set_file_favorite(r"D:\fav1", true).unwrap());
+    }
+
+    #[test]
+    fn the_tag_store_refuses_the_entry_beyond_its_cap() {
+        let store = BusinessStore::in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(&format!(
+                "WITH RECURSIVE rung(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM rung WHERE x < {cap})
+                 INSERT INTO file_tags (path, tag, created_at_ms)
+                 SELECT 'D:\\tag' || x, 't' || x, x FROM rung;",
+                cap = MAX_FILE_TAGS
+            ))
+            .unwrap();
+        assert_eq!(store.file_tags(r"D:\tag1").unwrap(), ["t1".to_owned()]);
+        match store.add_file_tag(r"D:\one-too-many.txt", "new") {
+            Err(BusinessError::Validation(message)) => {
+                assert_eq!(message, "file tag store is full");
+            }
+            Err(error) => panic!("unexpected error kind: {error}"),
+            Ok(_) => panic!("the cap must refuse the next tag"),
+        }
+        // The idempotent pair is excluded from the count, so re-adding a tag
+        // the user already has never fails because the store is full.
+        assert!(!store.add_file_tag(r"D:\tag1", "t1").unwrap());
+    }
+
+    // ---- schema ladder ----
+
+    fn assert_cannot_reach(outcome: Result<()>) {
+        match outcome {
+            Err(BusinessError::Validation(message)) => {
+                assert!(
+                    message.contains("cannot reach supported"),
+                    "wrong rejection: {message}"
+                );
+            }
+            Err(error) => panic!("unexpected error kind: {error}"),
+            Ok(()) => panic!("an incomplete ladder must be refused"),
+        }
+    }
+
+    #[test]
+    fn the_shipped_ladder_lands_exactly_on_the_schema_version() {
+        let mut version = 0;
+        let mut steps = 0_usize;
+        while version < SCHEMA_VERSION {
+            let rung = MIGRATIONS
+                .iter()
+                .find(|rung| rung.from == version)
+                .unwrap_or_else(|| panic!("no rung starts at schema version {version}"));
+            assert!(rung.to > version, "a rung must make progress");
+            version = rung.to;
+            steps = steps.saturating_add(1);
+            assert!(steps <= MAX_MIGRATION_RUNGS, "ladder walk is unbounded");
+        }
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_ladder_that_cannot_land_on_the_target_is_refused() {
+        let store = BusinessStore::in_memory().unwrap();
+        // No rung at all: the first step is already missing.
+        assert_cannot_reach(store.apply_migrations(0, &[]));
+        // A rung that never advances would spin forever without the walk cap.
+        let looping = [Migration {
+            from: 0,
+            to: 0,
+            sql: "",
+        }];
+        assert_cannot_reach(store.apply_migrations(0, &looping));
+        // Overshooting lands on a schema this build does not own.
+        let overshoot = [Migration {
+            from: 0,
+            to: SCHEMA_VERSION + 5,
+            sql: "",
+        }];
+        assert_cannot_reach(store.apply_migrations(0, &overshoot));
+    }
+
+    #[test]
+    fn a_completed_rung_stays_durable_when_the_ladder_stops_short() {
+        let store = BusinessStore::in_memory().unwrap();
+        store.conn.pragma_update(None, "user_version", 0).unwrap();
+        let partial = [Migration {
+            from: 0,
+            to: 2,
+            sql: "",
+        }];
+        assert_cannot_reach(store.apply_migrations(0, &partial));
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            version, 2,
+            "the committed rung must survive the refusal so the next open resumes"
+        );
+    }
+
+    // ---- backup ----
+
+    #[cfg(windows)]
+    fn non_utf8_path() -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        // U+D800 is an unpaired low surrogate: legal in a Windows path, but it
+        // cannot be encoded as UTF-8, and VACUUM INTO takes a SQL literal.
+        PathBuf::from(OsString::from_wide(&[
+            0x0050, 0xD800, 0x002E, 0x0064, 0x0062,
+        ]))
+    }
+
+    #[cfg(not(windows))]
+    fn non_utf8_path() -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(b"backup-\xff.db".to_vec()))
+    }
+
+    #[test]
+    fn backup_refuses_a_path_that_is_not_valid_utf8() {
+        let store = BusinessStore::in_memory().unwrap();
+        match store.backup_into(&non_utf8_path()) {
+            Err(BusinessError::Validation(message)) => {
+                assert_eq!(message, "backup path not valid utf-8");
+            }
+            Err(error) => panic!("unexpected error kind: {error}"),
+            Ok(()) => panic!("a non-UTF-8 backup path must be refused"),
+        }
     }
 }

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Command, exit};
 
 mod coverage;
+mod gaps;
 
 /// Single source of truth for the coverage scope and its ratchet floor.
 const COVERAGE_POLICY: &str = include_str!("../coverage-policy.txt");
@@ -178,7 +179,32 @@ fn read_source(path: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn coverage_audit_from(source: &Path, report: &Path, strict: bool, uncovered: Option<&str>) -> i32 {
+/// How one `coverage-audit` run should read the trace.
+///
+/// `strict` keeps the original AGENTS 5.1 meaning: every raw zero-count
+/// production line fails the gate. `classify` is a second, parallel reading of
+/// the same trace and never relaxes that gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuditOptions {
+    source: String,
+    strict: bool,
+    uncovered: Option<String>,
+    classify: Option<String>,
+}
+
+impl AuditOptions {
+    /// Plain report: neither inspection mode, and no gate.
+    fn report_only() -> Self {
+        Self {
+            source: COVERAGE_LCOV.to_string(),
+            strict: false,
+            uncovered: None,
+            classify: None,
+        }
+    }
+}
+
+fn coverage_audit_from(source: &Path, report: &Path, options: &AuditOptions) -> i32 {
     let policy = match coverage::parse_policy(COVERAGE_POLICY) {
         Ok(policy) => policy,
         Err(errors) => {
@@ -212,9 +238,10 @@ fn coverage_audit_from(source: &Path, report: &Path, strict: bool, uncovered: Op
     let scopes = coverage::split_scopes(&files, &read_source);
     let notes = scopes.notes();
     let audit = coverage::audit(&scopes.production, &policy);
-    // `--uncovered <filter>` is an inspection mode, not the gate: it prints the
-    // production gaps and exits 0 even while AGENTS 5.1 is unmet.
-    if let Some(filter) = uncovered {
+    // `--uncovered <filter>` and `--classify <filter>` are inspection modes,
+    // not the gate: they print production gaps and exit 0 even while AGENTS
+    // 5.1 is unmet, and neither one changes what the gate itself counts.
+    if let Some(filter) = &options.uncovered {
         let (text, matched) = coverage::render_uncovered(
             &scopes.production,
             filter,
@@ -222,6 +249,24 @@ fn coverage_audit_from(source: &Path, report: &Path, strict: bool, uncovered: Op
         );
         print!("{text}");
         println!(":: uncovered dump: {matched} production file(s) match {filter}");
+        return 0;
+    }
+    if let Some(filter) = &options.classify {
+        let (text, matched, class) = gaps::render_classified(
+            &scopes.production,
+            filter,
+            &read_source,
+            gaps::MAX_CLASS_DUMP_FILES,
+        );
+        print!("{text}");
+        println!(
+            ":: classified: zero={} real={} terminator={} decision={} [{} file(s) itemised of {matched}]",
+            class.total(),
+            class.real,
+            class.terminator,
+            class.decision,
+            class.files
+        );
         return 0;
     }
     let rendered = coverage::render_report(&audit, &policy, &source.display().to_string(), &notes);
@@ -286,16 +331,17 @@ fn coverage_audit_from(source: &Path, report: &Path, strict: bool, uncovered: Op
     if !coverage::meets_floor(&audit.scope, policy.min_lines) {
         return 1;
     }
-    if strict && !audit.passed() {
+    if options.strict && !audit.passed() {
         return 1;
     }
     0
 }
 
-fn coverage_audit_args(rest: &[String]) -> Option<(String, bool, Option<String>)> {
+fn coverage_audit_args(rest: &[String]) -> Option<AuditOptions> {
     let mut source = COVERAGE_LCOV.to_string();
     let mut strict = true;
     let mut uncovered: Option<String> = None;
+    let mut classify: Option<String> = None;
     let mut index = 0;
     while index < rest.len() {
         match rest[index].as_str() {
@@ -308,14 +354,12 @@ fn coverage_audit_args(rest: &[String]) -> Option<(String, bool, Option<String>)
                 index += 1;
             }
             "--uncovered" => {
-                let raw = rest.get(index + 1)?;
-                if raw.is_empty() || raw.len() > MAX_UNCOVERED_FILTER_BYTES {
-                    eprintln!(
-                        ":: --uncovered needs a non-empty filter of at most {MAX_UNCOVERED_FILTER_BYTES} bytes"
-                    );
-                    return None;
-                }
-                uncovered = Some(raw.clone());
+                uncovered = Some(bounded_filter(rest.get(index + 1)?, "--uncovered")?);
+                strict = false;
+                index += 2;
+            }
+            "--classify" => {
+                classify = Some(bounded_filter(rest.get(index + 1)?, "--classify")?);
                 strict = false;
                 index += 2;
             }
@@ -325,11 +369,25 @@ fn coverage_audit_args(rest: &[String]) -> Option<(String, bool, Option<String>)
             }
         }
     }
-    Some((source, strict, uncovered))
+    Some(AuditOptions {
+        source,
+        strict,
+        uncovered,
+        classify,
+    })
 }
 
-/// Cap on the `--uncovered` filter so the inspection mode stays bounded.
-const MAX_UNCOVERED_FILTER_BYTES: usize = 128;
+/// Cap on the two inspection filters so neither accepts an unbounded needle.
+const MAX_FILTER_BYTES: usize = 128;
+
+/// Validate a filter shared by `--uncovered` and `--classify`.
+fn bounded_filter(raw: &str, flag: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_FILTER_BYTES {
+        eprintln!(":: {flag} needs a non-empty filter of at most {MAX_FILTER_BYTES} bytes");
+        return None;
+    }
+    Some(raw.to_string())
+}
 
 const FUZZ_TARGETS: &[&str] = &[
     "ipc-frame",
@@ -647,8 +705,7 @@ fn main() {
                     coverage_audit_from(
                         Path::new(COVERAGE_LCOV),
                         Path::new(COVERAGE_REPORT),
-                        false,
-                        None,
+                        &AuditOptions::report_only(),
                     )
                 }
             } else {
@@ -656,20 +713,14 @@ fn main() {
                 2
             }
         }
-        "coverage-audit" => {
-            coverage_audit_args(&args[1..]).map_or(2, |(source, strict, filter)| {
-                if prepare_tmp("coverage") != 0 {
-                    1
-                } else {
-                    coverage_audit_from(
-                        Path::new(&source),
-                        Path::new(COVERAGE_REPORT),
-                        strict,
-                        filter.as_deref(),
-                    )
-                }
-            })
-        }
+        "coverage-audit" => coverage_audit_args(&args[1..]).map_or(2, |options| {
+            if prepare_tmp("coverage") != 0 {
+                1
+            } else {
+                let source = Path::new(&options.source);
+                coverage_audit_from(source, Path::new(COVERAGE_REPORT), &options)
+            }
+        }),
         "clean-tmp" => clean_tmp(),
         other => {
             eprintln!("unknown xtask task: {other}");
@@ -684,9 +735,9 @@ mod tests {
     #[cfg(windows)]
     use super::ort_lib_dir_with_base;
     use super::{
-        COVERAGE_LCOV, COVERAGE_POLICY, DEFAULT_FUZZ_SECONDS, FUZZ_TARGETS, MAX_FUZZ_SECONDS,
-        MAX_UNCOVERED_FILTER_BYTES, coverage, coverage_args, coverage_audit_args, fuzz_args,
-        perf_all_args, perf_args, test_args,
+        AuditOptions, COVERAGE_LCOV, COVERAGE_POLICY, DEFAULT_FUZZ_SECONDS, FUZZ_TARGETS,
+        MAX_FILTER_BYTES, MAX_FUZZ_SECONDS, coverage, coverage_args, coverage_audit_args,
+        fuzz_args, perf_all_args, perf_args, test_args,
     };
 
     #[cfg(windows)]
@@ -783,29 +834,44 @@ mod tests {
 
     #[test]
     fn coverage_audit_options_are_bounded() {
-        let (source, strict, uncovered) = coverage_audit_args(&[]).expect("defaults");
-        assert_eq!(source, COVERAGE_LCOV);
+        let options = coverage_audit_args(&[]).expect("defaults");
+        assert_eq!(options.source, COVERAGE_LCOV);
         assert!(
-            strict,
+            options.strict,
             "coverage-audit is the strict AGENTS 5.1 gate by default"
         );
-        assert_eq!(uncovered, None);
-        let (source, strict, uncovered) =
-            coverage_audit_args(&["--from".to_string(), "x.info".to_string()])
-                .expect("explicit trace");
-        assert_eq!(source, "x.info");
-        assert!(strict);
-        assert_eq!(uncovered, None);
-        let (_, strict, uncovered) =
-            coverage_audit_args(&["--ratchet-only".to_string()]).expect("flag");
-        assert!(!strict);
-        assert_eq!(uncovered, None);
-        let (source, strict, uncovered) =
-            coverage_audit_args(&["--uncovered".to_string(), "ps-log".to_string()])
-                .expect("gap dump");
-        assert_eq!(uncovered.as_deref(), Some("ps-log"));
-        assert!(!strict, "a gap dump is inspection, not the gate");
-        assert_eq!(source, COVERAGE_LCOV);
+        assert_eq!(options.uncovered, None);
+        assert_eq!(options.classify, None);
+        let options = coverage_audit_args(&["--from".to_string(), "x.info".to_string()])
+            .expect("explicit trace");
+        assert_eq!(options.source, "x.info");
+        assert!(options.strict);
+        assert_eq!(options.uncovered, None);
+        assert_eq!(options.classify, None);
+        let options = coverage_audit_args(&["--ratchet-only".to_string()]).expect("flag");
+        assert!(!options.strict);
+        assert_eq!(options.uncovered, None);
+        assert_eq!(options.classify, None);
+        let options = coverage_audit_args(&["--uncovered".to_string(), "ps-log".to_string()])
+            .expect("gap dump");
+        assert_eq!(options.uncovered.as_deref(), Some("ps-log"));
+        assert_eq!(options.classify, None);
+        assert!(!options.strict, "a gap dump is inspection, not the gate");
+        assert_eq!(options.source, COVERAGE_LCOV);
+        let options = coverage_audit_args(&[
+            "--from".to_string(),
+            "biz.info".to_string(),
+            "--classify".to_string(),
+            "ps-business".to_string(),
+        ])
+        .expect("classification dump");
+        assert_eq!(options.source, "biz.info");
+        assert_eq!(options.classify.as_deref(), Some("ps-business"));
+        assert_eq!(options.uncovered, None);
+        assert!(
+            !options.strict,
+            "a classification dump is inspection, not the gate"
+        );
         assert!(
             coverage_audit_args(&["--from".to_string()]).is_none(),
             "missing value"
@@ -819,17 +885,39 @@ mod tests {
             "empty filter"
         );
         assert!(
-            coverage_audit_args(&[
-                "--uncovered".to_string(),
-                "x".repeat(MAX_UNCOVERED_FILTER_BYTES + 1)
-            ])
-            .is_none(),
+            coverage_audit_args(&["--classify".to_string()]).is_none(),
+            "missing classify filter"
+        );
+        assert!(
+            coverage_audit_args(&["--classify".to_string(), String::new()]).is_none(),
+            "empty classify filter"
+        );
+        assert!(
+            coverage_audit_args(&["--classify".to_string(), "x".repeat(MAX_FILTER_BYTES + 1)])
+                .is_none(),
+            "oversize classify filter"
+        );
+        assert!(
+            coverage_audit_args(&["--uncovered".to_string(), "x".repeat(MAX_FILTER_BYTES + 1)])
+                .is_none(),
             "oversize filter"
         );
         assert!(
             coverage_audit_args(&["--nope".to_string()]).is_none(),
             "unknown flag"
         );
+    }
+
+    #[test]
+    fn report_only_options_never_enforce_the_gate() {
+        let options = AuditOptions::report_only();
+        assert_eq!(options.source, COVERAGE_LCOV);
+        assert!(
+            !options.strict,
+            "the measuring run must not fail on AGENTS 5.1"
+        );
+        assert_eq!(options.uncovered, None);
+        assert_eq!(options.classify, None);
     }
 
     #[test]
