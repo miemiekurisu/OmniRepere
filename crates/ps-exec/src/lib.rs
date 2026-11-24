@@ -252,10 +252,16 @@ impl BoundedPool {
     /// Idempotent-close, join-once; further submits land on `Closed`.
     pub fn close_join(&self) {
         self.shared.close();
-        if let Ok(mut workers) = self.workers.lock() {
-            for handle in workers.drain(..) {
-                let _ = handle.join();
-            }
+        // A poisoned worker ledger must still be joined, not silently
+        // skipped: every other lock here recovers the guard for exactly that
+        // reason, and skipping the join would leave detached threads that
+        // outlive shutdown.
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in workers.drain(..) {
+            let _ = handle.join();
         }
     }
 }
@@ -429,8 +435,13 @@ mod tests {
         assert_eq!(pool.try_submit(|| {}).unwrap_err(), PoolError::Closed);
     }
 
+    /// `submit` is the backpressure path (AGENTS 36), so it must actually
+    /// park on queue space. Regression: this probe used to submit while the
+    /// queue was empty again (the single worker had already taken the only
+    /// task), so it proved only that the job had not started and the waiting
+    /// branch of `Shared::push` never ran.
     #[test]
-    fn blocking_submit_backpressures_then_fits() {
+    fn blocking_submit_waits_for_queue_space_then_lands() {
         let pool = Arc::new(make(1, 1));
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
         pool.try_submit(move || {
@@ -438,6 +449,11 @@ mod tests {
         })
         .unwrap();
         wait_parked(&pool);
+        // Park the only worker AND fill the only queue slot: now the queue is
+        // genuinely at cap and a blocking submit has nowhere to go.
+        let filler_tx: mpsc::Sender<()> = mpsc::channel().0;
+        pool.try_submit(move || filler_tx.send(()).unwrap())
+            .unwrap();
         let counter = Arc::new(AtomicUsize::new(0));
         let q = Arc::clone(&counter);
         let (done_tx, done_rx) = mpsc::channel();
@@ -450,9 +466,14 @@ mod tests {
                 })
                 .unwrap();
         });
-        // still parked: submitter must be waiting on queue space
         std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            !submitter.is_finished(),
+            "queue is at cap: the blocking submit must still be waiting"
+        );
         assert_eq!(counter.load(Ordering::SeqCst), 0);
+        // Releasing the worker frees a slot, and only then does the waiter
+        // land (the slot is handed over by `Shared::complete`).
         gate_tx.send(()).unwrap();
         done_rx
             .recv_timeout(std::time::Duration::from_secs(5))

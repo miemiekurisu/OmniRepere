@@ -196,13 +196,31 @@ mod imp {
         let ok = unsafe {
             windows_sys::Win32::System::Threading::GetSystemTimes(&mut idle, &mut kernel, &mut user)
         };
-        if ok == 0 {
+        counters_from_ticks(
+            ok != 0,
+            filetime_ticks(idle),
+            filetime_ticks(kernel),
+            filetime_ticks(user),
+        )
+    }
+
+    /// The decision half of `read_counters`, kept free of FFI so the refusal
+    /// answer is testable on a healthy host: AGENTS 5.4 declares no coverage
+    /// exceptions, and a host that refuses `GetSystemTimes` cannot be
+    /// conjured on demand. Kernel time already includes idle, hence the
+    /// `kernel + user` total; the add saturates so a corrupt pair can never
+    /// wrap into a backwards window.
+    #[must_use]
+    pub(super) fn counters_from_ticks(
+        ok: bool,
+        idle: u64,
+        kernel: u64,
+        user: u64,
+    ) -> Option<(u64, u64)> {
+        if !ok {
             return None;
         }
-        Some((
-            filetime_ticks(idle),
-            filetime_ticks(kernel).saturating_add(filetime_ticks(user)),
-        ))
+        Some((idle, kernel.saturating_add(user)))
     }
 
     /// This process's kernel+user time (idle excluded by definition), in
@@ -239,10 +257,18 @@ mod imp {
                 &mut user,
             )
         };
-        if ok == 0 {
+        self_busy_from_ticks(ok != 0, filetime_ticks(kernel), filetime_ticks(user))
+    }
+
+    /// `read_self_busy` without the syscall: the refusal answer plus the
+    /// checked-add overflow guard, neither of which is observable through
+    /// `GetProcessTimes` on a live process.
+    #[must_use]
+    pub(super) fn self_busy_from_ticks(ok: bool, kernel: u64, user: u64) -> Option<u64> {
+        if !ok {
             return None;
         }
-        filetime_ticks(kernel).checked_add(filetime_ticks(user))
+        kernel.checked_add(user)
     }
 
     pub fn read_sample() -> Option<CpuSample> {
@@ -610,5 +636,59 @@ mod tests {
         let busy = cpu_busy_percent(&mut snapshot).expect("second call reads real counters");
         assert!((0.0..=1.0).contains(&busy), "busy fraction: {busy}");
         assert!(snapshot.is_some(), "snapshot advanced");
+    }
+
+    /// windows: the real `GetSystemTimes` funnel (AGENTS §5.3 — exercised on
+    /// the real platform, never mocked). The first call has no window and
+    /// must still seed the baseline (the regression the seed comment marks);
+    /// the second answers with a fraction inside [0, 1].
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_cpu_busy_percent_real_counters_window() {
+        let mut snapshot = None;
+        assert!(
+            cpu_busy_percent(&mut snapshot).is_none(),
+            "first call has no prior sample"
+        );
+        assert!(
+            snapshot.is_some(),
+            "the first call must seed the baseline, not drop the sample"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let busy = cpu_busy_percent(&mut snapshot).expect("second call reads real counters");
+        assert!((0.0..=1.0).contains(&busy), "busy fraction: {busy}");
+    }
+
+    /// windows: the two FFI decision halves, including the answers a live
+    /// host cannot produce on demand (AGENTS §25: below / at / above).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_counter_converters_answer_without_the_syscall() {
+        assert_eq!(
+            super::imp::counters_from_ticks(true, 800, 100, 100),
+            Some((800, 200)),
+            "kernel already includes idle, so the total is kernel + user"
+        );
+        assert_eq!(
+            super::imp::counters_from_ticks(false, 800, 100, 100),
+            None,
+            "a refused GetSystemTimes is None, never a zero window"
+        );
+        assert_eq!(
+            super::imp::counters_from_ticks(true, 0, u64::MAX, 1),
+            Some((0, u64::MAX)),
+            "a corrupt pair saturates, it never wraps"
+        );
+        assert_eq!(super::imp::self_busy_from_ticks(true, 60, 40), Some(100));
+        assert_eq!(
+            super::imp::self_busy_from_ticks(false, 60, 40),
+            None,
+            "a refused GetProcessTimes degrades to the host-wide figure"
+        );
+        assert_eq!(
+            super::imp::self_busy_from_ticks(true, u64::MAX, 1),
+            None,
+            "an overflowing counter pair is rejected, not wrapped"
+        );
     }
 }

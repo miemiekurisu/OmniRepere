@@ -116,7 +116,7 @@ mod imp {
     };
 
     #[must_use]
-    fn class_bits(priority: ProcessPriority) -> u32 {
+    pub(super) fn class_bits(priority: ProcessPriority) -> u32 {
         match priority {
             ProcessPriority::Background => IDLE_PRIORITY_CLASS,
             ProcessPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
@@ -125,34 +125,78 @@ mod imp {
         }
     }
 
-    pub fn apply(priority: ProcessPriority) -> Result<(), PriorityError> {
-        // SAFETY: GetCurrentProcess() is the current-process pseudohandle,
-        // valid for the life of the process and never closed; the second
-        // argument is one of the four documented priority-class constants.
-        let set = unsafe { SetPriorityClass(GetCurrentProcess(), class_bits(priority)) };
-        if set == 0 {
-            return Err(PriorityError(std::io::Error::last_os_error().to_string()));
-        }
-        if priority == ProcessPriority::Background {
-            // The foreground boost is granted for a quantum to the thread
-            // that owns the window receiving input; a backlog must not
-            // collect it second-hand. Advisory, and its failure is not
-            // actionable, which is why the class above already succeeded.
-            unsafe { SetProcessPriorityBoost(GetCurrentProcess(), 1) };
-        }
-        Ok(())
-    }
-
+    /// Buckets a class the OS reports back into the four rungs we own.
+    /// Anything else is `None`, which covers both the documented `0` failure
+    /// return of `GetPriorityClass` and a class outside the vocabulary (a
+    /// realtime class inherited from a parent or a service launcher).
     #[must_use]
-    pub fn current() -> Option<ProcessPriority> {
-        // SAFETY: pseudohandle as above; 0 is the documented failure return.
-        match unsafe { GetPriorityClass(GetCurrentProcess()) } {
+    pub(super) fn class_from_bits(bits: u32) -> Option<ProcessPriority> {
+        match bits {
             IDLE_PRIORITY_CLASS => Some(ProcessPriority::Background),
             BELOW_NORMAL_PRIORITY_CLASS => Some(ProcessPriority::BelowNormal),
             NORMAL_PRIORITY_CLASS => Some(ProcessPriority::Normal),
             ABOVE_NORMAL_PRIORITY_CLASS => Some(ProcessPriority::AboveNormal),
             _ => None,
         }
+    }
+
+    /// The two scheduler syscalls `apply` needs, as a seam. Production uses
+    /// `WinSyscalls`; the two decisions (a refusal must surface, `background`
+    /// must give up the foreground boost) live in `apply_via`, so both are
+    /// testable without driving the test process itself to IDLE — which would
+    /// starve every other test on the machine for the duration.
+    pub(super) trait Syscalls {
+        fn set_class(&self, bits: u32) -> Result<(), std::io::Error>;
+        fn set_foreground_boost(&self, enable: bool);
+    }
+
+    struct WinSyscalls;
+
+    impl Syscalls for WinSyscalls {
+        fn set_class(&self, bits: u32) -> Result<(), std::io::Error> {
+            // SAFETY: GetCurrentProcess() is the current-process pseudohandle,
+            // valid for the life of the process and never closed; `bits` is
+            // one of the four documented priority-class constants.
+            if unsafe { SetPriorityClass(GetCurrentProcess(), bits) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn set_foreground_boost(&self, enable: bool) {
+            // SAFETY: same pseudohandle; the second argument is the documented
+            // TRUE/FALSE pair (TRUE DISABLES the boost), the call is advisory,
+            // and it is reversible.
+            unsafe { SetProcessPriorityBoost(GetCurrentProcess(), i32::from(!enable)) };
+        }
+    }
+
+    pub(super) fn apply_via<S: Syscalls + ?Sized>(
+        sys: &S,
+        priority: ProcessPriority,
+    ) -> Result<(), PriorityError> {
+        if let Err(error) = sys.set_class(class_bits(priority)) {
+            return Err(PriorityError(error.to_string()));
+        }
+        if priority == ProcessPriority::Background {
+            // The foreground boost is granted for a quantum to the thread
+            // that owns the window receiving input; a backlog must not
+            // collect it second-hand. Advisory, and its failure is not
+            // actionable, which is why the class above already succeeded.
+            sys.set_foreground_boost(false);
+        }
+        Ok(())
+    }
+
+    pub fn apply(priority: ProcessPriority) -> Result<(), PriorityError> {
+        apply_via(&WinSyscalls, priority)
+    }
+
+    #[must_use]
+    pub fn current() -> Option<ProcessPriority> {
+        // SAFETY: pseudohandle as above; 0 is the documented failure return
+        // and `class_from_bits` maps it to `None`.
+        class_from_bits(unsafe { GetPriorityClass(GetCurrentProcess()) })
     }
 }
 
@@ -302,16 +346,43 @@ mod tests {
     /// The real OS boundary (AGENTS 5.3: exercised on the host, never
     /// mocked). One test owns the process-wide class on purpose; it puts the
     /// host default back before returning.
+    /// The real OS boundary (AGENTS 5.3: exercised on the host, never
+    /// mocked). One test owns the process-wide class on purpose; it puts the
+    /// host default back before returning.
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_apply_and_read_back_the_real_class() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessPriorityBoost, SetProcessPriorityBoost,
+        };
+
         apply(ProcessPriority::BelowNormal).expect("below-normal is always grantable to self");
         assert_eq!(current(), Some(ProcessPriority::BelowNormal));
         apply_token("above_normal", ProcessPriority::Background)
             .expect("above-normal is grantable to self without privilege");
         assert_eq!(current(), Some(ProcessPriority::AboveNormal));
+
+        // The rung that also has to surrender the foreground boost, asserted
+        // at the real boundary rather than through the seam: the setter takes
+        // "disable", so the getter must report the boost as disabled.
+        apply(ProcessPriority::Background).expect("lowering my own class needs no privilege");
+        assert_eq!(current(), Some(ProcessPriority::Background));
+        let mut disabled = 0_i32;
+        // SAFETY: current-process pseudohandle plus a writable out-parameter
+        // that outlives the synchronous call.
+        let readable = unsafe { GetProcessPriorityBoost(GetCurrentProcess(), &mut disabled) };
+        // Restore before anything else in this binary can be scheduled at IDLE.
         apply(ProcessPriority::Normal).expect("restore");
         assert_eq!(current(), Some(ProcessPriority::Normal));
+        assert_eq!(readable, 1, "the boost state must be readable");
+        assert_eq!(
+            disabled, 1,
+            "background must leave the foreground boost disabled"
+        );
+        // SAFETY: same pseudohandle. The disable flag survives
+        // SetPriorityClass, so hand the OS default back to the rest of the
+        // test binary by hand.
+        unsafe { SetProcessPriorityBoost(GetCurrentProcess(), 0) };
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -333,5 +404,112 @@ mod tests {
             parse(ps_config::DEFAULT_INDEX_PRIORITY).is_some(),
             "the default ingest class must be a class this module knows"
         );
+    }
+
+    /// Everything the OS can report must bucket into a rung, including the
+    /// documented `0` failure return and a realtime class inherited from a
+    /// parent or a service launcher.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn every_reported_class_buckets_to_a_rung_or_is_reported_as_unknown() {
+        use super::imp::class_from_bits;
+        use windows_sys::Win32::System::Threading::{
+            ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+            NORMAL_PRIORITY_CLASS, REALTIME_PRIORITY_CLASS,
+        };
+
+        assert_eq!(
+            class_from_bits(IDLE_PRIORITY_CLASS),
+            Some(ProcessPriority::Background)
+        );
+        assert_eq!(
+            class_from_bits(BELOW_NORMAL_PRIORITY_CLASS),
+            Some(ProcessPriority::BelowNormal)
+        );
+        assert_eq!(
+            class_from_bits(NORMAL_PRIORITY_CLASS),
+            Some(ProcessPriority::Normal)
+        );
+        assert_eq!(
+            class_from_bits(ABOVE_NORMAL_PRIORITY_CLASS),
+            Some(ProcessPriority::AboveNormal)
+        );
+        assert_eq!(class_from_bits(0), None, "0 is the documented failure");
+        assert_eq!(
+            class_from_bits(REALTIME_PRIORITY_CLASS),
+            None,
+            "outside our four-rung vocabulary"
+        );
+    }
+
+    /// The two decisions `apply` makes, asserted without driving this test
+    /// process to a class that would starve every other test in the binary.
+    /// The real boundary for `background` is covered by
+    /// `windows_apply_and_read_back_the_real_class`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn background_requests_the_idle_class_and_normal_keeps_the_boost() {
+        use super::imp::{Syscalls, apply_via, class_bits};
+        use std::cell::RefCell;
+        use windows_sys::Win32::System::Threading::IDLE_PRIORITY_CLASS;
+
+        #[derive(Default)]
+        struct Recorder {
+            classes: RefCell<Vec<u32>>,
+            boosts: RefCell<Vec<bool>>,
+        }
+
+        impl Syscalls for Recorder {
+            fn set_class(&self, bits: u32) -> Result<(), std::io::Error> {
+                self.classes.borrow_mut().push(bits);
+                Ok(())
+            }
+            fn set_foreground_boost(&self, enable: bool) {
+                self.boosts.borrow_mut().push(enable);
+            }
+        }
+
+        let recorder = Recorder::default();
+        assert_eq!(class_bits(ProcessPriority::Background), IDLE_PRIORITY_CLASS);
+        apply_via(&recorder, ProcessPriority::Background).expect("the recorder accepts any class");
+        assert_eq!(&*recorder.classes.borrow(), &[IDLE_PRIORITY_CLASS]);
+        assert_eq!(
+            &*recorder.boosts.borrow(),
+            &[false],
+            "only a backlog surrenders the boost"
+        );
+
+        apply_via(&recorder, ProcessPriority::Normal).expect("the recorder accepts any class");
+        assert_eq!(
+            &*recorder.boosts.borrow(),
+            &[false],
+            "an interactive rung must not touch the boost"
+        );
+    }
+
+    /// A refused class is not fatal, but it is not silent either: the daemon
+    /// logs this exact string and carries on.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_refused_class_surfaces_the_os_reason() {
+        use super::imp::{Syscalls, apply_via};
+
+        struct Refusing;
+
+        impl Syscalls for Refusing {
+            fn set_class(&self, _bits: u32) -> Result<(), std::io::Error> {
+                Err(std::io::Error::from_raw_os_error(5))
+            }
+            fn set_foreground_boost(&self, _enable: bool) {}
+        }
+
+        let error = apply_via(&Refusing, ProcessPriority::Normal).expect_err("refusal propagates");
+        let text = error.to_string();
+        assert!(text.starts_with("set scheduling class: "), "{text}");
+        assert!(
+            text.contains("os error 5"),
+            "the OS reason survives: {text}"
+        );
+        let _boxed: Box<dyn std::error::Error> = Box::new(error);
     }
 }
