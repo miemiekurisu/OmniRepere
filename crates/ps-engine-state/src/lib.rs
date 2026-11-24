@@ -89,6 +89,7 @@ pub fn u64_key(value: u64) -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn u64_key_orders_numerically() {
@@ -102,5 +103,74 @@ mod tests {
     fn state_backend_display_names_are_stable() {
         assert_eq!(StateBackend::Redb.to_string(), "redb");
         assert_eq!(StateBackend::Journal.to_string(), "journal");
+    }
+
+    fn tmp_case(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        let id = format!(
+            "{name}-{}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-engine-state")
+            .join("unit")
+            .join(id);
+        std::fs::create_dir_all(&dir).expect("create _tmp run dir");
+        dir
+    }
+
+    #[test]
+    fn open_state_store_round_trips_every_backend_across_reopen() {
+        for backend in [StateBackend::Redb, StateBackend::Journal] {
+            let dir = tmp_case(&format!("open-{}", backend));
+            let store = open_state_store(backend, &dir).unwrap();
+            store
+                .put_batch(&[
+                    (b"a".to_vec(), b"1".to_vec()),
+                    (b"b".to_vec(), b"2".to_vec()),
+                ])
+                .unwrap();
+            assert_eq!(store.get(b"a").unwrap().as_deref(), Some(&b"1"[..]));
+            assert_eq!(store.entry_count().unwrap(), 2);
+            drop(store);
+
+            let again = open_state_store(backend, &dir).unwrap();
+            assert_eq!(again.get(b"b").unwrap().as_deref(), Some(&b"2"[..]));
+            assert_eq!(again.get(b"missing").unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn open_state_store_journal_propagates_a_corrupt_snapshot() {
+        let dir = tmp_case("open-journal-corrupt");
+        // A truncated snapshot header must fail the open rather than be
+        // silently treated as an empty store.
+        std::fs::write(dir.join("state.snapshot"), b"PSE").unwrap();
+        match open_state_store(StateBackend::Journal, &dir) {
+            Err(StateError::Corrupt(message)) => assert!(!message.is_empty()),
+            Err(other) => panic!("expected corruption, got {other}"),
+            Ok(_) => panic!("expected corruption, got a usable store"),
+        }
+    }
+
+    #[test]
+    fn open_state_store_redb_propagates_an_unopenable_database() {
+        let dir = tmp_case("open-redb-blocked");
+        // A directory where the database file must live can never be opened.
+        std::fs::create_dir_all(dir.join("engine.redb")).unwrap();
+        match open_state_store(StateBackend::Redb, &dir) {
+            Err(StateError::Io(_) | StateError::Corrupt(_)) => {}
+            Err(other) => panic!("expected an open failure, got {other}"),
+            Ok(_) => panic!("expected an open failure, got a usable store"),
+        }
     }
 }

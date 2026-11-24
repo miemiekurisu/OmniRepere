@@ -39,6 +39,12 @@ const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 /// smaller than twice `compact_after_bytes`.
 const WAL_INDEX_MIN_READ_CEILING: u64 = 1024 * 1024;
 
+/// Largest buffer this process can address. On every supported target this is
+/// the exact boundary at which an on-wire byte count stops being a buffer
+/// length, so the check is stated explicitly instead of relying on
+/// `usize::try_from`, which never fails on a 64-bit host.
+const ADDRESSABLE_BYTES: u64 = usize::MAX as u64;
+
 #[derive(Debug, Clone)]
 pub struct JournalConfig {
     pub dir: PathBuf,
@@ -157,15 +163,20 @@ fn record_len(key: &[u8], value: Option<&[u8]>) -> u64 {
     (RECORD_HEADER_LEN + key.len() + value.map_or(0, <[u8]>::len)) as u64
 }
 
-/// Fallibly zeroed buffer. Replay buffers are sized from on-wire lengths, so
-/// the reservation must fail as a typed error rather than abort the process.
-fn try_zeroed_u8(len: usize) -> Result<Vec<u8>> {
+/// Fallible byte reservation. Buffer lengths are derived from on-wire data, so
+/// a reservation must surface as a typed error rather than abort the process.
+fn try_reserved_bytes(len: usize, purpose: &str) -> Result<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve_exact(len).map_err(|_| {
-        StateError::ResourceLimit(format!(
-            "cannot reserve {len} bytes to replay a journal record"
-        ))
+        StateError::ResourceLimit(format!("cannot reserve {len} bytes to {purpose}"))
     })?;
+    Ok(buf)
+}
+
+/// Fallibly reserved zeroed buffer. `try_reserved_bytes` already proved the
+/// capacity, so `resize` cannot allocate and cannot abort.
+fn try_zeroed_bytes(len: usize, purpose: &str) -> Result<Vec<u8>> {
+    let mut buf = try_reserved_bytes(len, purpose)?;
     buf.resize(len, 0u8);
     Ok(buf)
 }
@@ -179,6 +190,46 @@ fn ensure_record_fits(len: u64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Turns an on-wire byte count into a buffer length, refusing anything the
+/// address space cannot hold. Pure so the boundary is testable on every target
+/// width, including the 64-bit hosts where the native conversion is total.
+fn buffer_len(total: u64, addressable: u64) -> Result<usize> {
+    if total > addressable {
+        return Err(StateError::ResourceLimit(format!(
+            "{total} bytes exceeds the {addressable}-byte addressable buffer size"
+        )));
+    }
+    // Invariant: the guard proved `total <= addressable == usize::MAX as u64`,
+    // which makes the narrowing infallible on 32-bit and 64-bit targets alike.
+    Ok(usize::try_from(total).expect("bounded by the addressable guard"))
+}
+
+/// Decodes one record buffer that was read to exactly its declared length.
+///
+/// Invariant: the caller filled every byte the header declares, so both length
+/// checks inside [`decode_record`] compare against byte counts that are already
+/// present and can never report a cut tail. Classifying one as corruption keeps
+/// replay total and fail-safe if the record format ever changes underneath this
+/// loop, instead of relying on an unreachable panic.
+fn decode_filled_record(record: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    match decode_record(record) {
+        DecodeOutcome::Record(key, value) => Ok((key, value)),
+        DecodeOutcome::Corrupt(reason) => Err(StateError::Corrupt(reason.into())),
+        DecodeOutcome::CutTail => Err(StateError::Corrupt(
+            "journal record declares more bytes than the replay buffer holds".into(),
+        )),
+    }
+}
+
+/// Advances the replay offset past one complete record.
+///
+/// Split out from [`replay_stream`] because the offset arithmetic is the part
+/// that needs a boundary proof; the reader loop around it only moves bytes.
+fn advance_replay_offset(good: u64, total: u64) -> Result<u64> {
+    good.checked_add(total)
+        .ok_or_else(|| StateError::Other("journal replay byte offset overflow".into()))
 }
 
 /// Replays a record stream without ever buffering the whole artifact.
@@ -242,12 +293,8 @@ fn replay_stream(
                 "journal record declares {total} bytes, above the {MAX_RECORD_BYTES}-byte format ceiling"
             )));
         }
-        let total_len = usize::try_from(total).map_err(|_| {
-            StateError::ResourceLimit(format!(
-                "journal record of {total} bytes exceeds the addressable buffer size"
-            ))
-        })?;
-        let mut record = try_zeroed_u8(total_len)?;
+        let total_len = buffer_len(total, ADDRESSABLE_BYTES)?;
+        let mut record = try_zeroed_bytes(total_len, "replay a journal record")?;
         record[..RECORD_HEADER_LEN].copy_from_slice(&header);
         let mut body = RECORD_HEADER_LEN;
         while body < record.len() {
@@ -265,16 +312,9 @@ fn replay_stream(
             }
             body += read;
         }
-        match decode_record(&record) {
-            DecodeOutcome::Record(key, value) => {
-                map.insert(key, value);
-                good = good.checked_add(total).ok_or_else(|| {
-                    StateError::Other("journal replay byte offset overflow".into())
-                })?;
-            }
-            DecodeOutcome::CutTail => return Ok((good, true)),
-            DecodeOutcome::Corrupt(reason) => return Err(StateError::Corrupt(reason.into())),
-        }
+        let (key, value) = decode_filled_record(&record)?;
+        good = advance_replay_offset(good, total)?;
+        map.insert(key, value);
     }
 }
 
@@ -314,23 +354,11 @@ fn read_wal_index(path: &Path, actual_wal_len: u64, read_ceiling: u64) -> Result
             "journal WAL index is {physical} bytes, above the {read_ceiling}-byte ceiling"
         )));
     }
-    let reserve = usize::try_from(physical).map_err(|_| {
-        StateError::ResourceLimit(format!(
-            "journal WAL index of {physical} bytes exceeds the addressable buffer size"
-        ))
-    })?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(reserve).map_err(|_| {
-        StateError::ResourceLimit(format!(
-            "cannot reserve {physical} bytes to read the journal WAL index"
-        ))
-    })?;
+    let reserve = buffer_len(physical, ADDRESSABLE_BYTES)?;
+    let mut data = try_reserved_bytes(reserve, "read the journal WAL index")?;
+    // `take` makes the ceiling structural: at most `read_ceiling` bytes can
+    // reach the buffer, so a re-check after the read can never fire.
     (&mut file).take(read_ceiling).read_to_end(&mut data)?;
-    if data.len() as u64 > read_ceiling {
-        return Err(StateError::ResourceLimit(format!(
-            "journal WAL index grew past the {read_ceiling}-byte ceiling during read"
-        )));
-    }
     let mut committed = 0u64;
     let mut valid_len = 0usize;
     let mut offset = 0usize;
@@ -363,6 +391,63 @@ fn read_wal_index(path: &Path, actual_wal_len: u64, read_ceiling: u64) -> Result
         offset = valid_len;
     }
     Ok((committed, valid_len))
+}
+
+/// Makes both physical files agree with the acknowledged committed prefix.
+///
+/// `read_wal_index` already clamps an index length ahead of the physical WAL,
+/// so the re-read below is defensive against the WAL metadata changing between
+/// the two observations. It is a function rather than an inline branch so the
+/// raced state is reachable by test instead of only by a filesystem race.
+fn heal_wal_files(
+    index_path: &Path,
+    wal: &mut File,
+    wal_index: &mut File,
+    actual_wal_len: u64,
+    committed_len: u64,
+    valid_index_len: usize,
+    read_ceiling: u64,
+) -> Result<(u64, usize)> {
+    if actual_wal_len > committed_len {
+        // Physical bytes that no index record acknowledges are uncommitted.
+        wal.set_len(committed_len)?;
+        wal.sync_all()?;
+        return Ok((committed_len, valid_index_len));
+    }
+    if actual_wal_len < committed_len {
+        let (len, valid_len) = read_wal_index(index_path, actual_wal_len, read_ceiling)?;
+        wal_index.set_len(valid_len as u64)?;
+        wal_index.sync_all()?;
+        wal.set_len(len)?;
+        wal.sync_all()?;
+        return Ok((len, valid_len));
+    }
+    Ok((committed_len, valid_index_len))
+}
+
+/// Maps a snapshot replay outcome onto the snapshot corruption class.
+///
+/// A snapshot is a whole-file fsync'd artifact and never a cut stream, so every
+/// decode failure is reported as one class instead of leaking stream detail.
+/// Non-corruption errors (resource limits, I/O) keep their own class.
+fn snapshot_replay(outcome: Result<(u64, bool)>) -> Result<(u64, bool)> {
+    match outcome {
+        Ok(outcome) => Ok(outcome),
+        Err(StateError::Corrupt(_)) => Err(StateError::Corrupt("snapshot cut or corrupt".into())),
+        Err(other) => Err(other),
+    }
+}
+
+/// Every byte below `committed_len` was acknowledged, so a replay that stops
+/// short means the WAL lost committed bytes. Split out because the physical
+/// length guard in the caller makes the condition unobservable through `open`.
+fn check_committed_prefix(good: u64, committed_len: u64) -> Result<()> {
+    if good == committed_len {
+        return Ok(());
+    }
+    Err(StateError::Corrupt(
+        "journal WAL is shorter than its committed length".into(),
+    ))
 }
 
 impl JournalState {
@@ -398,7 +483,7 @@ impl JournalState {
             .compact_after_bytes
             .saturating_mul(2)
             .max(WAL_INDEX_MIN_READ_CEILING);
-        let (mut committed_len, mut valid_index_len) = if index_exists {
+        let (committed_len, valid_index_len) = if index_exists {
             let (len, valid_len) = read_wal_index(&index_path, actual_wal_len, index_read_ceiling)?;
             (len, valid_len)
         } else {
@@ -425,21 +510,18 @@ impl JournalState {
             wal_index.set_len(valid_index_len as u64)?;
             wal_index.sync_all()?;
         }
-        if actual_wal_len > committed_len {
-            wal.set_len(committed_len)?;
-            wal.sync_all()?;
-        }
-        if actual_wal_len < committed_len {
-            // Defensive: `read_wal_index` clamps this case, but keep the
-            // files physically consistent if the platform metadata races.
-            let (len, valid_len) = read_wal_index(&index_path, actual_wal_len, index_read_ceiling)?;
-            committed_len = len;
-            valid_index_len = valid_len;
-            wal_index.set_len(valid_index_len as u64)?;
-            wal_index.sync_all()?;
-            wal.set_len(committed_len)?;
-            wal.sync_all()?;
-        }
+        // Every I/O failure inside the healer is proven on `heal_wal_files`
+        // itself: from here it is only reachable through a real device error.
+        let healed = heal_wal_files(
+            &index_path,
+            &mut wal,
+            &mut wal_index,
+            actual_wal_len,
+            committed_len,
+            valid_index_len,
+            index_read_ceiling,
+        );
+        let (committed_len, mut valid_index_len) = healed?;
         if committed_len > 0 && valid_index_len == 0 {
             wal_index.seek(SeekFrom::End(0))?;
             wal_index.write_all(&wal_index_record_bytes(committed_len))?;
@@ -489,15 +571,7 @@ impl JournalState {
                 "snapshot version {version} unsupported"
             )));
         }
-        let (_, cut) = match replay_stream(&mut reader, None, map) {
-            Ok(outcome) => outcome,
-            // A snapshot is a whole-file artifact, never a cut stream, so any
-            // decode failure is reported as one snapshot-corruption class.
-            Err(StateError::Corrupt(_)) => {
-                return Err(StateError::Corrupt("snapshot cut or corrupt".into()));
-            }
-            Err(other) => return Err(other),
-        };
+        let (_, cut) = snapshot_replay(replay_stream(&mut reader, None, map))?;
         if cut {
             // A snapshot is a whole-file artifact produced by a fsync'd
             // rename; it is never a cut stream.
@@ -536,16 +610,14 @@ impl JournalState {
                 "journal committed WAL has a cut record".into(),
             ));
         }
-        if good != committed_len {
-            return Err(StateError::Corrupt(
-                "journal WAL is shorter than its committed length".into(),
-            ));
-        }
-        Ok(())
+        check_committed_prefix(good, committed_len)
     }
 
     fn commit(&self, batch: &[(Vec<u8>, Option<Vec<u8>>)]) -> Result<()> {
-        let mut inner = self.inner.lock().map_err(poison)?;
+        let mut guard = self.inner.lock().map_err(poison)?;
+        // Reborrow once so the WAL and its index are disjoint fields of a
+        // single `&mut Inner` instead of two `DerefMut` calls on the guard.
+        let inner = &mut *guard;
         // Validate every record before touching either file so an oversized
         // batch fails without a partial append plus rollback.
         for (key, value) in batch {
@@ -565,34 +637,19 @@ impl JournalState {
         let new_index_len = previous_index_len
             .checked_add(WAL_INDEX_RECORD_LEN)
             .ok_or_else(|| StateError::Other("journal WAL index length overflow".into()))?;
-        let mut wal_result = (|| -> Result<()> {
-            for (key, value) in batch {
-                write_record(&mut inner.wal, key, value.as_deref())?;
-            }
-            inner.wal.sync_all()?;
-            inner
-                .wal_index
-                .write_all(&wal_index_record_bytes(new_wal_len))?;
-            inner.wal_index.sync_all()?;
-            Ok(())
-        })();
-        if wal_result.is_err() {
+        if let Err(append_err) =
+            append_committed_batch(&mut inner.wal, &mut inner.wal_index, batch, new_wal_len)
+        {
             // Roll both physical files back to the last mutually acknowledged
             // prefix. Bytes appended after that point were never acknowledged.
-            let rollback = (|| -> Result<()> {
-                inner.wal.set_len(previous_wal_len)?;
-                inner.wal.sync_all()?;
-                inner.wal.seek(SeekFrom::End(0))?;
-                inner.wal_index.set_len(previous_index_len as u64)?;
-                inner.wal_index.sync_all()?;
-                inner.wal_index.seek(SeekFrom::End(0))?;
-                Ok(())
-            })();
-            if let Err(rollback_err) = rollback {
-                wal_result = Err(rollback_err);
-            }
+            let rollback = rollback_files(
+                &mut inner.wal,
+                &mut inner.wal_index,
+                previous_wal_len,
+                previous_index_len as u64,
+            );
+            return Err(commit_failure(append_err, rollback));
         }
-        wal_result?;
         // Both syncs are now the commit point. Update memory while the lock is
         // still held, then the in-memory and acknowledged disk views agree.
         for (key, value) in batch {
@@ -601,7 +658,7 @@ impl JournalState {
         inner.wal_len = new_wal_len;
         inner.wal_index_len = new_index_len;
         if inner.wal_len >= self.config.compact_after_bytes {
-            Self::compact_locked(&mut inner, &self.config.dir)?;
+            Self::compact_locked(&mut *inner, &self.config.dir)?;
         }
         Ok(())
     }
@@ -615,17 +672,9 @@ impl JournalState {
                 .map_err(|_| StateError::Other("value too large for journal record".into()))?,
             None => DELETE_SENTINEL,
         };
-        let mut record: Vec<u8> = Vec::new();
-        record
-            .try_reserve_exact(usize::try_from(record_len(key, value)).map_err(|_| {
-                StateError::ResourceLimit("journal record length exceeds usize".into())
-            })?)
-            .map_err(|_| {
-                StateError::ResourceLimit(format!(
-                    "cannot reserve {} bytes for a journal record",
-                    record_len(key, value)
-                ))
-            })?;
+        let declared = record_len(key, value);
+        let reserve = buffer_len(declared, ADDRESSABLE_BYTES)?;
+        let mut record = try_reserved_bytes(reserve, "write a journal record")?;
         record.extend_from_slice(&klen.to_le_bytes());
         record.extend_from_slice(&vlen.to_le_bytes());
         let crc = record_crc(klen, vlen, key, value);
@@ -697,6 +746,51 @@ fn poison<T>(err: std::sync::PoisonError<T>) -> StateError {
 
 fn write_record(w: &mut File, key: &[u8], value: Option<&[u8]>) -> Result<()> {
     JournalState::write_record_locked(w, key, value)
+}
+
+/// Appends a batch and acknowledges it: record bytes, WAL sync, committed-length
+/// record, index sync. The order is the commit protocol; the caller owns
+/// rollback for any failure.
+fn append_committed_batch(
+    wal: &mut File,
+    wal_index: &mut File,
+    batch: &[(Vec<u8>, Option<Vec<u8>>)],
+    new_wal_len: u64,
+) -> Result<()> {
+    for (key, value) in batch {
+        write_record(wal, key, value.as_deref())?;
+    }
+    wal.sync_all()?;
+    wal_index.write_all(&wal_index_record_bytes(new_wal_len))?;
+    wal_index.sync_all()?;
+    Ok(())
+}
+
+/// Drops every byte appended after the last mutually acknowledged prefix and
+/// leaves both cursors at the end of the surviving data.
+fn rollback_files(
+    wal: &mut File,
+    wal_index: &mut File,
+    prev_wal_len: u64,
+    prev_index_len: u64,
+) -> Result<()> {
+    wal.set_len(prev_wal_len)?;
+    wal.sync_all()?;
+    wal.seek(SeekFrom::End(0))?;
+    wal_index.set_len(prev_index_len)?;
+    wal_index.sync_all()?;
+    wal_index.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
+/// Reports a failed commit. A rollback that itself fails is the more urgent
+/// fault: the files are then in an unknown state, so its error is what the
+/// caller must see.
+fn commit_failure(append_err: StateError, rollback: Result<()>) -> StateError {
+    match rollback {
+        Ok(()) => append_err,
+        Err(rollback_err) => rollback_err,
+    }
 }
 
 impl EngineStateStore for JournalState {
@@ -1240,12 +1334,403 @@ mod tests {
     }
 
     #[test]
-    fn try_zeroed_u8_handles_empty_and_nonzero() {
-        let empty = try_zeroed_u8(0).unwrap();
+    fn try_reserved_and_zeroed_bytes_cover_empty_and_allocation_failure() {
+        let empty = try_reserved_bytes(0, "test reservation").unwrap();
         assert!(empty.is_empty());
-        let small = try_zeroed_u8(7).unwrap();
+        let small = try_zeroed_bytes(7, "test reservation").unwrap();
         assert_eq!(small.len(), 7);
         assert!(small.iter().all(|b| *b == 0));
+
+        // `usize::MAX` is refused by the capacity check before any mapping is
+        // attempted, so this proves the real allocation-failure path without
+        // asking the allocator for anything.
+        match try_reserved_bytes(usize::MAX, "test reservation") {
+            Err(StateError::ResourceLimit(message)) => {
+                assert!(message.contains("cannot reserve"));
+                assert!(message.contains("test reservation"));
+            }
+            other => panic!("expected a reservation failure, got {other:?}"),
+        }
+        match try_zeroed_bytes(usize::MAX, "test reservation") {
+            Err(StateError::ResourceLimit(message)) => assert!(message.contains("cannot reserve")),
+            other => panic!("expected a zeroed reservation failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn buffer_len_accepts_the_addressable_boundary_and_refuses_above() {
+        assert_eq!(buffer_len(0, 0).unwrap(), 0);
+        assert_eq!(buffer_len(4096, 4096).unwrap(), 4096);
+        match buffer_len(4097, 4096) {
+            Err(StateError::ResourceLimit(message)) => {
+                assert!(message.contains("addressable"));
+                assert!(message.contains("4097"));
+                assert!(message.contains("4096"));
+            }
+            other => panic!("expected an addressable limit, got {other:?}"),
+        }
+        assert_eq!(
+            buffer_len(MAX_RECORD_BYTES, ADDRESSABLE_BYTES).unwrap(),
+            usize::try_from(MAX_RECORD_BYTES).unwrap()
+        );
+    }
+
+    #[test]
+    fn decode_rejects_a_value_cut_after_a_complete_key() {
+        let mut buf = Vec::new();
+        write_record_for_test_with_claims(&mut buf, 2, Some(9));
+        buf.extend_from_slice(b"keyy");
+        assert!(matches!(decode_record(&buf), DecodeOutcome::CutTail));
+    }
+
+    #[test]
+    fn replay_stream_reports_cut_when_a_declared_body_hits_eof() {
+        let mut bytes = Vec::new();
+        write_record_for_test_with_claims(&mut bytes, 8, Some(8));
+        let mut map = BTreeMap::new();
+        let mut reader: &[u8] = bytes.as_slice();
+        let (good, cut) = replay_stream(&mut reader, None, &mut map).unwrap();
+        assert_eq!(good, 0);
+        assert!(cut, "a header whose body cannot be read is a torn tail");
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn decode_filled_record_accepts_a_complete_put_and_delete() {
+        let mut put = Vec::new();
+        write_record_for_test(&mut put, b"k", Some(b"v"));
+        assert_eq!(
+            decode_filled_record(&put).unwrap(),
+            (b"k".to_vec(), Some(b"v".to_vec()))
+        );
+
+        let mut delete = Vec::new();
+        write_record_for_test(&mut delete, b"d", None);
+        assert_eq!(
+            decode_filled_record(&delete).unwrap(),
+            (b"d".to_vec(), None)
+        );
+    }
+
+    #[test]
+    fn decode_filled_record_classifies_a_buffer_shorter_than_its_header() {
+        // Only the header is present, so the declared key cannot be satisfied.
+        // The defensive classification is corruption, never a silent cut.
+        let mut header = Vec::new();
+        header.extend_from_slice(&4u32.to_le_bytes());
+        header.extend_from_slice(&4u32.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        match decode_filled_record(&header) {
+            Err(StateError::Corrupt(message)) => assert!(message.contains("replay buffer")),
+            other => panic!("expected corruption, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_filled_record_propagates_a_crc_mismatch() {
+        let mut bytes = Vec::new();
+        write_record_for_test(&mut bytes, b"k", Some(b"v"));
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        match decode_filled_record(&bytes) {
+            Err(StateError::Corrupt(message)) => assert!(message.contains("crc")),
+            other => panic!("expected a crc failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn advance_replay_offset_adds_and_detects_overflow() {
+        assert_eq!(advance_replay_offset(0, 0).unwrap(), 0);
+        assert_eq!(advance_replay_offset(5, 7).unwrap(), 12);
+        assert_eq!(advance_replay_offset(u64::MAX - 1, 1).unwrap(), u64::MAX);
+        match advance_replay_offset(u64::MAX, 1) {
+            Err(StateError::Other(message)) => assert!(message.contains("offset overflow")),
+            other => panic!("expected an offset overflow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_committed_prefix_accepts_equal_and_rejects_short() {
+        assert!(check_committed_prefix(48, 48).is_ok());
+        match check_committed_prefix(32, 48) {
+            Err(StateError::Corrupt(message)) => assert!(message.contains("shorter")),
+            other => panic!("expected a short committed prefix, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snapshot_replay_classifies_corruption_and_preserves_other_errors() {
+        assert_eq!(snapshot_replay(Ok((16, false))).unwrap(), (16, false));
+        match snapshot_replay(Err(StateError::ResourceLimit("too big".into()))) {
+            Err(StateError::ResourceLimit(message)) => assert_eq!(message, "too big"),
+            other => panic!("expected the resource limit to survive, got {other:?}"),
+        }
+        match snapshot_replay(Err(StateError::Corrupt("stream detail".into()))) {
+            Err(StateError::Corrupt(message)) => assert_eq!(message, "snapshot cut or corrupt"),
+            other => panic!("expected snapshot corruption, got {other:?}"),
+        }
+    }
+
+    fn rw_pair(dir: &Path) -> (File, File) {
+        (
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join("state.wal"))
+                .unwrap(),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(dir.join("state.wal.index"))
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn heal_wal_files_leaves_matching_files_untouched() {
+        let dir = tmp_case("heal-matching");
+        std::fs::write(dir.join("state.wal"), wal_bytes(&[("one", Some(b"1"))])).unwrap();
+        std::fs::write(dir.join("state.wal.index"), wal_index_bytes(&[16])).unwrap();
+        let (mut wal, mut index) = rw_pair(&dir);
+
+        let healed = heal_wal_files(
+            &dir.join("state.wal.index"),
+            &mut wal,
+            &mut index,
+            16,
+            16,
+            16,
+            WAL_INDEX_MIN_READ_CEILING,
+        )
+        .unwrap();
+
+        assert_eq!(healed, (16, 16));
+        assert_eq!(wal.metadata().unwrap().len(), 16);
+        assert_eq!(index.metadata().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn heal_wal_files_truncates_wal_bytes_nobody_acknowledged() {
+        let dir = tmp_case("heal-ahead");
+        std::fs::write(
+            dir.join("state.wal"),
+            wal_bytes(&[("one", Some(b"1")), ("two", Some(b"2"))]),
+        )
+        .unwrap();
+        std::fs::write(dir.join("state.wal.index"), wal_index_bytes(&[16])).unwrap();
+        let (mut wal, mut index) = rw_pair(&dir);
+
+        let healed = heal_wal_files(
+            &dir.join("state.wal.index"),
+            &mut wal,
+            &mut index,
+            32,
+            16,
+            16,
+            WAL_INDEX_MIN_READ_CEILING,
+        )
+        .unwrap();
+
+        assert_eq!(healed, (16, 16));
+        assert_eq!(wal.metadata().unwrap().len(), 16);
+        assert_eq!(index.metadata().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn heal_wal_files_re_reads_when_the_wal_lost_bytes() {
+        // The raced state `open` cannot produce deterministically: the index
+        // still claims 32 acknowledged bytes while only 8 physically remain.
+        // The committed prefix must collapse to what the WAL can still prove.
+        let dir = tmp_case("heal-behind");
+        std::fs::write(dir.join("state.wal"), [0u8; 8]).unwrap();
+        std::fs::write(dir.join("state.wal.index"), wal_index_bytes(&[16, 32])).unwrap();
+        let (mut wal, mut index) = rw_pair(&dir);
+
+        let healed = heal_wal_files(
+            &dir.join("state.wal.index"),
+            &mut wal,
+            &mut index,
+            8,
+            32,
+            32,
+            WAL_INDEX_MIN_READ_CEILING,
+        )
+        .unwrap();
+
+        assert_eq!(healed, (0, 0));
+        assert_eq!(wal.metadata().unwrap().len(), 0);
+        assert_eq!(index.metadata().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn heal_wal_files_reports_a_wal_that_refuses_truncation() {
+        let dir = tmp_case("heal-refuses-truncate");
+        std::fs::write(dir.join("state.wal"), [0u8; 32]).unwrap();
+        std::fs::write(dir.join("state.wal.index"), wal_index_bytes(&[16])).unwrap();
+        let mut index = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("state.wal.index"))
+            .unwrap();
+        // A read-only handle proves the truncation I/O failure is surfaced
+        // instead of swallowed. `open` reaches it only through a device error.
+        let mut wal = File::open(dir.join("state.wal")).unwrap();
+
+        match heal_wal_files(
+            &dir.join("state.wal.index"),
+            &mut wal,
+            &mut index,
+            32,
+            16,
+            16,
+            WAL_INDEX_MIN_READ_CEILING,
+        ) {
+            Err(StateError::Io(_)) => {}
+            other => panic!("expected the truncation to fail, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rollback_files_restores_both_lengths_and_leaves_cursors_at_the_end() {
+        let dir = tmp_case("rollback");
+        let mut wal = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(dir.join("state.wal"))
+            .unwrap();
+        let mut index = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(dir.join("state.wal.index"))
+            .unwrap();
+        wal.write_all(&[7u8; 32]).unwrap();
+        index.write_all(&wal_index_bytes(&[16, 32])).unwrap();
+
+        rollback_files(&mut wal, &mut index, 16, 16).unwrap();
+
+        assert_eq!(wal.metadata().unwrap().len(), 16);
+        assert_eq!(index.metadata().unwrap().len(), 16);
+        assert_eq!(wal.stream_position().unwrap(), 16);
+        assert_eq!(index.stream_position().unwrap(), 16);
+        assert_eq!(
+            std::fs::read(dir.join("state.wal.index")).unwrap(),
+            wal_index_bytes(&[16]),
+            "only the acknowledged committed-length record may survive"
+        );
+    }
+
+    #[test]
+    fn commit_failure_prefers_the_rollback_error_over_the_append_error() {
+        assert!(matches!(
+            commit_failure(StateError::Other("append failed".into()), Ok(())),
+            StateError::Other(message) if message == "append failed"
+        ));
+        let rollback_failed = Err(StateError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "rollback failed",
+        )));
+        match commit_failure(StateError::Other("append failed".into()), rollback_failed) {
+            StateError::Io(err) => assert!(err.to_string().contains("rollback failed")),
+            other => panic!("expected the rollback error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn commit_rolls_the_wal_back_when_the_index_refuses_to_acknowledge() {
+        let dir = tmp_case("commit-index-failure");
+        let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+        store
+            .put_batch(&[(b"one".to_vec(), vec![1u8])])
+            .expect("first commit");
+        let wal_len = std::fs::metadata(dir.join("state.wal")).unwrap().len();
+        let index_len = std::fs::metadata(dir.join("state.wal.index"))
+            .unwrap()
+            .len();
+
+        // A committed-length index that refuses writes stands in for a device
+        // that accepts the record bytes and then cannot acknowledge them.
+        {
+            let mut inner = store.inner.lock().unwrap();
+            inner.wal_index = OpenOptions::new()
+                .read(true)
+                .open(dir.join("state.wal.index"))
+                .expect("reopen index read-only");
+        }
+
+        assert!(
+            store.put_batch(&[(b"two".to_vec(), vec![2u8])]).is_err(),
+            "a commit that was never acknowledged must not report success"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("state.wal")).unwrap().len(),
+            wal_len,
+            "unacknowledged record bytes must not survive the failed commit"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("state.wal.index"))
+                .unwrap()
+                .len(),
+            index_len
+        );
+        assert!(
+            store.get(b"two").unwrap().is_none(),
+            "memory must not diverge from the acknowledged disk state"
+        );
+    }
+
+    #[test]
+    fn compaction_snapshots_live_rows_and_drops_tombstones() {
+        let dir = tmp_case("compact-tombstone");
+        let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+        store
+            .put_batch(&[(b"live".to_vec(), vec![1u8]), (b"gone".to_vec(), vec![2u8])])
+            .unwrap();
+        store.remove_batch(&[b"gone".to_vec()]).unwrap();
+        assert!(store.wal_bytes_since_compact().unwrap() > 0);
+
+        store.compact_now().unwrap();
+
+        assert_eq!(store.wal_bytes_since_compact().unwrap(), 0);
+        assert_eq!(std::fs::metadata(dir.join("state.wal")).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::metadata(dir.join("state.wal.index"))
+                .unwrap()
+                .len(),
+            0
+        );
+        drop(store);
+
+        let reopened = JournalState::open(&dir, JournalConfig::default()).unwrap();
+        assert_eq!(reopened.entry_count().unwrap(), 1);
+        assert_eq!(reopened.get(b"live").unwrap().as_deref(), Some(&[1u8][..]));
+        assert!(reopened.get(b"gone").unwrap().is_none());
+    }
+
+    #[test]
+    fn scan_range_skips_tombstones_and_honours_the_item_cap() {
+        let dir = tmp_case("scan-tombstone");
+        let store = JournalState::open(&dir, JournalConfig::default()).unwrap();
+        store
+            .put_batch(&[
+                (b"a".to_vec(), vec![1u8]),
+                (b"b".to_vec(), vec![2u8]),
+                (b"c".to_vec(), vec![3u8]),
+            ])
+            .unwrap();
+        store.remove_batch(&[b"b".to_vec()]).unwrap();
+
+        let all = store.scan_range(b"a", b"d", 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].0, b"a".to_vec());
+        assert_eq!(all[1].0, b"c".to_vec());
+
+        let capped = store.scan_range(b"a", b"d", 1).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].0, b"a".to_vec());
     }
 
     #[test]
