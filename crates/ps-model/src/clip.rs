@@ -15,8 +15,9 @@
 
 use std::path::Path;
 
-use image::imageops::{FilterType, resize};
 use thiserror::Error;
+
+use crate::resample;
 
 /// Aligned embedding dim of both towers (matches VectorStore MAX_DIM).
 pub const CLIP_EMBED_DIM: usize = 512;
@@ -40,6 +41,8 @@ pub enum ClipError {
     Unsupported(String),
     #[error("clip runtime error: {0}")]
     Runtime(String),
+    #[error("clip resource limit: {0}")]
+    ResourceLimit(String),
 }
 
 /// L2-normalize in place; a zero vector stays zero (no NaN).
@@ -54,7 +57,16 @@ pub(crate) fn l2_normalize(vec: &mut [f32]) {
 
 /// Official CLIP image preprocess for one RGB frame:
 /// shortest side → 224 (bicubic) → center crop 224×224 → CHW f32 pixels
-/// scaled and standardized. Allocation bound: ≤ 224²·3 f32 scratch.
+/// scaled and standardized.
+///
+/// Allocation bound (structural, independent of source resolution): one
+/// f32 row of `src_w * 4` (≤ 128 KiB at the 8192-px decode axis cap) plus
+/// the 224·224·3 f32 destination. The decoded plane is never copied:
+/// [`crate::resample::rgb_catmullrom_crop_chw`] samples the borrowed `rgb`
+/// slice in place and reserves every buffer fallibly (`ResourceLimit`), so
+/// a 24 MP frame cannot allocate a whole-plane clone (17,978,112 B — the
+/// 2026-11-23 `memory allocation of 17978112 bytes failed` abort) nor an
+/// aspect-ratio-sized resize grid (a 1×8192 frame wanted ~1.2 GiB).
 pub(crate) fn clip_pixel_values(
     width: u32,
     height: u32,
@@ -63,47 +75,48 @@ pub(crate) fn clip_pixel_values(
     if width == 0 || height == 0 {
         return Err(ClipError::Unsupported("empty image".to_owned()));
     }
-    if rgb.len() != width as usize * height as usize * 3 {
+    let want = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or_else(|| ClipError::Unsupported(format!("{width}x{height}x3 overflows")))?;
+    if rgb.len() != want {
         return Err(ClipError::Unsupported(format!(
             "rgb len {} != {width}x{height}x3",
             rgb.len()
         )));
     }
-    let img = image::RgbImage::from_raw(width, height, rgb.to_vec())
-        .ok_or_else(|| ClipError::Unsupported("rgb buffer mismatch".to_owned()))?;
     let side = u32::try_from(CLIP_INPUT_SIDE).unwrap_or(u32::MAX);
-    let side_us = CLIP_INPUT_SIDE;
-    let (new_w, new_h): (u32, u32) = if width <= height {
-        (
-            side,
-            (height as f32 / width as f32 * CLIP_INPUT_SIDE as f32).round() as u32,
-        )
-    } else {
-        (
-            (width as f32 / height as f32 * CLIP_INPUT_SIDE as f32).round() as u32,
-            side,
-        )
+    // Same expression order as the legacy f32 math, but the rounded value
+    // is range-checked before the `as u32` cast (non-finite or overflowing
+    // ratios used to produce garbage dimensions).
+    let scaled = |dim: u32, base: u32| -> Result<u32, ClipError> {
+        let v = (dim as f32 / base as f32 * CLIP_INPUT_SIDE as f32).round();
+        if !v.is_finite() || v < side as f32 || v > u32::MAX as f32 {
+            return Err(ClipError::Unsupported("degenerate resize".to_owned()));
+        }
+        Ok(v as u32)
     };
-    if new_w < side || new_h < side {
-        return Err(ClipError::Unsupported("degenerate resize".to_owned()));
-    }
-    let resized = resize(&img, new_w, new_h, FilterType::CatmullRom);
+    let (new_w, new_h): (u32, u32) = if width <= height {
+        (side, scaled(height, width)?)
+    } else {
+        (scaled(width, height)?, side)
+    };
     // new_w/new_h >= side by construction, so the centered crop window
     // is always a valid in-bounds view.
-    let crop_x = (new_w - side) / 2;
-    let crop_y = (new_h - side) / 2;
-    let mut pixels = vec![0f32; 3 * side_us * side_us];
-    for y in 0..side {
-        for x in 0..side {
-            let px = resized.get_pixel(crop_x + x, crop_y + y);
-            let cell = y as usize * side_us + x as usize;
-            for (c, channel) in px.0.iter().enumerate() {
-                pixels[c * side_us * side_us + cell] =
-                    (f32::from(*channel) / 255.0 - CLIP_MEAN[c]) / CLIP_STD[c];
-            }
-        }
-    }
-    Ok(pixels)
+    let plan = resample::ResamplePlan {
+        dst_w: new_w,
+        dst_h: new_h,
+        crop_x: (new_w - side) / 2,
+        crop_y: (new_h - side) / 2,
+        crop_w: side,
+        crop_h: side,
+        mean: CLIP_MEAN,
+        std: CLIP_STD,
+    };
+    resample::rgb_catmullrom_crop_chw(rgb, width, height, &plan).map_err(|e| match e {
+        resample::ResampleError::Input(m) => ClipError::Unsupported(m),
+        resample::ResampleError::ResourceLimit(m) => ClipError::ResourceLimit(m),
+    })
 }
 
 /// M-CLIP multilingual text tower (XLM-R + Dense baked into the graph).
@@ -176,8 +189,10 @@ impl ClipTextTower {
         }
         let seq = batch.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
         let bs = batch.len();
-        let mut input_ids = vec![0i64; bs * seq];
-        let mut attention = vec![0i64; bs * seq];
+        let mut input_ids =
+            crate::try_zeroed_i64(bs * seq).map_err(|e| ClipError::ResourceLimit(e.to_string()))?;
+        let mut attention =
+            crate::try_zeroed_i64(bs * seq).map_err(|e| ClipError::ResourceLimit(e.to_string()))?;
         for (row, (ids, mask)) in batch.iter().enumerate() {
             for (col, (&id, &m)) in ids.iter().zip(mask.iter()).enumerate() {
                 let flat = row * seq + col;

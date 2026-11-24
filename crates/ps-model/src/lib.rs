@@ -33,6 +33,26 @@ pub enum ModelError {
 
 pub type ModelResult<T> = Result<T, ModelError>;
 
+/// Fallible zeroed `i64` buffer: `vec![0i64; n]` aborts the process on
+/// allocation failure, so tight commit budgets must surface as
+/// `ResourceLimit` instead (AGENTS: no infallible allocation on decode paths).
+pub(crate) fn try_zeroed_i64(len: usize) -> ModelResult<Vec<i64>> {
+    let mut out: Vec<i64> = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|e| ModelError::ResourceLimit(format!("i64 buffer {len}: {e}")))?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+/// Fallible zeroed `f32` buffer (same argument as [`try_zeroed_i64`]).
+pub(crate) fn try_zeroed_f32(len: usize) -> ModelResult<Vec<f32>> {
+    let mut out: Vec<f32> = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|e| ModelError::ResourceLimit(format!("f32 buffer {len}: {e}")))?;
+    out.resize(len, 0.0);
+    Ok(out)
+}
+
 /// Batching and size guards (AGENTS: bounded batch, bounded input).
 /// 32 (raised from 16, doc 附录 A.2): the BERT-family encoder runs a dynamic
 /// batch/seq axis and
@@ -266,9 +286,9 @@ impl BertMeanPoolEmbedder {
     fn run_batch(&mut self, batch: &[(Vec<u32>, Vec<u8>)]) -> ModelResult<Vec<Vec<f32>>> {
         let seq = batch.iter().map(|(ids, _)| ids.len()).max().unwrap_or(1);
         let bs = batch.len();
-        let mut input_ids = vec![0i64; bs * seq];
-        let mut attention = vec![0i64; bs * seq];
-        let token_types = vec![0i64; bs * seq];
+        let mut input_ids = try_zeroed_i64(bs * seq)?;
+        let mut attention = try_zeroed_i64(bs * seq)?;
+        let token_types = try_zeroed_i64(bs * seq)?;
         for (row, (ids, mask)) in batch.iter().enumerate() {
             for (col, (&id, &m)) in ids.iter().zip(mask.iter()).enumerate() {
                 let flat = row * seq + col;
@@ -305,7 +325,7 @@ impl BertMeanPoolEmbedder {
         debug_assert!(rows >= bs);
         let mut vectors = Vec::with_capacity(bs);
         for row in 0..bs {
-            let mut pooled = vec![0f32; hidden_dim];
+            let mut pooled = try_zeroed_f32(hidden_dim)?;
             // token slice for this row (row-major [bs, seq, dim])
             let tok = &data[row * seq * hidden_dim..(row + 1) * seq * hidden_dim];
             let mask_row: Vec<i64> = batch[row].1.iter().map(|&m| i64::from(m)).collect();
@@ -339,6 +359,7 @@ pub mod catalog;
 pub mod clip;
 pub mod det;
 pub mod ocr;
+mod resample;
 pub mod vad;
 pub mod vlm;
 
@@ -417,6 +438,35 @@ pub(crate) mod tests {
 
     fn approx(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn try_zeroed_i64_zero_and_regular_lengths() {
+        assert!(try_zeroed_i64(0).expect("zero len").is_empty());
+        let buf = try_zeroed_i64(3).expect("regular len");
+        assert_eq!(buf, vec![0i64; 3]);
+    }
+
+    #[test]
+    fn try_zeroed_i64_impossible_len_is_resource_limit_not_abort() {
+        // `Vec::try_reserve_exact` must fail (never abort) for an
+        // unrepresentable request; the error must be ResourceLimit so the
+        // engine can retry instead of dying.
+        let err = try_zeroed_i64(usize::MAX / 4).expect_err("must not allocate");
+        assert!(matches!(err, ModelError::ResourceLimit(_)), "{err:?}");
+    }
+
+    #[test]
+    fn try_zeroed_f32_zero_and_regular_lengths() {
+        assert!(try_zeroed_f32(0).expect("zero len").is_empty());
+        let buf = try_zeroed_f32(2).expect("regular len");
+        assert_eq!(buf, vec![0f32; 2]);
+    }
+
+    #[test]
+    fn try_zeroed_f32_impossible_len_is_resource_limit_not_abort() {
+        let err = try_zeroed_f32(usize::MAX / 4).expect_err("must not allocate");
+        assert!(matches!(err, ModelError::ResourceLimit(_)), "{err:?}");
     }
 
     #[test]

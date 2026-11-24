@@ -35,6 +35,11 @@ pub enum OcrError {
     Corrupt(String),
     #[error("ocr runtime: {0}")]
     Runtime(String),
+    /// A bounded buffer could not be reserved, or ORT reported an
+    /// allocation failure. The lane must stay retryable (durable backlog)
+    /// never a process abort, and never counted as a corrupt artifact.
+    #[error("ocr resource limit: {0}")]
+    ResourceLimit(String),
     #[error("ocr io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -173,22 +178,11 @@ impl PaddleOcrRec {
         let input_w =
             ((OCR_REC_INPUT_H as f32 * ratio).ceil() as usize).clamp(1, OCR_REC_INPUT_W_MAX);
         let input_h = OCR_REC_INPUT_H;
-        let plan = input_w
-            .checked_mul(input_h)
-            .ok_or_else(|| OcrError::Input("crop too large".to_owned()))?;
         // CHW planes in the checkpoint's BGR order, normalized 0.5/0.5
-        // against the [0,1] scale (PaddleOCR rec defaults).
-        let mut planes = vec![0f32; 3 * plan];
-        for c in 0..3 {
-            // plane 0=B, 1=G, 2=R; the RGB source index orbits 2-c.
-            let src_off = 2 - c;
-            let mut src_c = Vec::with_capacity(h * w);
-            src_c.extend(rgb.iter().skip(src_off).step_by(3).copied());
-            let resized = resize_channel(&src_c, w, h, input_w, input_h);
-            for (i, &v) in resized.iter().enumerate() {
-                planes[c * plan + i] = (f32::from(v) / 255.0 - 0.5) / 0.5;
-            }
-        }
+        // against the [0,1] scale (PaddleOCR rec defaults). Resampled
+        // straight from the RGB source: no per-channel u8 copy and no
+        // resized u8 buffer (the old path held both alongside `planes`).
+        let planes = rgb_to_chw_bgr(rgb, w, h, input_w, input_h)?;
         let outputs = self
             .session
             .run(ort::inputs![
@@ -246,7 +240,10 @@ impl PaddleOcrRec {
             ));
         }
         // seq-major export ([seq, 1, classes]): repack time-major.
-        let mut repack = Vec::with_capacity(expected);
+        let mut repack: Vec<f32> = Vec::new();
+        repack
+            .try_reserve_exact(expected)
+            .map_err(|e| OcrError::ResourceLimit(format!("rec repack {expected}: {e}")))?;
         for t in 0..time_steps {
             repack.extend_from_slice(&data[t * num_classes..(t + 1) * num_classes]);
         }
@@ -259,12 +256,108 @@ impl PaddleOcrRec {
     }
 }
 
+/// Fallible zeroed f32 buffer. `vec![0f32; n]` aborts the whole process on
+/// allocation failure (the 2026-11-23 crash ended in exactly that abort);
+/// every large model-side buffer reserves explicitly so a tight commit
+/// budget becomes a retryable `ResourceLimit` instead.
+fn try_zeroed_f32(len: usize) -> OcrResult<Vec<f32>> {
+    let mut out: Vec<f32> = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|e| OcrError::ResourceLimit(format!("f32 buffer {len}: {e}")))?;
+    out.resize(len, 0.0);
+    Ok(out)
+}
+
+/// Fallible zeroed u8 buffer (same abort argument as [`try_zeroed_f32`]).
+fn try_zeroed_u8(len: usize) -> OcrResult<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|e| OcrError::ResourceLimit(format!("u8 buffer {len}: {e}")))?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
+/// Resamples an RGB8 frame into three normalized CHW f32 planes in the
+/// checkpoint's BGR order (plane 0=B, 1=G, 2=R).
+///
+/// Half-pixel bilinear with round-half-away, bit-identical to the previous
+/// `extract channel -> resize_channel -> normalize` path: it rounds the
+/// resampled value to u8 *before* normalizing, so the model sees exactly
+/// the same inputs. The one structural difference is that the per-channel
+/// u8 copy and the resized u8 buffer never exist: the source frame stays
+/// the only full-image buffer in the lane.
+fn rgb_to_chw_bgr(
+    rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> OcrResult<Vec<f32>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return Err(OcrError::Input("zero-sized resample".to_owned()));
+    }
+    let src_len = src_w
+        .checked_mul(src_h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| OcrError::Input("source size overflow".to_owned()))?;
+    if rgb.len() < src_len {
+        return Err(OcrError::Input(format!(
+            "rgb buffer {} does not match {src_w}x{src_h}x3",
+            rgb.len()
+        )));
+    }
+    let plan = dst_w
+        .checked_mul(dst_h)
+        .ok_or_else(|| OcrError::Input("resample target overflow".to_owned()))?;
+    let total = plan
+        .checked_mul(3)
+        .ok_or_else(|| OcrError::Input("resample plane overflow".to_owned()))?;
+    let mut planes = try_zeroed_f32(total)?;
+    let max_x = (src_w - 1) as f32;
+    let max_y = (src_h - 1) as f32;
+    let x_factor = src_w as f32 / dst_w as f32;
+    let y_factor = src_h as f32 / dst_h as f32;
+    for dy in 0..dst_h {
+        let src_y = ((dy as f32 + 0.5) * y_factor - 0.5).clamp(0.0, max_y);
+        let y0 = src_y.floor() as usize;
+        let y1 = (y0 + 1).min(src_h - 1);
+        let fy = src_y - src_y.floor();
+        let row0 = y0 * src_w;
+        let row1 = y1 * src_w;
+        for dx in 0..dst_w {
+            let src_x = ((dx as f32 + 0.5) * x_factor - 0.5).clamp(0.0, max_x);
+            let x0 = src_x.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let fx = src_x - src_x.floor();
+            let dst_i = dy * dst_w + dx;
+            for c in 0..3 {
+                // plane 0=B, 1=G, 2=R; the RGB source index orbits 2-c.
+                let src_c = 2 - c;
+                let p00 = f32::from(rgb[(row0 + x0) * 3 + src_c]);
+                let p01 = f32::from(rgb[(row0 + x1) * 3 + src_c]);
+                let p10 = f32::from(rgb[(row1 + x0) * 3 + src_c]);
+                let p11 = f32::from(rgb[(row1 + x1) * 3 + src_c]);
+                let top = p00 * (1.0 - fx) + p01 * fx;
+                let bottom = p10 * (1.0 - fx) + p11 * fx;
+                let v = top * (1.0 - fy) + bottom * fy;
+                // round-half-away like cv2 saturate_cast on float->u8,
+                // then normalize — same order as the legacy path.
+                let q = (v + 0.5) as u8;
+                planes[c * plan + dst_i] = (f32::from(q) / 255.0 - 0.5) / 0.5;
+            }
+        }
+    }
+    Ok(planes)
+}
+
 /// Bilinear resize identical to cv2.resize INTER_LINEAR (half-pixel
 /// center mapping). The Python reference pipeline resizes with this;
 /// matching it pixel-exactly keeps det/cls/rec logits in the learned
 /// domain instead of a hand-rolled sampling error. Upscale and downscale
 /// share one path. Round-half-away matches cv2's saturate_cast. Pure
-/// logic: unit-tested below.
+/// logic: unit-tested below; production lanes resample straight into
+/// the normalized f32 planes via [`rgb_to_chw_bgr`].
+#[cfg(test)]
 fn resize_channel(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
     let mut dst = vec![0u8; dst_w * dst_h];
     let max_x = (src_w - 1) as f32;
@@ -409,11 +502,23 @@ mod tests {
 
     #[test]
     fn det_input_dims_caps_long_side() {
-        // 4000x3000 → long 4000>2000 → scale 0.5 → dims rounded to /32
+        // 4000x3000 → long 4000 > DET_MAX_SIDE(1280) → scale 0.32 → dims
+        // rounded up to /32; the long edge lands exactly on the cap.
         let (ih, iw, scale) = det_input_dims(3000, 4000);
-        assert_eq!(ih, 1504);
-        assert_eq!(iw, 2016);
-        assert!((scale - 0.5).abs() < 1e-4);
+        assert_eq!(ih, 960);
+        assert_eq!(iw, 1280);
+        assert!((scale - 0.32).abs() < 1e-4);
+    }
+
+    #[test]
+    fn det_input_dims_never_exceeds_the_cap_around_the_boundary() {
+        // Boundary -1 / boundary / boundary +1 on the long edge: the
+        // /32 round-up must still respect the 32-aligned cap.
+        for long in [DET_MAX_SIDE - 1, DET_MAX_SIDE, DET_MAX_SIDE + 1] {
+            let (ih, iw, _) = det_input_dims(long, DET_MAX_SIDE);
+            assert!(ih <= DET_MAX_SIDE, "ih {ih} > cap for long {long}");
+            assert!(iw <= DET_MAX_SIDE, "iw {iw} > cap for long {long}");
+        }
     }
 
     #[test]
@@ -549,7 +654,13 @@ mod tests {
 
 /// DBNet det params (RapidOCR / PP-OCRv4 det defaults, config-verified).
 pub const DET_LIMIT_SHORT_SIDE: usize = 736;
-pub const DET_MAX_SIDE: usize = 2000;
+/// Largest det input side. The reference default is 960 ("max"); this lane
+/// used 2000 until 2026-11-23, which made the det first conv plan
+/// (32 x 1008 x 752 f32 = 97 MiB) plus ORT's NCHWc reorder copies the
+/// single largest transient in the daemon and the direct driver of the
+/// commit-exhaustion crash. 1280 keeps ~1.8x the reference area while
+/// bounding that plan to 32 x 640 x 480 f32 = 39 MiB.
+pub const DET_MAX_SIDE: usize = 1280;
 pub const DET_THRESH: f32 = 0.3;
 pub const DET_BOX_THRESH: f32 = 0.5;
 pub const DET_MAX_CANDIDATES: usize = 1000;
@@ -755,19 +866,7 @@ impl PaddleOcrDet {
             )));
         }
         let (ih, iw, _scale) = det_input_dims(h, w);
-        let plan = ih
-            .checked_mul(iw)
-            .ok_or_else(|| OcrError::Input("image too large".to_owned()))?;
-        let mut planes = vec![0f32; 3 * plan];
-        for c in 0..3 {
-            let src_off = 2 - c;
-            let mut src_c = Vec::with_capacity(h * w);
-            src_c.extend(rgb.iter().skip(src_off).step_by(3).copied());
-            let resized = resize_channel(&src_c, w, h, iw, ih);
-            for (i, &v) in resized.iter().enumerate() {
-                planes[c * plan + i] = (f32::from(v) / 255.0 - 0.5) / 0.5;
-            }
-        }
+        let planes = rgb_to_chw_bgr(rgb, w, h, iw, ih)?;
         let outputs = self
             .session
             .run(ort::inputs![
@@ -931,19 +1030,7 @@ impl PaddleOcrCls {
         }
         let ratio = w as f32 / h as f32;
         let input_w = ((CLS_INPUT_H as f32 * ratio).ceil() as usize).clamp(1, CLS_INPUT_W_MAX);
-        let plan = input_w
-            .checked_mul(CLS_INPUT_H)
-            .ok_or_else(|| OcrError::Input("cls crop too large".to_owned()))?;
-        let mut planes = vec![0f32; 3 * plan];
-        for c in 0..3 {
-            let src_off = 2 - c;
-            let mut src_c = Vec::with_capacity(h * w);
-            src_c.extend(rgb.iter().skip(src_off).step_by(3).copied());
-            let resized = resize_channel(&src_c, w, h, input_w, CLS_INPUT_H);
-            for (i, &v) in resized.iter().enumerate() {
-                planes[c * plan + i] = (f32::from(v) / 255.0 - 0.5) / 0.5;
-            }
-        }
+        let planes = rgb_to_chw_bgr(rgb, w, h, input_w, CLS_INPUT_H)?;
         let outputs = self
             .session
             .run(ort::inputs![
@@ -1171,7 +1258,11 @@ pub fn warp_quad_bicubic(
     rw: usize,
     rh: usize,
 ) -> OcrResult<Vec<u8>> {
-    if src.len() != src_w * src_h * 3 {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| OcrError::Input("warp source overflow".to_owned()))?;
+    if src.len() != expected_src {
         return Err(OcrError::Input(format!(
             "warp source {} does not match {src_w}x{src_h}x3",
             src.len()
@@ -1179,7 +1270,11 @@ pub fn warp_quad_bicubic(
     }
     let inv = perspective_inverse(poly, rw, rh)
         .ok_or_else(|| OcrError::Input("degenerate quadrilateral".to_owned()))?;
-    let mut dst = vec![0u8; rw * rh * 3];
+    let dst_len = rw
+        .checked_mul(rh)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| OcrError::Input("warp target overflow".to_owned()))?;
+    let mut dst = try_zeroed_u8(dst_len)?;
     let max_x = (src_w - 1) as f32;
     let max_y = (src_h - 1) as f32;
     // 16-tap neighborhood indices cached per dst pixel (same 4 rows and
@@ -1316,7 +1411,10 @@ impl PaddleOcr {
             // keeps the per-photo budget bounded; det/crop state stays
             // untouched (rollback-safe).
             if line.conf < 0.6 {
-                let mut rotated = crop.clone();
+                // Fallible clone: the rescue path must not abort on a tight
+                // commit budget (see `try_zeroed_u8`).
+                let mut rotated = try_zeroed_u8(crop.len())?;
+                rotated.copy_from_slice(&crop);
                 rotate180_rgb(&mut rotated, bw, bh);
                 let alt_flip = self.rec.recognize(bh, bw, &rotated)?;
                 if alt_flip.conf > line.conf {
@@ -1332,7 +1430,14 @@ impl PaddleOcr {
                     if bx < bx1 && by < by1 {
                         let bwx = bx1 - bx;
                         let bhx = by1 - by;
-                        let mut abb = Vec::with_capacity(bwx * bhx * 3);
+                        let abb_len = bwx
+                            .checked_mul(bhx)
+                            .and_then(|px| px.checked_mul(3))
+                            .ok_or_else(|| OcrError::Input("abb crop overflow".to_owned()))?;
+                        let mut abb: Vec<u8> = Vec::new();
+                        abb.try_reserve_exact(abb_len).map_err(|e| {
+                            OcrError::ResourceLimit(format!("abb buffer {abb_len}: {e}"))
+                        })?;
                         for y in by..by1 {
                             let row = &rgb[y * w * 3 + bx * 3..y * w * 3 + bx1 * 3];
                             abb.extend_from_slice(row);

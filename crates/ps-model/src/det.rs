@@ -20,9 +20,6 @@
 
 use std::path::Path;
 
-use image::RgbImage;
-use image::imageops::FilterType;
-
 use crate::{ModelError, ModelResult, build_session_from};
 
 /// Fixed graph input side (PicoDet-S-416 was exported at 416).
@@ -501,6 +498,12 @@ impl PicoDet {
     /// Pure preproc: squash-resize + normalize into CHW f32 layout, plus
     /// scale_factor = [416/H, 416/W] (the graph divides to restore pixel
     /// space; bench-verified semantics, ADR-MODEL-005 §4c).
+    ///
+    /// The decoded plane is sampled in place from the borrowed `rgb` slice
+    /// ([`crate::resample::rgb_catmullrom_crop_chw`], the same Catmull-Rom
+    /// math as before); no full-plane `to_vec()` and no aspect-ratio-sized
+    /// resize grid exist. Live scratch = one `src_w * 4` f32 row plus the
+    /// fixed 416·416·3 f32 destination, both reserved fallibly.
     pub(crate) fn preprocess(
         w: u32,
         h: u32,
@@ -520,20 +523,31 @@ impl PicoDet {
                 rgb.len()
             )));
         }
-        let img = RgbImage::from_raw(w, h, rgb[..pixels].to_vec())
-            .ok_or_else(|| ModelError::Corrupt("photo frame geometry".into()))?;
-        let squashed =
-            image::imageops::resize(&img, side as u32, side as u32, FilterType::CatmullRom);
-        let mut chw = vec![0f32; 3 * side * side];
-        // /255 + ImageNet mean/std; RGB already (no BGR swap — the official
-        // PaddleDetection preprocess feeds the model RGB).
-        for (px, e) in squashed.pixels().enumerate() {
-            let [r, g, b] = e.0;
-            chw[px] = (f32::from(r) / 255.0 - 0.485) / 0.229;
-            let plane = side * side;
-            chw[plane + px] = (f32::from(g) / 255.0 - 0.456) / 0.224;
-            chw[2 * plane + px] = (f32::from(b) / 255.0 - 0.406) / 0.225;
-        }
+        let side_u32 = u32::try_from(side)
+            .ok()
+            .filter(|s| *s > 0)
+            .ok_or_else(|| ModelError::Unsupported(format!("det side {side} unsupported")))?;
+        let plan = crate::resample::ResamplePlan {
+            dst_w: side_u32,
+            dst_h: side_u32,
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: side_u32,
+            crop_h: side_u32,
+            // /255 + ImageNet mean/std; RGB order (the official
+            // PaddleDetection preprocess feeds the model RGB).
+            mean: [0.485, 0.456, 0.406],
+            std: [0.229, 0.224, 0.225],
+        };
+        let chw =
+            crate::resample::rgb_catmullrom_crop_chw(&rgb[..pixels], w, h, &plan).map_err(|e| {
+                match e {
+                    crate::resample::ResampleError::Input(m) => ModelError::Unsupported(m),
+                    crate::resample::ResampleError::ResourceLimit(m) => {
+                        ModelError::ResourceLimit(m)
+                    }
+                }
+            })?;
         let sf = [side as f32 / h as f32, side as f32 / w as f32];
         Ok((chw, sf))
     }
