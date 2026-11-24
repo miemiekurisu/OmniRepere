@@ -96,6 +96,8 @@
 | KI-2026-11-22-01 | `ps stop` 返回成功但三进程未在 40 秒内退出，停止语义不可靠 | P2 | 已记录（未修改；修复方向与验收见同节） |
 | KI-2026-11-24-01 | 模型下载页交互不合格（未内置 ModelScope/HF 基础地址与按钮即进度条） | P1 | 已记录（按用户指示本轮仅记录，暂不实现） |
 | KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标 |
+| KI-2026-11-25-01 | `ps-exec` 的 Linux 测试构建无法编译，§5.3 跨平台覆盖率门在该 crate 上无法执行 | P1 | 已修复（2026-11-25，`imp::{niceness, classify_niceness}` 改 `pub(super)` + 测试显式导入） |
+| KI-2026-11-25-02 | worker panic 后 pool slot 永不归还，池容量单向缩小直至 heavy 队列再也起不了 worker | P1 | 已修复（2026-11-25，`SlotLease` drop 归还 + 真实 panic 回归测试） |
 
 ---
 
@@ -4936,3 +4938,63 @@ scan expected_total=141280 skipped_total=144
 - 测量命令：`cargo xtask coverage`（手工等价展开见 UAT 报告 §3.1；`--test-threads=4` 必须，默认 16 会触发
   `timed_test!` 看门狗 `abort()`，非产品缺陷）
 - 关联：`documents/UAT/2026-11-24/UAT_E5_Threshold_E2E_Coverage_2026-11-24.md` §3.1（命令）与 §3.2–3.7（明细表）
+- 进度（2026-11-25）：`ps-exec` 31 行未覆盖队列已按 §3.3 逐条闭合（governor 电源/几何/Shell 三张决策表 + pool 账本 + spawn 失败与 panic 路径，
+  `crates/ps-exec/src/governor.rs`），同批顺带修掉 KI-2026-11-25-01 / KI-2026-11-25-02 两个真实缺陷；
+  全量 lcov 复算与 `min-lines` 抬高留到下一批（`ps-engine-state` 56）一起做，避免中途重复 instrument 构建。
+
+---
+
+## KI-2026-11-25-01 — `ps-exec` 的 Linux 测试构建无法编译（跨平台覆盖率门无法执行）
+
+- 严重性：P1（AGENTS.md §5.3 要求 Windows/Linux/macOS 各自真实执行 `cfg` 代码；测试构建编译不过，等于该 crate 的
+  Linux 覆盖率、Linux 单测在 CI 上**从来无法运行**，而不是"覆盖率低"）
+- 发现时间：2026-11-25 01:40 CST
+- 状态：**已修复（2026-11-25）**
+- 现象：`cargo check -p ps-exec --tests --target x86_64-unknown-linux-gnu` 报 6 个 `E0425`
+  （`cannot find function classify_niceness / niceness in this scope`）。
+- 证据：`crates/ps-exec/src/priority.rs:211`、`:224` 两个函数定义在 `#[cfg(not(target_os = "windows"))] mod imp`
+  内且为私有；`crates/ps-exec/src/priority.rs:318-334` 的 `#[cfg(not(target_os = "windows"))]` 测试通过
+  `use super::*` 引不到 `imp` 内部符号。Windows 侧同类符号（`governor.rs` 的
+  `imp::read_on_battery_from` 等）本来就是 `pub(super)` + 测试里 `use super::imp::…`，所以只在 Linux/macOS 断。
+- 根因：unix 分支的纯函数可见性漏写，且该 crate 的 Linux 测试构建没有进入本地默认验证命令（此前只跑
+  `cargo check -p ps-exec`，lib 能过、tests 不过）。
+- 影响：`niceness` / `classify_niceness` 的 8 条断言（含 `±19`、`4`、`1` 三个边界桶判据）在 Linux/macOS 上
+  从未执行过；§5.3 的三平台覆盖承诺对 `ps-exec` 不成立。
+- 修复：两个函数改 `pub(super)`，测试内 `use super::imp::{classify_niceness, niceness};`（与 `governor.rs` 既有写法一致）。
+- 验收：`cargo check -p ps-exec --tests --target x86_64-unknown-linux-gnu` 通过；Windows 全量测试 86 passed / 0 failed。
+- 遗留：本机无 `x86_64-apple-darwin` target，macOS 侧只能做到"同一份平台中立代码在 Linux 交叉检查通过"，
+  真实 macOS 执行仍须在 CI 上补（非本条修复范围）。
+- 后续动作：把 `cargo check -p <crate> --tests --target x86_64-unknown-linux-gnu` 纳入每个 crate 的完成检查，
+  否则同类"只断在非默认 target"的问题还会再出现。
+
+---
+
+## KI-2026-11-25-02 — worker panic 后 pool slot 永不归还，池容量单向缩小
+
+- 严重性：P1（长驻后台进程的池容量单向衰减；Maintenance/Model cap 只有 1，一次 panic 就让该池**永久**起不了 worker，
+  直接表现为"索引/深度分析再也不动"，而且没有任何日志说明原因）
+- 发现时间：2026-11-25 01:20 CST（闭合 `ps-exec` 未覆盖行时逐行审计发现）
+- 状态：**已修复（2026-11-25）**
+- 现象/根因：修复前 `crates/ps-exec/src/governor.rs` 的 `spawn_background` 在**新线程体内**、
+  `job()` **之后**才执行 `slot.fetch_sub(1, Ordering::SeqCst)`。Rust 的 panic 会沿闭包展开，
+  `job()` 之后的语句不执行 ⇒ 账本被永久记着一次。`live_workers(pool)` 从此永远 ≥1，
+  而 `max_workers(Maintenance/Model) == 1`，于是该池后续每次 `reserve` 都在 cap 处被拒。
+- 触发面：任何 background job 的 panic 都会触发 —— parser 遇到畸形媒体、`ps-media` 的 FFI 包装、
+  `ps-model` 的工件读取，都属于 AGENTS.md §30"外部输入错误应为 `Result`"里仍可能漏网的真实路径。
+- 证据（修复前）：该释放语句位于 `job()` 之后；无任何测试覆盖 panic 路径（未覆盖行 1058-1059 即 spawn 失败分支，
+  panic 分支根本没有测试）。
+- 修复：
+  - 引入 `struct SlotLease(&'static AtomicUsize)` + `Drop { fetch_sub }`，归还语义改由所有权系统保证：
+    正常返回、panic 展开、线程创建失败三条路径都只归还一次；
+  - `reserve_slot(pool)` 只做 CAS 预约（Query 池仍然直接拒绝），`spawn_background` 变为
+    `spawn_background_on(&ThreadSpawner, …)` 的一行委托；
+  - 租约随闭包进入新线程，线程创建被抽成 `trait Spawner`：`Err` 路径下 Box 被就地 drop，
+    原先不可测的 `Err(_) => { fetch_sub; None }` 分支变成 drop 的自然结果。
+- 验收：新增 `a_panicking_job_still_releases_its_slot`（真 panic → `join().is_err()` → 账本回 0 → 池仍可再用）、
+  `an_os_refused_thread_returns_the_reservation`（注入 `os error 8` 的假 spawner → 返回 `None` 且账本为 0）、
+  `reservation_is_refused_at_the_cap_and_reusable_after_drop`（cap 下/等于/释放后三态，§25）。
+- 已知权衡：`Spawner` 为模块私有 trait，仅一个生产实现 + 一个测试实现；契约要求实现在返回 `Err` 时
+  必须丢弃传入的 `Box`（std `Builder::spawn` 即如此）。若将来新增实现想"退回闭包"，须改为
+  `Result<JoinHandle, (io::Error, Box<…>)>` 才能在类型层面禁止误扣。
+
+---

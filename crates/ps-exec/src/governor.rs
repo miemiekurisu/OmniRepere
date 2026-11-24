@@ -532,8 +532,6 @@ mod imp {
     /// windows-sys 0.60 SYSTEM_POWER_STATUS.
     pub fn read_on_battery() -> Option<bool> {
         use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-        const AC_ONLINE: u8 = 1;
-        const NO_BATTERY: u8 = 128;
         let mut status = SYSTEM_POWER_STATUS {
             ACLineStatus: 0,
             BatteryFlag: 0,
@@ -545,13 +543,27 @@ mod imp {
         // SAFETY: plain FFI with one out-parameter; MSDN contract is a
         // valid SYSTEM_POWER_STATUS pointer.
         let ok = unsafe { GetSystemPowerStatus(&mut status) };
-        if ok == 0 {
+        battery_state_from(ok != 0, status.BatteryFlag, status.ACLineStatus)
+    }
+
+    /// Pure power-status mapping: `ok` is the Win32 success flag, the two
+    /// bytes come straight out of `SYSTEM_POWER_STATUS`. A failed call and
+    /// `NO_BATTERY` (a desktop with no battery at all) are both genuinely
+    /// unknown; everything else answers "running on battery?".
+    pub(super) const fn battery_state_from(
+        ok: bool,
+        battery_flag: u8,
+        ac_line: u8,
+    ) -> Option<bool> {
+        const AC_ONLINE: u8 = 1;
+        const NO_BATTERY: u8 = 128;
+        if !ok {
             return None;
         }
-        if status.BatteryFlag == NO_BATTERY {
+        if battery_flag == NO_BATTERY {
             return None;
         }
-        Some(status.ACLineStatus != AC_ONLINE)
+        Some(ac_line != AC_ONLINE)
     }
 
     /// Available physical memory in bytes via GlobalMemoryStatusEx.
@@ -821,6 +833,33 @@ mod fullscreen_imp {
         QUNS_RUNNING_D3D_FULL_SCREEN,
     };
 
+    /// Full decision table for the foreground probe. Every branch that used
+    /// to be an early `return` inside the `unsafe` block is an argument here,
+    /// so the whole probe is testable without a desktop.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) const fn geometry_answer(
+        has_foreground: bool,
+        is_shell: bool,
+        rect_ok: bool,
+        monitor_ok: bool,
+        window: windows_sys::Win32::Foundation::RECT,
+        monitor: windows_sys::Win32::Foundation::RECT,
+        style: isize,
+    ) -> Option<bool> {
+        if !has_foreground {
+            return None;
+        }
+        if is_shell {
+            // The foreground window is the desktop itself: nothing is
+            // covering the screen, so nobody is busy.
+            return Some(false);
+        }
+        if !rect_ok || !monitor_ok {
+            return None;
+        }
+        Some(borderless_fullscreen(window, monitor, style))
+    }
+
     pub(super) const fn borderless_fullscreen(
         window: windows_sys::Win32::Foundation::RECT,
         monitor: windows_sys::Win32::Foundation::RECT,
@@ -863,27 +902,20 @@ mod fullscreen_imp {
         // SAFETY: every call below is a synchronous User32/Gdi32 call against
         // the desktop of the calling thread; each output pointer is a live
         // stack allocation for the duration of its own call; no handle is
-        // acquired, stored or released here.
+        // acquired, stored or released here. Each call is gated on the
+        // previous answer, so an absent or already-explained window never
+        // costs extra syscalls.
         unsafe {
             let hwnd: HWND = GetForegroundWindow();
-            if hwnd.is_null() {
-                return None;
-            }
-            if hwnd == GetShellWindow() {
-                // The foreground window is the desktop itself: nothing is
-                // covering the screen, so nobody is busy.
-                return Some(false);
-            }
+            let has_foreground = !hwnd.is_null();
+            let is_shell = has_foreground && hwnd == GetShellWindow();
             let mut window_rect = RECT {
                 left: 0,
                 top: 0,
                 right: 0,
                 bottom: 0,
             };
-            if GetWindowRect(hwnd, &mut window_rect) == 0 {
-                return None;
-            }
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let rect_ok = has_foreground && !is_shell && GetWindowRect(hwnd, &mut window_rect) != 0;
             let mut monitor_info = MONITORINFO {
                 cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
                 rcMonitor: RECT {
@@ -900,16 +932,37 @@ mod fullscreen_imp {
                 },
                 dwFlags: 0,
             };
-            if GetMonitorInfoW(monitor, &mut monitor_info) == 0 {
-                return None;
-            }
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            Some(borderless_fullscreen(
+            let monitor_ok = rect_ok && {
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                GetMonitorInfoW(monitor, &mut monitor_info) != 0
+            };
+            let style = if monitor_ok {
+                GetWindowLongPtrW(hwnd, GWL_STYLE)
+            } else {
+                0
+            };
+            geometry_answer(
+                has_foreground,
+                is_shell,
+                rect_ok,
+                monitor_ok,
                 window_rect,
                 monitor_info.rcMonitor,
                 style,
-            ))
+            )
         }
+    }
+
+    /// Pure Shell mapping: a failed HRESULT leaves the console state
+    /// genuinely unknown, otherwise the notification state is the answer.
+    pub(super) const fn notification_from(
+        hr: i32,
+        state: QUERY_USER_NOTIFICATION_STATE,
+    ) -> Option<bool> {
+        if hr != 0 {
+            return None;
+        }
+        Some(state_is_uninterruptible(state))
     }
 
     /// What the Shell itself reports about the console user. `None` means
@@ -923,10 +976,8 @@ mod fullscreen_imp {
         let mut state: QUERY_USER_NOTIFICATION_STATE = QUNS_ACCEPTS_NOTIFICATIONS;
         // SAFETY: `state` is a valid stack allocation that outlives the
         // synchronous call, which writes exactly one enum value into it.
-        if unsafe { SHQueryUserNotificationState(&mut state) } != 0 {
-            return None;
-        }
-        Some(state_is_uninterruptible(state))
+        let hr = unsafe { SHQueryUserNotificationState(&mut state) };
+        notification_from(hr, state)
     }
 
     /// Shell truth first; the geometry probe only fills in a silent Shell.
@@ -1014,19 +1065,45 @@ pub fn live_workers(pool: Pool) -> usize {
     pool_slot(pool).load(Ordering::SeqCst)
 }
 
-/// Spawns one background worker on `pool` (§49.3): refuses (`None`) when
-/// the pool is at its hard cap, runs `job` on a thread named
-/// `ps-{pool}-{name}`, and applies the AUXILIARY OS priority from §49.4
-/// inside the new thread (Linux nice / Windows below-normal). The caps
-/// are the real bound; the priority knob is best-effort.
-///
-/// `Query` is refused here by construction: query work goes through
-/// `ps_search::QueryCoordinator`, never this path (QueryPool is never
-/// borrowed by background tasks).
-pub fn spawn_background<F>(pool: Pool, name: &str, job: F) -> Option<std::thread::JoinHandle<()>>
-where
-    F: FnOnce() + Send + 'static,
-{
+/// One reserved background worker slot. The release lives in `Drop`, so a job
+/// that panics, a thread that fails to start and a worker that returns
+/// normally all give the slot back exactly once. Releasing after `job()`
+/// instead would leak the slot on unwind and shrink the pool forever.
+struct SlotLease(&'static AtomicUsize);
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Thread-creation seam. The ledger must be provable at the cap, on refusal
+/// and on panic without depending on the OS actually refusing to create a
+/// thread, so thread creation is the one thing behind a trait here.
+trait Spawner {
+    fn spawn(
+        &self,
+        name: String,
+        job: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<std::thread::JoinHandle<()>, std::io::Error>;
+}
+
+struct ThreadSpawner;
+
+impl Spawner for ThreadSpawner {
+    fn spawn(
+        &self,
+        name: String,
+        job: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
+        std::thread::Builder::new().name(name).spawn(job)
+    }
+}
+
+/// Reserve one worker slot on `pool`, refusing at the hard cap. `Query` has
+/// no background slots by construction: query work goes through
+/// `ps_search::QueryCoordinator`, never this path.
+fn reserve_slot(pool: Pool) -> Option<SlotLease> {
     if pool == Pool::Query {
         return None;
     }
@@ -1043,22 +1120,42 @@ where
             Err(observed) => current = observed,
         }
     }
+    Some(SlotLease(slot))
+}
+
+/// [`spawn_background`] with the thread-creation boundary injected.
+fn spawn_background_on(
+    spawner: &dyn Spawner,
+    pool: Pool,
+    name: &str,
+    job: impl FnOnce() + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    let lease = reserve_slot(pool)?;
     let thread_name = format!("ps-{pool:?}-{name}").to_lowercase();
-    let result = std::thread::Builder::new()
-        .name(thread_name)
-        .spawn(move || {
-            let _ = lower_thread_priority();
-            job();
-            slot.fetch_sub(1, Ordering::SeqCst);
-        });
-    match result {
-        Ok(handle) => Some(handle),
-        Err(_) => {
-            // Spawn failed: release the slot, surface None.
-            slot.fetch_sub(1, Ordering::SeqCst);
-            None
-        }
-    }
+    // The lease rides inside the worker: if the OS refuses the thread the box
+    // is dropped right here and `Drop` returns the reservation.
+    let worker = move || {
+        let _lease = lease;
+        let _ = lower_thread_priority();
+        job();
+    };
+    spawner.spawn(thread_name, Box::new(worker)).ok()
+}
+
+/// Spawns one background worker on `pool` (§49.3): refuses (`None`) when
+/// the pool is at its hard cap, runs `job` on a thread named
+/// `ps-{pool}-{name}`, and applies the AUXILIARY OS priority from §49.4
+/// inside the new thread (Linux nice / Windows below-normal). The caps
+/// are the real bound; the priority knob is best-effort.
+///
+/// `Query` is refused here by construction: query work goes through
+/// `ps_search::QueryCoordinator`, never this path (QueryPool is never
+/// borrowed by background tasks).
+pub fn spawn_background<F>(pool: Pool, name: &str, job: F) -> Option<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    spawn_background_on(&ThreadSpawner, pool, name, job)
 }
 
 // ---------------------------------------------------------------------------
@@ -1767,6 +1864,232 @@ mod tests {
         }
         handle.join().expect("join");
         assert_eq!(live_workers(Pool::Maintenance), 0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_power_status_maps_every_reported_shape() {
+        use super::imp::battery_state_from;
+
+        // A failed call is unknown whatever the bytes happen to say.
+        assert_eq!(battery_state_from(false, 1, 1), None);
+        assert_eq!(battery_state_from(false, 128, 0), None);
+        // A desktop with no battery has no battery answer to give.
+        assert_eq!(battery_state_from(true, 128, 0), None);
+        assert_eq!(battery_state_from(true, 128, 1), None);
+        // Otherwise ACLineStatus is the whole story; the other flag bits
+        // (low/critical battery) must not change the power source.
+        assert_eq!(battery_state_from(true, 1, 1), Some(false));
+        assert_eq!(battery_state_from(true, 1, 0), Some(true));
+        assert_eq!(battery_state_from(true, 9, 0), Some(true), "low battery");
+        // The live call must stay deterministic and must never panic.
+        assert_eq!(
+            read_on_battery(),
+            read_on_battery(),
+            "power status must be deterministic"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn geometry_probe_table_covers_every_window_shape() {
+        use super::fullscreen_imp::{borderless_fullscreen, geometry_answer};
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_POPUP};
+
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let covering = monitor;
+        let inset = RECT {
+            left: 0,
+            top: 1,
+            right: 1920,
+            bottom: 1080,
+        };
+        // No foreground window at all stays unknown, never "nobody is busy".
+        assert_eq!(
+            geometry_answer(false, false, false, false, covering, monitor, 0),
+            None
+        );
+        // The desktop owning the screen is an explicit "not busy".
+        assert_eq!(
+            geometry_answer(true, true, false, false, covering, monitor, 0),
+            Some(false)
+        );
+        // A window we cannot measure, or a monitor we cannot resolve, stays
+        // unknown rather than guessing from a zeroed rect.
+        assert_eq!(
+            geometry_answer(
+                true,
+                false,
+                false,
+                true,
+                covering,
+                monitor,
+                WS_POPUP as isize
+            ),
+            None
+        );
+        assert_eq!(
+            geometry_answer(
+                true,
+                false,
+                true,
+                false,
+                covering,
+                monitor,
+                WS_POPUP as isize
+            ),
+            None
+        );
+        // Measured: the answer is exactly the geometry rule.
+        assert_eq!(
+            geometry_answer(
+                true,
+                false,
+                true,
+                true,
+                covering,
+                monitor,
+                WS_POPUP as isize
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            geometry_answer(true, false, true, true, inset, monitor, WS_POPUP as isize),
+            Some(false)
+        );
+        // The table and the shared geometry rule must never diverge.
+        for style in [WS_POPUP as isize, WS_CAPTION as isize] {
+            assert_eq!(
+                geometry_answer(true, false, true, true, covering, monitor, style),
+                Some(borderless_fullscreen(covering, monitor, style)),
+                "probe and geometry rule diverged for style {style}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn shell_notification_answer_maps_or_stays_unknown() {
+        use super::fullscreen_imp::{notification_from, shell_uninterruptible};
+        use windows_sys::Win32::UI::Shell::{QUNS_BUSY, QUNS_NOT_PRESENT};
+
+        // Any failure HRESULT is unknown, not a misleading "nothing is busy".
+        assert_eq!(notification_from(1, QUNS_BUSY), None);
+        assert_eq!(notification_from(-2147024809, QUNS_BUSY), None);
+        assert_eq!(notification_from(i32::MIN, QUNS_NOT_PRESENT), None);
+        // S_OK defers entirely to the state mapping.
+        assert_eq!(notification_from(0, QUNS_BUSY), Some(true));
+        assert_eq!(notification_from(0, QUNS_NOT_PRESENT), Some(false));
+        // The live Shell call must stay deterministic.
+        assert_eq!(
+            shell_uninterruptible(),
+            shell_uninterruptible(),
+            "shell state must be deterministic"
+        );
+    }
+
+    #[test]
+    fn every_pool_has_its_own_ledger() {
+        let pools = [
+            Pool::Query,
+            Pool::IO,
+            Pool::Parser,
+            Pool::Model,
+            Pool::Maintenance,
+        ];
+        for (i, a) in pools.iter().enumerate() {
+            for (j, b) in pools.iter().enumerate() {
+                let same = std::ptr::eq(
+                    pool_slot(*a) as *const AtomicUsize,
+                    pool_slot(*b) as *const AtomicUsize,
+                );
+                assert_eq!(
+                    same,
+                    i == j,
+                    "{a:?} and {b:?} must not share a worker counter"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reservation_is_refused_at_the_cap_and_reusable_after_drop() {
+        let _serial = MAINT_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // Maintenance cap is 1: below, at, and after release (§25).
+        assert_eq!(live_workers(Pool::Maintenance), 0, "ledger starts empty");
+        let held = reserve_slot(Pool::Maintenance).expect("below cap");
+        assert_eq!(live_workers(Pool::Maintenance), 1);
+        assert!(
+            reserve_slot(Pool::Maintenance).is_none(),
+            "at the cap the reservation must be refused"
+        );
+        drop(held);
+        assert_eq!(live_workers(Pool::Maintenance), 0, "drop returns the slot");
+        let again = reserve_slot(Pool::Maintenance).expect("slot is reusable");
+        assert_eq!(live_workers(Pool::Maintenance), 1);
+        drop(again);
+        assert_eq!(live_workers(Pool::Maintenance), 0);
+    }
+
+    #[test]
+    fn a_panicking_job_still_releases_its_slot() {
+        let _serial = MAINT_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let handle = spawn_background(Pool::Maintenance, "fault", || {
+            panic!("simulated worker fault")
+        })
+        .expect("first maintenance worker");
+        assert!(handle.join().is_err(), "the job must really panic");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while live_workers(Pool::Maintenance) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "slot leaked after a panicking job"
+            );
+            std::thread::yield_now();
+        }
+        // Regression: releasing the slot after job() meant a panic kept the
+        // ledger charged forever, permanently shrinking the pool until the
+        // heavy queue could never start a worker again.
+        let after = spawn_background(Pool::Maintenance, "after-fault", || {})
+            .expect("the pool must survive a worker panic");
+        after.join().expect("clean worker");
+        assert_eq!(live_workers(Pool::Maintenance), 0);
+    }
+
+    #[test]
+    fn an_os_refused_thread_returns_the_reservation() {
+        struct Refusing;
+        impl Spawner for Refusing {
+            fn spawn(
+                &self,
+                _name: String,
+                _job: Box<dyn FnOnce() + Send + 'static>,
+            ) -> Result<std::thread::JoinHandle<()>, std::io::Error> {
+                Err(std::io::Error::from_raw_os_error(8))
+            }
+        }
+        let _serial = MAINT_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        assert!(
+            spawn_background_on(&Refusing, Pool::Maintenance, "refused", || {}).is_none(),
+            "a refused thread surfaces None"
+        );
+        assert_eq!(
+            live_workers(Pool::Maintenance),
+            0,
+            "a refused spawn must return the slot"
+        );
     }
 
     #[test]

@@ -208,7 +208,7 @@ mod imp {
     /// the way *up*, which is why AboveNormal is the only negative rung and
     /// why the interactive planes stay at 0 by default.
     #[must_use]
-    fn niceness(priority: ProcessPriority) -> i32 {
+    pub(super) fn niceness(priority: ProcessPriority) -> i32 {
         match priority {
             ProcessPriority::Background => 10,
             ProcessPriority::BelowNormal => 5,
@@ -221,7 +221,7 @@ mod imp {
     /// `current` agree for the four rung values and a hand-reniced process
     /// still lands on the nearest rung instead of `None`.
     #[must_use]
-    fn classify_niceness(value: i32) -> ProcessPriority {
+    pub(super) fn classify_niceness(value: i32) -> ProcessPriority {
         if value >= 8 {
             ProcessPriority::Background
         } else if value >= 3 {
@@ -318,6 +318,8 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn niceness_round_trips_through_the_classifier() {
+        use super::imp::{classify_niceness, niceness};
+
         for priority in [
             ProcessPriority::Background,
             ProcessPriority::BelowNormal,
