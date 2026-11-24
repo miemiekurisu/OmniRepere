@@ -8,7 +8,7 @@
 //! fixed-size digests/metrics.
 
 use image::imageops::{FilterType, resize, thumbnail};
-use image::{DynamicImage, GrayImage, ImageFormat, RgbImage};
+use image::{ColorType, DynamicImage, GrayImage, ImageDecoder, ImageFormat, RgbImage};
 
 /// Refuse decoded planes above this pixel count — the decode budget is one
 /// sequential RGB plane per upsert, sized from a validated header only.
@@ -23,14 +23,100 @@ use image::{DynamicImage, GrayImage, ImageFormat, RgbImage};
 /// Peak transient working set per decoded photo, worst case (PNG RGBA8 keeps
 /// the RGBA plane while building the RGB plane): 24M x 7 B ≈ 168 MiB. The
 /// JPEG RGB8 path is a single ≈72 MiB plane because the caller consumes the
-/// decoded `DynamicImage` with `into_rgb8`. Photos decode one at a time in the
-/// photo lane, so this is a per-upsert ceiling, not a steady-state cost.
+/// decode hands its buffer to [`RgbImage`] directly (move, not clone). Photos
+/// decode one at a time in the photo lane, so this is a per-upsert ceiling, not
+/// a steady-state cost; [`PHOTO_DECODE_WORST_BYTES_PER_PIXEL`] carries the
+/// larger progressive-JPEG figure the admission check budgets for.
 /// Files above the cap keep header-grade metadata and are counted in
 /// `photo_decode_refused`.
 pub const PHOTO_DECODE_MAX_PIXELS: u64 = 24_000_000;
 /// Refuse header dimensions above these on either axis. Checked before any
 /// width*height math, so pathological aspect ratios never reach the product.
 pub const PHOTO_DECODE_MAX_AXIS: u32 = 8_192;
+
+/// Hard cap on the encoded size of a JPEG handed to the decoder.
+///
+/// `image` 0.25's `JpegDecoder::new` reads the **entire** encoded stream into
+/// a `Vec` with an infallible `read_to_end` before any header is available,
+/// and `image::Limits` does not cover that buffer. That made the encoded file
+/// the one allocation in this lane that grew with untrusted file size and
+/// could abort the process (`handle_alloc_error`) instead of deferring.
+/// Refusing above this cap bounds it; the PNG decoder streams and needs no
+/// encoded cap. 64 MiB matches `CONTENT_MAX_FILE_BYTES_CEILING` in the engine
+/// and is several times the largest realistic 24 MP JPEG.
+pub const PHOTO_DECODE_MAX_JPEG_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Worst-case transient bytes per decoded pixel, the ceiling
+/// [`decode_admission`] proves against the OS commit headroom. The terms are
+/// the decoder's own output and scratch plus the RGB plane this crate builds:
+///
+/// * PNG RGBA16: 8 B/px decoded plane + 3 B/px RGB target = 11;
+/// * progressive JPEG (SOF2): 3 B/px output + the decoder's progressive
+///   coefficient planes, which `zune-jpeg` sizes at 2 B/px per component
+///   (6 B/px for 4:4:4 RGB) + the 3 B/px RGB target = 12.
+///
+/// 11 counted only the plane pair. The progressive-JPEG scratch is real memory
+/// the decoder allocates *before* it writes pixels, so 11 under-reserved
+/// exactly the format that allocates the most. 12 is the honest bound and only
+/// raises the admission requirement.
+pub const PHOTO_DECODE_WORST_BYTES_PER_PIXEL: u64 = 12;
+/// Decoder-side buffering that is not proportional to the pixel count
+/// (zlib window, row buffers, the encoded file held by the JPEG decoder).
+pub const PHOTO_DECODE_FIXED_OVERHEAD: u64 = 8 * 1024 * 1024;
+/// Commit headroom that must remain untouched after a decode's predicted need.
+/// This is the buffer against the check-to-allocation race (another process
+/// committing memory in between); it is not slack the decode may consume.
+pub const PHOTO_DECODE_COMMIT_RESERVE: u64 = 512 * 1024 * 1024;
+
+/// Result of asking whether one decode may start right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeAdmission {
+    /// Enough commit headroom. `max_alloc` is the hard decoder ceiling passed
+    /// to [`image::Limits`], so the decode itself refuses to grow past the
+    /// budget that was proven available.
+    Run { max_alloc: u64 },
+    /// The system cannot commit this decode right now. This is a *deferral*:
+    /// the file keeps its header-grade metadata and must be retried later, it
+    /// is never counted as corrupt or as exceeding the policy caps.
+    ResourceLimit { need: u64, available: u64 },
+}
+
+/// Pure admission check: predicted transient bytes for one decode versus the
+/// commit headroom the OS reports. `None` (platform cannot answer) admits the
+/// decode, because an unknown signal must not silently disable a lane; the
+/// image crate's own `max_alloc` ceiling still applies.
+#[must_use]
+pub fn decode_admission(
+    header: PhotoHeader,
+    encoded_bytes: u64,
+    commit_available: Option<u64>,
+) -> DecodeAdmission {
+    let pixels = u64::from(header.width).saturating_mul(u64::from(header.height));
+    let planes = pixels.saturating_mul(PHOTO_DECODE_WORST_BYTES_PER_PIXEL);
+    let need = planes
+        .saturating_add(encoded_bytes)
+        .saturating_add(PHOTO_DECODE_FIXED_OVERHEAD);
+    let Some(available) = commit_available else {
+        return DecodeAdmission::Run { max_alloc: need };
+    };
+    if available < need.saturating_add(PHOTO_DECODE_COMMIT_RESERVE) {
+        return DecodeAdmission::ResourceLimit { need, available };
+    }
+    DecodeAdmission::Run { max_alloc: need }
+}
+
+/// Encoded file length, or 0 when the metadata call fails (the admission then
+/// errs small by one file size; the pixel term dominates it).
+fn encoded_len(path: &std::path::Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// True when the payload is a JPEG above [`PHOTO_DECODE_MAX_JPEG_BYTES`].
+/// Only JPEG needs this: `JpegDecoder::new` materializes the whole encoded
+/// stream, while the PNG decoder reads it incrementally.
+fn jpeg_encoded_refused(format: Option<image::ImageFormat>, encoded: u64) -> bool {
+    matches!(format, Some(image::ImageFormat::Jpeg)) && encoded > PHOTO_DECODE_MAX_JPEG_BYTES
+}
 
 /// EXIF facts extracted from the bounded container head. All timestamps are
 /// interpreted as UTC because EXIF `DateTime*` fields do not carry a zone.
@@ -107,6 +193,15 @@ pub enum PhotoError {
     Skipped,
     /// Decoded-plane policies exceeded.
     TooLarge(u64),
+    /// Encoded container above [`PHOTO_DECODE_MAX_JPEG_BYTES`]. Policy
+    /// refusal: never retried and never reported as corrupt.
+    EncodedTooLarge(u64),
+    /// The system cannot commit this decode right now. Retryable: the file is
+    /// deferred, never refused, and never reported as corrupt.
+    ResourceLimit {
+        need: u64,
+        available: u64,
+    },
     /// A constructive step failed (re-encode etc.) with a structured cause.
     Encode(String),
 }
@@ -120,6 +215,16 @@ impl core::fmt::Display for PhotoError {
             PhotoError::TooLarge(pixels) => {
                 write!(f, "photo decode refused: {pixels} pixels above policy")
             }
+            PhotoError::EncodedTooLarge(bytes) => {
+                write!(
+                    f,
+                    "photo decode refused: {bytes} encoded bytes above policy"
+                )
+            }
+            PhotoError::ResourceLimit { need, available } => write!(
+                f,
+                "photo decode deferred: needs {need} bytes, commit headroom {available}"
+            ),
             PhotoError::Encode(cause) => write!(f, "photo encode failed: {cause}"),
         }
     }
@@ -664,29 +769,600 @@ pub fn photo_metrics(path: &std::path::Path) -> Result<PhotoMetrics, PhotoError>
         }
         Err(e) => return Err(e),
     };
-    Ok(photo_metrics_of(&img, header))
+    Ok(photo_metrics_of(&DynamicImage::ImageRgb8(img), header))
 }
 
-fn decode_policy_refused(header: PhotoHeader) -> bool {
+fn decode_policy_refused_for(header: PhotoHeader, max_pixels: u64, max_axis: u32) -> bool {
     header.width == 0
         || header.height == 0
-        || header.width > PHOTO_DECODE_MAX_AXIS
-        || header.height > PHOTO_DECODE_MAX_AXIS
+        || header.width > max_axis
+        || header.height > max_axis
         || u64::from(header.width)
             .checked_mul(u64::from(header.height))
-            .is_none_or(|pixels| pixels > PHOTO_DECODE_MAX_PIXELS)
+            .is_none_or(|pixels| pixels > max_pixels)
+}
+
+/// Default policy: the global photo caps. Caller-specific caps (video
+/// keyframes, PDF page scans) can only be *tighter*, never looser.
+fn decode_policy_refused(header: PhotoHeader) -> bool {
+    decode_policy_refused_for(header, PHOTO_DECODE_MAX_PIXELS, PHOTO_DECODE_MAX_AXIS)
 }
 
 fn decode_image_for_header(
     path: &std::path::Path,
-    _header: PhotoHeader,
-) -> Result<DynamicImage, PhotoError> {
-    image::ImageReader::open(path)
+    header: PhotoHeader,
+) -> Result<RgbImage, PhotoError> {
+    let encoded = encoded_len(path);
+    let mut reader = image::ImageReader::open(path)
         .map_err(PhotoError::Io)?
         .with_guessed_format()
-        .map_err(|_| PhotoError::Unsupported)?
-        .decode()
-        .map_err(|_| PhotoError::Unsupported)
+        .map_err(|_| PhotoError::Unsupported)?;
+    // Ordering is the point: the encoded-size refusal must happen before
+    // admission and, above all, before `into_decoder`, because the JPEG
+    // decoder's `read_to_end` is the unbounded infallible allocation this
+    // check exists to prevent.
+    if jpeg_encoded_refused(reader.format(), encoded) {
+        return Err(PhotoError::EncodedTooLarge(encoded));
+    }
+    let commit = ps_exec::governor::read_commit_available();
+    let max_alloc = match decode_admission(header, encoded, commit) {
+        DecodeAdmission::Run { max_alloc } => max_alloc,
+        DecodeAdmission::ResourceLimit { need, available } => {
+            return Err(PhotoError::ResourceLimit { need, available });
+        }
+    };
+    // `Limits` is `#[non_exhaustive]`: start from the default and override the
+    // three fields this lane cares about (strict axis caps + proven budget).
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(PHOTO_DECODE_MAX_AXIS);
+    limits.max_image_height = Some(PHOTO_DECODE_MAX_AXIS);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    decode_with_limits(reader, max_alloc, commit)
+}
+
+/// Applies the proven budget to an already-configured reader and returns the
+/// decoded RGB8 plane. Split out so the budget behaviour is testable without
+/// faking the OS commit signal: the caller has already checked admission, this
+/// function guarantees every allocation the decode makes is either fallibly
+/// reserved or bounded by that budget.
+fn decode_with_limits(
+    reader: image::ImageReader<std::io::BufReader<std::fs::File>>,
+    max_alloc: u64,
+    commit: Option<u64>,
+) -> Result<RgbImage, PhotoError> {
+    decode_plane_from_reader(
+        reader,
+        PHOTO_DECODE_MAX_PIXELS,
+        PHOTO_DECODE_MAX_AXIS,
+        max_alloc,
+        commit,
+    )
+}
+
+/// Decode one image through an already-limited reader into an RGB8 plane whose
+/// pixel buffer this crate owns and reserves fallibly.
+///
+/// # Why this exists
+/// `image::ImageReader::decode` finishes in `DynamicImage::from_decoder`, whose
+/// pixel buffer is `vec![0; total_bytes]` — infallible. `image::Limits` only
+/// *reserves* that size against a counter; the allocation itself still calls
+/// `handle_alloc_error` when the OS cannot commit it, which aborts the process
+/// (measured 2026-11-23 19:19:43: `memory allocation of 17978112 bytes failed`
+/// — the full-res RGB plane of a 2448x2448 photo — followed by
+/// `personal-indexd exited with exit code: 0xc0000409`). The same decode is
+/// performed here with the buffer owned by us:
+///
+/// 1. the format's decoder is built from the reader (the caller's `Limits` are
+///    applied by `into_decoder`);
+/// 2. the decoder header is checked against the lane caps *and* the proven
+///    commit budget before any pixel memory is requested;
+/// 3. the pixel buffer is `try_reserve_exact`ed, so a starved commit budget
+///    becomes the retryable `PhotoError::ResourceLimit` instead of an abort;
+/// 4. the decoder writes straight into that buffer, and the RGB plane is built
+///    with a second fallible reservation ([`plane_to_rgb8_fallible`]).
+///
+/// # Errors
+/// `TooLarge` for policy refusals, `ResourceLimit` when the decoder's own
+/// buffer exceeds the proven budget or the reservation fails, `Unsupported`
+/// for junk payloads.
+fn decode_plane_from_reader<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+    max_pixels: u64,
+    max_axis: u32,
+    max_alloc: u64,
+    commit: Option<u64>,
+) -> Result<RgbImage, PhotoError> {
+    // Aggregate charge FIRST. The per-call admission above proved this decode's
+    // need against ONE OS reading; on its own that lets two lanes each prove
+    // the same headroom and consume it twice. The ledger compares the sum of
+    // every in-flight decode against that reading, so the process-wide peak is
+    // what was proven, not each lane's private view of it.
+    //
+    // It must be taken before `into_decoder`: that call is where the JPEG
+    // adapter materialises the whole encoded stream (`read_to_end`) and walks
+    // the APP segments. Charging afterwards would leave the payload copy and
+    // the header walk inside the exact unproven window this ledger exists to
+    // close. The guard is held until the RGB copy at the end of this function,
+    // so payload + decoder buffers + output plane are covered together.
+    let _decode_budget = ps_exec::governor::try_charge_decode_budget(max_alloc, commit).ok_or(
+        PhotoError::ResourceLimit {
+            need: max_alloc,
+            available: commit.unwrap_or(0),
+        },
+    )?;
+    let decoder = match reader.into_decoder() {
+        Ok(decoder) => decoder,
+        // `image`'s JPEG adapter copies the payload with `read_to_end`, which
+        // is fallible in Rust 1.98 and reports allocation failure as
+        // `IoError(ErrorKind::OutOfMemory)`. That is commit exhaustion, not a
+        // corrupt file: it must defer and be retried, never be recorded as a
+        // permanent `Unsupported` parse failure.
+        Err(image::ImageError::IoError(error))
+            if error.kind() == std::io::ErrorKind::OutOfMemory =>
+        {
+            return Err(PhotoError::ResourceLimit {
+                need: max_alloc,
+                available: commit.unwrap_or(0),
+            });
+        }
+        Err(image::ImageError::Limits(_)) => {
+            return Err(PhotoError::ResourceLimit {
+                need: max_alloc,
+                available: commit.unwrap_or(0),
+            });
+        }
+        Err(_) => return Err(PhotoError::Unsupported),
+    };
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 || width > max_axis || height > max_axis {
+        return Err(PhotoError::TooLarge(
+            u64::from(width).saturating_mul(u64::from(height)),
+        ));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or(PhotoError::TooLarge(u64::MAX))?;
+    if pixels > max_pixels {
+        return Err(PhotoError::TooLarge(pixels));
+    }
+    let color = decoder.color_type();
+    let total = decoder.total_bytes();
+    // The decoder's own buffer has to fit the proven budget. Checking it here
+    // (not inside the allocator) is what turns an exhausted commit budget into
+    // a retryable deferral. `need` reports the proven budget rather than
+    // `total_bytes()`: for formats whose header cannot be trusted before the
+    // first decode (JPEG only checks dimensions in `set_limits`), the honest
+    // statement is "this decode was refused because the budget is `max_alloc`".
+    if total > max_alloc {
+        return Err(PhotoError::ResourceLimit {
+            need: max_alloc,
+            available: commit.unwrap_or(0),
+        });
+    }
+    let len = usize::try_from(total).map_err(|_| PhotoError::TooLarge(pixels))?;
+    let mut buf: Vec<u8> = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| PhotoError::ResourceLimit {
+            need: total,
+            available: commit.unwrap_or(0),
+        })?;
+    buf.resize(len, 0);
+    match decoder.read_image(&mut buf) {
+        Ok(()) => {}
+        Err(image::ImageError::Limits(_)) => {
+            return Err(PhotoError::ResourceLimit {
+                need: total,
+                available: commit.unwrap_or(0),
+            });
+        }
+        // Same reasoning as `into_decoder` above: a fallible payload read that
+        // hit commit exhaustion is a deferral, not corruption.
+        Err(image::ImageError::IoError(error))
+            if error.kind() == std::io::ErrorKind::OutOfMemory =>
+        {
+            return Err(PhotoError::ResourceLimit {
+                need: total,
+                available: commit.unwrap_or(0),
+            });
+        }
+        Err(_) => return Err(PhotoError::Unsupported),
+    }
+    plane_to_rgb8_fallible(width, height, color, buf, commit)
+}
+
+/// Convert a decoder-owned plane into RGB8, never allocating infallibly.
+///
+/// The decoder writes native-endian samples (the trait guarantees this), so
+/// 16-bit and 32-bit layouts are read with `from_ne_bytes` and scaled exactly
+/// like `image::FromPrimitive` (`(v + 128) / 257` for `u16`, clamped-and-rounded
+/// for `f32`, which also maps NaN to white).
+///
+/// The RGB8 case hands the decoder's own buffer over — no copy, no second
+/// allocation. Every other layout reserves the target with
+/// `try_reserve_exact`, charging the still-live source plane, so commit
+/// exhaustion is a retryable `ResourceLimit`.
+fn plane_to_rgb8_fallible(
+    width: u32,
+    height: u32,
+    color: ColorType,
+    buf: Vec<u8>,
+    commit: Option<u64>,
+) -> Result<RgbImage, PhotoError> {
+    let (bytes, len) = rgb8_plane_layout(width, height)?;
+    let expected = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(u64::from(color.bytes_per_pixel()));
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) != expected {
+        return Err(PhotoError::Unsupported);
+    }
+    if color == ColorType::Rgb8 {
+        return RgbImage::from_raw(width, height, buf).ok_or(PhotoError::Unsupported);
+    }
+    let need = bytes.saturating_add(expected);
+    if let Some(available) = commit
+        && available < need.saturating_add(PHOTO_DECODE_COMMIT_RESERVE)
+    {
+        return Err(PhotoError::ResourceLimit { need, available });
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| PhotoError::ResourceLimit {
+            need,
+            available: commit.unwrap_or(0),
+        })?;
+    match color {
+        ColorType::L8 => {
+            for &gray in &buf {
+                out.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        ColorType::La8 => {
+            for px in buf.as_chunks::<2>().0 {
+                let gray = px[0];
+                out.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        ColorType::Rgba8 => {
+            for px in buf.as_chunks::<4>().0 {
+                out.extend_from_slice(&px[..3]);
+            }
+        }
+        ColorType::L16 => {
+            for px in buf.as_chunks::<2>().0 {
+                let gray = u16_to_u8_component(u16::from_ne_bytes([px[0], px[1]]));
+                out.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        ColorType::La16 => {
+            for px in buf.as_chunks::<4>().0 {
+                let gray = u16_to_u8_component(u16::from_ne_bytes([px[0], px[1]]));
+                out.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        ColorType::Rgb16 => {
+            for px in buf.as_chunks::<6>().0 {
+                out.extend_from_slice(&[
+                    u16_to_u8_component(u16::from_ne_bytes([px[0], px[1]])),
+                    u16_to_u8_component(u16::from_ne_bytes([px[2], px[3]])),
+                    u16_to_u8_component(u16::from_ne_bytes([px[4], px[5]])),
+                ]);
+            }
+        }
+        ColorType::Rgba16 => {
+            for px in buf.as_chunks::<8>().0 {
+                out.extend_from_slice(&[
+                    u16_to_u8_component(u16::from_ne_bytes([px[0], px[1]])),
+                    u16_to_u8_component(u16::from_ne_bytes([px[2], px[3]])),
+                    u16_to_u8_component(u16::from_ne_bytes([px[4], px[5]])),
+                ]);
+            }
+        }
+        ColorType::Rgb32F => {
+            for px in buf.as_chunks::<12>().0 {
+                out.extend_from_slice(&[
+                    f32_to_u8_component(f32::from_ne_bytes([px[0], px[1], px[2], px[3]])),
+                    f32_to_u8_component(f32::from_ne_bytes([px[4], px[5], px[6], px[7]])),
+                    f32_to_u8_component(f32::from_ne_bytes([px[8], px[9], px[10], px[11]])),
+                ]);
+            }
+        }
+        ColorType::Rgba32F => {
+            for px in buf.as_chunks::<16>().0 {
+                out.extend_from_slice(&[
+                    f32_to_u8_component(f32::from_ne_bytes([px[0], px[1], px[2], px[3]])),
+                    f32_to_u8_component(f32::from_ne_bytes([px[4], px[5], px[6], px[7]])),
+                    f32_to_u8_component(f32::from_ne_bytes([px[8], px[9], px[10], px[11]])),
+                ]);
+            }
+        }
+        // `ColorType` is `#[non_exhaustive]`: an upstream layout must never
+        // reach an unchecked conversion.
+        _ => return Err(PhotoError::Unsupported),
+    }
+    if out.len() != len {
+        return Err(PhotoError::Unsupported);
+    }
+    RgbImage::from_raw(width, height, out).ok_or(PhotoError::Unsupported)
+}
+
+/// Bytes of the source plane still alive while [`rgb8_plane`] builds the RGB
+/// plane. Coarse by design: it only sizes the commit check, never a decode
+/// decision, and it is an upper bound for every `DynamicImage` variant.
+fn source_plane_bytes(img: &DynamicImage) -> u64 {
+    let pixels = u64::from(img.width()).saturating_mul(u64::from(img.height()));
+    let per_pixel: u64 = match img {
+        DynamicImage::ImageLuma8(_) => 1,
+        DynamicImage::ImageLumaA8(_) => 2,
+        DynamicImage::ImageRgb8(_) => 3,
+        DynamicImage::ImageRgba8(_) => 4,
+        DynamicImage::ImageLuma16(_) => 2,
+        DynamicImage::ImageLumaA16(_) => 4,
+        DynamicImage::ImageRgb16(_) => 6,
+        DynamicImage::ImageRgba16(_) => 8,
+        DynamicImage::ImageRgb32F(_) => 12,
+        DynamicImage::ImageRgba32F(_) => 16,
+        // `DynamicImage` is `#[non_exhaustive]`: assume the widest known
+        // layout so an upstream addition can only err towards deferring.
+        _ => 16,
+    };
+    pixels.saturating_mul(per_pixel)
+}
+
+/// Component conversion identical to `image::FromPrimitive<u16> for u8`:
+/// rounded scaling `round(c * 255 / 65535)`, not truncation.
+#[inline]
+fn u16_to_u8_component(value: u16) -> u8 {
+    ((u32::from(value) + 128) / 257) as u8
+}
+
+/// Component conversion identical to `image::FromPrimitive<f32> for u8`:
+/// clamp into 0..=1 (NaN maps to white, as the crate does), scale, round.
+#[inline]
+fn f32_to_u8_component(value: f32) -> u8 {
+    // NaN fails `< 1.0`, so it takes the upper branch and maps to white
+    // exactly as the crate's `FromPrimitive<f32> for u8` does.
+    let clamped = if value < 1.0 { value.max(0.0) } else { 1.0 };
+    (clamped * u8::MAX as f32).round() as u8
+}
+
+/// Checked `w*h*3` layout for the RGB plane. Split out from the conversion so
+/// the overflow and zero-dimension rejections are testable without asking the
+/// allocator for a multi-exabyte image.
+fn rgb8_plane_layout(width: u32, height: u32) -> Result<(u64, usize), PhotoError> {
+    // A zero-axis image is not a photo plane: reject it on every layout,
+    // including the zero-copy RGB8 one, so the public API has one answer.
+    if width == 0 || height == 0 {
+        return Err(PhotoError::Unsupported);
+    }
+    // u32 * u32 always fits u64; the *3 term is the only overflow risk.
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let bytes = pixels.checked_mul(3).ok_or(PhotoError::TooLarge(pixels))?;
+    let len = usize::try_from(bytes).map_err(|_| PhotoError::TooLarge(pixels))?;
+    Ok((bytes, len))
+}
+
+/// The one bounded place where a decoded image becomes a flat 3 B/px RGB
+/// plane.
+///
+/// `DynamicImage::into_rgb8` / `to_rgb8` allocate the target plane with
+/// `ImageBuffer::new` (`vec![0; w*h*3]`), which `image::Limits` does not
+/// cover: the decoder's `max_alloc` ceiling is spent on the decode itself. A
+/// commit check taken before the decode therefore says nothing about this
+/// second allocation, and on a machine without commit headroom the allocator
+/// aborts the process instead of returning an error. This function closes
+/// that window:
+///
+/// 1. an RGB8 input is moved, never copied;
+/// 2. every other layout re-reads commit availability immediately before the
+///    allocation, counting the source plane as still live;
+/// 3. the target is reserved with `Vec::try_reserve_exact`, so an exhausted
+///    commit budget becomes `PhotoError::ResourceLimit` (retryable) instead of
+///    `handle_alloc_error`.
+///
+/// # Errors
+/// `TooLarge` when `w*h*3` does not fit the address space; `ResourceLimit`
+/// when the OS commit headroom cannot cover the conversion right now.
+pub fn rgb8_plane(img: DynamicImage) -> Result<RgbImage, PhotoError> {
+    rgb8_plane_with_commit(img, ps_exec::governor::read_commit_available())
+}
+
+/// Commit signal injected by the caller so the deferral path is testable
+/// without faking OS state.
+fn rgb8_plane_with_commit(img: DynamicImage, commit: Option<u64>) -> Result<RgbImage, PhotoError> {
+    let width = img.width();
+    let height = img.height();
+    let (bytes, len) = rgb8_plane_layout(width, height)?;
+    // Zero-copy first: an RGB8 input is moved, never copied, so this path
+    // allocates nothing. Charging it against the commit budget would turn a
+    // healthy machine into a false `ResourceLimit`, and the point of the gate
+    // is to precede an allocation that actually happens.
+    let img = match img {
+        DynamicImage::ImageRgb8(direct) => return Ok(direct),
+        other => other,
+    };
+    let need = bytes.saturating_add(source_plane_bytes(&img));
+    match commit {
+        Some(available) if available < need.saturating_add(PHOTO_DECODE_COMMIT_RESERVE) => {
+            return Err(PhotoError::ResourceLimit { need, available });
+        }
+        _ => {}
+    }
+    let mut out: Vec<u8> = Vec::new();
+    match img {
+        // Unreachable: the zero-copy arm above returned before this match.
+        // Kept as a typed rejection rather than a panic so a future refactor
+        // cannot smuggle a copy in behind the commit gate.
+        DynamicImage::ImageRgb8(_) => return Err(PhotoError::Unsupported),
+        DynamicImage::ImageRgba8(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                out.extend_from_slice(&px.0[..3]);
+            }
+        }
+        DynamicImage::ImageLuma8(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                let gray = px.0[0];
+                out.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        DynamicImage::ImageLumaA8(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                let gray = px.0[0];
+                out.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        DynamicImage::ImageRgb16(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                let c = px.0;
+                out.extend_from_slice(&[
+                    u16_to_u8_component(c[0]),
+                    u16_to_u8_component(c[1]),
+                    u16_to_u8_component(c[2]),
+                ]);
+            }
+        }
+        DynamicImage::ImageRgba16(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                let c = px.0;
+                out.extend_from_slice(&[
+                    u16_to_u8_component(c[0]),
+                    u16_to_u8_component(c[1]),
+                    u16_to_u8_component(c[2]),
+                ]);
+            }
+        }
+        DynamicImage::ImageLuma16(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                let gray = u16_to_u8_component(px.0[0]);
+                out.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        DynamicImage::ImageLumaA16(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                let gray = u16_to_u8_component(px.0[0]);
+                out.extend_from_slice(&[gray, gray, gray]);
+            }
+        }
+        DynamicImage::ImageRgb32F(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                let c = px.0;
+                out.extend_from_slice(&[
+                    f32_to_u8_component(c[0]),
+                    f32_to_u8_component(c[1]),
+                    f32_to_u8_component(c[2]),
+                ]);
+            }
+        }
+        DynamicImage::ImageRgba32F(buf) => {
+            out.try_reserve_exact(len)
+                .map_err(|_| PhotoError::ResourceLimit {
+                    need,
+                    available: commit.unwrap_or(0),
+                })?;
+            for px in buf.pixels() {
+                let c = px.0;
+                out.extend_from_slice(&[
+                    f32_to_u8_component(c[0]),
+                    f32_to_u8_component(c[1]),
+                    f32_to_u8_component(c[2]),
+                ]);
+            }
+        }
+        // `DynamicImage` is `#[non_exhaustive]`; a layout added upstream must
+        // not silently reach an unguarded conversion.
+        _ => return Err(PhotoError::Unsupported),
+    }
+    if out.len() != len {
+        return Err(PhotoError::Unsupported);
+    }
+    RgbImage::from_raw(width, height, out).ok_or(PhotoError::Unsupported)
+}
+
+/// Fallible owned copy of an already-validated RGB8 plane.
+///
+/// Used where a borrowed slice must become an owned [`RgbImage`] (JPEG
+/// encode input, ≤512-axis luma conversion). The reservation is checked, so
+/// commit exhaustion is a typed `ResourceLimit` instead of the allocator
+/// abort that `slice::to_vec()` would produce.
+fn rgb_plane_copy(width: u32, height: u32, rgb: &[u8]) -> Result<RgbImage, PhotoError> {
+    rgb_plane_copy_with_commit(
+        width,
+        height,
+        rgb,
+        ps_exec::governor::read_commit_available(),
+    )
+}
+
+/// Commit signal injected so the deferral boundary is testable without
+/// faking OS state.
+fn rgb_plane_copy_with_commit(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    commit: Option<u64>,
+) -> Result<RgbImage, PhotoError> {
+    let (bytes, len) = rgb8_plane_layout(width, height)?;
+    if u64::try_from(rgb.len()).unwrap_or(u64::MAX) != bytes {
+        return Err(PhotoError::Unsupported);
+    }
+    // The borrowed source slice stays live while the target is built, so the
+    // admission charge is twice the plane, on top of the same reserve
+    // `rgb8_plane` uses. Without this the copy would be the allocation that
+    // meets an exhausted commit budget and aborts.
+    let need = bytes.saturating_mul(2);
+    if let Some(available) = commit
+        && available < need.saturating_add(PHOTO_DECODE_COMMIT_RESERVE)
+    {
+        return Err(PhotoError::ResourceLimit { need, available });
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| PhotoError::ResourceLimit {
+            need,
+            available: commit.unwrap_or(0),
+        })?;
+    out.extend_from_slice(rgb);
+    RgbImage::from_raw(width, height, out).ok_or(PhotoError::Unsupported)
 }
 
 /// Bounded ≤512-axis luma pre-scale shared by the identity summaries.
@@ -703,6 +1379,90 @@ fn gray_small_of(img: &DynamicImage) -> GrayImage {
 /// exposure work of [`photo_metrics_of`].
 fn phash_of_image(img: &DynamicImage) -> u64 {
     dct_phash(&thumbnail(&gray_small_of(img), 32, 32))
+}
+
+/// Zero-copy `GenericImageView` over a flat RGB8 plane. The image crate
+/// only ever reads pixels through `get_pixel`, so a borrowed view yields a
+/// bit-identical thumbnail to an owned `RgbImage` with the same pixels.
+struct RgbSliceView<'a> {
+    width: u32,
+    height: u32,
+    data: &'a [u8],
+}
+
+impl image::GenericImageView for RgbSliceView<'_> {
+    type Pixel = image::Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        // Callers clamp to these dimensions; the layout guard in
+        // `phash_of_rgb` proves the slice covers every clamped offset.
+        let offset = (y as usize * self.width as usize + x as usize) * 3;
+        image::Rgb([
+            self.data[offset],
+            self.data[offset + 1],
+            self.data[offset + 2],
+        ])
+    }
+}
+
+/// Aspect-preserving fit into a `max_side` square, bit-identical to the
+/// private `image::math::resize_dimensions(.., fill = false)` used by
+/// `DynamicImage::thumbnail`: both axes are scaled by the smaller of the two
+/// ratios, rounded, and clamped to at least one pixel.
+fn aspect_fit(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_side == 0 {
+        return (1, 1);
+    }
+    let wratio = f64::from(max_side) / f64::from(width);
+    let hratio = f64::from(max_side) / f64::from(height);
+    let ratio = f64::min(wratio, hratio);
+    let fit = |side: u32| -> u32 {
+        let scaled = (f64::from(side) * ratio).round();
+        if scaled < 1.0 {
+            1
+        } else {
+            scaled.min(f64::from(u32::MAX)) as u32
+        }
+    };
+    (fit(width), fit(height))
+}
+/// Borrowing twin of [`phash_of_image`]: same thumbnail chain, no full-plane
+/// copy. The only allocation is the <=512-axis intermediate, so a 24 MP
+/// frame pays ~0.8 MiB instead of a 72 MiB plane clone.
+fn phash_of_rgb(width: u32, height: u32, rgb: &[u8]) -> u64 {
+    let expected = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(3);
+    if width == 0 || height == 0 || u64::try_from(rgb.len()).unwrap_or(u64::MAX) != expected {
+        // Layout invariant violated: no identity evidence beats a panic.
+        return 0;
+    }
+    let view = RgbSliceView {
+        width,
+        height,
+        data: rgb,
+    };
+    let gray = if width > 512 || height > 512 {
+        // Same aspect-preserving step as `DynamicImage::thumbnail`, then the
+        // same luma conversion as `gray_small_of`.
+        let (tw, th) = aspect_fit(width, height, 512);
+        let thumb = image::imageops::thumbnail(&view, tw, th);
+        DynamicImage::ImageRgb8(thumb).to_luma8()
+    } else {
+        // <=512 axis: the whole plane is at most 768 KiB, so an owned copy
+        // keeps the exact `to_luma8` semantics without the full-size one.
+        // The copy is reserved fallibly: on commit exhaustion the identity
+        // summary is dropped (`0`), never the process.
+        match rgb_plane_copy(width, height, rgb) {
+            Ok(owned) => DynamicImage::ImageRgb8(owned).to_luma8(),
+            Err(_) => return 0,
+        }
+    };
+    dct_phash(&thumbnail(&gray, 32, 32))
 }
 
 /// Pure pipeline over a decoded image (tests drive this directly).
@@ -920,10 +1680,107 @@ pub fn photo_rgb_frame(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), Ph
             u64::from(header.width).saturating_mul(u64::from(header.height)),
         ));
     }
-    // `into_rgb8` consumes the decoded plane instead of cloning it: for the
-    // RGB8 (JPEG) case the 24MP ceiling is one plane, not two.
-    let rgb = decode_image_for_header(path, header)?.into_rgb8();
+    // `decode_image_for_header` reserves the pixel buffer fallibly and hands
+    // back an RGB8 plane: an exhausted commit budget is a retryable
+    // `ResourceLimit`, never an allocator abort.
+    let rgb = decode_image_for_header(path, header)?;
     Ok((rgb.width(), rgb.height(), rgb.into_raw()))
+}
+
+/// Bounded RGB8 decode of an encoded image already resident in memory (PDF
+/// page scans). Twin of [`photo_rgb_frame`] for byte slices: the header is
+/// probed first, the same axis/area caps and the same commit admission run,
+/// and the plane conversion goes through [`rgb8_plane`] so a starved commit
+/// budget becomes `ResourceLimit` (retryable) instead of an allocator abort.
+/// Errors surface as `PhotoError`; this function never panics on payload.
+pub fn rgb_plane_from_encoded(bytes: &[u8]) -> Result<RgbImage, PhotoError> {
+    rgb_plane_from_encoded_with_policy(bytes, PHOTO_DECODE_MAX_PIXELS, PHOTO_DECODE_MAX_AXIS)
+}
+
+/// Caller-policy twin of [`rgb_plane_from_encoded`]: video keyframes and PDF
+/// page scans may only *tighten* the axis/area caps, never loosen them. The
+/// decode itself is the same audited path (header probe -> policy -> commit
+/// admission -> image::Limits -> fallible-reserve plane), so every in-memory
+/// lane shares one bounded implementation.
+///
+/// # Errors
+/// TooLarge when the header exceeds max_pixels/max_axis (policy refusal,
+/// permanent); ResourceLimit when the commit headroom cannot carry the
+/// decode right now (retryable deferral); Unsupported for junk payloads.
+pub fn rgb_plane_from_encoded_with_policy(
+    bytes: &[u8],
+    max_pixels: u64,
+    max_axis: u32,
+) -> Result<RgbImage, PhotoError> {
+    rgb_plane_from_encoded_policy_with_commit(
+        bytes,
+        max_pixels,
+        max_axis,
+        ps_exec::governor::read_commit_available(),
+    )
+}
+
+/// Commit signal injected so the deferral path is testable without faking OS
+/// state.
+#[cfg(test)]
+fn rgb_plane_from_encoded_with_commit(
+    bytes: &[u8],
+    commit: Option<u64>,
+) -> Result<RgbImage, PhotoError> {
+    rgb_plane_from_encoded_policy_with_commit(
+        bytes,
+        PHOTO_DECODE_MAX_PIXELS,
+        PHOTO_DECODE_MAX_AXIS,
+        commit,
+    )
+}
+
+fn rgb_plane_from_encoded_policy_with_commit(
+    bytes: &[u8],
+    max_pixels: u64,
+    max_axis: u32,
+    commit: Option<u64>,
+) -> Result<RgbImage, PhotoError> {
+    if bytes.is_empty() {
+        return Err(PhotoError::Unsupported);
+    }
+    let encoded_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let header_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| PhotoError::Unsupported)?;
+    // Same policy as the file path: the in-memory JPEG payload is copied
+    // again by `JpegDecoder::new`, so it is refused before that copy.
+    if jpeg_encoded_refused(header_reader.format(), encoded_len) {
+        return Err(PhotoError::EncodedTooLarge(encoded_len));
+    }
+    let header = header_reader
+        .into_dimensions()
+        .map(|(width, height)| PhotoHeader {
+            width,
+            height,
+            ..PhotoHeader::default()
+        })
+        .map_err(|_| PhotoError::Unsupported)?;
+    if decode_policy_refused_for(header, max_pixels, max_axis) {
+        return Err(PhotoError::TooLarge(
+            u64::from(header.width).saturating_mul(u64::from(header.height)),
+        ));
+    }
+    let max_alloc = match decode_admission(header, encoded_len, commit) {
+        DecodeAdmission::Run { max_alloc } => max_alloc,
+        DecodeAdmission::ResourceLimit { need, available } => {
+            return Err(PhotoError::ResourceLimit { need, available });
+        }
+    };
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| PhotoError::Unsupported)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_axis);
+    limits.max_image_height = Some(max_axis);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    decode_plane_from_reader(reader, max_pixels, max_axis, max_alloc, commit)
 }
 
 /// Self-contained photo pipeline (perf ruling 2026-09-12): one struct owns
@@ -950,8 +1807,9 @@ impl PhotoFrame {
                 u64::from(header.width).saturating_mul(u64::from(header.height)),
             ));
         }
-        // Consume the decoded plane (no clone): see `photo_rgb_frame`.
-        let rgb = decode_image_for_header(path, header)?.into_rgb8();
+        // Bounded decode (commit-checked, fallible): see
+        // `decode_plane_from_reader`.
+        let rgb = decode_image_for_header(path, header)?;
         Ok(Self {
             header,
             width: rgb.width(),
@@ -1028,14 +1886,13 @@ impl PhotoFrame {
 
     /// Borrowing variant of [`Self::into_phash`] for callers that still need
     /// the RGB plane afterwards (the video keyframe lane feeds the model
-    /// pipeline and the pHash tail from ONE decode). The copy is bounded by
-    /// the caller's decode policy: at most `PHOTO_DECODE_MAX_PIXELS * 3`
-    /// bytes for the frame's lifetime, never a full-resolution re-decode.
+    /// pipeline and the pHash tail from ONE decode). No full-plane copy is
+    /// made: frames above a 512 px axis are view-resized into a 512-bounded
+    /// thumbnail from the borrowed slice, and smaller frames copy at most
+    /// `512 * 512 * 3` bytes before luma reduction. Never a second decode.
     #[must_use]
     pub fn phash(&self) -> u64 {
-        let raw = RgbImage::from_raw(self.width, self.height, self.rgb.clone())
-            .expect("PhotoFrame rgb layout invariant");
-        phash_of_image(&DynamicImage::ImageRgb8(raw))
+        phash_of_rgb(self.width, self.height, &self.rgb)
     }
 }
 
@@ -1166,36 +2023,63 @@ pub fn test_photo_jpeg_bytes(side: u32, value: u8) -> Vec<u8> {
     out
 }
 
+/// Hard cap on the re-encode thumbnail long edge. The encoder output is a
+/// multiple of this squared, so an uncontrolled `max_side` from a caller or
+/// config would reintroduce an unbounded allocation behind a bounded-looking
+/// API. `L2_JPEG_MAX_SIDE` (384) and the settings window (<=1024) sit under it.
+pub const FRAME_JPEG_MAX_SIDE: u32 = 1024;
+
 /// Bounded JPEG re-encode of a decoded frame for model consumers (L2
 /// DeepVision input, #70A): thumbnail to `max_side` on the long edge
 /// (aspect preserved via `imageops::thumbnail`, already the project's
-/// downscale primitive) then JPEG at `quality` (1..=100, clamped). The
-/// output allocation is bounded by the thumbnail dimensions; a frame
-/// whose layout fails to wrap rgb bytes degrades to a `PhotoError`
-/// rather than encoding anyway.
+/// downscale primitive) then JPEG at `quality` (1..=100, clamped).
+///
+/// The frame plane is BORROWED through [`RgbSliceView`]: the resize reads
+/// the decoded plane in place, so a 24 MP frame no longer materialises a
+/// second full-resolution `to_vec()` copy (72 MiB) before the thumbnail.
+/// That copy was the same infallible-allocation class that aborted the
+/// daemon at `2448×2448×3 = 17,978,112` bytes. The only owned buffers are
+/// the thumbnail (at most `FRAME_JPEG_MAX_SIDE² × 3` = 3 MiB) and the JPEG
+/// bytes; the thumbnail path proves the commit budget before the crate's
+/// internal infallible allocation, and the pass-through branch reserves
+/// fallibly.
 pub fn frame_jpeg_bounded(
     frame: &PhotoFrame,
     max_side: u32,
     quality: u8,
 ) -> Result<Vec<u8>, PhotoError> {
     let quality = quality.clamp(1, 100);
-    let max_side = max_side.max(1);
-    let Some(raw) = RgbImage::from_raw(frame.width(), frame.height(), frame.rgb().to_vec()) else {
-        return Err(PhotoError::Encode(
-            "frame rgb layout does not wrap its dimensions".into(),
-        ));
+    let max_side = max_side.clamp(1, FRAME_JPEG_MAX_SIDE);
+    let (w, h) = (frame.width(), frame.height());
+    let view = RgbSliceView {
+        width: w,
+        height: h,
+        data: frame.rgb(),
     };
     // Downscale only: a frame already within the cap re-encodes as-is
     // (no upscale — model inputs never get enlarged).
-    let (w, h) = (frame.width(), frame.height());
     let thumb = if w.max(h) <= max_side {
-        raw
+        rgb_plane_copy(w, h, frame.rgb())?
     } else {
         let scale = f64::from(max_side) / f64::from(w.max(h));
         let tw = ((f64::from(w) * scale).round() as u32).max(1);
         let th = ((f64::from(h) * scale).round() as u32).max(1);
-        thumbnail(&raw, tw, th)
+        // `imageops::thumbnail` allocates its output internally and cannot
+        // report failure, so the commit budget is proven here, before the
+        // call; the source plane stays borrowed and is counted as live.
+        let (thumb_bytes, _) = rgb8_plane_layout(tw, th)?;
+        let source_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(3);
+        let need = thumb_bytes.saturating_add(source_bytes);
+        match ps_exec::governor::read_commit_available() {
+            Some(available) if available < need.saturating_add(PHOTO_DECODE_COMMIT_RESERVE) => {
+                return Err(PhotoError::ResourceLimit { need, available });
+            }
+            _ => {}
+        }
+        thumbnail(&view, tw, th)
     };
+    // JPEG output stays within a small multiple of the plane it encodes;
+    // both dimensions are capped above.
     let mut bytes = Vec::new();
 
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
@@ -1212,6 +2096,9 @@ pub fn frame_jpeg_bounded(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Serializes cases that assert on the process-wide decode ledger.
+    static DECODE_LEDGER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn tmp_dir(name: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1454,6 +2341,342 @@ mod tests {
         assert!(decode_policy_refused(header(1, 0)));
         // u32 extremes trip the axis guard before any area multiplication.
         assert!(decode_policy_refused(header(u32::MAX, u32::MAX)));
+    }
+
+    fn admission_need(width: u32, height: u32, encoded: u64) -> u64 {
+        u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(PHOTO_DECODE_WORST_BYTES_PER_PIXEL)
+            .saturating_add(encoded)
+            .saturating_add(PHOTO_DECODE_FIXED_OVERHEAD)
+    }
+
+    #[test]
+    fn decode_admission_unknown_commit_admits_with_the_predicted_budget() {
+        // Unknown signal must not disable the photo lane, and the returned
+        // ceiling is exactly the predicted transient need.
+        let header = PhotoHeader {
+            width: 6_000,
+            height: 4_000,
+            ..PhotoHeader::default()
+        };
+        let need = admission_need(6_000, 4_000, 1_000_000);
+        assert_eq!(need, 288_000_000 + 1_000_000 + PHOTO_DECODE_FIXED_OVERHEAD);
+        assert_eq!(
+            decode_admission(header, 1_000_000, None),
+            DecodeAdmission::Run { max_alloc: need }
+        );
+    }
+
+    #[test]
+    fn decode_admission_boundaries_use_the_reserve_exactly() {
+        let header = PhotoHeader {
+            width: 6_000,
+            height: 4_000,
+            ..PhotoHeader::default()
+        };
+        let need = admission_need(6_000, 4_000, 1_000_000);
+        let required = need + PHOTO_DECODE_COMMIT_RESERVE;
+        // Boundary - 1: defer.
+        assert_eq!(
+            decode_admission(header, 1_000_000, Some(required - 1)),
+            DecodeAdmission::ResourceLimit {
+                need,
+                available: required - 1
+            }
+        );
+        // Boundary: admit (the reserve must stay *untouched*, so equality is
+        // the smallest admitting state).
+        assert_eq!(
+            decode_admission(header, 1_000_000, Some(required)),
+            DecodeAdmission::Run { max_alloc: need }
+        );
+        // Boundary + 1: admit.
+        assert_eq!(
+            decode_admission(header, 1_000_000, Some(required + 1)),
+            DecodeAdmission::Run { max_alloc: need }
+        );
+    }
+
+    #[test]
+    fn decode_admission_minimum_header_and_zero_encoded_length() {
+        let header = PhotoHeader {
+            width: 1,
+            height: 1,
+            ..PhotoHeader::default()
+        };
+        let need = 12 + PHOTO_DECODE_FIXED_OVERHEAD;
+        assert_eq!(
+            decode_admission(header, 0, Some(need + PHOTO_DECODE_COMMIT_RESERVE - 1)),
+            DecodeAdmission::ResourceLimit {
+                need,
+                available: need + PHOTO_DECODE_COMMIT_RESERVE - 1
+            }
+        );
+        assert_eq!(
+            decode_admission(header, 0, Some(need + PHOTO_DECODE_COMMIT_RESERVE)),
+            DecodeAdmission::Run { max_alloc: need }
+        );
+    }
+
+    #[test]
+    fn decode_admission_extreme_header_saturates_instead_of_wrapping() {
+        // u32::MAX^2 * 11 overflows u64; saturating math must land on "cannot
+        // commit", never on a wrapped small number that looks affordable.
+        let header = PhotoHeader {
+            width: u32::MAX,
+            height: u32::MAX,
+            ..PhotoHeader::default()
+        };
+        // Saturation, never wrap: the reported need is u64::MAX, not a small
+        // number, so any realistic headroom must defer.
+        assert_eq!(
+            decode_admission(header, u64::MAX, Some(1_000_000)),
+            DecodeAdmission::ResourceLimit {
+                need: u64::MAX,
+                available: 1_000_000
+            }
+        );
+        assert_eq!(
+            decode_admission(header, u64::MAX, Some(0)),
+            DecodeAdmission::ResourceLimit {
+                need: u64::MAX,
+                available: 0
+            }
+        );
+        assert_eq!(
+            decode_admission(header, u64::MAX, None),
+            DecodeAdmission::Run {
+                max_alloc: u64::MAX
+            }
+        );
+    }
+
+    #[test]
+    fn resource_limit_error_renders_structured_cause() {
+        let e = PhotoError::ResourceLimit {
+            need: 273_388_608,
+            available: 1_073_741_824,
+        };
+        let text = e.to_string();
+        assert!(text.contains("deferred"), "{text}");
+        assert!(text.contains("273388608"), "{text}");
+        assert!(text.contains("1073741824"), "{text}");
+    }
+
+    #[test]
+    fn jpeg_encoded_cap_is_jpeg_only_and_inclusive_at_the_boundary() {
+        assert!(!jpeg_encoded_refused(
+            Some(image::ImageFormat::Jpeg),
+            PHOTO_DECODE_MAX_JPEG_BYTES - 1
+        ));
+        assert!(!jpeg_encoded_refused(
+            Some(image::ImageFormat::Jpeg),
+            PHOTO_DECODE_MAX_JPEG_BYTES
+        ));
+        assert!(jpeg_encoded_refused(
+            Some(image::ImageFormat::Jpeg),
+            PHOTO_DECODE_MAX_JPEG_BYTES + 1
+        ));
+        assert!(jpeg_encoded_refused(
+            Some(image::ImageFormat::Jpeg),
+            u64::MAX
+        ));
+        // Streaming decoders must never be refused for encoded size.
+        assert!(!jpeg_encoded_refused(
+            Some(image::ImageFormat::Png),
+            u64::MAX
+        ));
+        assert!(!jpeg_encoded_refused(None, u64::MAX));
+    }
+
+    #[test]
+    fn oversized_encoded_jpeg_is_refused_before_the_stream_is_read() {
+        use std::io::Write;
+        let dir = tmp_dir("jpeg-encoded-cap");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("huge.jpg");
+        let mut file = std::fs::File::create(&path).expect("create");
+        file.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).expect("magic");
+        // Sparse tail: only the physical length matters, the refusal happens
+        // before any decoder reads the stream into memory.
+        file.set_len(PHOTO_DECODE_MAX_JPEG_BYTES + 1)
+            .expect("sparse length");
+        drop(file);
+        let header = PhotoHeader {
+            width: 64,
+            height: 64,
+            ..PhotoHeader::default()
+        };
+        let err = decode_image_for_header(&path, header).expect_err("oversized encoded jpeg");
+        assert!(matches!(
+            err,
+            PhotoError::EncodedTooLarge(n) if n == PHOTO_DECODE_MAX_JPEG_BYTES + 1
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn decoder_budget_of_one_byte_defers_instead_of_aborting() {
+        // Real decode path with an artificially proven budget of 1 byte: the
+        // reader's pre-allocation `reserve` must reject it as a *retryable*
+        // ResourceLimit before the image plane is ever requested.
+        let dir = tmp_dir("admission-budget");
+        let path = dir.join("budget.jpg");
+        let mut rgb = RgbImage::new(8, 8);
+        for px in rgb.pixels_mut() {
+            *px = image::Rgb([1, 2, 3]);
+        }
+        rgb.save_with_format(&path, ImageFormat::Jpeg).unwrap();
+        let mut reader = image::ImageReader::open(&path)
+            .expect("open")
+            .with_guessed_format()
+            .expect("guess");
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(PHOTO_DECODE_MAX_AXIS);
+        limits.max_image_height = Some(PHOTO_DECODE_MAX_AXIS);
+        limits.max_alloc = Some(1);
+        reader.limits(limits);
+        match decode_with_limits(reader, 1, Some(0)) {
+            Err(PhotoError::ResourceLimit { need, available }) => {
+                assert_eq!(need, 1);
+                assert_eq!(available, 0);
+            }
+            other => panic!("budget rejection must be ResourceLimit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn payload_read_out_of_memory_is_a_retryable_resource_limit() {
+        // The JPEG adapter copies the payload with `read_to_end`. When commit
+        // exhaustion makes that copy fail, the reader reports
+        // `ErrorKind::OutOfMemory`; the decode must defer for retry, never be
+        // recorded as a permanent `Unsupported` parse failure.
+        struct OomReader;
+        impl std::io::Read for OomReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+            }
+        }
+        impl std::io::BufRead for OomReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory))
+            }
+            fn consume(&mut self, _amount: usize) {}
+        }
+        impl std::io::Seek for OomReader {
+            fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+        let _ledger = DECODE_LEDGER_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reader = image::ImageReader::with_format(OomReader, ImageFormat::Jpeg);
+        let err = decode_plane_from_reader(
+            reader,
+            PHOTO_DECODE_MAX_PIXELS,
+            PHOTO_DECODE_MAX_AXIS,
+            64 * 1024,
+            None,
+        )
+        .expect_err("the payload copy could not be allocated");
+        match err {
+            PhotoError::ResourceLimit { need, available } => {
+                assert_eq!(need, 64 * 1024);
+                assert_eq!(available, 0);
+            }
+            other => panic!("commit exhaustion must defer, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extended_xmp_declared_size_cannot_drive_the_decode_budget() {
+        // Upstream zune-jpeg buffered every Extended-XMP segment and then
+        // reserved `Vec::with_capacity(total_size)`, where `total_size` is a
+        // 32-bit field *declared inside* the segment. A 4 GiB declaration must
+        // allocate nothing and must not change a single decoded pixel: the
+        // vendored patch validates the descriptor and skips the payload.
+        let _ledger = DECODE_LEDGER_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tmp_dir("extended-xmp");
+        let base = write_jpeg(&dir, "base.jpg", |x, y| {
+            [
+                (x * 5 % 256) as u8,
+                (y * 7 % 256) as u8,
+                ((x + y) * 3 % 256) as u8,
+            ]
+        });
+        let original = std::fs::read(&base).expect("read base");
+        assert_eq!(&original[..2], &[0xFF, 0xD8], "JPEG starts with SOI");
+
+        const PREFIX: &[u8] = b"http://ns.adobe.com/xmp/extension/\0";
+        let mut payload = Vec::new();
+        // 33-byte namespace prefix, then the descriptor upstream parsed.
+        payload.extend_from_slice(PREFIX);
+        payload.extend_from_slice(b"0123456789abcdef0123456789abcdef");
+        payload.extend_from_slice(&u32::MAX.to_be_bytes());
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(b"<x:xmpmeta/>");
+        let segment_len = u16::try_from(payload.len() + 2).expect("APP1 length fits u16");
+
+        let mut spliced = Vec::with_capacity(original.len() + payload.len() + 4);
+        spliced.extend_from_slice(&original[..2]);
+        spliced.extend_from_slice(&[0xFF, 0xE1]);
+        spliced.extend_from_slice(&segment_len.to_be_bytes());
+        spliced.extend_from_slice(&payload);
+        spliced.extend_from_slice(&original[2..]);
+        let target = dir.join("extended-xmp.jpg");
+        std::fs::write(&target, &spliced).expect("write spliced jpeg");
+
+        let header = photo_header(&base).expect("base header");
+        let budget = admission_need(header.width, header.height, encoded_len(&base));
+        let reference = decode_with_limits(
+            image::ImageReader::open(&base)
+                .expect("open base")
+                .with_guessed_format()
+                .expect("guess base format"),
+            budget,
+            None,
+        )
+        .expect("base jpeg decodes");
+
+        let spliced_header = photo_header(&target).expect("spliced header still parses");
+        assert_eq!(spliced_header.width, header.width);
+        assert_eq!(spliced_header.height, header.height);
+        let decoded = decode_with_limits(
+            image::ImageReader::open(&target)
+                .expect("open spliced")
+                .with_guessed_format()
+                .expect("guess spliced format"),
+            budget,
+            None,
+        )
+        .expect("extended-xmp jpeg decodes within the same proven budget");
+        assert_eq!(decoded.dimensions(), reference.dimensions());
+        assert_eq!(
+            decoded.as_raw(),
+            reference.as_raw(),
+            "declared extended-xmp size must not change decoded pixels"
+        );
+    }
+
+    #[test]
+    fn starved_commit_reports_the_predicted_need() {
+        let header = PhotoHeader {
+            width: 8,
+            height: 8,
+            ..PhotoHeader::default()
+        };
+        let need = admission_need(8, 8, 0);
+        assert_eq!(
+            decode_admission(header, 0, Some(need)),
+            DecodeAdmission::ResourceLimit {
+                need,
+                available: need
+            }
+        );
     }
 
     #[test]
@@ -1784,5 +3007,478 @@ mod tests {
             PhotoError::Encode("bad jpeg".into()).to_string(),
             "photo encode failed: bad jpeg"
         );
+    }
+
+    fn rgb_plane_3x2() -> RgbImage {
+        let mut buf = RgbImage::new(3, 2);
+        for (x, y, px) in buf.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                u8::try_from(x * 40).unwrap(),
+                7,
+                u8::try_from(y * 90).unwrap(),
+            ]);
+        }
+        buf
+    }
+
+    #[test]
+    fn rgb8_plane_moves_rgb8_buffer_without_reallocation() {
+        let buf = rgb_plane_3x2();
+        let ptr = buf.as_raw().as_ptr();
+        let expected = buf.clone();
+        let out = rgb8_plane_with_commit(DynamicImage::ImageRgb8(buf), None)
+            .expect("rgb8 input converts");
+        assert_eq!(
+            out.as_raw().as_ptr(),
+            ptr,
+            "the RGB8 plane is moved, never copied"
+        );
+        assert_eq!(out, expected);
+        assert_eq!(out.as_raw().len(), 3 * 2 * 3);
+    }
+
+    #[test]
+    fn rgb8_plane_matches_crate_conversion_for_every_known_layout() {
+        let (w, h) = (2u32, 3u32);
+        let n = usize::try_from(w * h).expect("plane fits usize");
+        let u8s = |i: usize| u8::try_from((i * 40) % 256).unwrap();
+        let u16s = |i: usize| u16::try_from((i * 9701) % 65536).unwrap();
+        let f32s = [
+            f32::NEG_INFINITY,
+            -1.0,
+            0.0,
+            0.5,
+            1.0 - f32::EPSILON,
+            2.0,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let f = |i: usize| f32s[i % f32s.len()];
+
+        let cases: Vec<DynamicImage> = vec![
+            DynamicImage::ImageLuma8(
+                image::ImageBuffer::from_raw(w, h, (0..n).map(u8s).collect()).expect("luma8"),
+            ),
+            DynamicImage::ImageLumaA8(
+                image::ImageBuffer::from_raw(
+                    w,
+                    h,
+                    (0..n).flat_map(|i| [u8s(i), u8s(i + 5)]).collect(),
+                )
+                .expect("luma-a8"),
+            ),
+            DynamicImage::ImageRgba8(
+                image::ImageBuffer::from_raw(
+                    w,
+                    h,
+                    (0..n)
+                        .flat_map(|i| [u8s(i), u8s(i + 1), u8s(i + 2), u8s(i + 3)])
+                        .collect(),
+                )
+                .expect("rgba8"),
+            ),
+            DynamicImage::ImageLuma16(
+                image::ImageBuffer::from_raw(w, h, (0..n).map(u16s).collect()).expect("luma16"),
+            ),
+            DynamicImage::ImageLumaA16(
+                image::ImageBuffer::from_raw(
+                    w,
+                    h,
+                    (0..n).flat_map(|i| [u16s(i), u16s(i + 9)]).collect(),
+                )
+                .expect("luma-a16"),
+            ),
+            DynamicImage::ImageRgb16(
+                image::ImageBuffer::from_raw(
+                    w,
+                    h,
+                    (0..n)
+                        .flat_map(|i| [u16s(i), u16s(i + 3), u16s(i + 6)])
+                        .collect(),
+                )
+                .expect("rgb16"),
+            ),
+            DynamicImage::ImageRgba16(
+                image::ImageBuffer::from_raw(
+                    w,
+                    h,
+                    (0..n)
+                        .flat_map(|i| [u16s(i), u16s(i + 2), u16s(i + 4), u16s(i + 8)])
+                        .collect(),
+                )
+                .expect("rgba16"),
+            ),
+            DynamicImage::ImageRgb32F(
+                image::ImageBuffer::from_raw(
+                    w,
+                    h,
+                    (0..n).flat_map(|i| [f(i), f(i + 1), f(i + 2)]).collect(),
+                )
+                .expect("rgb32f"),
+            ),
+            DynamicImage::ImageRgba32F(
+                image::ImageBuffer::from_raw(
+                    w,
+                    h,
+                    (0..n)
+                        .flat_map(|i| [f(i), f(i + 1), f(i + 2), f(i + 3)])
+                        .collect(),
+                )
+                .expect("rgba32f"),
+            ),
+        ];
+
+        for img in cases {
+            // `into_rgb8` is the crate behaviour this plane must reproduce;
+            // its allocation is the thing we replaced, not its semantics.
+            let oracle = img.clone().into_rgb8();
+            let out = rgb8_plane_with_commit(img, None).expect("conversion runs");
+            assert_eq!(out.dimensions(), (w, h));
+            assert_eq!(out.as_raw(), oracle.as_raw());
+        }
+    }
+
+    #[test]
+    fn rgb8_plane_rejects_zero_axis_on_every_layout() {
+        let empty_rgb = DynamicImage::ImageRgb8(RgbImage::new(0, 2));
+        assert!(matches!(
+            rgb8_plane_with_commit(empty_rgb, None),
+            Err(PhotoError::Unsupported)
+        ));
+        let empty_rgba = DynamicImage::ImageRgba8(image::RgbaImage::new(2, 0));
+        assert!(matches!(
+            rgb8_plane_with_commit(empty_rgba, None),
+            Err(PhotoError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn rgb8_plane_layout_rejects_zero_and_overflow() {
+        assert!(matches!(
+            rgb8_plane_layout(0, 5),
+            Err(PhotoError::Unsupported)
+        ));
+        assert!(matches!(
+            rgb8_plane_layout(5, 0),
+            Err(PhotoError::Unsupported)
+        ));
+        assert!(matches!(
+            rgb8_plane_layout(u32::MAX, u32::MAX),
+            Err(PhotoError::TooLarge(_))
+        ));
+
+        // Minimum: one pixel is three bytes, and it is a usable layout.
+        assert_eq!(rgb8_plane_layout(1, 1).expect("one pixel"), (3, 3));
+
+        // The exact plane the abort happened on: 2448x2448x3 = 17,978,112 B.
+        let (bytes, len) = rgb8_plane_layout(2448, 2448).expect("24MP layout");
+        assert_eq!(bytes, 17_978_112);
+        assert_eq!(u64::try_from(len).expect("len fits u64"), bytes);
+
+        // Boundary around pixels*3 <= u64::MAX: 2,479,700,524^2 sits below
+        // the limit, 2,479,700,525^2 above it.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let s = 2_479_700_524u32;
+            let below = rgb8_plane_layout(s, s).expect("boundary - 1 stays inside u64");
+            assert_eq!(below.0, 6_148_914_688_725_874_576u64 * 3);
+            let at_edge = rgb8_plane_layout(s, s + 1).expect("boundary stays inside u64");
+            assert_eq!(at_edge.0, 6_148_914_691_205_575_100u64 * 3);
+            assert!(matches!(
+                rgb8_plane_layout(s + 1, s + 1),
+                Err(PhotoError::TooLarge(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rgb8_plane_zero_copy_is_never_deferred() {
+        // An RGB8 plane is moved, not copied: no allocation, so no gate.
+        // Zero commit headroom must still yield the plane, not a false alarm.
+        let plane = rgb_plane_3x2();
+        let want = plane.as_raw().clone();
+        match rgb8_plane_with_commit(DynamicImage::ImageRgb8(plane), Some(0)) {
+            Ok(out) => assert_eq!(out.as_raw(), &want),
+            other => panic!("zero-copy plane must not be deferred, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rgb_plane_copy_commit_gate_boundaries() {
+        // 3x2 plane = 18 B; the copy keeps source and target live, need = 36 B.
+        let plane = rgb_plane_3x2();
+        let bytes = 3 * 2 * 3;
+        let need = bytes * 2;
+        let reserve = PHOTO_DECODE_COMMIT_RESERVE;
+
+        let short = need + reserve - 1;
+        match rgb_plane_copy_with_commit(3, 2, plane.as_raw(), Some(short)) {
+            Err(PhotoError::ResourceLimit {
+                need: reported_need,
+                available,
+            }) => {
+                assert_eq!(reported_need, need);
+                assert_eq!(available, short);
+            }
+            other => panic!("expected ResourceLimit below the reserve, got {other:?}"),
+        }
+
+        let exact = need + reserve;
+        assert!(rgb_plane_copy_with_commit(3, 2, plane.as_raw(), Some(exact)).is_ok());
+        assert!(rgb_plane_copy_with_commit(3, 2, plane.as_raw(), None).is_ok());
+
+        // A slice that cannot fill the layout is rejected before any gate.
+        assert!(matches!(
+            rgb_plane_copy_with_commit(3, 2, &plane.as_raw()[..17], Some(u64::MAX)),
+            Err(PhotoError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn rgb8_plane_commit_gate_boundaries() {
+        // Converting layouts still allocate the target plane: RGBA8 3x2
+        // copies 18 B out of a still-live 24 B source.
+        let bytes = 3 * 2 * 3;
+        let need = bytes + 3 * 2 * 4;
+        let reserve = PHOTO_DECODE_COMMIT_RESERVE;
+
+        let short = need + reserve - 1;
+        match rgb8_plane_with_commit(
+            DynamicImage::ImageRgba8(image::RgbaImage::new(3, 2)),
+            Some(short),
+        ) {
+            Err(PhotoError::ResourceLimit {
+                need: reported_need,
+                available,
+            }) => {
+                assert_eq!(reported_need, need);
+                assert_eq!(available, short);
+            }
+            other => panic!("expected ResourceLimit below the reserve, got {other:?}"),
+        }
+
+        let exact = need + reserve;
+        assert!(
+            rgb8_plane_with_commit(
+                DynamicImage::ImageRgba8(image::RgbaImage::new(3, 2)),
+                Some(exact)
+            )
+            .is_ok()
+        );
+        assert!(
+            rgb8_plane_with_commit(DynamicImage::ImageRgba8(image::RgbaImage::new(3, 2)), None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn source_plane_bytes_is_the_bound_for_every_layout() {
+        let (w, h) = (3u32, 4u32);
+        let plane = u64::from(w) * u64::from(h);
+        let expected = [
+            (DynamicImage::ImageLuma8(image::GrayImage::new(w, h)), plane),
+            (
+                DynamicImage::ImageLumaA8(image::GrayAlphaImage::new(w, h)),
+                plane * 2,
+            ),
+            (DynamicImage::ImageRgb8(RgbImage::new(w, h)), plane * 3),
+            (
+                DynamicImage::ImageRgba8(image::RgbaImage::new(w, h)),
+                plane * 4,
+            ),
+            (
+                DynamicImage::ImageLuma16(image::ImageBuffer::new(w, h)),
+                plane * 2,
+            ),
+            (
+                DynamicImage::ImageLumaA16(image::ImageBuffer::new(w, h)),
+                plane * 4,
+            ),
+            (
+                DynamicImage::ImageRgb16(image::ImageBuffer::new(w, h)),
+                plane * 6,
+            ),
+            (
+                DynamicImage::ImageRgba16(image::ImageBuffer::new(w, h)),
+                plane * 8,
+            ),
+            (
+                DynamicImage::ImageRgb32F(image::ImageBuffer::new(w, h)),
+                plane * 12,
+            ),
+            (
+                DynamicImage::ImageRgba32F(image::ImageBuffer::new(w, h)),
+                plane * 16,
+            ),
+        ];
+        for (img, want) in expected {
+            assert_eq!(source_plane_bytes(&img), want);
+        }
+    }
+
+    #[test]
+    fn u16_to_u8_component_matches_crate_for_every_value() {
+        let data: Vec<u16> = (0..=u16::MAX).collect();
+        let plane = image::ImageBuffer::from_raw(256, 256, data).expect("luma16 plane");
+        let oracle = DynamicImage::ImageLuma16(plane).into_rgb8();
+        for v in 0..=u16::MAX {
+            let expected = oracle.as_raw()[usize::from(v) * 3];
+            assert_eq!(u16_to_u8_component(v), expected, "value {v}");
+        }
+        // Rounding starts at 129 and saturates at 65,535.
+        assert_eq!(u16_to_u8_component(0), 0);
+        assert_eq!(u16_to_u8_component(128), 0);
+        assert_eq!(u16_to_u8_component(129), 1);
+        assert_eq!(u16_to_u8_component(32_767), 127);
+        assert_eq!(u16_to_u8_component(32_895), 128);
+        assert_eq!(u16_to_u8_component(u16::MAX), 255);
+    }
+
+    #[test]
+    fn f32_to_u8_component_matches_crate_including_nan_and_infinity() {
+        let values = [
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            0.5,
+            1.0 - f32::EPSILON,
+            1.0,
+            1.5,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let mut data = Vec::with_capacity(values.len() * 3);
+        for v in values {
+            data.extend_from_slice(&[v, v, v]);
+        }
+        let w = u32::try_from(values.len()).expect("ten samples");
+        let plane = image::ImageBuffer::from_raw(w, 1, data).expect("rgb32f plane");
+        let oracle = DynamicImage::ImageRgb32F(plane).into_rgb8();
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(f32_to_u8_component(*v), oracle.as_raw()[i * 3], "value {v}");
+        }
+        assert_eq!(f32_to_u8_component(f32::NAN), 255, "NaN maps to white");
+        assert_eq!(f32_to_u8_component(f32::INFINITY), 255);
+        assert_eq!(f32_to_u8_component(f32::NEG_INFINITY), 0);
+        assert_eq!(f32_to_u8_component(-1.0), 0);
+    }
+
+    /// Encodes a small RGB raster in memory so the byte-slice decode path is
+    /// exercised with a real container, not a synthetic header.
+    fn encoded_png(width: u32, height: u32) -> Vec<u8> {
+        let plane = image::RgbImage::from_pixel(width, height, image::Rgb([7, 8, 9]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(plane)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("encode png");
+        out.into_inner()
+    }
+
+    #[test]
+    fn rgb_plane_from_encoded_decodes_a_real_container() {
+        let bytes = encoded_png(4, 3);
+        let plane = rgb_plane_from_encoded_with_commit(&bytes, None).expect("decode");
+        assert_eq!((plane.width(), plane.height()), (4, 3));
+        assert_eq!(plane.get_pixel(3, 2).0, [7, 8, 9]);
+    }
+
+    #[test]
+    fn rgb_plane_from_encoded_rejects_empty_and_garbage() {
+        assert!(matches!(
+            rgb_plane_from_encoded_with_commit(&[], None),
+            Err(PhotoError::Unsupported)
+        ));
+        assert!(matches!(
+            rgb_plane_from_encoded_with_commit(b"not an image at all", None),
+            Err(PhotoError::Unsupported)
+        ));
+        // Truncated container: the header probe succeeds, the decode does not.
+        let bytes = encoded_png(8, 8);
+        let truncated = &bytes[..bytes.len() / 2];
+        assert!(matches!(
+            rgb_plane_from_encoded_with_commit(truncated, None),
+            Err(PhotoError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn rgb_plane_from_encoded_defers_under_commit_pressure_with_exact_need() {
+        let bytes = encoded_png(4, 3);
+        let header = PhotoHeader {
+            width: 4,
+            height: 3,
+            ..PhotoHeader::default()
+        };
+        let need =
+            match decode_admission(header, u64::try_from(bytes.len()).expect("small png"), None) {
+                DecodeAdmission::Run { max_alloc } => max_alloc,
+                DecodeAdmission::ResourceLimit { .. } => panic!("unknown commit must admit"),
+            };
+        let starved = need + PHOTO_DECODE_COMMIT_RESERVE - 1;
+        match rgb_plane_from_encoded_with_commit(&bytes, Some(starved)) {
+            Err(PhotoError::ResourceLimit { need: n, available }) => {
+                assert_eq!((n, available), (need, starved));
+            }
+            other => panic!("expected deferral, got {other:?}"),
+        }
+        // Boundary point: exactly the required headroom is admitted. This is
+        // asserted on the pure admission function, not through the decode,
+        // because the aggregate ledger is process-wide and sibling tests that
+        // decode concurrently hold transient charges: an exact-boundary
+        // end-to-end assertion would be a race, not a property of the code.
+        assert!(matches!(
+            decode_admission(
+                header,
+                u64::try_from(bytes.len()).expect("small png"),
+                Some(need + PHOTO_DECODE_COMMIT_RESERVE)
+            ),
+            DecodeAdmission::Run { .. }
+        ));
+        // And the decode itself succeeds when the ledger cannot veto it
+        // (unknown commit charges unconditionally).
+        let plane =
+            rgb_plane_from_encoded_with_commit(&bytes, None).expect("decode with no pressure");
+        assert_eq!(plane.dimensions(), (4, 3));
+    }
+
+    /// The decode ledger is process-wide; this case proves the wiring between
+    /// a charged lane and a refusal inside the real decode path. It reads no
+    /// wall clock and tolerates concurrent charges from sibling tests: the
+    /// refusal is caused by the exact headroom reading, and the control run
+    /// uses an unknown commit so it can never be refused.
+    #[test]
+    fn charged_decode_budget_refuses_a_second_lane_on_the_same_headroom() {
+        let _serial = DECODE_LEDGER_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let bytes = encoded_png(4, 3);
+        let header = PhotoHeader {
+            width: 4,
+            height: 3,
+            ..PhotoHeader::default()
+        };
+        let need =
+            match decode_admission(header, u64::try_from(bytes.len()).expect("small png"), None) {
+                DecodeAdmission::Run { max_alloc } => max_alloc,
+                DecodeAdmission::ResourceLimit { .. } => panic!("unknown commit must admit"),
+            };
+        let held = ps_exec::governor::try_charge_decode_budget(need, Some(1 << 40))
+            .expect("room to charge the first lane");
+        // A second decode that proves its own need against this exact reading
+        // would consume the reserve twice; the aggregate ledger refuses it.
+        match rgb_plane_from_encoded_with_commit(
+            &bytes,
+            Some(need.saturating_add(PHOTO_DECODE_COMMIT_RESERVE)),
+        ) {
+            Err(PhotoError::ResourceLimit { need: reported, .. }) => assert_eq!(reported, need),
+            other => panic!("aggregate ledger must refuse the second lane, got {other:?}"),
+        }
+        drop(held);
+        // Control: the same payload decodes once the charge is discharged
+        // (unknown commit can never be vetoed).
+        let plane =
+            rgb_plane_from_encoded_with_commit(&bytes, None).expect("decode after discharge");
+        assert_eq!(plane.dimensions(), (4, 3));
     }
 }

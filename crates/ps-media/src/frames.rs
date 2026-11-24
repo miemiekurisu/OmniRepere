@@ -42,6 +42,9 @@ pub enum FrameError {
     Unreadable,
     /// A stream bound tripped (bytes/frames) before EOF.
     Oversize,
+    /// The decode was refused by the commit budget, not by the payload.
+    /// Retryable: the file is deferred, never counted as corrupt.
+    ResourceLimit { need: u64, available: u64 },
 }
 
 impl std::fmt::Display for FrameError {
@@ -50,6 +53,7 @@ impl std::fmt::Display for FrameError {
             FrameError::Missing => "no ffmpeg binary available",
             FrameError::Unreadable => "video unreadable by frame extractor",
             FrameError::Oversize => "frame stream exceeded bounded caps",
+            FrameError::ResourceLimit { .. } => "frame decode deferred by commit budget",
         };
         f.write_str(text)
     }
@@ -239,27 +243,36 @@ pub fn split_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 
 /// Decode one bounded JPEG frame into the shared photo-pipeline shape.
 /// The bytes come from our own bounded extractor, but a corrupt stream
-/// still cannot reach an unbounded decode: the axis/area caps match the
-/// photo header guards.
+/// still cannot reach an unbounded decode: this delegates to the SAME
+/// commit-admitted, `image::Limits`-bounded reader the photo lanes use,
+/// so the axis/area caps and the allocation reserve are shared rather
+/// than re-implemented. `Oversize` is a policy refusal; `ResourceLimit`
+/// is transient and retryable; everything else is junk.
 pub fn decode_rgb_frame(
     jpeg: &[u8],
     max_pixels: u64,
     max_axis: u32,
 ) -> Result<crate::photo::PhotoFrame, FrameError> {
-    use crate::photo::PhotoFrame;
+    use crate::photo::{PhotoError, PhotoFrame};
     if jpeg.len() > FRAME_JPEG_MAX_BYTES {
         return Err(FrameError::Oversize);
     }
-    let img = image::load_from_memory(jpeg).map_err(|_| FrameError::Unreadable)?;
-    if img.width() > max_axis
-        || img.height() > max_axis
-        || u64::from(img.width()) * u64::from(img.height()) > max_pixels
-    {
-        return Err(FrameError::Oversize);
+    // One audited decode path: policy check before allocation, commit
+    // admission, `image::Limits`, then a fallibly-reserved RGB plane.
+    // `image::load_from_memory` + `to_rgb8` used to allocate the decoded
+    // image and a second full plane outside every cap; that pair is gone.
+    match crate::photo::rgb_plane_from_encoded_with_policy(jpeg, max_pixels, max_axis) {
+        Ok(rgb) => {
+            let (width, height) = (rgb.width(), rgb.height());
+            PhotoFrame::from_parts(width, height, rgb.into_raw())
+                .map_err(|_| FrameError::Unreadable)
+        }
+        Err(PhotoError::TooLarge(_) | PhotoError::EncodedTooLarge(_)) => Err(FrameError::Oversize),
+        Err(PhotoError::ResourceLimit { need, available }) => {
+            Err(FrameError::ResourceLimit { need, available })
+        }
+        Err(_) => Err(FrameError::Unreadable),
     }
-    let rgb = img.to_rgb8();
-    PhotoFrame::from_parts(rgb.width(), rgb.height(), rgb.into_raw())
-        .map_err(|_| FrameError::Unreadable)
 }
 
 #[cfg(test)]

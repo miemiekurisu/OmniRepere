@@ -16,6 +16,13 @@ Workspace in-code third-party dependency inventory.
   `TSCharacters.txt` traditional->simplified character table, Apache-2.0,
   unmodified, compiled into `crates/ps-text` as a generated static table
   with no runtime native dependency; generator `tools/ps-text/gen_ts_characters.py`).
+- Vendored `zune-jpeg` 0.5.15 at `third_party/zune-jpeg-0.5.15`
+  (`[patch.crates-io]`): upstream license `MIT OR Apache-2.0 OR Zlib`
+  kept verbatim with LICENSE files; one local change — Extended-XMP
+  APP1 segments are validated and skipped instead of buffered, so a
+  declared-size header cannot drive an infallible allocation.
+  Rationale/scope/upgrade policy in that directory's
+  `OMNIREPERE_PATCH.md`; `cargo deny check` covers it as a path dependency.
 - Gates: `deny.toml` (licenses/bans/sources/advisories); `cargo deny --offline check`
   all-green on 2026-10-18 (advisories/bans/licenses/sources ok). Pre-existing duplicate-version
   warnings remain and are not gating.

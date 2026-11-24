@@ -85,8 +85,20 @@ ps-eval = { path = "crates/ps-eval" }
 # PermissionDenied; otherwise byte-identical to the registry crate.
 # Re-run `cargo update -p tantivy` ONLY with an ADR-SEARCH-002 addendum
 # re-auditing the patch against the next upstream release.
+# Vendored zune-jpeg 0.5.15 (third_party/zune-jpeg-0.5.15) with the
+# Extended-XMP segment collector removed. Upstream copies every APP1
+# Extended-XMP segment into fresh `Vec`s and then reassembles them with
+# `Vec::with_capacity(total_size)`, where `total_size` is the 32-bit size
+# *declared in the segment header* — an infallible allocation on the decode
+# path, driven by an unproven field. Nothing in this workspace reads XMP
+# (`image` never surfaces `extended_xmp`; no call site uses `xmp_metadata`),
+# so the patched build validates and skips the segment: zero bytes allocated,
+# pixel output byte-identical. Decoded DCT/MCU behaviour is untouched.
+# Re-run `cargo update -p zune-jpeg` ONLY together with a re-audit of the
+# patch against the next upstream release.
 [patch.crates-io]
 tantivy = { path = "third_party/tantivy-0.26.1" }
+zune-jpeg = { path = "third_party/zune-jpeg-0.5.15" }
 [profile.release]
 lto = "thin"
 
