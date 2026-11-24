@@ -178,7 +178,7 @@ fn read_source(path: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn coverage_audit_from(source: &Path, report: &Path, strict: bool) -> i32 {
+fn coverage_audit_from(source: &Path, report: &Path, strict: bool, uncovered: Option<&str>) -> i32 {
     let policy = match coverage::parse_policy(COVERAGE_POLICY) {
         Ok(policy) => policy,
         Err(errors) => {
@@ -212,6 +212,18 @@ fn coverage_audit_from(source: &Path, report: &Path, strict: bool) -> i32 {
     let scopes = coverage::split_scopes(&files, &read_source);
     let notes = scopes.notes();
     let audit = coverage::audit(&scopes.production, &policy);
+    // `--uncovered <filter>` is an inspection mode, not the gate: it prints the
+    // production gaps and exits 0 even while AGENTS 5.1 is unmet.
+    if let Some(filter) = uncovered {
+        let (text, matched) = coverage::render_uncovered(
+            &scopes.production,
+            filter,
+            coverage::MAX_UNCOVERED_DUMP_FILES,
+        );
+        print!("{text}");
+        println!(":: uncovered dump: {matched} production file(s) match {filter}");
+        return 0;
+    }
     let rendered = coverage::render_report(&audit, &policy, &source.display().to_string(), &notes);
     if let Err(e) = fs::write(report, &rendered) {
         eprintln!(":: cannot write {} ({e})", report.display());
@@ -280,9 +292,10 @@ fn coverage_audit_from(source: &Path, report: &Path, strict: bool) -> i32 {
     0
 }
 
-fn coverage_audit_args(rest: &[String]) -> Option<(String, bool)> {
+fn coverage_audit_args(rest: &[String]) -> Option<(String, bool, Option<String>)> {
     let mut source = COVERAGE_LCOV.to_string();
     let mut strict = true;
+    let mut uncovered: Option<String> = None;
     let mut index = 0;
     while index < rest.len() {
         match rest[index].as_str() {
@@ -294,14 +307,29 @@ fn coverage_audit_args(rest: &[String]) -> Option<(String, bool)> {
                 strict = false;
                 index += 1;
             }
+            "--uncovered" => {
+                let raw = rest.get(index + 1)?;
+                if raw.is_empty() || raw.len() > MAX_UNCOVERED_FILTER_BYTES {
+                    eprintln!(
+                        ":: --uncovered needs a non-empty filter of at most {MAX_UNCOVERED_FILTER_BYTES} bytes"
+                    );
+                    return None;
+                }
+                uncovered = Some(raw.clone());
+                strict = false;
+                index += 2;
+            }
             other => {
                 eprintln!(":: unknown coverage-audit option {other:?}");
                 return None;
             }
         }
     }
-    Some((source, strict))
+    Some((source, strict, uncovered))
 }
+
+/// Cap on the `--uncovered` filter so the inspection mode stays bounded.
+const MAX_UNCOVERED_FILTER_BYTES: usize = 128;
 
 const FUZZ_TARGETS: &[&str] = &[
     "ipc-frame",
@@ -616,20 +644,32 @@ fn main() {
                 if code != 0 {
                     code
                 } else {
-                    coverage_audit_from(Path::new(COVERAGE_LCOV), Path::new(COVERAGE_REPORT), false)
+                    coverage_audit_from(
+                        Path::new(COVERAGE_LCOV),
+                        Path::new(COVERAGE_REPORT),
+                        false,
+                        None,
+                    )
                 }
             } else {
                 eprintln!(":: coverage-policy.txt is invalid; run `cargo test -p xtask`");
                 2
             }
         }
-        "coverage-audit" => coverage_audit_args(&args[1..]).map_or(2, |(source, strict)| {
-            if prepare_tmp("coverage") != 0 {
-                1
-            } else {
-                coverage_audit_from(Path::new(&source), Path::new(COVERAGE_REPORT), strict)
-            }
-        }),
+        "coverage-audit" => {
+            coverage_audit_args(&args[1..]).map_or(2, |(source, strict, filter)| {
+                if prepare_tmp("coverage") != 0 {
+                    1
+                } else {
+                    coverage_audit_from(
+                        Path::new(&source),
+                        Path::new(COVERAGE_REPORT),
+                        strict,
+                        filter.as_deref(),
+                    )
+                }
+            })
+        }
         "clean-tmp" => clean_tmp(),
         other => {
             eprintln!("unknown xtask task: {other}");
@@ -645,8 +685,8 @@ mod tests {
     use super::ort_lib_dir_with_base;
     use super::{
         COVERAGE_LCOV, COVERAGE_POLICY, DEFAULT_FUZZ_SECONDS, FUZZ_TARGETS, MAX_FUZZ_SECONDS,
-        coverage, coverage_args, coverage_audit_args, fuzz_args, perf_all_args, perf_args,
-        test_args,
+        MAX_UNCOVERED_FILTER_BYTES, coverage, coverage_args, coverage_audit_args, fuzz_args,
+        perf_all_args, perf_args, test_args,
     };
 
     #[cfg(windows)]
@@ -743,21 +783,48 @@ mod tests {
 
     #[test]
     fn coverage_audit_options_are_bounded() {
-        let (source, strict) = coverage_audit_args(&[]).expect("defaults");
+        let (source, strict, uncovered) = coverage_audit_args(&[]).expect("defaults");
         assert_eq!(source, COVERAGE_LCOV);
         assert!(
             strict,
             "coverage-audit is the strict AGENTS 5.1 gate by default"
         );
-        let (source, strict) = coverage_audit_args(&["--from".to_string(), "x.info".to_string()])
-            .expect("explicit trace");
+        assert_eq!(uncovered, None);
+        let (source, strict, uncovered) =
+            coverage_audit_args(&["--from".to_string(), "x.info".to_string()])
+                .expect("explicit trace");
         assert_eq!(source, "x.info");
         assert!(strict);
-        let (_, strict) = coverage_audit_args(&["--ratchet-only".to_string()]).expect("flag");
+        assert_eq!(uncovered, None);
+        let (_, strict, uncovered) =
+            coverage_audit_args(&["--ratchet-only".to_string()]).expect("flag");
         assert!(!strict);
+        assert_eq!(uncovered, None);
+        let (source, strict, uncovered) =
+            coverage_audit_args(&["--uncovered".to_string(), "ps-log".to_string()])
+                .expect("gap dump");
+        assert_eq!(uncovered.as_deref(), Some("ps-log"));
+        assert!(!strict, "a gap dump is inspection, not the gate");
+        assert_eq!(source, COVERAGE_LCOV);
         assert!(
             coverage_audit_args(&["--from".to_string()]).is_none(),
             "missing value"
+        );
+        assert!(
+            coverage_audit_args(&["--uncovered".to_string()]).is_none(),
+            "missing filter"
+        );
+        assert!(
+            coverage_audit_args(&["--uncovered".to_string(), String::new()]).is_none(),
+            "empty filter"
+        );
+        assert!(
+            coverage_audit_args(&[
+                "--uncovered".to_string(),
+                "x".repeat(MAX_UNCOVERED_FILTER_BYTES + 1)
+            ])
+            .is_none(),
+            "oversize filter"
         );
         assert!(
             coverage_audit_args(&["--nope".to_string()]).is_none(),

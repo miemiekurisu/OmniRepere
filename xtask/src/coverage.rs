@@ -26,6 +26,12 @@ pub const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_TEST_RANGES: usize = 4_096;
 /// Largest number of functions tracked for one source file.
 pub const MAX_FILE_FNS: usize = 20_000;
+/// Cap on the coalesced uncovered ranges computed for one file.
+pub const MAX_UNCOVERED_RANGES: usize = 4_096;
+/// Cap on the coalesced uncovered ranges one file may list.
+pub const MAX_DUMP_RANGES_PER_FILE: usize = 64;
+/// Cap on the files one gap dump may render.
+pub const MAX_UNCOVERED_DUMP_FILES: usize = 40;
 
 /// AGENTS 5.4: the only categories allowed to skip coverage.
 pub const EXCEPTION_CATEGORIES: [&str; 5] = ["generated", "bindgen", "third-party", "abi", "glue"];
@@ -264,6 +270,76 @@ impl FileCov {
     pub fn crate_name(&self) -> String {
         crate_of(&self.path)
     }
+}
+
+/// Coalesce the uncovered lines of one file into ascending `(first, last)`
+/// ranges, so a fix pass can jump straight at a gap instead of at the first
+/// eight line numbers. Assumes `FileCov::lines` is ascending, which
+/// `parse_lcov` guarantees; past `MAX_UNCOVERED_RANGES` it stops.
+#[must_use]
+pub fn uncovered_ranges(file: &FileCov) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (line, hits) in &file.lines {
+        if *hits > 0 {
+            continue;
+        }
+        if let Some(tail) = out.last_mut()
+            && *line == tail.1.saturating_add(1)
+        {
+            tail.1 = *line;
+            continue;
+        }
+        if out.len() >= MAX_UNCOVERED_RANGES {
+            break;
+        }
+        out.push((*line, *line));
+    }
+    out
+}
+
+/// Render the uncovered gaps of the files whose workspace-relative path
+/// contains `filter` (case-insensitive), for `coverage-audit --uncovered`.
+/// Bounded twice over: at most `limit_files` files are rendered and each file
+/// lists at most `MAX_DUMP_RANGES_PER_FILE` ranges, so the dump cannot grow
+/// with the trace. Returns the text plus how many files matched.
+#[must_use]
+pub fn render_uncovered(files: &[FileCov], filter: &str, limit_files: usize) -> (String, usize) {
+    let needle = filter.to_lowercase();
+    let mut out = String::new();
+    let mut matched = 0_usize;
+    for file in files {
+        if file.missed() == 0 {
+            continue;
+        }
+        let rel = workspace_relative(&file.path);
+        if !rel.to_lowercase().contains(&needle) {
+            continue;
+        }
+        matched += 1;
+        if matched > limit_files {
+            continue;
+        }
+        let ranges = uncovered_ranges(file);
+        let listed = ranges.len().min(MAX_DUMP_RANGES_PER_FILE);
+        let _ = writeln!(
+            out,
+            "### {rel}  ({} uncovered in {} ranges)",
+            file.missed(),
+            ranges.len()
+        );
+        for (first, last) in &ranges[..listed] {
+            if first == last {
+                let _ = write!(out, "{first} ");
+            } else {
+                let _ = write!(out, "{first}-{last} ");
+            }
+        }
+        if ranges.len() > listed {
+            let _ = write!(out, "... {} more ranges", ranges.len() - listed);
+        }
+        out.push('\n');
+    }
+    (out, matched)
 }
 
 /// Aggregate line/function counts.
@@ -2165,5 +2241,98 @@ fn also_test_only() {}
         assert_eq!(scopes.production[0].missing, vec![1, 2]);
         assert!(scopes.test_code.is_empty());
         assert_eq!(scopes.scope_errors.len(), 1);
+    }
+
+    #[test]
+    fn uncovered_ranges_coalesces_gaps_and_skips_covered_lines() {
+        let file = FileCov::from_records(
+            "crates/a/src/lib.rs".to_string(),
+            vec![(1, 0), (2, 0), (3, 5), (7, 0), (9, 0), (10, 0)],
+            vec![(1, 0)],
+        );
+        assert_eq!(uncovered_ranges(&file), vec![(1, 2), (7, 7), (9, 10)]);
+    }
+
+    #[test]
+    fn uncovered_ranges_is_empty_when_every_line_is_hit() {
+        let file = FileCov::from_records(
+            "crates/a/src/lib.rs".to_string(),
+            vec![(1, 1), (2, 7)],
+            vec![(1, 1)],
+        );
+        assert!(uncovered_ranges(&file).is_empty());
+    }
+
+    #[test]
+    fn uncovered_ranges_stops_at_the_range_cap() {
+        // Every other line uncovered, so no two gaps merge and the cap is the
+        // only thing bounding the dump for a huge uncovered file.
+        let last = MAX_UNCOVERED_RANGES * 2 + 2;
+        let lines: Vec<(u32, u64)> = (1..=u32::try_from(last).unwrap_or(u32::MAX))
+            .map(|line| {
+                let hits = u64::from(line % 2 == 0);
+                (line, hits)
+            })
+            .collect();
+        let file = FileCov::from_records("crates/a/src/huge.rs".to_string(), lines, Vec::new());
+        let ranges = uncovered_ranges(&file);
+        assert_eq!(ranges.len(), MAX_UNCOVERED_RANGES);
+        assert_eq!(ranges[0], (1, 1));
+        let expected = u32::try_from(MAX_UNCOVERED_RANGES * 2 - 1).unwrap_or(u32::MAX);
+        assert_eq!(ranges[MAX_UNCOVERED_RANGES - 1], (expected, expected));
+    }
+
+    #[test]
+    fn render_uncovered_filters_by_path_and_renders_gaps() {
+        let files = vec![
+            FileCov::from_records(
+                "D:\\repo\\crates\\ps-log\\src\\lib.rs".to_string(),
+                vec![(4, 0), (5, 0), (6, 1)],
+                vec![(4, 0)],
+            ),
+            FileCov::from_records(
+                "crates/ps-exec/src/lib.rs".to_string(),
+                vec![(2, 1)],
+                vec![(2, 1)],
+            ),
+        ];
+        let (text, matched) = render_uncovered(&files, "PS-LOG", 10);
+        assert_eq!(matched, 1);
+        assert!(text.contains("crates/ps-log/src/lib.rs"), "{text}");
+        assert!(text.contains("(2 uncovered in 1 ranges)"), "{text}");
+        assert!(text.contains("4-5 "), "{text}");
+        assert!(!text.contains("ps-exec"), "{text}");
+        let (empty, matched) = render_uncovered(&files, "no-such-crate", 10);
+        assert!(empty.is_empty());
+        assert_eq!(matched, 0);
+    }
+
+    #[test]
+    fn render_uncovered_bounds_files_and_range_lists() {
+        let wide: Vec<(u32, u64)> = (1..=200_u32)
+            .map(|line| {
+                let hits = u64::from(line % 2 == 0);
+                (line, hits)
+            })
+            .collect();
+        let mut files = vec![FileCov::from_records(
+            "crates/a/src/wide.rs".to_string(),
+            wide,
+            Vec::new(),
+        )];
+        for index in 0..5 {
+            files.push(FileCov::from_records(
+                format!("crates/a/src/miss{index}.rs"),
+                vec![(1, 0)],
+                Vec::new(),
+            ));
+        }
+        let (text, matched) = render_uncovered(&files, "crates/a", 3);
+        assert_eq!(matched, 6, "all six files match, three are rendered");
+        assert_eq!(text.matches("### ").count(), 3);
+        assert!(
+            text.contains("... 36 more ranges"),
+            "100 gaps minus the 64 listed: {text}"
+        );
     }
 }
