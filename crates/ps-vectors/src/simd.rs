@@ -8,10 +8,19 @@
 /// alignment contract on row bytes). Returns None when the host lacks
 /// the features so callers fall back to the scalar kernel.
 pub fn dot_fours_avx2(a: &[f32], b: &[f32]) -> Option<f32> {
-    if !std::is_x86_feature_detected!("avx2") || !std::is_x86_feature_detected!("fma") {
+    let capable = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    dot_fours_avx2_if(capable, a, b)
+}
+
+/// Feature gate split out from the runtime probe so BOTH arms stay reachable
+/// in tests on hosts that always report AVX2+FMA. `capable` must only be true
+/// when the host really has both features.
+pub(crate) fn dot_fours_avx2_if(capable: bool, a: &[f32], b: &[f32]) -> Option<f32> {
+    if !capable {
         return None;
     }
-    // SAFETY: runtime feature-detected avx2+fma immediately above.
+    // SAFETY: the caller passed `capable` only after runtime-detecting
+    // avx2+fma on this host.
     Some(unsafe { dot_fours_avx2_inner(a, b) })
 }
 

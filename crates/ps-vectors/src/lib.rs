@@ -143,13 +143,27 @@ fn cosine_unit_row(guess_qnorm: f32, query: &[f32], row: &[f32]) -> f32 {
     dot_dispatch(query, row) / guess_qnorm.max(f32::EPSILON)
 }
 
+/// AVX2/FMA dot product when the host supports it; `None` when there is no
+/// SIMD kernel to try (incapable x86_64 host, or another architecture).
+#[cfg(target_arch = "x86_64")]
+fn dot_simd(a: &[f32], b: &[f32]) -> Option<f32> {
+    crate::simd::dot_fours_avx2(a, b)
+}
+
+/// No SIMD kernel exists for this target, so the scalar kernel always runs.
+#[cfg(not(target_arch = "x86_64"))]
+fn dot_simd(_a: &[f32], _b: &[f32]) -> Option<f32> {
+    None
+}
+
+/// Falls back to the scalar kernel when no SIMD kernel produced a value.
+fn dot_or_fallback(simd: Option<f32>, a: &[f32], b: &[f32]) -> f32 {
+    simd.unwrap_or_else(|| dot_fours(a, b))
+}
+
 /// Runtime dispatch: AVX2/FMA on capable x86_64, scalar everywhere else.
 fn dot_dispatch(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(simd) = crate::simd::dot_fours_avx2(a, b) {
-        return simd;
-    }
-    dot_fours(a, b)
+    dot_or_fallback(dot_simd(a, b), a, b)
 }
 
 /// Isolated SIMD kernel module: the crate's ONLY unsafe surface, kept
@@ -167,6 +181,33 @@ fn dot_fours(a: &[f32], b: &[f32]) -> f32 {
         acc += x * y;
     }
     acc
+}
+
+/// Maps an open failure: a missing path is `NotFound`, every other OS
+/// failure keeps its error. One place so both arms stay auditable.
+fn open_error(path: &Path, e: std::io::Error) -> VectorError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        VectorError::NotFound(path.display().to_string())
+    } else {
+        VectorError::Io(e)
+    }
+}
+
+/// Reads exactly `buf.len()` bytes, retrying `Interrupted` and treating a
+/// zero-length read as EOF (the caller judges the returned length). Shared
+/// by the header read and the bounded scan window so the retry arms live in
+/// one audited place instead of three copies.
+fn read_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> VectorResult<usize> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match reader.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(VectorError::Io(e)),
+        }
+    }
+    Ok(read)
 }
 
 impl FlatStore {
@@ -202,13 +243,7 @@ impl FlatStore {
             .write(fresh)
             .create(fresh)
             .open(path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    VectorError::NotFound(path.display().to_string())
-                } else {
-                    VectorError::Io(e)
-                }
-            })?;
+            .map_err(|e| open_error(path, e))?;
         let mut file = file;
         if fresh {
             file.write_all(&MAGIC)?;
@@ -225,21 +260,20 @@ impl FlatStore {
             let mut rest = [0u8; 8];
             file.read_exact(&mut rest)
                 .map_err(|e| VectorError::Corrupt(format!("short header: {e}")))?;
-            let stored_dim = u32::from_le_bytes(
-                rest[..4]
-                    .try_into()
-                    .map_err(|_| VectorError::Corrupt("dim bytes".to_owned()))?,
-            ) as usize;
+            // `rest` is a fixed 8-byte buffer, so each half is exactly four
+            // bytes: these conversions are infallible by construction.
+            let mut dim_bytes = [0u8; 4];
+            dim_bytes.copy_from_slice(&rest[..4]);
+            let stored_dim = u32::from_le_bytes(dim_bytes) as usize;
             if stored_dim != dim {
                 return Err(VectorError::Corrupt(format!(
                     "dim mismatch: file {stored_dim}, requested {dim}"
                 )));
             }
             // Bytes 12..16: rewrite generation (legacy files carry 0).
-            generation =
-                u64::from(u32::from_le_bytes(rest[4..8].try_into().map_err(|_| {
-                    VectorError::Corrupt("generation bytes".to_owned())
-                })?));
+            let mut generation_bytes = [0u8; 4];
+            generation_bytes.copy_from_slice(&rest[4..8]);
+            generation = u64::from(u32::from_le_bytes(generation_bytes));
         }
         drop(file);
 
@@ -270,24 +304,26 @@ impl FlatStore {
 
     /// Validates header magic/dim and returns `(generation, file_len)`. One
     /// 16-byte read + one stat: cheap enough to run on a query-path timer.
-    fn read_header(path: &Path, dim: usize) -> VectorResult<(u64, u64)> {
-        let mut file = File::open(path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                VectorError::NotFound(path.display().to_string())
-            } else {
-                VectorError::Io(e)
-            }
-        })?;
-        let mut header = [0u8; HEADER_LEN as usize];
-        let mut read = 0usize;
-        while read < header.len() {
-            match file.read(&mut header[read..]) {
-                Ok(0) => break,
-                Ok(n) => read += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(VectorError::Io(e)),
-            }
+    /// Rate gate + single-flight for [`FlatStore::refresh_tail`]: `false` means
+    /// either the interval has not elapsed or another caller already claimed
+    /// this window (lost compare-exchange). `now < last` is a clock rewind and
+    /// is treated as "refresh now".
+    fn claim_refresh_tail(&self, min_interval: Duration) -> bool {
+        let now = unix_millis();
+        let last = self.last_refresh_ms.load(Ordering::Relaxed);
+        let interval = u64::try_from(min_interval.as_millis()).unwrap_or(u64::MAX);
+        if last != 0 && now >= last && now - last < interval {
+            return false;
         }
+        self.last_refresh_ms
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn read_header(path: &Path, dim: usize) -> VectorResult<(u64, u64)> {
+        let mut file = File::open(path).map_err(|e| open_error(path, e))?;
+        let mut header = [0u8; HEADER_LEN as usize];
+        let read = read_prefix(&mut file, &mut header)?;
         if read < 8 || header[..8] != MAGIC {
             return Err(VectorError::Corrupt("magic mismatch".to_owned()));
         }
@@ -434,15 +470,7 @@ impl FlatStore {
         while done < rows {
             let want = (rows - done).min(chunk_rows) as usize;
             let need = want * row_len as usize;
-            let mut filled = 0usize;
-            while filled < need {
-                match file.read(&mut buf[filled..need]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(VectorError::Io(e)),
-                }
-            }
+            let filled = read_prefix(&mut file, &mut buf[..need])?;
             let got = filled / row_len as usize;
             if got == 0 {
                 break;
@@ -492,17 +520,7 @@ impl FlatStore {
         // Rate gate + single-flight: one caller per interval does the work,
         // the rest answer from the map they already hold. `now < last` is a
         // clock rewind and is treated as "refresh now".
-        let now = unix_millis();
-        let last = self.last_refresh_ms.load(Ordering::Relaxed);
-        let interval = u64::try_from(min_interval.as_millis()).unwrap_or(u64::MAX);
-        if last != 0 && now >= last && now - last < interval {
-            return Ok(0);
-        }
-        if self
-            .last_refresh_ms
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-        {
+        if !self.claim_refresh_tail(min_interval) {
             return Ok(0);
         }
         let row_len = (8 + 4 * self.dim) as u64;
@@ -1794,6 +1812,215 @@ mod tests {
             HEADER_LEN
         );
         assert!(map.is_empty());
+    }
+
+    /// Scripted reader: replays canned results so the retry / EOF / hard-error
+    /// arms of `read_prefix` are exercised without OS fault injection.
+    struct InterruptedFirst<R> {
+        interruptions: usize,
+        inner: R,
+    }
+
+    impl<R: Read> Read for InterruptedFirst<R> {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            if self.interruptions > 0 {
+                self.interruptions -= 1;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            self.inner.read(dst)
+        }
+    }
+
+    /// Every read fails with a non-retryable OS error.
+    struct AlwaysFailing;
+
+    impl Read for AlwaysFailing {
+        fn read(&mut self, _dst: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("device gone"))
+        }
+    }
+
+    #[test]
+    fn read_prefix_retries_interrupted_reads() {
+        let bytes: Vec<u8> = (0..16u8).collect();
+        let mut reader = InterruptedFirst {
+            interruptions: 3,
+            inner: std::io::Cursor::new(bytes),
+        };
+        let mut buf = [0u8; 16];
+        assert_eq!(read_prefix(&mut reader, &mut buf).expect("read"), 16);
+        assert_eq!((buf[0], buf[15]), (0, 15));
+    }
+
+    #[test]
+    fn read_prefix_reports_a_short_read_at_eof() {
+        let mut reader = std::io::Cursor::new(vec![1u8, 2, 3, 4]);
+        let mut buf = [0u8; 16];
+        assert_eq!(read_prefix(&mut reader, &mut buf).expect("short"), 4);
+        assert_eq!(buf[4], 0);
+    }
+
+    #[test]
+    fn read_prefix_maps_hard_io_errors() {
+        let mut reader = AlwaysFailing;
+        let mut buf = [0u8; 4];
+        match read_prefix(&mut reader, &mut buf) {
+            Err(VectorError::Io(_)) => {}
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_prefix_on_an_empty_buffer_never_reads() {
+        let mut reader = AlwaysFailing;
+        let mut nothing: [u8; 0] = [];
+        assert_eq!(read_prefix(&mut reader, &mut nothing).expect("empty"), 0);
+    }
+
+    /// The open-error mapping decides between a missing file (a normal
+    /// first-run condition) and a real OS failure.
+    #[test]
+    fn open_error_splits_missing_files_from_other_failures() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(matches!(
+            open_error(Path::new("vectors.bin"), missing),
+            VectorError::NotFound(_)
+        ));
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked");
+        assert!(matches!(
+            open_error(Path::new("vectors.bin"), denied),
+            VectorError::Io(_)
+        ));
+    }
+
+    #[test]
+    fn dot_or_fallback_uses_the_scalar_kernel_without_simd() {
+        let a = [1.0f32, 2.0, 3.0, 4.0];
+        let b = [1.0f32, 1.0, 1.0, 1.0];
+        assert!(approx(dot_or_fallback(Some(-9.0), &a, &b), -9.0));
+        assert!(approx(dot_or_fallback(None, &a, &b), 10.0));
+        assert!(approx(dot_or_fallback(None, &[], &[]), 0.0));
+    }
+
+    /// Both dispatch arms of the feature gate are reachable even on a host
+    /// that always reports AVX2+FMA.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn simd_kernel_reports_unavailable_without_the_features() {
+        let a = [1.0f32, 2.0, 3.0, 4.0];
+        let b = [1.0f32, 1.0, 1.0, 1.0];
+        assert_eq!(crate::simd::dot_fours_avx2_if(false, &a, &b), None);
+        let capable = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        let simd = crate::simd::dot_fours_avx2_if(capable, &a, &b);
+        if capable {
+            assert!(approx(simd.expect("avx2 kernel"), 10.0));
+        } else {
+            assert_eq!(simd, None);
+        }
+    }
+
+    /// Accepted dimension range checked before any I/O: Boundary+-1 at both
+    /// ends of `1..=MAX_DIM`.
+    #[test]
+    fn open_read_only_rejects_dimensions_outside_the_contract() {
+        let dir = tmp_dir("readonly-dim");
+        let path = dir.join("vectors.bin");
+        drop(FlatStore::open(&path, 1).expect("narrow owner"));
+        assert!(matches!(
+            FlatStore::open_read_only(&path, 0),
+            Err(VectorError::Unsupported(_))
+        ));
+        assert!(matches!(
+            FlatStore::open_read_only(&path, MAX_DIM + 1),
+            Err(VectorError::Unsupported(_))
+        ));
+        assert_eq!(
+            FlatStore::open_read_only(&path, 1).expect("min dim").dim(),
+            1
+        );
+        let wide = dir.join("wide.bin");
+        drop(FlatStore::open(&wide, MAX_DIM).expect("wide owner"));
+        assert_eq!(
+            FlatStore::open_read_only(&wide, MAX_DIM)
+                .expect("max dim")
+                .dim(),
+            MAX_DIM
+        );
+    }
+
+    /// A window that promises more rows than the file holds stops at the last
+    /// whole row actually read: the watermark must never advance past bytes
+    /// that were never delivered (concurrent truncation / short read).
+    #[test]
+    fn scan_map_range_stops_when_the_window_overruns_the_file() {
+        let dir = tmp_dir("range-overrun");
+        let path = dir.join("vectors.bin");
+        {
+            let owner = FlatStore::open(&path, 4).expect("owner");
+            owner.upsert(7, &unit(4, 1)).expect("row");
+        }
+        let mut map = HashMap::new();
+        let overrun = HEADER_LEN + 3 * row_bytes(4);
+        let consumed =
+            FlatStore::scan_map_range(&path, 4, HEADER_LEN, overrun, &mut map).expect("overrun");
+        assert_eq!(consumed, HEADER_LEN + row_bytes(4));
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![7u64]);
+    }
+
+    /// The claim helper decides who refreshes: the first caller stamps the
+    /// window, callers inside the interval lose, and a clock rewind means
+    /// "refresh now".
+    #[test]
+    fn claim_refresh_tail_gates_by_interval_and_clock_rewind() {
+        let dir = tmp_dir("claim-window");
+        let path = dir.join("vectors.bin");
+        drop(FlatStore::open(&path, 4).expect("owner"));
+        let mirror = FlatStore::open_read_only(&path, 4).expect("mirror");
+        assert!(mirror.claim_refresh_tail(Duration::from_secs(60)));
+        assert!(!mirror.claim_refresh_tail(Duration::from_secs(60)));
+        assert!(mirror.claim_refresh_tail(Duration::ZERO));
+        mirror.last_refresh_ms.store(u64::MAX, Ordering::Relaxed);
+        assert!(mirror.claim_refresh_tail(Duration::from_secs(60)));
+    }
+
+    /// Streaming is the fallback when the live set is over budget; an empty
+    /// store must answer empty without touching the file.
+    #[test]
+    fn search_streaming_on_an_empty_store_returns_nothing() {
+        let dir = tmp_dir("streaming-empty");
+        let path = dir.join("vectors.bin");
+        let store = FlatStore::open_with_resident_budget(&path, 4, 0).expect("store");
+        assert!(store.is_empty());
+        assert!(
+            store
+                .search(&unit(4, 0), 4)
+                .expect("empty search")
+                .is_empty()
+        );
+    }
+
+    /// The streaming scan walks every physical row, so it must skip ids the
+    /// owner tombstoned (row still on disk) and rows a newer row superseded.
+    #[test]
+    fn search_streaming_skips_tombstoned_and_superseded_rows() {
+        let dir = tmp_dir("streaming-rows");
+        let path = dir.join("vectors.bin");
+        let store = FlatStore::open_with_resident_budget(&path, 4, 0).expect("store");
+        store.upsert(1, &unit(4, 0)).expect("row 1");
+        store.upsert(2, &unit(4, 1)).expect("row 2");
+        store.upsert(1, &unit(4, 2)).expect("row 1 superseded");
+        let hits = store.search(&unit(4, 2), 8).expect("search");
+        assert_eq!(
+            hits.iter().map(|h| h.object_id).collect::<Vec<_>>(),
+            vec![1u64, 2u64]
+        );
+        assert_eq!(hits.first().map(|h| h.object_id), Some(1));
+        store.remove(2).expect("remove id 2");
+        let hits = store.search(&unit(4, 1), 8).expect("after remove");
+        assert_eq!(
+            hits.iter().map(|h| h.object_id).collect::<Vec<_>>(),
+            vec![1u64]
+        );
     }
 
     use proptest::prelude::*;
