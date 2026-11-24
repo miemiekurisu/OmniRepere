@@ -4869,3 +4869,18 @@ scan expected_total=141280 skipped_total=144
   无残留 `llama-server` 子进程。
 - 复现材料：`_tmp/staging/OmniRepere/Release/data/logs/{daemon,queryd,indexd}.log`；
   当前 staging 实例（PID 16212/136248/137708/40992）未受影响。
+
+
+---
+
+## KI-2026-11-24-01 — 模型下载页交互不合格（仅记录，未实现）
+
+- 严重性：P1（可用性；当前要求用户自选站点/自己放模型目录，与"个人应用一键可用"目标冲突）
+- 发现时间：2026-11-24（用户反馈；fd55025 仅实现最小下载器）
+- 状态：**已记录，暂不实现**（本轮先解决 `documents/pre_release/…2026-11-23.md` 的发布门问题）
+- 要求：
+  - 内置 **ModelScope 与 HuggingFace 两套基础地址**，并预先准备好本产品全部模型在两站的下载地址（对应 `ps_model::catalog::ARTIFACTS`），用户无需手动下载或手工放置文件。
+  - 设置 → 模型与推理页：站点选择（ModelScope 推荐 / HF 自定义镜像 URL），按钮即进度条，点击直接下载。
+  - 交互方案须先调研 macOS 上 `omlx`/Ollama 的模型下载 UX（必须 MCP 检索，不得凭记忆臆造）。
+  - 保留既有约束：模板语法与 `ps_model::catalog::validate_template` 1:1（512 字节上限、`{repo}`/`{revision}`/`{path}`）、单 worker、队列 64、3 次尝试、SHA-256、`.part` 续传；`llama_cpp` 随包分发不计入下载列表。
+- 关联文档：`documents/pre_release/PersonalSearch_PreRelease_检索审计修复与多语言Embedding切换_整合方案_2026-11-23.md` §C2.1「模型下载器」
