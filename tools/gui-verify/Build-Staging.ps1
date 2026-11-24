@@ -14,7 +14,10 @@ param(
     [switch]$AdvancedAnalysis,
     # Forwarded to Stage.ps1: copy models/runtime into the staged tree so the
     # result is a movable green-install layout instead of a junction farm.
-    [switch]$SelfContained
+    [switch]$SelfContained,
+    # Forwarded to Stage.ps1: stage against an alternative model store, e.g. an
+    # empty one, to reproduce a brand-new install for first-run testing.
+    [string]$ModelsSource
 )
 
 Set-StrictMode -Version Latest
@@ -75,6 +78,7 @@ Write-Host '[staging] assembling staging tree'
 $stageArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stage.ps1'), '-Configuration', $Configuration)
 if ($AdvancedAnalysis) { $stageArgs += '-AdvancedAnalysis' }
 if ($SelfContained) { $stageArgs += '-SelfContained' }
+if ($ModelsSource) { $stageArgs += @('-ModelsSource', $ModelsSource) }
 $stageArgs += @('-Watch', $Watch)
 & pwsh @stageArgs
 if ($LASTEXITCODE -ne 0) { throw "Stage.ps1 failed ($LASTEXITCODE)" }

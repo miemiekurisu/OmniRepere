@@ -12,6 +12,12 @@ param(
     # minutes.  poll_interval_secs stays as the reconcile/fallback cadence.
     [ValidateSet('auto', 'poll', 'slow', 'journal')][string]$Watch = 'journal',
     [switch]$AdvancedAnalysis,
+    # A new user has no model weights at all: the first run must show every
+    # model as not downloaded so the in-app download page and mirror-URL
+    # settings are the only way to get them.  Pointing this at an empty
+    # directory stages exactly that state without touching the reference
+    # library in `_tmp/models`.
+    [string]$ModelsSource,
     # Copies models/runtime into the staged tree instead of junctioning the
     # shared _tmp stores.  Junctions are the fast path for local rebuilds; a
     # self-contained tree behaves like a green install and can be moved or
@@ -56,7 +62,11 @@ foreach ($name in $rustExes) {
     }
 }
 
-$modelsSource = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\models'))
+$modelsSource = if ($ModelsSource) {
+    [System.IO.Path]::GetFullPath($ModelsSource)
+} else {
+    [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\models'))
+}
 $runtimeSource = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\runtime'))
 foreach ($source in @($modelsSource, $runtimeSource)) {
     if (-not $source.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
