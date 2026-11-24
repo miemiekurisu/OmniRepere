@@ -476,10 +476,10 @@ impl SearchFilterExpr {
         nodes
     }
 
+    /// Reject a tree over the shared node budget. One walk enforces both
+    /// caps -- total nodes and the pending frontier -- so nothing here can
+    /// iterate or allocate past [`MAX_SEARCH_FILTER_EXPR_NODES`].
     pub fn validate(&self) -> Result<(), RequestValidationError> {
-        if self.node_count() > MAX_SEARCH_FILTER_EXPR_NODES {
-            return Err(RequestValidationError::SearchFilterExprTooLarge);
-        }
         let mut nodes = 0usize;
         let mut pending = Vec::with_capacity(MAX_SEARCH_FILTER_EXPR_NODES);
         pending.push(self);
@@ -2711,12 +2711,16 @@ fn validate_search_filters(filters: &[SearchFilter]) -> Result<(), RequestValida
                 }
             }
             SearchFilter::Kind(kind) => {
+                // Bound the raw token before it is lowered and allocated.
+                // The allow-list below is finite and rejects every token it
+                // does not contain, so a length cap checked after the list can
+                // never fire; it has to be in front to be a real bound.
+                if kind.len() > MAX_FILTER_KIND_LEN {
+                    return Err(RequestValidationError::FilterKindTooLong(kind.len()));
+                }
                 let normalized = kind.to_ascii_lowercase();
                 if normalized.is_empty() || !SEARCH_FILTER_KINDS.contains(&normalized.as_str()) {
                     return Err(RequestValidationError::UnknownFilterKind(kind.clone()));
-                }
-                if normalized.len() > MAX_FILTER_KIND_LEN {
-                    return Err(RequestValidationError::FilterKindTooLong(kind.len()));
                 }
             }
             SearchFilter::MTimeStart(ms) => {
@@ -6474,5 +6478,750 @@ mod tests {
         };
         let bytes = postcard::to_allocvec(&page).unwrap();
         assert_eq!(postcard::from_bytes::<Response>(&bytes).unwrap(), page);
+    }
+
+    // ---- KI-2026-11-24-02: validation-surface closure ----
+    // Every arm below is a gate the gateway relies on. An untested arm is an
+    // arm a future edit can silently invert, so each one is pinned here with
+    // the value below the cap, at the cap, and one past it.
+
+    #[test]
+    fn defaults_are_the_empty_shape_a_cold_client_observes() {
+        let status = IndexStatus::default();
+        assert!(status.roots.is_empty());
+        assert_eq!(status.object_docs, 0);
+        assert_eq!(status.content_docs, 0);
+        assert_eq!(status.pending_changes, 0);
+        assert!(!status.paused);
+        assert_eq!(status.heavy_pending, 0);
+        assert_eq!(status.object_generation, 0);
+        assert_eq!(status.content_generation, 0);
+        assert!(!status.include_hidden);
+        assert!(status.exclude_dirs.is_empty());
+        assert_eq!(status.index_mode, IndexMode::Auto);
+        assert!(status.on_battery.is_none());
+        assert!(status.user_uninterruptible.is_none());
+        assert!(!status.l2);
+        assert!(!status.l2_clip);
+        assert!(!status.video_frames);
+        assert_eq!(status.video_asr_seconds, 0);
+        assert!(!status.concepts);
+        assert!(!status.heavy_pending_saturated);
+        assert_eq!(status.heavy_in_flight, 0);
+        assert!(!status.heavy_done_saturated);
+        assert!(!status.census_settled);
+        assert_eq!(status.parse_failures, 0);
+        assert!(!status.parse_failures_saturated);
+        assert_eq!(status.extract_errors_session, 0);
+        assert!(!status.idle_only);
+        assert!(!status.idle_wait);
+        assert!(status.cpu_busy_percent.is_none());
+        assert_eq!(status.idle_probe_interval_secs, 300);
+        assert_eq!(status.heavy_dropped_oldest, 0);
+        assert_eq!(status.sample_backfill_pending_roots, 0);
+        assert_eq!(status.sample_backfill_roots_total, 0);
+
+        // The heavy lane is on unless a client opts out, and the serde default
+        // a field-omitting consumer gets has to agree with Default::default().
+        assert!(status.heavy_enabled);
+        assert!(default_heavy_enabled());
+
+        let source = DownloadSource::default();
+        assert_eq!(source.kind, "modelscope");
+        assert!(source.mirror_template.is_empty());
+        assert_eq!(validate_download_source(&source), Ok(()));
+
+        let row = ModelDownloadRow::queued("qwen_vlm", 1000, 250);
+        assert_eq!(row.id, "qwen_vlm");
+        assert_eq!(row.state, ModelDownloadState::Queued);
+        assert_eq!(row.done, 250, "a resume prefix counts as done bytes");
+        assert_eq!(row.total, 1000);
+        assert_eq!(row.resume_bytes, 250);
+        assert!(row.message.is_empty());
+    }
+
+    #[test]
+    fn wide_filter_exprs_hit_the_node_budget_from_the_frontier_too() {
+        // Deep nesting is covered elsewhere; the *wide* shape is the other way
+        // a hostile payload reaches MAX_SEARCH_FILTER_EXPR_NODES, and it takes
+        // the pending-frontier guard rather than the node counter.
+        let leaf = || SearchFilterExpr::Leaf(SearchFilter::Extension("pdf".into()));
+        let budget = super::MAX_SEARCH_FILTER_EXPR_NODES;
+
+        let one_past = SearchFilterExpr::All((0..=budget).map(|_| leaf()).collect());
+        assert!(one_past.requires_file_metadata());
+        assert_eq!(one_past.node_count(), usize::MAX);
+        assert_eq!(
+            one_past.validate(),
+            Err(RequestValidationError::SearchFilterExprTooLarge)
+        );
+
+        // Exactly the budget: the frontier guard is >=, so this is already
+        // over the walk the backend is willing to build.
+        let at_budget = SearchFilterExpr::All((0..budget).map(|_| leaf()).collect());
+        assert_eq!(at_budget.node_count(), usize::MAX);
+        assert_eq!(
+            at_budget.validate(),
+            Err(RequestValidationError::SearchFilterExprTooLarge)
+        );
+
+        // One below the budget walks clean, so the guard is not off by one.
+        let under = SearchFilterExpr::All((0..budget - 1).map(|_| leaf()).collect());
+        assert_eq!(under.node_count(), budget);
+        assert_eq!(under.validate(), Ok(()));
+        assert!(!under.requires_file_metadata());
+
+        // A long Not chain exceeds the budget without ever widening the
+        // frontier: that is the node-count guard inside validate.
+        let mut chain = leaf();
+        for _ in 0..budget {
+            chain = SearchFilterExpr::Not(Box::new(chain));
+        }
+        assert_eq!(
+            chain.validate(),
+            Err(RequestValidationError::SearchFilterExprTooLarge)
+        );
+        assert_eq!(
+            SearchFilterExpr::Any(vec![]).validate(),
+            Err(RequestValidationError::EmptySearchFilterGroup)
+        );
+    }
+
+    #[test]
+    fn note_body_cap_is_enforced_by_create_and_update_alike() {
+        let big = "x".repeat(MAX_NOTE_BODY + 1);
+        let ok = "x".repeat(MAX_NOTE_BODY);
+        assert_eq!(
+            Request::PutNote {
+                title: "t".into(),
+                body: big.clone(),
+            }
+            .validate(),
+            Err(RequestValidationError::NoteTooLarge(MAX_NOTE_BODY + 1))
+        );
+        assert_eq!(
+            Request::PutNote {
+                title: "t".into(),
+                body: ok,
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            Request::PutNote {
+                title: String::new(),
+                body: big,
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyTitle)
+        );
+    }
+
+    #[test]
+    fn download_id_lists_are_bounded_shaped_and_deduplicated() {
+        let start = |ids: Vec<String>| Request::ModelDownloadStart {
+            ids,
+            source: DownloadSource::default(),
+        };
+        assert_eq!(
+            start(vec![]).validate(),
+            Err(RequestValidationError::EmptyDownloadIds)
+        );
+        let shaped: Vec<String> = (0..MAX_DOWNLOAD_IDS)
+            .map(|index| format!("m{index}"))
+            .collect();
+        assert_eq!(start(shaped.clone()).validate(), Ok(()));
+        assert_eq!(
+            Request::ModelDownloadCancel { ids: shaped }.validate(),
+            Ok(())
+        );
+        assert_eq!(Request::ModelDownloadStatus.validate(), Ok(()));
+
+        let one_too_many: Vec<String> = (0..=MAX_DOWNLOAD_IDS)
+            .map(|index| format!("m{index}"))
+            .collect();
+        assert_eq!(
+            start(one_too_many).validate(),
+            Err(RequestValidationError::TooManyDownloadIds(
+                MAX_DOWNLOAD_IDS + 1
+            ))
+        );
+
+        let id = |s: &str| s.to_owned();
+        assert_eq!(
+            start(vec![id("")]).validate(),
+            Err(RequestValidationError::InvalidDownloadId(String::new()))
+        );
+        assert_eq!(
+            start(vec![id("Bad-Id")]).validate(),
+            Err(RequestValidationError::InvalidDownloadId("Bad-Id".into()))
+        );
+        assert_eq!(
+            start(vec![id("bad id")]).validate(),
+            Err(RequestValidationError::InvalidDownloadId("bad id".into()))
+        );
+        let at_len = "a".repeat(MAX_DOWNLOAD_ID_LEN);
+        assert_eq!(start(vec![at_len.clone()]).validate(), Ok(()));
+        assert_eq!(
+            start(vec![format!("{at_len}x")]).validate(),
+            Err(RequestValidationError::InvalidDownloadId(format!(
+                "{at_len}x"
+            )))
+        );
+        assert_eq!(
+            start(vec![id("dup"), id("dup")]).validate(),
+            Err(RequestValidationError::DuplicateDownloadId("dup".into()))
+        );
+    }
+
+    #[test]
+    fn download_source_accepts_the_two_known_sites_only() {
+        let source = |kind: &str, mirror: &str| Request::ModelDownloadStart {
+            ids: vec!["m0".into()],
+            source: DownloadSource {
+                kind: kind.into(),
+                mirror_template: mirror.into(),
+            },
+        };
+        assert_eq!(source("modelscope", "").validate(), Ok(()));
+        // A mirror is meaningless for ModelScope, but a hostile one must not
+        // reach the downloader either way.
+        assert_eq!(
+            source("modelscope", "http://evil/{repo}/{revision}/{path}").validate(),
+            Ok(())
+        );
+        assert_eq!(
+            source("huggingface", "").validate(),
+            Err(RequestValidationError::InvalidMirrorTemplate)
+        );
+        assert_eq!(
+            source("hf", "").validate(),
+            Err(RequestValidationError::InvalidDownloadSource("hf".into()))
+        );
+    }
+
+    #[test]
+    fn mirror_templates_are_scheme_and_placeholder_checked() {
+        let check = |template: &str| {
+            Request::ModelDownloadStart {
+                ids: vec!["m0".into()],
+                source: DownloadSource {
+                    kind: "huggingface".into(),
+                    mirror_template: template.into(),
+                },
+            }
+            .validate()
+        };
+        let invalid = Err(RequestValidationError::InvalidMirrorTemplate);
+        assert_eq!(
+            check("https://mirror.invalid/{repo}/{revision}/{path}"),
+            Ok(())
+        );
+        // Plain http is allowed on purpose: a LAN mirror is a legitimate use.
+        assert_eq!(check("http://192.168.1.9/{path}/{revision}/{repo}"), Ok(()));
+        assert_eq!(
+            check("ftp://mirror.invalid/{repo}/{revision}/{path}"),
+            invalid
+        );
+        assert_eq!(check(""), invalid);
+        // Each placeholder exactly once, and nothing else in braces.
+        assert_eq!(check("https://m/{revision}/{path}"), invalid);
+        assert_eq!(check("https://m/{repo}/{repo}/{revision}/{path}"), invalid);
+        assert_eq!(check("https://m/{repo}/{revision}/{path}/{tag}"), invalid);
+        assert_eq!(check("https://m/{repo}/{revision}/{path"), invalid);
+        // With all three placeholders present the brace scan is still the last
+        // line of defence: a dangling brace has to fail, too.
+        assert_eq!(check("https://m/{repo}/{revision}/{path}{x"), invalid);
+        // Order and repetition of the known set are free.
+        assert_eq!(check("https://m/{path}?r={revision}&x={repo}"), Ok(()));
+
+        let prefix = "https://mirror.invalid/seg/";
+        let suffix = "/{repo}/{revision}/{path}";
+        let pad = MAX_MIRROR_TEMPLATE_LEN - prefix.len() - suffix.len();
+        let at_limit = format!("{prefix}{}{suffix}", "a".repeat(pad));
+        assert_eq!(at_limit.len(), MAX_MIRROR_TEMPLATE_LEN);
+        assert_eq!(check(&at_limit), Ok(()));
+        let one_past = format!("{at_limit}b");
+        assert_eq!(one_past.len(), MAX_MIRROR_TEMPLATE_LEN + 1);
+        assert_eq!(check(&one_past), invalid);
+    }
+
+    #[test]
+    fn identity_carrying_requests_reject_zero_and_empty_paths() {
+        assert_eq!(
+            Request::ReanalyzeObject {
+                root_id: 7,
+                object_id: 0,
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+        assert_eq!(
+            Request::ReanalyzeObject {
+                root_id: 7,
+                object_id: 1,
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            Request::GetFileTags {
+                path: String::new()
+            }
+            .validate(),
+            Err(RequestValidationError::EmptyPath)
+        );
+        assert_eq!(
+            Request::GetFileTags {
+                path: "D:\\a.txt".into(),
+            }
+            .validate(),
+            Ok(())
+        );
+        let long_path = "d".repeat(MAX_PATH_LEN + 1);
+        assert_eq!(
+            Request::GetFileTags {
+                path: long_path.clone()
+            }
+            .validate(),
+            Err(RequestValidationError::PathTooLong(MAX_PATH_LEN + 1))
+        );
+        assert_eq!(
+            Request::GetFileTags {
+                path: "d".repeat(MAX_PATH_LEN),
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            Request::CreateCollection {
+                title: "t".into(),
+                description: String::new(),
+            }
+            .validate(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn time_neighbors_window_is_bounded_at_both_ends() {
+        let request = |root_id: u64, window_ms: i64, top_k: usize| Request::TimeNeighbors {
+            root_id,
+            object_id: 4,
+            window_ms,
+            top_k,
+        };
+        assert_eq!(
+            request(0, 1, 10).validate(),
+            Err(RequestValidationError::EmptyPath)
+        );
+        assert_eq!(
+            request(1, 0, 10).validate(),
+            Err(RequestValidationError::TimeWindowTooLarge(0))
+        );
+        assert_eq!(
+            request(1, -1, 10).validate(),
+            Err(RequestValidationError::TimeWindowTooLarge(-1))
+        );
+        assert_eq!(request(1, 1, 10).validate(), Ok(()));
+        assert_eq!(
+            request(1, MAX_TIME_NEIGHBOR_WINDOW_MS, 10).validate(),
+            Ok(())
+        );
+        assert_eq!(
+            request(1, MAX_TIME_NEIGHBOR_WINDOW_MS + 1, 10).validate(),
+            Err(RequestValidationError::TimeWindowTooLarge(
+                MAX_TIME_NEIGHBOR_WINDOW_MS + 1
+            ))
+        );
+        assert_eq!(
+            request(1, 1, 0).validate(),
+            Err(RequestValidationError::TopKTooLarge(0))
+        );
+        assert_eq!(
+            request(1, 1, MAX_TOP_K + 1).validate(),
+            Err(RequestValidationError::TopKTooLarge(MAX_TOP_K + 1))
+        );
+        assert_eq!(request(1, 1, MAX_TOP_K).validate(), Ok(()));
+    }
+
+    #[test]
+    fn photo_metadata_geo_filters_have_to_be_a_complete_pair() {
+        let geo = |lat: Option<i32>, lon: Option<i32>, radius: Option<u32>| {
+            Request::PhotoMetadataSearch {
+                root_id: 3,
+                capture_start_ms: None,
+                capture_end_ms: None,
+                gps_lat_e7: lat,
+                gps_lon_e7: lon,
+                radius_m: radius,
+                sharpness_min: None,
+                sharpness_max: None,
+                exposure_min: None,
+                exposure_max: None,
+                top_k: 10,
+            }
+        };
+        assert_eq!(
+            geo(Some(1), None, None).validate(),
+            Err(RequestValidationError::PhotoMetadataFilterRequired)
+        );
+        assert_eq!(
+            geo(None, Some(1), None).validate(),
+            Err(RequestValidationError::PhotoMetadataFilterRequired)
+        );
+        assert_eq!(
+            geo(None, None, Some(500)).validate(),
+            Err(RequestValidationError::PhotoMetadataFilterRequired)
+        );
+        // A complete pair still has to say how wide the search is: a bare
+        // point is not a filter the engine can execute.
+        assert_eq!(
+            geo(Some(1), Some(1), None).validate(),
+            Err(RequestValidationError::PhotoMetadataFilterRequired)
+        );
+        assert_eq!(geo(Some(1), Some(1), Some(500)).validate(), Ok(()));
+    }
+
+    #[test]
+    fn every_filtered_search_family_shares_one_gate() {
+        let many = || {
+            (0..=MAX_SEARCH_FILTERS)
+                .map(|_| SearchFilter::Extension("pdf".into()))
+                .collect::<Vec<_>>()
+        };
+        let options = SearchOptions::default();
+        let cases: Vec<Request> = vec![
+            Request::SearchFiltered {
+                query: String::new(),
+                top_k: 10,
+                filters: vec![],
+            },
+            Request::SearchFiltered {
+                query: "q".repeat(MAX_QUERY_LEN + 1),
+                top_k: 10,
+                filters: vec![],
+            },
+            Request::SearchFiltered {
+                query: "q".into(),
+                top_k: 0,
+                filters: vec![],
+            },
+            Request::SearchFiltered {
+                query: "q".into(),
+                top_k: 10,
+                filters: many(),
+            },
+            Request::SearchFilteredOptions {
+                query: String::new(),
+                top_k: 10,
+                filters: vec![],
+                options,
+            },
+            Request::SearchFilteredOptions {
+                query: "q".repeat(MAX_QUERY_LEN + 1),
+                top_k: 10,
+                filters: vec![],
+                options,
+            },
+            Request::SearchFilteredOptions {
+                query: "q".into(),
+                top_k: MAX_TOP_K + 1,
+                filters: vec![],
+                options,
+            },
+            Request::SearchFilteredOptions {
+                query: "q".into(),
+                top_k: 10,
+                filters: many(),
+                options,
+            },
+            Request::StreamSearchFilteredOptions {
+                query: String::new(),
+                top_k: 10,
+                filters: vec![],
+                options,
+            },
+            Request::StreamSearchFilteredOptions {
+                query: "q".repeat(MAX_QUERY_LEN + 1),
+                top_k: 10,
+                filters: vec![],
+                options,
+            },
+            Request::StreamSearchFilteredOptions {
+                query: "q".into(),
+                top_k: 0,
+                filters: vec![],
+                options,
+            },
+            Request::StreamSearchFilteredOptions {
+                query: "q".into(),
+                top_k: 10,
+                filters: many(),
+                options,
+            },
+            Request::SearchFilteredExpr {
+                query: String::new(),
+                top_k: 10,
+                filters: vec![],
+                filter_expr: None,
+                options,
+            },
+            Request::SearchFilteredExpr {
+                query: "q".repeat(MAX_QUERY_LEN + 1),
+                top_k: 10,
+                filters: vec![],
+                filter_expr: None,
+                options,
+            },
+            Request::SearchFilteredExpr {
+                query: "q".into(),
+                top_k: MAX_TOP_K + 1,
+                filters: vec![],
+                filter_expr: None,
+                options,
+            },
+            Request::SearchFilteredExpr {
+                query: "q".into(),
+                top_k: 10,
+                filters: many(),
+                filter_expr: None,
+                options,
+            },
+        ];
+        let expected = [
+            RequestValidationError::EmptyQuery,
+            RequestValidationError::QueryTooLong(MAX_QUERY_LEN + 1),
+            RequestValidationError::TopKTooLarge(0),
+            RequestValidationError::TooManySearchFilters(MAX_SEARCH_FILTERS + 1),
+            RequestValidationError::EmptyQuery,
+            RequestValidationError::QueryTooLong(MAX_QUERY_LEN + 1),
+            RequestValidationError::TopKTooLarge(MAX_TOP_K + 1),
+            RequestValidationError::TooManySearchFilters(MAX_SEARCH_FILTERS + 1),
+            RequestValidationError::EmptyQuery,
+            RequestValidationError::QueryTooLong(MAX_QUERY_LEN + 1),
+            RequestValidationError::TopKTooLarge(0),
+            RequestValidationError::TooManySearchFilters(MAX_SEARCH_FILTERS + 1),
+            RequestValidationError::EmptyQuery,
+            RequestValidationError::QueryTooLong(MAX_QUERY_LEN + 1),
+            RequestValidationError::TopKTooLarge(MAX_TOP_K + 1),
+            RequestValidationError::TooManySearchFilters(MAX_SEARCH_FILTERS + 1),
+        ];
+        for (request, error) in cases.iter().zip(expected) {
+            assert_eq!(request.validate(), Err(error), "{request:?}");
+        }
+
+        // A boolean expression request is only well formed when both halves
+        // validate, and a request with no expression is the common case.
+        assert_eq!(
+            Request::SearchFilteredExpr {
+                query: "q".into(),
+                top_k: 10,
+                filters: vec![SearchFilter::Extension("pdf".into())],
+                filter_expr: None,
+                options,
+            }
+            .validate(),
+            Ok(())
+        );
+        assert_eq!(
+            Request::SearchFilteredExpr {
+                query: "q".into(),
+                top_k: 10,
+                filters: vec![SearchFilter::RootId(0)],
+                filter_expr: None,
+                options,
+            }
+            .validate(),
+            Err(RequestValidationError::InvalidId(0))
+        );
+        assert_eq!(
+            Request::SearchFilteredExpr {
+                query: "q".into(),
+                top_k: 10,
+                filters: vec![],
+                filter_expr: Some(SearchFilterExpr::Any(vec![])),
+                options,
+            }
+            .validate(),
+            Err(RequestValidationError::EmptySearchFilterGroup)
+        );
+    }
+
+    #[test]
+    fn search_page_options_validates_exactly_like_search_page() {
+        // ADR-IPC-WIRE-006 split the frame shape, not the gate: a v22 client
+        // must not get a wider cursor, filter or query budget than a v21 one.
+        let page = |query: &str, top_k: usize, filters: Vec<SearchFilter>, cursor: u64| {
+            Request::SearchPageOptions {
+                query: query.into(),
+                top_k,
+                filters,
+                cursor,
+                options: SearchOptions::default(),
+            }
+        };
+        assert_eq!(
+            page("", 10, vec![], 0).validate(),
+            Err(RequestValidationError::EmptyQuery)
+        );
+        assert_eq!(
+            page(&"q".repeat(MAX_QUERY_LEN + 1), 10, vec![], 0).validate(),
+            Err(RequestValidationError::QueryTooLong(MAX_QUERY_LEN + 1))
+        );
+        assert_eq!(
+            page("q", 10, vec![], MAX_SEARCH_PAGE_CURSOR).validate(),
+            Ok(())
+        );
+        assert_eq!(
+            page("q", 10, vec![SearchFilter::Extension("pdf".into())], 0).validate(),
+            Ok(())
+        );
+        let many: Vec<SearchFilter> = (0..=MAX_SEARCH_FILTERS)
+            .map(|_| SearchFilter::Extension("pdf".into()))
+            .collect();
+        assert_eq!(
+            page("q", 10, many, 0).validate(),
+            Err(RequestValidationError::TooManySearchFilters(
+                MAX_SEARCH_FILTERS + 1
+            ))
+        );
+    }
+
+    #[test]
+    fn filter_kind_cap_is_applied_before_the_allow_list() {
+        // The allow-list is finite, so a length cap checked behind it could
+        // never fire. It has to reject the raw token first, which also keeps
+        // the lowercase allocation bounded.
+        assert_eq!(
+            Request::SearchFiltered {
+                query: "q".into(),
+                top_k: 10,
+                filters: vec![SearchFilter::Kind("x".repeat(MAX_FILTER_KIND_LEN + 1))],
+            }
+            .validate(),
+            Err(RequestValidationError::FilterKindTooLong(
+                MAX_FILTER_KIND_LEN + 1
+            ))
+        );
+        assert_eq!(
+            Request::SearchFiltered {
+                query: "q".into(),
+                top_k: 10,
+                filters: vec![SearchFilter::Kind("x".repeat(MAX_FILTER_KIND_LEN))],
+            }
+            .validate(),
+            Err(RequestValidationError::UnknownFilterKind(
+                "x".repeat(MAX_FILTER_KIND_LEN)
+            ))
+        );
+        assert_eq!(
+            Request::SearchFiltered {
+                query: "q".into(),
+                top_k: 10,
+                filters: vec![
+                    SearchFilter::Kind("Collection".into()),
+                    SearchFilter::RootId(9)
+                ],
+            }
+            .validate(),
+            Ok(()),
+            "a real kind is accepted case-insensitively and a non-zero \
+             root filter is not an identity error"
+        );
+    }
+
+    #[test]
+    fn the_newer_wire_variants_map_to_their_frozen_message_types() {
+        assert_eq!(
+            message_type_of_request(&Request::SearchPageOptions {
+                query: "q".into(),
+                top_k: 10,
+                filters: vec![],
+                cursor: 0,
+                options: SearchOptions::default(),
+            }),
+            MSG_SEARCH_PAGE_OPTIONS
+        );
+        for (request, expected) in [
+            (
+                Request::AddFileToCollection {
+                    collection_id: 1,
+                    path: "D:\\a.txt".into(),
+                },
+                MSG_ACK,
+            ),
+            (
+                Request::RemoveFileFromCollection {
+                    collection_id: 1,
+                    path: "D:\\a.txt".into(),
+                },
+                MSG_ACK,
+            ),
+            (Request::ListSmartCollections, MSG_SMART_COLLECTION_LIST),
+            (Request::DeleteSmartCollection { id: 1 }, MSG_ACK),
+            (
+                Request::TimeNeighbors {
+                    root_id: 1,
+                    object_id: 2,
+                    window_ms: 1000,
+                    top_k: 10,
+                },
+                MSG_SIMILAR_LIST,
+            ),
+            (
+                Request::ReanalyzeObject {
+                    root_id: 1,
+                    object_id: 2,
+                },
+                MSG_REANALYZE_OBJECT_REPLY,
+            ),
+            (
+                Request::ModelDownloadStart {
+                    ids: vec!["m0".into()],
+                    source: DownloadSource::default(),
+                },
+                MSG_ACK,
+            ),
+            (
+                Request::ModelDownloadCancel {
+                    ids: vec!["m0".into()],
+                },
+                MSG_ACK,
+            ),
+            (
+                Request::ModelDownloadStatus,
+                MSG_MODEL_DOWNLOAD_STATUS_REPLY,
+            ),
+        ] {
+            assert_eq!(expected_response_type(&request), expected, "{request:?}");
+        }
+
+        let status = ReanalyzeJobStatus {
+            root_id: 1,
+            object_id: 2,
+            queued: true,
+            state: ReanalyzeJobState::Pending,
+            error_code: 0,
+            root_pending: 1,
+            root_done: 0,
+            root_failed: 0,
+        };
+        assert_eq!(
+            message_type_of_response(&Response::ReanalyzeStatus { status }),
+            MSG_REANALYZE_OBJECT_REPLY
+        );
+        assert_eq!(
+            message_type_of_response(&Response::ParseFailureList {
+                generation: 1,
+                rows: vec![],
+                next_cursor: None,
+            }),
+            MSG_PARSE_FAILURE_LIST
+        );
+        assert_eq!(
+            message_type_of_response(&Response::ModelDownloadStatus { rows: vec![] }),
+            MSG_MODEL_DOWNLOAD_STATUS_REPLY
+        );
     }
 }

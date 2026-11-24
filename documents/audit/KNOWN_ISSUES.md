@@ -95,7 +95,7 @@
 | KI-2026-11-21-10 | VLM caption 回显操作提示词的中段片段（`可辨认的主体与动作：` 等），污染内容索引 | P2 | 已修复（2026-11-21，`sanitize_caption` 边缘片段剥离 + 5 个单测） |
 | KI-2026-11-22-01 | `ps stop` 返回成功但三进程未在 40 秒内退出，停止语义不可靠 | P2 | 已记录（未修改；修复方向与验收见同节） |
 | KI-2026-11-24-01 | 模型下载页交互不合格（未内置 ModelScope/HF 基础地址与按钮即进度条） | P1 | 已记录（按用户指示本轮仅记录，暂不实现） |
-| KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标；`ps-exec` / `ps-engine-state` / `ps-business` 三个 crate 的**真实**未覆盖行已逐条闭合（`ps-business` 实测 `real=0`） |
+| KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标；`ps-vectors` / `ps-log` / `ps-exec` / `ps-engine-state` / `ps-business` / `ps-ipc` 六个 crate 的**真实**未覆盖行已逐条闭合（`ps-business` 实测 `real=0`；`ps-ipc` 仅余 20 行无法注入的度量债，见本条"第四批"） |
 | KI-2026-11-25-01 | `ps-exec` 的 Linux 测试构建无法编译，§5.3 跨平台覆盖率门在该 crate 上无法执行 | P1 | 已修复（2026-11-25，`imp::{niceness, classify_niceness}` 改 `pub(super)` + 测试显式导入） |
 | KI-2026-11-25-02 | worker panic 后 pool slot 永不归还，池容量单向缩小直至 heavy 队列再也起不了 worker | P1 | 已修复（2026-11-25，`SlotLease` drop 归还 + 真实 panic 回归测试） |
 | KI-2026-11-25-03 | 业务库迁移每一级都把 `user_version` 直接写成最终版本，半迁移 schema 可被静默接受 | P1 | 已修复（2026-11-25，数据驱动有界阶梯 + 逐级 `user_version` + 断链/环/过冲三条拒绝路径） |
@@ -4958,6 +4958,40 @@ scan expected_total=141280 skipped_total=144
   未被主动触发"，与 §5.1 要求的分支结局覆盖仍有差距，必须在台账保留，不得当作已达标。
   旁证（`_tmp/coverage/biz.info`）：`DA:449,6 DA:450,0 DA:451,6`、`DA:456,11 DA:457,0 DA:458,11` —— 相邻行执行、
   中间 `)?;` 记 0，即 stable rustc 不产分支区域时 LLVM 把 `?` 的 Err region 归到该行。
+- 进度（2026-11-25 第四批 `ps-ipc`）：基线 `zero=202 real=193 terminator=3 decision=6` → 现
+  **`zero=24 real=20 terminator=2 decision=2`**，`client.rs` / `codec.rs` / `messages.rs` 三个文件已零未覆盖行。
+  手法与前几批一致：先判"这行是不是根本不可达"，可达的就造真输入，不可达的写进台账，不为了数字造注入缝。
+  - **两处真实死守卫被根除（生产代码，非测试）**：
+    ① `SearchFilterExpr::validate` 先做一次 `node_count()` 预遍历再走一次带同样上限的遍历，
+       预遍历使 walk 内的 `SearchFilterExprTooLarge` 守卫永远为假。删掉预遍历后单次遍历同时兜住
+       "总节点数"和"pending 前沿"两个上限；可接受/拒绝结果对任意输入完全一致，仅"节点超限 **且**
+       叶子本身非法"这种混合畸形输入上报的错误种类可能从 `SearchFilterExprTooLarge` 变成该叶子的错误，
+       两者都是拒绝，且无调用方按具体种类分支。`node_count()` 公共 API 未改。
+    ② `validate_search_filters` 的 `Kind` 臂把 `MAX_FILTER_KIND_LEN`(32) 长度守卫写在
+       `SEARCH_FILTER_KINDS` 白名单**之后**，而白名单最长成员 `"collection"` 只有 10 字节 —— 该上限
+       永不触发，是死界而非仅仅死覆盖。移到白名单之前后它才真正成为界，并且现在位于
+       `to_ascii_lowercase()` 分配之前（`to_ascii_lowercase` 保持字节长度，因此两种口径的界等价）。
+  - 可达性闭合：`fill_exact` 的 `Interrupted` 重试与硬错误传播需要一个真的会返回这两种错误的 `Read`
+    （`&[u8]` 永远不返回），因此测试内加了 `InjectedRead` 适配器；"合法 header 之后一个字节 payload 都没有"
+    （`CleanEof` 出现在 payload 填充里）只能靠把缓冲精确截到 `HEADER_LEN` 才造得出，已有的两条 EOF 用例都截在
+    payload 中段，走的是 `filled > 0` 分支。镜像模板的悬垂花括号（三个占位符都齐了但仍以 `{x` 结尾）
+    是 `let-else` 那条唯一的到达路径；GPS"点齐了但没给半径"是三条 `PhotoMetadataFilterRequired` 的最后一条。
+  - **余下 20 行判定为度量债，不在本轮修复**（决定：不为安全代码硬造注入缝，以免生产逻辑为测试让路）：
+    · `server.rs:238-243`（4 行）—— 跨用户连接拒绝分支，需要先让 `peer_identity_check` 返回 `Err`，
+      而它读的是管道真实的对端令牌；同一用户会话内无法构造另一个用户，也不该为此在 daemon 侧加"假装拒绝"开关。
+      该行是 `debug! + drop + sleep(50ms) + continue`，即拒绝路径本身没有业务后果，只有防连接风暴的 sleep。
+    · `win_sec.rs` 16 行 —— 全部是 Win32 令牌/ACL FFI 的失败返回（`GetTokenInformation` /
+      `ConvertSecurityDescriptorToStringSecurityDescriptorW` 等返回 0）与 `U16CString` 遇到内部 NUL。
+      这些前置条件只能在别的用户上下文或真实 API 故障下出现；仅 `:51-54`（空 SID）与 `:81-85`
+      （SDDL 转换错误装箱）理论上可抽成纯函数补测，收益不抵为此重构安全边界代码的风险。
+      跨用户拒绝与 DACL 构造本身的**成功**路径已由 `current_user_sid_resolves_non_empty` /
+      `dacl_sddl_contains_sid_and_is_protected` 覆盖。
+  - 验收：`cargo test -p ps-ipc --all-features` **132 passed / 0 failed**（lib 128 + `wire_golden` 4）；
+    `cargo clippy -p ps-ipc --all-targets --all-features -- -D warnings` 0 warning；`cargo fmt --all -- --check` 通过。
+  - **口径声明：本批改的是 IPC 入站校验与测试，未改帧格式、消息编码、任何持久化结构或索引文件格式，
+    因此现网/staging 索引与业务库无需重建、无需重索引。**
+  - 审计记录：`_tmp/audit/ps-ipc-closure/2026-11-25-043216.md`（§49 模板）。全量 lcov 复算与
+    `min-lines` 抬高仍按既定策略攒到下一批（避免中途重复 instrument 构建）。
 
 ---
 

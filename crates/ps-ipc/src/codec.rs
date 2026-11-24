@@ -499,4 +499,72 @@ mod tests {
             prop_assert!(rest.is_empty());
         }
     }
+
+    /// `Read` adapter that fails the first `failures` reads with `kind`.
+    /// `fill_exact` promises to retry `Interrupted` and propagate anything
+    /// else, and the only way to prove that is a reader that really returns
+    /// those errors -- a `&[u8]` never does.
+    struct InjectedRead<R> {
+        inner: R,
+        failures: usize,
+        kind: io::ErrorKind,
+    }
+
+    impl<R: Read> Read for InjectedRead<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.failures > 0 {
+                self.failures -= 1;
+                return Err(io::Error::new(self.kind, "injected read failure"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn interrupted_reads_are_retried_and_the_frame_still_decodes() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, MSG_PING, 7, b"retry me").expect("encodes");
+        let mut noisy = InjectedRead {
+            inner: buf.as_slice(),
+            failures: 3,
+            kind: io::ErrorKind::Interrupted,
+        };
+        let frame = read_frame(&mut noisy)
+            .expect("Interrupted is retryable, not fatal")
+            .expect("the frame is still there");
+        assert_eq!(frame.message_type, MSG_PING);
+        assert_eq!(frame.request_id, 7);
+        assert_eq!(frame.payload, b"retry me");
+    }
+
+    #[test]
+    fn a_fatal_read_error_in_the_header_propagates_typed() {
+        let mut fatal = InjectedRead {
+            inner: io::empty(),
+            failures: 1,
+            kind: io::ErrorKind::PermissionDenied,
+        };
+        let error = read_frame(&mut fatal).expect_err("a fatal read error must surface");
+        assert!(
+            matches!(&error, IpcError::Io(inner)
+                if inner.kind() == io::ErrorKind::PermissionDenied),
+            "unexpected: {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_header_promising_a_payload_and_sending_none_is_an_eof_error() {
+        // Truncating exactly at HEADER_LEN is the one shape where the payload
+        // fill reads zero bytes. CleanEof is NOT a clean close there: a header
+        // was already consumed, so the peer broke a promise mid-frame.
+        let mut buf = Vec::new();
+        write_frame(&mut buf, MSG_STATUS, 3, b"abcd").expect("encodes");
+        buf.truncate(HEADER_LEN);
+        let error = read_frame(&mut buf.as_slice()).expect_err("a promised body must arrive");
+        assert!(
+            matches!(&error, IpcError::Io(inner)
+                if inner.kind() == io::ErrorKind::UnexpectedEof),
+            "unexpected: {error:?}"
+        );
+    }
 }

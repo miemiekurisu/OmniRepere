@@ -1529,4 +1529,46 @@ mod tests {
         let outcome = write_frame(&mut raw, MSG_ERROR, 2, &payload);
         assert!(outcome.is_err(), "broken pipe after server teardown");
     }
+
+    #[test]
+    fn a_malformed_frame_ends_the_worker_session_without_stranding_it() {
+        use std::io::Write as _;
+        // The worker tail that records a failed session only runs when
+        // handle_stream actually returns. Bad magic is the cheapest frame that
+        // fails on the very first read, and a raw stream is the only way to
+        // send one -- Connection would refuse to build it.
+        let endpoint = unique_endpoint("lifecycle-badframe");
+        let shutdown = Arc::new(ServerShutdown::for_endpoint(&endpoint));
+        let server = {
+            let shutdown = Arc::clone(&shutdown);
+            let endpoint = endpoint.clone();
+            thread::spawn(move || {
+                serve_until(
+                    &endpoint,
+                    handle_request as fn(Request, u64) -> Vec<Response>,
+                    &shutdown,
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut raw = loop {
+            match crate::client::connect_no_check(&endpoint) {
+                Ok(stream) => break stream,
+                Err(e) if std::time::Instant::now() < deadline => {
+                    let _ = e;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("connect after bind must succeed: {e}"),
+            }
+        };
+        raw.write_all(b"XXXX-not-a-frame-at-all")
+            .expect("the malformed prefix must reach the pipe");
+        raw.flush().expect("flush the prefix");
+        drop(raw);
+        // Let the worker fail, log and decrement before the shutdown lands, so
+        // a stranded session thread shows up as a failure instead of a pass.
+        std::thread::sleep(Duration::from_millis(80));
+        shutdown.stop();
+        shutdown_deadline_guard(server, Duration::from_secs(5));
+    }
 }
