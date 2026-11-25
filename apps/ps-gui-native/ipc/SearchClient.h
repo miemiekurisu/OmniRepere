@@ -246,6 +246,12 @@ namespace omni::ipc
         bool sampleBackfillKnown{};
         std::uint64_t sampleBackfillPendingRoots{};
         std::uint64_t sampleBackfillRootsTotal{};
+        // Heavy-lane backfill progress (trailing v41 pair).  A v40 daemon ends
+        // the frame before this group, so callers must not read "0 of 0" as
+        // "complete".
+        bool heavyBackfillKnown{};
+        std::uint64_t heavyBackfillPendingRoots{};
+        std::uint64_t heavyBackfillRootsTotal{};
     };
 
     struct SearchRequest

@@ -892,6 +892,15 @@ pub struct IndexStatus {
     pub sample_backfill_pending_roots: u64,
     #[serde(default)]
     pub sample_backfill_roots_total: u64,
+    /// Heavy-lane backfill (pending rows for media objects the async lanes
+    /// never saw). Same contract as the sample counters: absent/corrupt
+    /// cursors read as pending, only enabled roots are counted, and
+    /// `total == 0` means "unknown", never "complete". Trailing additive
+    /// field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub heavy_backfill_pending_roots: u64,
+    #[serde(default)]
+    pub heavy_backfill_roots_total: u64,
 }
 
 /// `heavy_enabled` defaults to `true`: an all-zero status must never read as
@@ -933,6 +942,8 @@ impl Default for IndexStatus {
             heavy_dropped_oldest: 0,
             sample_backfill_pending_roots: 0,
             sample_backfill_roots_total: 0,
+            heavy_backfill_pending_roots: 0,
+            heavy_backfill_roots_total: 0,
         }
     }
 }
@@ -4736,6 +4747,8 @@ mod tests {
                 heavy_dropped_oldest: 41,
                 sample_backfill_pending_roots: 2,
                 sample_backfill_roots_total: 5,
+                heavy_backfill_pending_roots: 1,
+                heavy_backfill_roots_total: 3,
             },
         };
         let resp_back: Response =
@@ -4794,6 +4807,8 @@ mod tests {
             heavy_dropped_oldest: u64::MAX,
             sample_backfill_pending_roots: u64::MAX,
             sample_backfill_roots_total: u64::MAX,
+            heavy_backfill_pending_roots: u64::MAX,
+            heavy_backfill_roots_total: u64::MAX,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);

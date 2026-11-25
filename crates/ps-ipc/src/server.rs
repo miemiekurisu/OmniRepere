@@ -519,6 +519,8 @@ mod tests {
                     heavy_dropped_oldest: 0,
                     sample_backfill_pending_roots: 0,
                     sample_backfill_roots_total: 0,
+                    heavy_backfill_pending_roots: 0,
+                    heavy_backfill_roots_total: 0,
                 },
             },
             Request::ObjectStatus { root_id, object_id } => Response::ObjectStatus {

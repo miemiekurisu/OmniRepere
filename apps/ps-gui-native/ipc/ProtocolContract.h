@@ -564,7 +564,9 @@ namespace omni::ipc::wire
     // (A3). Both sit inside postcard structs, so decoding a v40 hit needs this
     // floor; a v39 peer's rows simply end earlier and are decoded as "no
     // spans / zero similar".
-    inline constexpr std::uint16_t ProtocolMinor = 40;
+    // v41 appends the trailing heavy-lane backfill pair on `IndexStatus`; a
+    // v40 daemon ends the frame before those bytes.
+    inline constexpr std::uint16_t ProtocolMinor = 41;
     inline constexpr std::uint16_t ModelLaneEnabledMinor = 38;
     inline constexpr std::uint16_t TextSpanEvidenceMinor = 40;
 

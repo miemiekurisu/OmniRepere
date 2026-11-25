@@ -1433,30 +1433,42 @@ pub struct SampleBackfillCursor {
     pub done: bool,
 }
 
+/// Fixed 9-byte payload shared by every backfill cursor: u64 next id plus
+/// one done byte.
+fn encode_backfill_cursor(next_object_id: u64, done: bool) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[..8].copy_from_slice(&next_object_id.to_be_bytes());
+    out[8] = u8::from(done);
+    out
+}
+
+/// `None` on a wrong width or a non-boolean flag byte: a corrupt cursor
+/// restarts the sweep instead of decoding into a surprising position.
+fn decode_backfill_cursor(bytes: &[u8]) -> Option<(u64, bool)> {
+    let payload: [u8; 9] = bytes.try_into().ok()?;
+    let done = match payload[8] {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let mut raw = [0u8; 8];
+    raw.copy_from_slice(&payload[..8]);
+    Some((u64::from_be_bytes(raw), done))
+}
+
 impl SampleBackfillCursor {
     /// Fixed payload: u64 next id + one done byte.
     #[must_use]
     pub fn encode(&self) -> [u8; 9] {
-        let mut out = [0u8; 9];
-        out[..8].copy_from_slice(&self.next_object_id.to_be_bytes());
-        out[8] = u8::from(self.done);
-        out
+        encode_backfill_cursor(self.next_object_id, self.done)
     }
 
     /// `None` on a wrong width or a non-boolean flag byte: a corrupt cursor
     /// restarts the sweep instead of decoding into a surprising position.
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let payload: [u8; 9] = bytes.try_into().ok()?;
-        let done = match payload[8] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(&payload[..8]);
-        Some(Self {
-            next_object_id: u64::from_be_bytes(raw),
+        decode_backfill_cursor(bytes).map(|(next_object_id, done)| Self {
+            next_object_id,
             done,
         })
     }
@@ -1475,6 +1487,62 @@ pub fn sample_backfill_get(
 ) -> StateResult<Option<SampleBackfillCursor>> {
     match store.get(&sample_backfill_key(root_id))? {
         Some(bytes) => Ok(SampleBackfillCursor::decode(&bytes)),
+        None => Ok(None),
+    }
+}
+
+/// Cursor-row prefix for the heavy-lane backfill: `b'H' + u64_be(root)` ->
+/// [`HeavyBackfillCursor`]. `b'H'` sorts above the `b'D'` completion markers
+/// and below `b'R'` re-analysis rows, so it lands outside every other scan
+/// range and is a purely additive key: no existing reader sees it.
+pub const HEAVY_BACKFILL_PREFIX: u8 = b'H';
+
+/// Durable progress of the heavy-lane backfill. Some objects never got a
+/// `b'h'` pending row: rows written by a build that predates the lane, and
+/// rows skipped by `diff_against_state` because their bytes never changed.
+/// This cursor walks the identity plane once and arms pending rows for the
+/// photo/video objects it finds, so "heavy: 0 jobs" on a mature index is a
+/// real answer instead of an unobserved backlog.
+///
+/// `next_object_id` is the first id not yet examined; `done` latches after a
+/// full ascending sweep so a settled index never re-reads the plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeavyBackfillCursor {
+    pub next_object_id: u64,
+    pub done: bool,
+}
+
+impl HeavyBackfillCursor {
+    /// Fixed payload: u64 next id + one done byte.
+    #[must_use]
+    pub fn encode(&self) -> [u8; 9] {
+        encode_backfill_cursor(self.next_object_id, self.done)
+    }
+
+    /// `None` on a wrong width or a non-boolean flag byte: a corrupt cursor
+    /// restarts the sweep instead of decoding into a surprising position.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        decode_backfill_cursor(bytes).map(|(next_object_id, done)| Self {
+            next_object_id,
+            done,
+        })
+    }
+}
+
+pub fn heavy_backfill_key(root_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(HEAVY_BACKFILL_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key
+}
+
+pub fn heavy_backfill_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+) -> StateResult<Option<HeavyBackfillCursor>> {
+    match store.get(&heavy_backfill_key(root_id))? {
+        Some(bytes) => Ok(HeavyBackfillCursor::decode(&bytes)),
         None => Ok(None),
     }
 }
@@ -3191,6 +3259,7 @@ mod tests {
         assert_ne!(SAMPLE_BACKFILL_PREFIX, b'f');
         assert_ne!(SAMPLE_BACKFILL_PREFIX, b'n');
         assert_ne!(SAMPLE_BACKFILL_PREFIX, b'x');
+        assert_ne!(SAMPLE_BACKFILL_PREFIX, HEAVY_BACKFILL_PREFIX);
     });
 
     timed_test!(
@@ -3216,6 +3285,76 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 sample_backfill_get(store.as_ref(), 7).unwrap(),
+                None,
+                "a corrupt cursor restarts the sweep"
+            );
+        }
+    );
+
+    // ---- heavy backfill plumbing (cursor, key) ----
+
+    timed_test!(heavy_backfill_cursor_codec_rejects_corruption, 30, {
+        let cursor = HeavyBackfillCursor {
+            next_object_id: u64::MAX,
+            done: true,
+        };
+        let bytes = cursor.encode();
+        assert_eq!(bytes.len(), 9);
+        assert_eq!(&bytes[..8], &u64::MAX.to_be_bytes());
+        assert_eq!(bytes[8], 1);
+        assert_eq!(HeavyBackfillCursor::decode(&bytes), Some(cursor));
+        assert_eq!(HeavyBackfillCursor::decode(&bytes[..8]), None);
+        assert_eq!(HeavyBackfillCursor::decode(&[0u8; 10]), None);
+        let mut bad_flag = bytes;
+        bad_flag[8] = 2;
+        assert_eq!(HeavyBackfillCursor::decode(&bad_flag), None);
+        let zero = HeavyBackfillCursor::decode(&HeavyBackfillCursor::default().encode());
+        assert_eq!(zero, Some(HeavyBackfillCursor::default()));
+    });
+
+    timed_test!(heavy_backfill_key_is_root_scoped_and_prefixed, 30, {
+        let one = heavy_backfill_key(1);
+        let max = heavy_backfill_key(u64::MAX);
+        assert_eq!(one.len(), 9);
+        assert_eq!(one[0], HEAVY_BACKFILL_PREFIX);
+        assert_eq!(&one[1..], &1u64.to_be_bytes());
+        assert_ne!(one, max, "each root owns its own cursor");
+        assert_ne!(HEAVY_BACKFILL_PREFIX, IDENTITY_PREFIX);
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'r');
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'c');
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'h');
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'D');
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'R');
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'S');
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'f');
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'n');
+        assert_ne!(HEAVY_BACKFILL_PREFIX, b'x');
+        // The key itself must stay out of the `h..i` pending scan and the
+        // `D..E` completion scan (both are byte-ranged).
+        assert!(one.as_slice() < crate::state::heavy_pending_scan_start());
+        assert!(one.as_slice() > crate::state::heavy_done_scan_end());
+    });
+
+    timed_test!(
+        heavy_backfill_get_reads_cursor_and_restarts_on_corruption,
+        30,
+        {
+            let dir = tmp_dir("heavy-backfill-cursor");
+            let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+            assert_eq!(heavy_backfill_get(store.as_ref(), 7).unwrap(), None);
+            let cursor = HeavyBackfillCursor {
+                next_object_id: 42,
+                done: false,
+            };
+            store
+                .put_batch(&[(heavy_backfill_key(7), cursor.encode().to_vec())])
+                .unwrap();
+            assert_eq!(heavy_backfill_get(store.as_ref(), 7).unwrap(), Some(cursor));
+            store
+                .put_batch(&[(heavy_backfill_key(7), vec![9])])
+                .unwrap();
+            assert_eq!(
+                heavy_backfill_get(store.as_ref(), 7).unwrap(),
                 None,
                 "a corrupt cursor restarts the sweep"
             );

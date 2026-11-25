@@ -1157,6 +1157,9 @@ fn doctor_problems(status: &ps_ipc::IndexStatus) -> Vec<&'static str> {
     if status.sample_backfill_pending_roots > 0 {
         problems.push("sample-backfill");
     }
+    if status.heavy_backfill_pending_roots > 0 {
+        problems.push("heavy-backfill");
+    }
     if status.parse_failures > 0 {
         problems.push("parse-failures");
     }
@@ -1195,8 +1198,19 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
             status.sample_backfill_pending_roots, status.sample_backfill_roots_total
         )
     };
+    // Same three-state contract for the heavy-lane sweep.
+    let heavy_backfill = if status.heavy_backfill_roots_total == 0 {
+        "unknown".to_owned()
+    } else if status.heavy_backfill_pending_roots == 0 {
+        "done".to_owned()
+    } else {
+        format!(
+            "pending {}/{}",
+            status.heavy_backfill_pending_roots, status.heavy_backfill_roots_total
+        )
+    };
     let mut out = format!(
-        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_done={} heavy_done_saturated={} heavy_enabled={} census_settled={} parse_failures={} parse_failures_saturated={} extract_errors_session={} heavy_dropped_oldest={} sample_backfill={}\n",
+        "index paused={} object_docs={} content_docs={} pending={} heavy={} heavy_in_flight={} heavy_saturated={} heavy_done={} heavy_done_saturated={} heavy_enabled={} census_settled={} parse_failures={} parse_failures_saturated={} extract_errors_session={} heavy_dropped_oldest={} sample_backfill={} heavy_backfill={}\n",
         status.paused,
         status.object_docs,
         status.content_docs,
@@ -1213,6 +1227,7 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         status.extract_errors_session,
         status.heavy_dropped_oldest,
         sample_backfill,
+        heavy_backfill,
     );
     out.push_str(&format!(
         "generations object={} content={}\n",
@@ -3063,6 +3078,19 @@ mod tests {
         status.sample_backfill_pending_roots = 2;
         assert!(format_index_status(&status).contains("sample_backfill=pending 2/5"));
         assert_eq!(doctor_problems(&status), vec!["sample-backfill"]);
+    }
+
+    #[test]
+    fn format_index_status_heavy_backfill_three_states() {
+        let mut status = ps_ipc::IndexStatus::default();
+        assert!(format_index_status(&status).contains("heavy_backfill=unknown"));
+        status.heavy_backfill_roots_total = 2;
+        status.heavy_backfill_pending_roots = 1;
+        assert!(format_index_status(&status).contains("heavy_backfill=pending 1/2"));
+        assert_eq!(doctor_problems(&status), vec!["heavy-backfill"]);
+        status.heavy_backfill_pending_roots = 0;
+        assert!(format_index_status(&status).contains("heavy_backfill=done"));
+        assert!(doctor_problems(&status).is_empty());
     }
 
     #[test]

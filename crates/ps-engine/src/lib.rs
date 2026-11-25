@@ -11628,6 +11628,12 @@ impl Engine {
         // and reporting it as "pending" forever would be a false backlog.
         let mut sample_backfill_pending_roots = 0u64;
         let mut sample_backfill_roots_total = 0u64;
+        // Heavy-backfill progress: the same shape as the sample lane, one
+        // durable cursor per root (`b'H' + root`). Counted only when the heavy
+        // lane exists at all; without a queue (or with the gate env off) the
+        // sweep never runs, so every root would read as a permanent backlog.
+        let mut heavy_backfill_pending_roots = 0u64;
+        let mut heavy_backfill_roots_total = 0u64;
         for root in store.list_source_roots().map_err(|e| e.to_string())? {
             let root_id_u = u64::try_from(root.id).unwrap_or(u64::MAX);
             let (
@@ -11678,6 +11684,17 @@ impl Engine {
                 sample_backfill_roots_total = sample_backfill_roots_total.saturating_add(1);
                 if !sample_backfill_complete {
                     sample_backfill_pending_roots = sample_backfill_pending_roots.saturating_add(1);
+                }
+            }
+            // Absent or corrupt heavy cursor also means "not latched done".
+            if root.enabled && self.heavy_enabled {
+                let heavy_backfill_complete =
+                    crate::identity::heavy_backfill_get(self.state.as_ref(), root_id_u)
+                        .map_err(|e| format!("heavy backfill cursor read: {e}"))?
+                        .is_some_and(|cursor| cursor.done);
+                heavy_backfill_roots_total = heavy_backfill_roots_total.saturating_add(1);
+                if !heavy_backfill_complete {
+                    heavy_backfill_pending_roots = heavy_backfill_pending_roots.saturating_add(1);
                 }
             }
             roots.push(RootStatus {
@@ -11783,6 +11800,8 @@ impl Engine {
                 .map_or(0, |queue| queue.dropped_oldest()),
             sample_backfill_pending_roots,
             sample_backfill_roots_total,
+            heavy_backfill_pending_roots,
+            heavy_backfill_roots_total,
         })
     }
 
@@ -14361,7 +14380,44 @@ impl Engine {
                 "{L2_CLIP_GATE_ENV}=0 disables the l2 clip analysis lane"
             ));
         }
+        let before = self.analysis_lanes();
         persist_analysis_lanes(self.state.as_ref(), lanes)?;
+        // Re-arming a media lane must also re-arm the heavy backfill sweep:
+        // an index swept while every lane was off carries a `done` cursor, and
+        // existing rows stay stable until a rescan. Only a false->true
+        // transition resets it, and completed objects are skipped through
+        // their `b'D'` markers, so the re-sweep never repeats finished work.
+        let rearmed = (lanes.l2 && !before.l2)
+            || (lanes.l2_clip && !before.l2_clip)
+            || (lanes.video_frames && !before.video_frames)
+            || (lanes.concepts && !before.concepts);
+        if rearmed {
+            // The live policy still applies if this fails; a failed reset only
+            // delays the backfill until the next explicit change or restart.
+            match self.registered_roots() {
+                Ok(roots) => {
+                    let rows: Vec<(Vec<u8>, Vec<u8>)> = roots
+                        .into_iter()
+                        .map(|root_id| {
+                            (
+                                crate::identity::heavy_backfill_key(root_id),
+                                crate::identity::HeavyBackfillCursor::default()
+                                    .encode()
+                                    .to_vec(),
+                            )
+                        })
+                        .collect();
+                    if !rows.is_empty()
+                        && let Err(e) = self.state.put_batch(&rows)
+                    {
+                        tracing::warn!(error = %e, "heavy backfill cursor reset deferred");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "heavy backfill cursor reset deferred")
+                }
+            }
+        }
         self.apply_analysis_lanes(lanes);
         Ok(())
     }
@@ -24529,6 +24585,79 @@ mod tests {
             (
                 status.sample_backfill_roots_total,
                 status.sample_backfill_pending_roots
+            ),
+            (0, 0),
+            "a paused root must not report a false backlog"
+        );
+    });
+
+    // The heavy-lane sweep has the same observable contract as the sample
+    // lane: absent, corrupt and unlatched cursors all read as pending, only
+    // enabled roots form the denominator, and a paused root disappears from
+    // both counters instead of becoming a permanent false backlog.
+    timed_test!(index_status_reports_heavy_backfill_per_enabled_root, 60, {
+        let mut engine = make_engine("heavy-backfill-status");
+        // The status denominator is gated on the heavy lane existing; a test
+        // engine has no model artifacts, so arm the flag the daemon would set.
+        engine.heavy_enabled = true;
+        let corpus = tmp_dir("ps-engine", "heavy-backfill-status-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let root_id = engine
+            .add_root(&corpus.to_string_lossy(), "backfill")
+            .expect("root added");
+        let root_u = u64::try_from(root_id).expect("root id fits u64");
+
+        let status = engine.index_status().expect("status");
+        assert_eq!(status.heavy_backfill_roots_total, 1);
+        assert_eq!(
+            status.heavy_backfill_pending_roots, 1,
+            "an absent cursor is pending, never complete"
+        );
+
+        engine
+            .state
+            .put_batch(&[(crate::identity::heavy_backfill_key(root_u), vec![9u8])])
+            .expect("corrupt cursor written");
+        let status = engine.index_status().expect("status");
+        assert_eq!(status.heavy_backfill_pending_roots, 1);
+
+        engine
+            .state
+            .put_batch(&[(
+                crate::identity::heavy_backfill_key(root_u),
+                crate::identity::HeavyBackfillCursor {
+                    next_object_id: 5,
+                    done: false,
+                }
+                .encode()
+                .to_vec(),
+            )])
+            .expect("running cursor written");
+        let status = engine.index_status().expect("status");
+        assert_eq!(status.heavy_backfill_pending_roots, 1);
+
+        engine
+            .state
+            .put_batch(&[(
+                crate::identity::heavy_backfill_key(root_u),
+                crate::identity::HeavyBackfillCursor {
+                    next_object_id: 5,
+                    done: true,
+                }
+                .encode()
+                .to_vec(),
+            )])
+            .expect("done cursor written");
+        let status = engine.index_status().expect("status");
+        assert_eq!(status.heavy_backfill_roots_total, 1);
+        assert_eq!(status.heavy_backfill_pending_roots, 0);
+
+        assert!(engine.set_root(root_id, false).expect("disable root"));
+        let status = engine.index_status().expect("status");
+        assert_eq!(
+            (
+                status.heavy_backfill_roots_total,
+                status.heavy_backfill_pending_roots
             ),
             (0, 0),
             "a paused root must not report a false backlog"

@@ -511,6 +511,15 @@ fn root_worker_loop(engine: Arc<Engine>, queue: Arc<RootTaskQueue>, stop: Arc<At
             || indexer.maintenance_cancelled(),
             || indexer.backfill_samples(),
         );
+        // Heavy backfill arms pending rows for media objects the async lanes
+        // never saw (indexes built before them, or files whose bytes never
+        // changed). Same cancel-safe/idempotent contract as the sample lane.
+        run_heavy_backfill_lane(
+            root_id,
+            &stop,
+            || indexer.maintenance_cancelled(),
+            || indexer.backfill_heavy_pending(),
+        );
         // PR-5.0: targeted re-analysis is its own bounded lane. One pass
         // drains at most `REANALYZE_DRAIN_PER_PASS` rows, so a request burst
         // can never displace ingest or search; a state-store fault is a
@@ -528,6 +537,31 @@ fn root_worker_loop(engine: Arc<Engine>, queue: Arc<RootTaskQueue>, stop: Arc<At
         }
         drop(_gate);
     }
+}
+
+/// Runs the heavy-lane backfill pass for one maintenance pass.
+///
+/// Same contract as [`run_sample_backfill_lane`]: a stop or cancellation is
+/// shutdown and stays silent, and a fault is a warning because the durable
+/// cursor and already-armed pending rows make the next pass a resume. It must
+/// never re-arm a full reconcile: this lane only reads the identity plane and
+/// writes pending rows the ingest path would have written itself.
+fn run_heavy_backfill_lane(
+    root_id: u64,
+    stop: &AtomicBool,
+    is_cancelled: impl Fn() -> bool,
+    pass: impl FnOnce() -> Result<u64, String>,
+) {
+    if stop.load(Ordering::SeqCst) || is_cancelled() {
+        return;
+    }
+    let Err(e) = pass() else {
+        return;
+    };
+    if is_cancelled() {
+        return;
+    }
+    tracing::warn!(root = root_id, error = %e, "heavy backfill pass deferred");
 }
 
 /// Runs the sample-backfill lane for one maintenance pass.

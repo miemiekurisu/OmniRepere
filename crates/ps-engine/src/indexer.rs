@@ -90,6 +90,13 @@ const SAMPLE_BACKFILL_CHUNK: usize = 256;
 /// `2 × SAMPLE_WINDOW_BYTES` (128 KiB), keeping the lane far below a cold
 /// scan and well under the interactive-search budget.
 const SAMPLE_BACKFILL_ROWS: usize = 32;
+/// Identity rows examined per heavy-lane backfill pass. Probing pending and
+/// completion markers is two state reads per row, so the pass walks far fewer
+/// rows than the sample lane and relies on the loop's cadence for throughput.
+const HEAVY_BACKFILL_CHUNK: usize = 256;
+/// Heavy pending rows armed per pass. Every armed row is one durable commit
+/// plus one queue slot, so this stays far below the ingest batch budget.
+const HEAVY_BACKFILL_ROWS: usize = 128;
 /// Lazy batch-size probe: the first `OCR_BATCH_MIN` plans of an upsert pass
 /// raise THIS indexer's mass-ingest hint, which clamps its OCR runs to the
 /// 2-thread tier. The drop path always clears it, including error returns, so
@@ -1500,6 +1507,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // the stale maintenance jobs, not the purge that follows it.
         self.apply_removes(&removes, false)
             .map_err(|e| format!("purge removes failed: {e}"))?;
+        // Backfill cursors live outside the object plane, so `apply_removes`
+        // never touches them. A purged root must restart both sweeps from
+        // zero: a stale `done` latch would otherwise suppress the sample and
+        // heavy lanes forever after a remove-root + re-add.
+        self.state
+            .remove_batch(&[
+                crate::identity::heavy_backfill_key(self.root_id),
+                crate::identity::sample_backfill_key(self.root_id),
+            ])
+            .map_err(|e| format!("purge backfill cursors failed: {e}"))?;
         self.indexed_files.store(0, Ordering::Relaxed);
         self.expected_files.store(0, Ordering::Relaxed);
         self.census_published.store(false, Ordering::Relaxed);
@@ -2092,6 +2109,142 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             groups.apply(self.state.as_ref(), &deltas);
         }
         Ok(sampled)
+    }
+
+    /// Arms durable heavy-pending rows for photo/video objects that the async
+    /// lanes never saw: rows written by a build that predates them, and rows
+    /// `diff_against_state` skipped because their bytes never changed. Without
+    /// this lane a mature index reports `heavy: 0` forever, because only a
+    /// real upsert ever writes `b'h'`.
+    ///
+    /// Bounded and restartable like [`Indexer::backfill_samples`]: at most
+    /// [`HEAVY_BACKFILL_ROWS`] rows are armed and [`HEAVY_BACKFILL_CHUNK`] rows
+    /// examined per pass, and the cursor commits in the same `put_batch` as
+    /// every pending row it accounts for. Objects that already carry a pending
+    /// row, or a completion marker of the routed kind, are skipped, so a
+    /// re-run is idempotent and never resurrects a finished job.
+    ///
+    /// The queue push happens only after the state commit, exactly like the
+    /// ingest path (KI-2026-11-01-08): a fast worker must never finish a job
+    /// that a late commit then re-arms. Pending rows that do not fit the queue
+    /// stay durable and come back through `refill_heavy_backlog`.
+    pub fn backfill_heavy_pending(&self) -> Result<u64, String> {
+        let Some(queue) = self.config.heavy.as_ref() else {
+            return Ok(0);
+        };
+        if !self.config.photo_heavy_async && !self.config.video_heavy_async {
+            return Ok(0);
+        }
+        let mut cursor =
+            match crate::identity::heavy_backfill_get(self.state.as_ref(), self.root_id) {
+                Ok(Some(cursor)) => cursor,
+                // Absent or corrupt: restart the sweep from object 0. Restarting
+                // is idempotent (pending/done rows are skipped).
+                Ok(None) => crate::identity::HeavyBackfillCursor::default(),
+                Err(e) => return Err(format!("heavy backfill cursor read: {e}")),
+            };
+        if cursor.done {
+            return Ok(0);
+        }
+        let mut scan = crate::identity::IdentityScan::starting_at(
+            self.state.as_ref(),
+            self.root_id,
+            cursor.next_object_id,
+            HEAVY_BACKFILL_CHUNK,
+        );
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(HEAVY_BACKFILL_ROWS + 1);
+        let mut armed: Vec<PlannedHeavyEnqueue> = Vec::new();
+        let mut examined = 0usize;
+        while examined < HEAVY_BACKFILL_CHUNK && armed.len() < HEAVY_BACKFILL_ROWS {
+            if self.maintenance_cancelled() {
+                // Cancellation commits nothing: the cursor row below would
+                // otherwise claim rows this pass never armed.
+                return Err(CANCELLED_PASS.to_string());
+            }
+            let Some((object_id, record)) = scan
+                .next_row()
+                .map_err(|e| format!("heavy backfill scan: {e}"))?
+            else {
+                cursor.done = true;
+                break;
+            };
+            examined += 1;
+            // Advance past every examined row, including skipped and vanished
+            // ones: a permanently broken path must not pin the cursor and
+            // starve the rest of the plane (no infinite retry).
+            cursor.next_object_id = object_id.saturating_add(1);
+            let path = crate::identity::identity_path(&record).to_path_buf();
+            let ext = path_extension(&path);
+            let (kind, done_kind) =
+                if self.config.video_heavy_async && ps_media::video::is_video_ext(&ext) {
+                    (
+                        crate::heavy::HeavyKind::VideoAnalyze,
+                        crate::state::HEAVY_DONE_KIND_VIDEO,
+                    )
+                } else if self.config.photo_heavy_async && ps_media::photo::is_photo_ext(&ext) {
+                    (
+                        crate::heavy::HeavyKind::PhotoAnalyze,
+                        crate::state::HEAVY_DONE_KIND_PHOTO,
+                    )
+                } else {
+                    // PDFs need an OCR session to decide whether the heavy lane
+                    // owns them; that decision belongs to a rescan, not this cursor.
+                    continue;
+                };
+            match crate::state::heavy_pending_exists(self.state.as_ref(), self.root_id, object_id) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => return Err(format!("heavy backfill pending probe: {e}")),
+            }
+            match crate::state::heavy_done_exists(
+                self.state.as_ref(),
+                self.root_id,
+                object_id,
+                done_kind,
+            ) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => return Err(format!("heavy backfill done probe: {e}")),
+            }
+            // The worker rescans this path; a stat miss would only park the
+            // job in retry, so skip vanished files and let reconcile re-add
+            // them when they come back.
+            if std::fs::metadata(&path).is_err() {
+                tracing::debug!(object = object_id, "heavy backfill stat skipped");
+                continue;
+            }
+            rows.push((
+                crate::state::heavy_pending_key(self.root_id, object_id),
+                crate::state::heavy_pending_encode_path(&path),
+            ));
+            armed.push(PlannedHeavyEnqueue {
+                root_id: self.root_id,
+                object_id,
+                kind,
+                path,
+            });
+        }
+        rows.push((
+            crate::identity::heavy_backfill_key(self.root_id),
+            cursor.encode().to_vec(),
+        ));
+        self.state
+            .put_batch(&rows)
+            .map_err(|e| format!("heavy backfill state apply: {e}"))?;
+        let mut enqueued = 0u64;
+        for job in armed {
+            // Never evict a live job to make room for backfill: the pending
+            // row is durable, and the cold-start gate reloads it later.
+            if queue.len() >= crate::HEAVY_QUEUE_LOW_WATER {
+                break;
+            }
+            // `false` means the key is being applied right now; its durable
+            // row survives until completion, so skip it and keep going.
+            if queue.push_backlog(job.root_id, job.object_id, job.kind, job.path) {
+                enqueued = enqueued.saturating_add(1);
+            }
+        }
+        Ok(enqueued)
     }
 
     /// Turns drained events into apply plans. Touch on a directory or a
@@ -12570,6 +12723,613 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(record.seg_count, 0, "silence never mints segments");
     });
 
+    // ---- heavy-lane backfill sweep (legacy rows / stable files) ----
+
+    fn heavy_backfill_cursor(
+        indexer: &Indexer<ObjBackend, ContentBackend>,
+    ) -> Option<crate::identity::HeavyBackfillCursor> {
+        crate::identity::heavy_backfill_get(indexer.state.as_ref(), indexer.root_id())
+            .expect("cursor read")
+    }
+
+    fn heavy_backfill_config(
+        queue: &Arc<crate::heavy::HeavyQueue>,
+        photo: bool,
+        video: bool,
+    ) -> IndexerConfig {
+        IndexerConfig {
+            debounce_quiet: std::time::Duration::from_millis(50),
+            debounce_max: std::time::Duration::from_millis(200),
+            photo_heavy_async: photo,
+            video_heavy_async: video,
+            heavy: Some(queue.clone()),
+            ..IndexerConfig::default()
+        }
+    }
+
+    /// Fails `get` for one key prefix so each probe error branch of the sweep
+    /// is reachable: `b'H'` cursor, `b'h'` pending, `b'D'` completion.
+    struct FailPrefixGetStore {
+        inner: Box<dyn EngineStateStore>,
+        prefix: u8,
+    }
+
+    impl EngineStateStore for FailPrefixGetStore {
+        fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+            if key.first() == Some(&self.prefix) {
+                return Err(ps_engine_state::StateError::Other(
+                    "injected prefix get failure".into(),
+                ));
+            }
+            self.inner.get(key)
+        }
+        fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+            self.inner.put_batch(batch)
+        }
+        fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+            self.inner.remove_batch(keys)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            max_items: usize,
+        ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.scan_range(start, end, max_items)
+        }
+        fn entry_count(&self) -> ps_engine_state::Result<u64> {
+            self.inner.entry_count()
+        }
+    }
+
+    /// Fails `scan_range` so the identity-plane read error branch is reachable.
+    struct FailScanStore {
+        inner: Box<dyn EngineStateStore>,
+        fail_scan: std::sync::atomic::AtomicBool,
+    }
+
+    impl EngineStateStore for FailScanStore {
+        fn get(&self, key: &[u8]) -> ps_engine_state::Result<Option<Vec<u8>>> {
+            self.inner.get(key)
+        }
+        fn put_batch(&self, batch: &[(Vec<u8>, Vec<u8>)]) -> ps_engine_state::Result<()> {
+            self.inner.put_batch(batch)
+        }
+        fn remove_batch(&self, keys: &[Vec<u8>]) -> ps_engine_state::Result<()> {
+            self.inner.remove_batch(keys)
+        }
+        fn scan_range(
+            &self,
+            start: &[u8],
+            end: &[u8],
+            max_items: usize,
+        ) -> ps_engine_state::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            if self.fail_scan.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ps_engine_state::StateError::Other(
+                    "injected scan failure".into(),
+                ));
+            }
+            self.inner.scan_range(start, end, max_items)
+        }
+        fn entry_count(&self) -> ps_engine_state::Result<u64> {
+            self.inner.entry_count()
+        }
+    }
+
+    #[test]
+    fn heavy_backfill_is_zero_work_without_queue_or_lanes() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-off");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "photo.jpg", b"x");
+
+        let no_queue = make_indexer("heavy-backfill-no-queue", &root);
+        put_identity_row(&no_queue, &photo, &bare_record(&photo));
+        assert_eq!(no_queue.backfill_heavy_pending().unwrap(), 0);
+        assert!(
+            heavy_backfill_cursor(&no_queue).is_none(),
+            "no queue means no sweep and no cursor"
+        );
+
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let lanes_off = make_indexer_with(
+            "heavy-backfill-lanes-off",
+            &root,
+            heavy_backfill_config(&queue, false, false),
+        );
+        put_identity_row(&lanes_off, &photo, &bare_record(&photo));
+        assert_eq!(lanes_off.backfill_heavy_pending().unwrap(), 0);
+        assert!(heavy_backfill_cursor(&lanes_off).is_none());
+        assert!(!heavy_pending_exists(&lanes_off, path_object_id(&photo)));
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn heavy_backfill_arms_photo_and_video_then_latches_done() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-arm");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "photo.jpg", b"x");
+        let clip = write_file(&root, "clip.MP4", b"x");
+        let note = write_file(&root, "note.txt", b"x");
+        let doc = write_file(&root, "doc.pdf", b"%PDF-1.4");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-arm",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        for path in [&photo, &clip, &note, &doc] {
+            put_identity_row(&indexer, path, &bare_record(path));
+        }
+
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 2);
+        assert_eq!(queue.len(), 2);
+        let photo_id = path_object_id(&photo);
+        let clip_id = path_object_id(&clip);
+        assert!(heavy_pending_exists(&indexer, photo_id));
+        assert!(heavy_pending_exists(&indexer, clip_id));
+        assert!(
+            !heavy_pending_exists(&indexer, path_object_id(&note)),
+            "a plain text row is never heavy work"
+        );
+        assert!(
+            !heavy_pending_exists(&indexer, path_object_id(&doc)),
+            "PDFs need an OCR session decision; the sweep skips them"
+        );
+        let jobs = queue.pop_batch(8);
+        assert!(jobs.iter().any(|job| {
+            job.object_id == photo_id && job.kind == crate::heavy::HeavyKind::PhotoAnalyze
+        }));
+        assert!(jobs.iter().any(|job| {
+            job.object_id == clip_id && job.kind == crate::heavy::HeavyKind::VideoAnalyze
+        }));
+        assert!(heavy_backfill_cursor(&indexer).unwrap().done);
+        assert_eq!(
+            indexer.backfill_heavy_pending().unwrap(),
+            0,
+            "a latched cursor is zero work"
+        );
+    }
+
+    #[test]
+    fn heavy_backfill_routes_uppercase_extensions() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-upper");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "SHOT.JPG", b"x");
+        let clip = write_file(&root, "MOVIE.Mp4", b"x");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-upper",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        for path in [&photo, &clip] {
+            put_identity_row(&indexer, path, &bare_record(path));
+        }
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 2);
+        assert!(heavy_pending_exists(&indexer, path_object_id(&photo)));
+        assert!(heavy_pending_exists(&indexer, path_object_id(&clip)));
+    }
+
+    #[test]
+    fn heavy_backfill_respects_lane_gating_per_extension() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-gate");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "photo.jpg", b"x");
+        let clip = write_file(&root, "clip.mp4", b"x");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-gate",
+            &root,
+            heavy_backfill_config(&queue, true, false),
+        );
+        for path in [&photo, &clip] {
+            put_identity_row(&indexer, path, &bare_record(path));
+        }
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 1);
+        assert!(heavy_pending_exists(&indexer, path_object_id(&photo)));
+        assert!(
+            !heavy_pending_exists(&indexer, path_object_id(&clip)),
+            "video lane off: a video row is not photo work"
+        );
+    }
+
+    #[test]
+    fn heavy_backfill_skips_pending_and_matching_done_rows() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-skip");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let pending_photo = write_file(&root, "pending.jpg", b"x");
+        let done_photo = write_file(&root, "done.jpg", b"x");
+        let video_done_only = write_file(&root, "video-done.jpg", b"x");
+        let photo_done_only = write_file(&root, "photo-done.mp4", b"x");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-skip",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        for path in [
+            &pending_photo,
+            &done_photo,
+            &video_done_only,
+            &photo_done_only,
+        ] {
+            put_identity_row(&indexer, path, &bare_record(path));
+        }
+        indexer
+            .state
+            .put_batch(&[(
+                crate::state::heavy_pending_key(indexer.root_id, path_object_id(&pending_photo)),
+                crate::state::heavy_pending_encode_path(&pending_photo),
+            )])
+            .unwrap();
+        indexer
+            .state
+            .put_batch(&[(
+                crate::state::heavy_done_key(
+                    indexer.root_id,
+                    path_object_id(&done_photo),
+                    crate::state::HEAVY_DONE_KIND_PHOTO,
+                ),
+                vec![1],
+            )])
+            .unwrap();
+        indexer
+            .state
+            .put_batch(&[(
+                crate::state::heavy_done_key(
+                    indexer.root_id,
+                    path_object_id(&video_done_only),
+                    crate::state::HEAVY_DONE_KIND_VIDEO,
+                ),
+                vec![1],
+            )])
+            .unwrap();
+        indexer
+            .state
+            .put_batch(&[(
+                crate::state::heavy_done_key(
+                    indexer.root_id,
+                    path_object_id(&photo_done_only),
+                    crate::state::HEAVY_DONE_KIND_PHOTO,
+                ),
+                vec![1],
+            )])
+            .unwrap();
+
+        assert_eq!(
+            indexer.backfill_heavy_pending().unwrap(),
+            2,
+            "only the two rows lacking their own kind marker are armed"
+        );
+        assert!(heavy_pending_exists(
+            &indexer,
+            path_object_id(&video_done_only)
+        ));
+        assert!(heavy_pending_exists(
+            &indexer,
+            path_object_id(&photo_done_only)
+        ));
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn heavy_backfill_corrupt_cursor_restarts_the_sweep() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-corrupt");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "photo.jpg", b"x");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-corrupt",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        indexer
+            .state
+            .put_batch(&[(
+                crate::identity::heavy_backfill_key(indexer.root_id),
+                vec![0xFF, 0xFF],
+            )])
+            .unwrap();
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 1);
+        assert!(heavy_pending_exists(&indexer, path_object_id(&photo)));
+        assert!(heavy_backfill_cursor(&indexer).unwrap().done);
+    }
+
+    #[test]
+    fn heavy_backfill_cancel_commits_nothing() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-cancel");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "photo.jpg", b"x");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-cancel",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        indexer.cancel_maintenance();
+        assert_eq!(
+            indexer.backfill_heavy_pending().unwrap_err(),
+            CANCELLED_PASS
+        );
+        assert!(
+            heavy_backfill_cursor(&indexer).is_none(),
+            "a cancelled pass must not claim progress"
+        );
+        assert!(!heavy_pending_exists(&indexer, path_object_id(&photo)));
+        assert_eq!(queue.len(), 0);
+
+        indexer.resume_maintenance();
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 1);
+        assert!(heavy_pending_exists(&indexer, path_object_id(&photo)));
+    }
+
+    #[test]
+    fn heavy_backfill_skips_vanished_paths_but_advances() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-ghost");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let ghost = root.join("ghost.jpg");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-ghost",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        put_identity_row(&indexer, &ghost, &bare_record(&ghost));
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 0);
+        assert!(!heavy_pending_exists(&indexer, path_object_id(&ghost)));
+        let cursor = heavy_backfill_cursor(&indexer).unwrap();
+        assert!(cursor.done, "the vanished row must not pin the cursor");
+    }
+
+    #[test]
+    fn heavy_backfill_empty_plane_latches_done() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-empty");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-empty",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 0);
+        assert!(heavy_backfill_cursor(&indexer).unwrap().done);
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 0);
+    }
+
+    #[test]
+    fn heavy_backfill_respects_the_armed_row_budget() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-budget");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(crate::HEAVY_QUEUE_CAP));
+        let indexer = make_indexer_with(
+            "heavy-backfill-budget",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        let count = HEAVY_BACKFILL_ROWS + 1;
+        for i in 0..count {
+            let path = write_file(&root, &format!("photo-{i:04}.jpg"), b"x");
+            put_identity_row(&indexer, &path, &bare_record(&path));
+        }
+        assert_eq!(
+            indexer.backfill_heavy_pending().unwrap(),
+            HEAVY_BACKFILL_ROWS as u64
+        );
+        assert!(!heavy_backfill_cursor(&indexer).unwrap().done);
+        assert_eq!(indexer.backfill_heavy_pending().unwrap(), 1);
+        assert!(heavy_backfill_cursor(&indexer).unwrap().done);
+        assert_eq!(queue.len(), count);
+    }
+
+    #[test]
+    fn heavy_backfill_never_evicts_a_full_queue() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-low-water");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "photo.jpg", b"x");
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(crate::HEAVY_QUEUE_CAP));
+        for i in 0..crate::HEAVY_QUEUE_LOW_WATER as u64 {
+            assert!(
+                queue.push_backlog(
+                    1,
+                    10_000_000_000 + i,
+                    crate::heavy::HeavyKind::PhotoAnalyze,
+                    PathBuf::from("filler"),
+                ),
+                "filler backlog push {i}"
+            );
+        }
+        let indexer = make_indexer_with(
+            "heavy-backfill-low-water",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        assert_eq!(
+            indexer.backfill_heavy_pending().unwrap(),
+            0,
+            "no queue slot is taken while the queue is at the low-water mark"
+        );
+        assert_eq!(queue.len(), crate::HEAVY_QUEUE_LOW_WATER);
+        assert!(
+            heavy_pending_exists(&indexer, path_object_id(&photo)),
+            "the pending row stays durable for a later refill"
+        );
+    }
+
+    #[test]
+    fn heavy_backfill_skips_an_in_flight_job_but_keeps_the_pending_row() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-in-flight");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "photo.jpg", b"x");
+        let object_id = path_object_id(&photo);
+        let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
+        let indexer = make_indexer_with(
+            "heavy-backfill-in-flight",
+            &root,
+            heavy_backfill_config(&queue, true, true),
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        queue.push(
+            1,
+            object_id,
+            crate::heavy::HeavyKind::PhotoAnalyze,
+            photo.clone(),
+        );
+        assert_eq!(queue.pop_batch(1).len(), 1, "the key is now in flight");
+        assert_eq!(
+            indexer.backfill_heavy_pending().unwrap(),
+            0,
+            "an in-flight key is not re-queued"
+        );
+        assert_eq!(queue.len(), 0);
+        assert!(heavy_pending_exists(&indexer, object_id));
+    }
+
+    #[test]
+    fn heavy_backfill_propagates_store_faults() {
+        let dir = tmp_dir("ps-engine", "heavy-backfill-faults");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let photo = write_file(&root, "photo.jpg", b"x");
+
+        // Cursor read.
+        let inner = open_state_store(StateBackend::Redb, &tmp_dir("ps-engine", "hb-cursor"))
+            .expect("state");
+        let failing = Arc::new(FailPrefixGetStore {
+            inner,
+            prefix: b'H',
+        });
+        let indexer = make_indexer_with_state(
+            "heavy-backfill-fault-cursor",
+            &root,
+            heavy_backfill_config(&Arc::new(crate::heavy::HeavyQueue::new(8)), true, true),
+            Arc::clone(&failing) as Arc<dyn EngineStateStore>,
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        let err = indexer.backfill_heavy_pending().unwrap_err();
+        assert!(err.contains("heavy backfill cursor read"), "{err}");
+
+        // Pending probe.
+        let inner = open_state_store(StateBackend::Redb, &tmp_dir("ps-engine", "hb-pending"))
+            .expect("state");
+        let failing = Arc::new(FailPrefixGetStore {
+            inner,
+            prefix: b'h',
+        });
+        let indexer = make_indexer_with_state(
+            "heavy-backfill-fault-pending",
+            &root,
+            heavy_backfill_config(&Arc::new(crate::heavy::HeavyQueue::new(8)), true, true),
+            Arc::clone(&failing) as Arc<dyn EngineStateStore>,
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        let err = indexer.backfill_heavy_pending().unwrap_err();
+        assert!(err.contains("heavy backfill pending probe"), "{err}");
+
+        // Completion probe.
+        let inner =
+            open_state_store(StateBackend::Redb, &tmp_dir("ps-engine", "hb-done")).expect("state");
+        let failing = Arc::new(FailPrefixGetStore {
+            inner,
+            prefix: b'D',
+        });
+        let indexer = make_indexer_with_state(
+            "heavy-backfill-fault-done",
+            &root,
+            heavy_backfill_config(&Arc::new(crate::heavy::HeavyQueue::new(8)), true, true),
+            Arc::clone(&failing) as Arc<dyn EngineStateStore>,
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        let err = indexer.backfill_heavy_pending().unwrap_err();
+        assert!(err.contains("heavy backfill done probe"), "{err}");
+
+        // Identity scan.
+        let inner =
+            open_state_store(StateBackend::Redb, &tmp_dir("ps-engine", "hb-scan")).expect("state");
+        let failing = Arc::new(FailScanStore {
+            inner,
+            fail_scan: std::sync::atomic::AtomicBool::new(false),
+        });
+        let indexer = make_indexer_with_state(
+            "heavy-backfill-fault-scan",
+            &root,
+            heavy_backfill_config(&Arc::new(crate::heavy::HeavyQueue::new(8)), true, true),
+            Arc::clone(&failing) as Arc<dyn EngineStateStore>,
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        failing
+            .fail_scan
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = indexer.backfill_heavy_pending().unwrap_err();
+        assert!(err.contains("heavy backfill scan"), "{err}");
+
+        // State commit.
+        let inner =
+            open_state_store(StateBackend::Redb, &tmp_dir("ps-engine", "hb-put")).expect("state");
+        let failing = Arc::new(FailPutStore {
+            inner,
+            fail_put: std::sync::atomic::AtomicBool::new(false),
+        });
+        let indexer = make_indexer_with_state(
+            "heavy-backfill-fault-put",
+            &root,
+            heavy_backfill_config(&Arc::new(crate::heavy::HeavyQueue::new(8)), true, true),
+            Arc::clone(&failing) as Arc<dyn EngineStateStore>,
+        );
+        put_identity_row(&indexer, &photo, &bare_record(&photo));
+        failing
+            .fail_put
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = indexer.backfill_heavy_pending().unwrap_err();
+        assert!(err.contains("heavy backfill state apply"), "{err}");
+    }
+
+    #[test]
+    fn purge_clears_sample_and_heavy_backfill_cursors() {
+        let dir = tmp_dir("ps-engine", "backfill-purge");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let indexer = make_indexer("backfill-purge", &root);
+        let heavy = crate::identity::HeavyBackfillCursor {
+            done: true,
+            ..Default::default()
+        };
+        let sample = crate::identity::SampleBackfillCursor {
+            done: true,
+            ..Default::default()
+        };
+        indexer
+            .state
+            .put_batch(&[
+                (
+                    crate::identity::heavy_backfill_key(indexer.root_id),
+                    heavy.encode().to_vec(),
+                ),
+                (
+                    crate::identity::sample_backfill_key(indexer.root_id),
+                    sample.encode().to_vec(),
+                ),
+            ])
+            .unwrap();
+        indexer.purge().expect("purge");
+        assert!(heavy_backfill_cursor(&indexer).is_none());
+        assert!(backfill_cursor(&indexer).is_none());
+    }
+
     #[test]
     fn photo_heavy_async_enqueues_photo_jobs_without_running_heavy_lane() {
         let root = tmp_dir("heavy-async", "root");
@@ -13004,9 +13764,15 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             phashes.is_empty(),
             "keyframe pHash must be deferred, got {phashes:?}"
         );
+        // Covers live in their own domain (KI-2026-11-25-17): a video
+        // thumbnail is served from `covers`, never from the photo domain.
         assert!(
-            preview.entry_path(object_id).exists(),
+            preview.cover_entry_path(object_id).exists(),
             "the deferred light pass must store the first-frame cover from the bundle it already sampled"
+        );
+        assert!(
+            preview.ensure(object_id, &_mp4).is_ok(),
+            "the preview handle must serve the stored cover for a video"
         );
     }
 

@@ -2229,6 +2229,15 @@ namespace omni::ipc
         status.sampleBackfillPendingRoots = reader.Varint();
         status.sampleBackfillRootsTotal = reader.Varint();
         status.sampleBackfillKnown = true;
+        // v41 tail: heavy-lane backfill progress pair.  A v40 daemon ends the
+        // frame right here; a frame that stops inside the pair trips the
+        // truncation check.
+        if (reader.AtEnd()) {
+            return status;
+        }
+        status.heavyBackfillPendingRoots = reader.Varint();
+        status.heavyBackfillRootsTotal = reader.Varint();
+        status.heavyBackfillKnown = true;
         return status;
     }
 
