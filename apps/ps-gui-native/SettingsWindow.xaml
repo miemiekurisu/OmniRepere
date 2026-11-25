@@ -18,7 +18,7 @@
             Margin="0,0,0,18"
             Text="设置" />
 
-        <Pivot Grid.Row="1">
+        <Pivot x:Name="SettingsPivot" Grid.Row="1">
             <PivotItem Header="扫描位置">
                 <Grid>
                     <Grid.RowDefinitions>
@@ -847,7 +847,7 @@
                             <TextBlock
                                 TextWrapping="Wrap"
                                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                Text="只在点击刷新时查询后台，不轮询。绿灯 = 已就绪；红灯 = 已启用但未就绪；灰灯 = 用户主动关闭。" />
+                                Text="进入本页或点击刷新时查询后台，不轮询。绿灯 = 已就绪；红灯 = 已启用但未就绪；灰灯 = 用户主动关闭。" />
                             <StackPanel Orientation="Horizontal" Spacing="8">
                                 <Button
                                     x:Name="RefreshModelStatusButton"

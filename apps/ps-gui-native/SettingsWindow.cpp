@@ -12,6 +12,7 @@
 #include "RootSettingsItem.h"
 #include "insights/History.h"
 #include "insights/ModelDownload.h"
+#include "insights/ModelLaneSummary.h"
 #include "BackgroundService.h"
 #include "ipc/CrashGuard.h"
 #include "ipc/Diagnostics.h"
@@ -116,6 +117,10 @@ namespace winrt::OmniRepere::implementation
             std::wstring rootPath;
             std::wstring label;
             std::int64_t rootId = 0;
+            // Set only for work the panel scheduled itself (page entry, probe-driven
+            // reloads).  The worker still runs it, but must not paint the action line:
+            // that line describes the last thing the operator clicked.
+            bool quiet = false;
             bool enabled = false;
             std::vector<std::wstring> excludeRules;
             std::wstring hotkey;
@@ -872,6 +877,7 @@ namespace winrt::OmniRepere::implementation
                 L"VlmThreadsBox", L"VlmCtxTokensBox", L"VlmMaxNewTokensBox",
                 L"VlmImageSideBox", L"VlmServerPathBox",
                 L"SaveVlmSettingsButton", L"ModelLinksPanel",
+                L"SettingsPivot",
                 L"RefreshModelStatusButton", L"ModelStatusSummaryText", L"ModelStatusPanel",
                 L"ModelDownloadSourceCombo", L"ModelDownloadMirrorBox",
                 L"ModelDownloadMirrorHintText", L"ModelDownloadOverallProgressBar",
@@ -1716,14 +1722,20 @@ namespace winrt::OmniRepere::implementation
                         modelStatusFailure = failure;
                         if (failure.empty()) {
                             modelLanes = std::move(lanes);
-                            status = L"模型状态已刷新。";
+                            if (!action.quiet) {
+                                status = L"模型状态已刷新。";
+                            }
                         }
                         else {
                             // An empty lane set plus a failure sentence: the panel must not
                             // paint six red dots for a daemon that never answered.
                             modelLanes = std::vector<omni::ipc::ModelLane>{};
-                            isError = true;
-                            status = L"读取模型状态失败。";
+                            // The panel's own summary carries the failure sentence; a refresh
+                            // the operator did not ask for must not overwrite the action line.
+                            if (!action.quiet) {
+                                isError = true;
+                                status = L"读取模型状态失败。";
+                            }
                         }
                         break;
                     }
@@ -2464,6 +2476,28 @@ namespace winrt::OmniRepere::implementation
         SubmitRefreshModelStatus();
     }
 
+    void SettingsWindow::OnSettingsPivotSelectionChanged(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&)
+    {
+        if (!implementation || SettingsPivot() == nullptr) {
+            return;
+        }
+        auto const selected =
+            SettingsPivot().SelectedItem().try_as<Microsoft::UI::Xaml::Controls::PivotItem>();
+        if (selected == nullptr) {
+            return;
+        }
+        // Match the header rather than a tab index: reordering the Pivot must not quietly
+        // move the refresh onto a different page.
+        if (winrt::unbox_value_or<winrt::hstring>(selected.Header(), L"") != L"模型与推理") {
+            return;
+        }
+        // De-duplicated by the action queue, so repeated tab switches while an answer is in
+        // flight coalesce instead of stacking requests.
+        SubmitRefreshModelStatus(true);
+    }
+
     void SettingsWindow::RefreshMirrorBoxAvailability()
     {
         if (ModelDownloadMirrorBox() == nullptr || ModelDownloadSourceCombo() == nullptr) {
@@ -3054,11 +3088,13 @@ namespace winrt::OmniRepere::implementation
             L"正在保存 llama-server 参数…");
     }
 
-    void SettingsWindow::SubmitRefreshModelStatus()
+    void SettingsWindow::SubmitRefreshModelStatus(bool quiet)
     {
         PendingAction action;
         action.kind = ActionKind::RefreshModelStatus;
-        SettingsSubmitHelper::Submit(*this, std::move(action), L"正在读取模型状态…");
+        action.quiet = quiet;
+        SettingsSubmitHelper::Submit(*this, std::move(action),
+            quiet ? nullptr : L"正在读取模型状态…", quiet);
     }
 
     void SettingsWindow::SubmitModelDownloadStart(std::vector<std::wstring> ids,
@@ -3472,8 +3508,6 @@ namespace winrt::OmniRepere::implementation
             if (key == L"asr") return L"语音识别";
             return key;
         };
-        int readyCount = 0;
-        int enabledCount = 0;
         for (auto const& lane : lanes) {
             Windows::UI::Color colour = LampGreen;
             std::wstring state = L"已就绪";
@@ -3484,12 +3518,6 @@ namespace winrt::OmniRepere::implementation
             else if (!lane.ready) {
                 colour = LampRed;
                 state = L"未就绪";
-            }
-            else {
-                ++readyCount;
-            }
-            if (lane.enabled) {
-                ++enabledCount;
             }
             auto row = Microsoft::UI::Xaml::Controls::StackPanel();
             row.Orientation(Microsoft::UI::Xaml::Controls::Orientation::Horizontal);
@@ -3507,13 +3535,11 @@ namespace winrt::OmniRepere::implementation
             row.Children().Append(text);
             panel.Children().Append(row);
         }
-        if (lanes.empty()) {
-            ModelStatusSummaryText().Text(winrt::hstring{ L"尚未刷新模型状态" });
-            return;
-        }
-        ModelStatusSummaryText().Text(winrt::hstring{
-            L"就绪 " + std::to_wstring(readyCount) + L"/6 · 未启用 "
-            + std::to_wstring(6 - enabledCount) });
+        // The tally is derived from the same ready/enabled bytes the lamps read, so the
+        // sentence and the colours cannot drift apart.  insights::FormatModelLaneSummary
+        // owns the wording and the denominator; LogicProbe pins both.
+        ModelStatusSummaryText().Text(
+            winrt::hstring{ omni::insights::FormatModelLaneSummary(lanes) });
     }
 
     void SettingsWindow::RenderDownloadRows(
@@ -4097,6 +4123,11 @@ namespace winrt::OmniRepere::implementation
         else if (name == L"RefreshModelStatusButton") {
             RefreshModelStatusButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
             RefreshModelStatusButton().Click({ self, &SettingsWindow::OnRefreshModelStatusClick });
+        }
+        else if (name == L"SettingsPivot") {
+            SettingsPivot(target.as<Microsoft::UI::Xaml::Controls::Pivot>());
+            SettingsPivot().SelectionChanged(
+                { self, &SettingsWindow::OnSettingsPivotSelectionChanged });
         }
         else if (name == L"ModelLinksPanel") {
             ModelLinksPanel(target.as<Microsoft::UI::Xaml::Controls::StackPanel>());

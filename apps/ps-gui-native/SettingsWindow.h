@@ -144,6 +144,11 @@ namespace winrt::OmniRepere::implementation
         void OnSaveAnalysisPromptClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSaveVlmSettingsClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnRefreshModelStatusClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // Entering the model tab is the moment its six-lane panel becomes visible, so the
+        // snapshot that panel holds must be taken then; a session that cached "未启用" before
+        // the daemon armed heavy lanes would otherwise paint a stale answer until the next
+        // explicit click.
+        void OnSettingsPivotSelectionChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void OnModelDownloadAllClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnModelDownloadRefreshClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnModelDownloadSourceChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
@@ -201,7 +206,10 @@ namespace winrt::OmniRepere::implementation
             std::wstring serverPath, bool autoProbe);
         // Six-channel model status is query-on-click, never polled, so the worker thread only
         // answers the exact question the operator asked and no idle traffic reaches the daemon.
-        void SubmitRefreshModelStatus();
+        // `quiet` is for refreshes the user did not click: the rebuild is still de-duplicated
+        // by the action queue, but it neither marks the window busy nor rewrites the action
+        // status line that belongs to the last thing the operator did.
+        void SubmitRefreshModelStatus(bool quiet = false);
         // Download plane.  The daemon accepts a bounded id list plus a source; the panel
         // persists its own source/mirror choice first so the next open shows what the user
         // last picked even if the request is rejected.

@@ -17,6 +17,7 @@
 #include "insights/KeyState.h"
 #include "insights/KindGlyph.h"
 #include "insights/ModelDownload.h"
+#include "insights/ModelLaneSummary.h"
 #include "insights/LaunchStatus.h"
 #include "insights/Marquee.h"
 #include "insights/LauncherGeometry.h"
@@ -14051,6 +14052,71 @@ namespace omni::diagnostics
         CheckEq(md::FormatDownloadButtonLabel(pinnedRows), L"\u4e0b\u8f7d\u4e2d 100%",
             L"modeldownload.button_label_stays_in_range_on_bad_input");
     }
+    void RunModelLaneSummary()
+    {
+        struct Lane
+        {
+            bool ready{};
+            bool enabled{ true };
+        };
+
+        // Empty answer: the panel was never fed and must not claim a tally.
+        CheckEq(insights::FormatModelLaneSummary(std::vector<Lane>{}),
+            L"尚未刷新模型状态", L"modellanes.empty_is_unrefreshed");
+
+        // Six armed and resident: the state the operator expects once heavy lanes load.
+        std::vector<Lane> ready6(6, Lane{ true, true });
+        const insights::ModelLaneTally tally6 = insights::TallyModelLanes(ready6);
+        CheckCount(tally6.total, 6u, L"modellanes.tally_total");
+        CheckCount(tally6.ready, 6u, L"modellanes.tally_ready");
+        CheckCount(tally6.enabled, 6u, L"modellanes.tally_enabled");
+        CheckCount(tally6.notReady, 0u, L"modellanes.tally_not_ready");
+        CheckEq(insights::FormatModelLaneSummary(ready6), L"就绪 6/6",
+            L"modellanes.all_ready_has_no_caveat");
+
+        // One lane switched off by the user: grey lamp, excluded from ready, suffix shown.
+        std::vector<Lane> oneOff(6, Lane{ true, true });
+        oneOff[5] = Lane{ false, false };
+        const insights::ModelLaneTally tallyOff = insights::TallyModelLanes(oneOff);
+        CheckCount(tallyOff.ready, 5u, L"modellanes.disabled_never_counts_ready");
+        CheckCount(tallyOff.enabled, 5u, L"modellanes.disabled_reduces_enabled");
+        CheckCount(tallyOff.notReady, 0u, L"modellanes.disabled_is_not_red");
+        CheckEq(insights::FormatModelLaneSummary(oneOff), L"就绪 5/6 · 未启用 1",
+            L"modellanes.disabled_suffix");
+
+        // A disabled lane whose stale ready byte is still true stays off the ready count:
+        // the user asked for it to be absent, and the summary must not advertise it.
+        std::vector<Lane> offButResident(6, Lane{ true, true });
+        offButResident[0] = Lane{ true, false };
+        CheckEq(insights::FormatModelLaneSummary(offButResident),
+            L"就绪 5/6 · 未启用 1", L"modellanes.stale_ready_byte_is_ignored_when_disabled");
+
+        // An enabled lane that is not resident yet is a red lamp, called out separately.
+        std::vector<Lane> oneRed(6, Lane{ true, true });
+        oneRed[2] = Lane{ false, true };
+        CheckEq(insights::FormatModelLaneSummary(oneRed), L"就绪 5/6 · 未就绪 1",
+            L"modellanes.not_ready_suffix");
+
+        // Both caveats, each with its own count, in the fixed order not-ready then disabled.
+        std::vector<Lane> mixed{ Lane{ true, true }, Lane{ false, true }, Lane{ false, false } };
+        CheckEq(insights::FormatModelLaneSummary(mixed),
+            L"就绪 1/3 · 未就绪 1 · 未启用 1", L"modellanes.both_suffixes_in_order");
+
+        // The denominator is the answer length, not a hard-coded six.
+        std::vector<Lane> single{ Lane{ true, true } };
+        CheckEq(insights::FormatModelLaneSummary(single), L"就绪 1/1",
+            L"modellanes.denominator_follows_the_answer");
+
+        // Every lane disabled: zero ready, no red, one disabled total.
+        std::vector<Lane> allOff(6, Lane{ false, false });
+        CheckEq(insights::FormatModelLaneSummary(allOff), L"就绪 0/6 · 未启用 6",
+            L"modellanes.all_disabled");
+
+        // Every enabled lane failing: zero ready and no disabled suffix.
+        std::vector<Lane> allRed(6, Lane{ false, true });
+        CheckEq(insights::FormatModelLaneSummary(allRed), L"就绪 0/6 · 未就绪 6",
+            L"modellanes.all_red");
+    }
     void RunResultContextMenu()
     {
         namespace resultmenu = insights::resultmenu;
@@ -14426,6 +14492,7 @@ namespace omni::diagnostics
         matched = run(L"prompt", RunAnalysisPrompt) || matched;
         matched = run(L"vlmruntime", RunVlmRuntimeSettings) || matched;
         matched = run(L"modeldownload", RunModelDownload) || matched;
+        matched = run(L"modellanes", RunModelLaneSummary) || matched;
         matched = run(L"rownavigation", RunResultRowNavigation) || matched;
         matched = run(L"resultmenu", RunResultContextMenu) || matched;
         if (arguments.caseName == L"all") {
@@ -14483,6 +14550,7 @@ namespace omni::diagnostics
             RunAnalysisPrompt();
             RunVlmRuntimeSettings();
             RunModelDownload();
+            RunModelLaneSummary();
             RunResultRowNavigation();
             RunResultContextMenu();
             matched = true;
