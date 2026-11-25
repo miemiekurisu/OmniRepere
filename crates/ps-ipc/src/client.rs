@@ -1,6 +1,8 @@
+use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tracing::warn;
 
 use interprocess::local_socket::{GenericNamespaced, Stream, ToNsName as _, traits::Stream as _};
 
@@ -26,6 +28,78 @@ pub fn connect_no_check(endpoint_name: &str) -> Result<Stream, IpcError> {
         .to_ns_name::<GenericNamespaced>()
         .map_err(|e| IpcError::EndpointName(format!("{endpoint_name}: {e}")))?;
     Stream::connect(name).map_err(IpcError::from)
+}
+
+/// Runs one blocking IPC attempt on a named worker thread and hands the caller
+/// a result no later than `timeout`, whatever the peer is doing.
+///
+/// KI-2026-11-22-01: on Windows `interprocess` offers NO way to bound a
+/// connect or a read -- `ConnectOptions::wait_mode` is ignored by the named
+/// pipe backend (it always connects unbounded) and `set_recv_timeout` /
+/// `set_send_timeout` answer `Unsupported` -- so a peer that accepts the
+/// connection and then never replies parks the caller forever. A named thread
+/// plus `Receiver::recv_timeout` is the only deadline that actually holds on
+/// every supported platform.
+///
+/// The cost of a wedged peer is one parked thread per call (it exits as soon
+/// as the blocked syscall finally returns) instead of an unbounded stall of
+/// the calling thread. Only control/shutdown traffic uses this helper, and a
+/// process issues a bounded number of those, so the threads one process can
+/// leave parked stay bounded.
+pub fn within<T, F>(label: &'static str, timeout: Duration, attempt: F) -> Result<T, IpcError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, IpcError> + Send + 'static,
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    if let Err(e) = std::thread::Builder::new()
+        .name(label.to_owned())
+        .spawn(move || {
+            let _ = sender.send(attempt());
+        })
+    {
+        return Err(IpcError::Io(io::Error::other(e)));
+    }
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            warn!(
+                label,
+                ?timeout,
+                "ipc attempt still blocked past its deadline"
+            );
+            Err(IpcError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{label} timed out after {timeout:?}"),
+            )))
+        }
+        // Only reachable when `attempt` panicked before it could report.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(IpcError::ConnectionClosed),
+    }
+}
+
+/// [`Connection::connect`] with a deadline. Prefer this over the bare
+/// `connect` on any path that must return: shutdown, health checks, CLI stops.
+pub fn connect_within(endpoint_name: &str, timeout: Duration) -> Result<Connection, IpcError> {
+    let endpoint = endpoint_name.to_owned();
+    within("ps-ipc-connect-within", timeout, move || {
+        Connection::connect(&endpoint)
+    })
+}
+
+/// One-shot bounded request: connect, ask, read the reply, hang up -- and
+/// never take longer than `timeout` to report that it failed.
+pub fn request_within(
+    endpoint_name: &str,
+    request: &Request,
+    timeout: Duration,
+) -> Result<Response, IpcError> {
+    let endpoint = endpoint_name.to_owned();
+    let request = request.clone();
+    within("ps-ipc-request-within", timeout, move || {
+        let mut connection = Connection::connect(&endpoint)?;
+        connection.request(request)
+    })
 }
 
 /// Process-global request-id pool.
