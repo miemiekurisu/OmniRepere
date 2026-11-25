@@ -249,6 +249,16 @@ $runtimeLink = Join-Path $out 'runtime'
 if ($SelfContained) {
     Copy-Item -LiteralPath $modelsSource -Destination $modelsLink -Recurse -Force
     Copy-Item -LiteralPath $runtimeSource -Destination $runtimeLink -Recurse -Force
+    # RETIRED quant (user verdict 2026-11-25): Q4_K_M is the only shipped VLM weight,
+    # so the 774 MB Q8_0 gguf must not ride along in a green install.  The model store
+    # keeps it only as an ADR-MODEL-005 bench arm, which is why the cleanup is scoped to
+    # the staged copy and never touches the junction (dev) mode.
+    foreach ($retired in @('vlm\Qwen3.5-0.8B-Q8_0.gguf')) {
+        $dead = Join-Path $modelsLink $retired
+        if (Test-Path -LiteralPath $dead) {
+            Remove-Item -LiteralPath $dead -Force
+        }
+    }
 }
 else {
     New-Item -ItemType Junction -Path $modelsLink -Target $modelsSource | Out-Null
