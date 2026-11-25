@@ -91,14 +91,28 @@
 | KI-2026-11-21-06 | 查询缓存签名不含 duplicate plane revision，折叠结果可能返回陈旧列表 | P2 | 已修复（2026-11-21，签名扩为五元组含 `dup_published`） |
 | KI-2026-11-21-07 | 打包布局守卫因 zip 条目反斜杠分隔符而空转，1.9 GB 错误归档未被拦截 | P2 | 已修复（2026-11-21，分隔符归一化 + 体积天花板 + `-SelfCheck` 回归，见本节实施记录） |
 | KI-2026-11-21-08 | launcher 子进程死亡后不收敛：索引平面死、查询平面仍在服务 socket，GUI 绿灯但索引不动 | P2 | 已修复（2026-11-21，单一监督循环保留两个 `Child` 句柄，见本节实施记录） |
-| KI-2026-11-21-09 | 应用内模型下载未实现：README 曾承诺“设置 → 模型”tab，beta 实际以独立模型包分发 | P2 | 已记录（未修改；README/发布方案已按实际行为修正，下载 UI 延后到 1.1.1） |
+| KI-2026-11-21-09 | 应用内模型下载未实现：README 曾承诺“设置 → 模型”tab，beta 实际以独立模型包分发 | P2 | 已修复（2026-11-25：应用内下载页与站点/镜像选择见 KI-2026-11-24-01；llama.cpp 推理运行时改为随应用包装配，见 KI-2026-11-25-05；离线模型包继续保留） |
 | KI-2026-11-21-10 | VLM caption 回显操作提示词的中段片段（`可辨认的主体与动作：` 等），污染内容索引 | P2 | 已修复（2026-11-21，`sanitize_caption` 边缘片段剥离 + 5 个单测） |
 | KI-2026-11-22-01 | `ps stop` 返回成功但三进程未在 40 秒内退出，停止语义不可靠 | P2 | 已记录（未修改；修复方向与验收见同节） |
-| KI-2026-11-24-01 | 模型下载页交互不合格（未内置 ModelScope/HF 基础地址与按钮即进度条） | P1 | 已记录（按用户指示本轮仅记录，暂不实现） |
+| KI-2026-11-24-01 | 模型下载页交互不合格（未内置 ModelScope/HF 基础地址与按钮即进度条） | P1 | 已修复（2026-11-25，站点选择 + 镜像站点地址 + 按钮即进度条 + 行内进度/重试；零 IPC 线格式变更，无需重索引；见同节实现记录） |
 | KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标；`ps-vectors` / `ps-log` / `ps-exec` / `ps-engine-state` / `ps-business` / `ps-ipc` 六个 crate 的**真实**未覆盖行已逐条闭合（`ps-business` 实测 `real=0`；`ps-ipc` 仅余 20 行无法注入的度量债，见本条"第四批"） |
 | KI-2026-11-25-01 | `ps-exec` 的 Linux 测试构建无法编译，§5.3 跨平台覆盖率门在该 crate 上无法执行 | P1 | 已修复（2026-11-25，`imp::{niceness, classify_niceness}` 改 `pub(super)` + 测试显式导入） |
 | KI-2026-11-25-02 | worker panic 后 pool slot 永不归还，池容量单向缩小直至 heavy 队列再也起不了 worker | P1 | 已修复（2026-11-25，`SlotLease` drop 归还 + 真实 panic 回归测试） |
 | KI-2026-11-25-03 | 业务库迁移每一级都把 `user_version` 直接写成最终版本，半迁移 schema 可被静默接受 | P1 | 已修复（2026-11-25，数据驱动有界阶梯 + 逐级 `user_version` + 断链/环/过冲三条拒绝路径） |
+| KI-2026-11-25-04 | staging 可装配到未带 sherpa 运行时的 ps-asr 产物，ASR 车道对新用户永久"未编译" | P1 | 已根除（2026-11-25，Build-Staging 用 cargo build-script 记录强制证明 staged 制品含 `with_sherpa`，见同节） |
+| KI-2026-11-25-05 | llama.cpp 未随应用包装配、引擎也不解析 `runtime/llama`：新用户下载完全部可下载工件后 VLM 车道仍永久不可用，且诊断把缺运行时误报成缺权重 | P1 | 已修复（2026-11-25，Build-Staging 装配+硬守卫、引擎 `<exe_dir>/runtime/llama` 兜底、诊断拆成"缺运行时/缺权重"两条、MIT NOTICE 随包；零索引与线格式变更，无需重索引，见同节） |
+| KI-2026-11-25-06 | 只下载 VLM 权重未下载文本向量时 VLM 车道误报"重型车道未运行（后台服务未启用）"，真实原因是 light plane 缺失 | P2 | 已记录（未修改 production code；建议把 heavy 不可用原因做成显式枚举后由 `vlm_lane_status` 消费，见同节） |
+| KI-2026-11-25-07 | 应用内模型下载完成后车道不热生效，且 bge 车道把"本进程从未装载"误报成"BGE工件缺失"（工件实测在位且字节数与 catalog 一致） | P1 | 已记录（未修改 production code） |
+| KI-2026-11-25-08 | ASR 诊断把"从未尝试打开"编造成 "ASR 打开失败"，真实 bail 原因只进 debug 级日志 | P1 | 已记录（未修改 production code） |
+| KI-2026-11-25-09 | 设置页 per-root `files` 进度计数长时间冻结后跳变，并与 `hashes` 两套口径并存互相矛盾 | P1 | 已记录（未修改 production code） |
+| KI-2026-11-25-10 | 名字以 `.` 开头的文件/目录无条件跳过，点号目录内真实媒体对搜索永久不可见（实测 1.15 GB） | P2 | 已记录（待产品决策） |
+| KI-2026-11-25-11 | 单字 CJK 查询延迟约为多字/ASCII 查询 4 倍；"随文档数超线性增长"已在 11:16 复测中反证 | P3 | 已记录（性能观察，未修改 production code） |
+| KI-2026-11-25-12 | GUI Private Bytes 在设置页打开期间单调线性增长（+0.185 MB/min，132/132 采样无一回落），违反有界资源原则 | P2 | 已记录（未修改 production code，机理待证） |
+| KI-2026-11-25-13 | 预览缓存受 256 MiB 字节预算硬约束且不可配置，大库下早期预览被 LRU 永久逐出 | P3 | 已记录（未修改 production code） |
+| KI-2026-11-25-14 | 单边 > 8192 px 的超长竖屏截图被 axis 上限整体拒绝，OCR/CLIP/PicoDet/pHash 全部永久缺失，而其面积与解码内存需求都低于策略允许值 | P2 | 已记录（待产品决策） |
+| KI-2026-11-25-15 | 解码策略拒绝的诊断把 axis / 零尺寸 / 面积三种原因统一打印成 "N pixels above policy"，取证时看似自相矛盾 | P4 | 已记录（未修改 production code） |
+| KI-2026-11-25-16 | 状态行 hashes=Xc/0r 只统计全文件 BLAKE3，超过 64 MiB 走采样车道的文件（本次 5,516 个 / 14.3%）在状态行完全无归属，「按设计采样」与「哈希静默失败」不可区分 | P4 | 已记录（未修改 production code） |
+| KI-2026-11-25-17 | 视频封面被预览缓存逐出后**永久空白**：查询侧只读、`ensure` 对非图片扩展名返回 `Unsupported`、GUI 对视频扩展名显式跳过兜底解码 —— 图片自愈而视频不自愈（修正 KI-13 的「每次都会现场重建」结论） | P2 | 已确认（未修改 production code） |
 
 ---
 
@@ -4684,7 +4698,8 @@ scan expected_total=141280 skipped_total=144
   - v37 客户端解码不 panic，按 `enabled = true` 处理。
 - 代码参考：`crates/ps-ipc/src/messages.rs`（`ModelLaneStatus.enabled`）、`crates/ps-ipc/src/codec.rs`（`PROTOCOL_MINOR = 38`）、`crates/ps-engine/src/lib.rs`（`model_lane_status` / `model_status`）、`apps/ps-cli/src/main.rs`（`format_model_status`）、`apps/ps-gui-native/ipc/SearchClient.cpp`（按 minor 解码）、`apps/ps-gui-native/SettingsWindow.cpp`（汇总行“就绪 N/M，未启用 K”）。
 - 验证记录：`cargo test -p ps-cli` 54 passed；`cargo test -p ps-engine --lib model_lane_status model_status` 2 passed；`cargo test -p ps-ipc --all-targets` 111 + 4 passed（wire golden 已重生成）；`cargo clippy --workspace --all-targets --all-features -- -D warnings` 通过；staging `ps models` → `ready 6/6`；打包版 `ps models` → `ready 4/6（未启用 2）`。
-- 制品说明：该修复不改索引结构，无需重索引；旧索引可直接沿用。
+- 制品说明：该修复不改索引结构，无需重索引；旧索引可直接沿用。
+
 
 ---
 
@@ -4879,17 +4894,55 @@ scan expected_total=141280 skipped_total=144
 
 ---
 
-## KI-2026-11-24-01 — 模型下载页交互不合格（仅记录，未实现）
+## KI-2026-11-24-01 — 模型下载页交互不合格（已修复）
 
 - 严重性：P1（可用性；当前要求用户自选站点/自己放模型目录，与"个人应用一键可用"目标冲突）
 - 发现时间：2026-11-24（用户反馈；fd55025 仅实现最小下载器）
-- 状态：**已记录，暂不实现**（本轮先解决 `documents/pre_release/…2026-11-23.md` 的发布门问题）
+- 状态：**已修复（2026-11-25）** —— 实现记录见本条末尾；**零 IPC 线格式变更、零索引/数据结构变更 ⇒ 无需重索引**
 - 要求：
   - 内置 **ModelScope 与 HuggingFace 两套基础地址**，并预先准备好本产品全部模型在两站的下载地址（对应 `ps_model::catalog::ARTIFACTS`），用户无需手动下载或手工放置文件。
   - 设置 → 模型与推理页：站点选择（ModelScope 推荐 / HF 自定义镜像 URL），按钮即进度条，点击直接下载。
   - 交互方案须先调研 macOS 上 `omlx`/Ollama 的模型下载 UX（必须 MCP 检索，不得凭记忆臆造）。
   - 保留既有约束：模板语法与 `ps_model::catalog::validate_template` 1:1（512 字节上限、`{repo}`/`{revision}`/`{path}`）、单 worker、队列 64、3 次尝试、SHA-256、`.part` 续传；`llama_cpp` 随包分发不计入下载列表。
 - 关联文档：`documents/pre_release/PersonalSearch_PreRelease_检索审计修复与多语言Embedding切换_整合方案_2026-11-23.md` §C2.1「模型下载器」
+- 实现记录（2026-11-25）：
+  - **要求的是站点地址，不是模板**：`apps/ps-gui-native/insights/ModelDownload.h:289` 内置 `DefaultHfMirrorBaseUrl = https://hf-mirror.com`
+    与固定后缀 `HfTemplateSuffix = /{repo}/resolve/{revision}/{path}`（33 字符）；可填上限
+    `MaxMirrorBaseUrlChars = MaxMirrorTemplateChars - HfTemplateSuffix.size()` **派生**（= 479，`ModelDownload.h:294`），两个上限不可能各自漂移。
+    `MirrorTemplateFromBaseUrl` 去掉尾部 `/` 后拼后缀，装配结果最长 512 字节，与 `crates/ps-model/src/catalog.rs:554`（`> 512` 才拒绝）
+    和 `crates/ps-ipc/src/messages.rs:1026`（`MAX_MIRROR_TEMPLATE_LEN = 512`）逐字节 1:1，无 off-by-one。
+  - **输入语义三态**（`ModelDownload.h:408` `ResolveMirrorInput`）：留空 ⇒ 内置 hf-mirror；含 `{}` ⇒ 按老版面板存过的模板走原模板校验（向后兼容）；
+    其余 ⇒ 站点根地址。设置项 `gui.model_download_mirror` 的语义随之改为**只保存用户真正输入的内容**（空就是空，初始化不再预填模板，
+    `SettingsWindow.cpp:901` 改调 `RefreshMirrorBoxAvailability()`），消除"空框＝用了守护进程默认"这一歧义；
+    ModelScope 站点下镜像被忽略但输入仍然持久化，切回 HuggingFace 时用户选的地址会回来。
+  - **站点根址校验 8 态**（`ModelDownload.h:336` `ValidateMirrorBaseUrl`）：UTF-8 字节 > 479 / 非 http(s) / 含空白或控制字符（含 `0x7f`）/
+    authority 为空 / 带 `?` 或 `#` / authority 含 `@`（拒绝内嵌凭据）/ 含 `{}` / Ok。花括号那一条**面板路径不可达**（`ResolveMirrorInput`
+    先把花括号分流到模板分支），保留理由是它是公共入口：绕过解析器的调用方也不该拿到会污染装配模板的基址；该分支由
+    `modeldownload.validator_refuses_braces_directly` 直接调用钉住。7 条拒绝各有互不相同的一句话。
+  - **逐行审计中发现并根除的缺陷**：authority 起点原先按 `"http:".Length`（= 5）计算，落在第一个 `/` 上，导致
+    `http://192.168.1.10:8080/mirror` 这类**明文局域网镜像全部被误判为"缺少主机名"**；现按 `https://` = 8 / `http://` = 7 计算，
+    该地址已进入接受用例（`modeldownload.site_address_accepted`）。
+  - **按钮即进度条**：`FormatDownloadButtonLabel`（`ModelDownload.h:730`）三态 —— 无行 ⇒ `下载/补齐全部模型`；`ready == total` ⇒
+    `全部模型已就绪`；有活动行 ⇒ `下载中 NN%`。总进度按**字节**加权（`TotalDownloadBytes` / `DownloadBatchPermille`）而非按行计数：
+    同批既有 4.6 MB 检测器也有 774 MB 语言模型，按行计数会在绝大部分时间显示"接近完成"然后卡死在大文件上。
+    累加复用 `insights/IndexStats.h::SaturatingAdd`，对端谎报字节数时**饱和而不回绕**（AGENTS.md §3 禁止依赖 release 整数回绕）。
+  - **每行独立进度条 + 行内动作**：下载行从单条文本改成四列 Grid（名称截断 / 170 px 行内 `ProgressBar` / 可换行状态文本 / 动作列），
+    两个文本列按 star 均分剩余宽度，长失败信息换行而不会把按钮挤出面板；`DownloadRowSize`（`ModelDownload.h:568`）在 wire 未报 `total`
+    时回退到面板 catalog 的 `expectedBytes`，因此排队行与完成行都有一条可比的条；`DownloadRowActionLabel` 只对 `Failed` / `Cancelled`
+    给 `重试`，活动行保留 `取消` —— **不给排队行重试按钮**，因为没有证据表明对守护进程仍列为 queued 的行重复提交是幂等的。
+  - **总进度条与控件守卫**：XAML 新增 `ModelDownloadOverallProgressBar`（默认 `Collapsed`，仅活动期显示并给值，收尾时收回）与
+    `ModelDownloadMirrorHintText`（ModelScope「已内置，无需填写」/ HuggingFace「留空即使用 https://hf-mirror.com」），
+    两者一起加入必需控件清单（`SettingsWindow.cpp:877`），漏接会在构造期立即失败而不是静默降级。
+  - **请求出 GUI 前的校验**（`SettingsWindow.cpp:1735`）：id 必须 ⊆ 面板 catalog 且数量 ≤ 17（比线协议的 32 更严），镜像在离开 GUI 前
+    就解析成模板；ModelScope 发送空镜像（守护进程内置官方接口）；无效 source 在 `*source` 解引用**之前** `break`，不存在解引用空 optional 的路径；
+    `SubmitModelDownloadForIds`（`SettingsWindow.cpp:2493`，批量按钮与行内重试共用同一条提交路径）把 `missing` 上限钉在 catalog 条数 17，
+    `DownloadSourceFromIndex(-1)`（组合框未选中时）返回 `nullopt` 并回落到提示，不越界。
+  - **探针实测**（staging 制品 `_tmp/staging/OmniRepere/Release/OmniRepere.exe --logic-probe`）：`--case modeldownload` **310 通过 / 0 失败**，
+    `--case all` **56,616 通过 / 0 失败**。钉住的边界：后缀 33、`MaxMirrorBaseUrlChars == 479`、ASCII 479 接受 / 480 拒绝、
+    `https://` + 157 个 CJK 恰好 479 字节接受 / 158 个 = 482 字节拒绝（证明按 UTF-8 字节而非 UTF-16 单元度量）、
+    行内进度是千分位而非百分位、`ProgressPermille(1, 1001) = 0`、`(501, 1001) = 500`。
+  - **影响**：只改 GUI 与其纯逻辑头文件，**零 IPC 线格式变更、零索引/持久化数据结构变更 ⇒ 无需重索引**；唯一语义变化是
+    `gui.model_download_mirror` 由"模板"变为"用户输入的站点地址"，历史值若含花括号仍按模板分支继续使用，不需要迁移。
 
 ---
 
@@ -5084,3 +5137,833 @@ scan expected_total=141280 skipped_total=144
 - 审计记录：`_tmp/audit/coverage-closure/2026-11-25.md`（§49 模板，含逐行检查与残余风险）
 
 ---
+
+## KI-2026-11-25-04 — staging 装配到未带 sherpa 运行时的 ps-asr 产物，ASR 车道对新用户永久"未编译"
+
+- 严重性：P1（发布阻断：下载页会把 ASR 工件全部提供给用户，但语音永远起不来，且没有任何一处报错指向真因）
+- 发现时间：2026-11-25 05:20 CST（新用户态 staging 首启自检）
+- 状态：**已根除（2026-11-25，构建期守卫）**
+- 现象：新用户态 `_tmp/staging/OmniRepere/Release` 执行 `ps.exe <config> models` 报 `asr  ASR运行时未编译`，
+  其余车道均为 `工件缺失`；即便用户把 ASR 模型全部下载完也不会改变结果。
+- 根因：`crates/ps-asr/build.rs:8` 以 `SHERPA_ONNX_DLL_DIR` 门控、`:15` 打印 `cargo:rustc-cfg=with_sherpa`，
+  `crates/ps-asr/src/lib.rs:848` 的 `pub const SHERPA_RUNTIME_COMPILED: bool = cfg!(with_sherpa)` 是**编译期**常量；
+  当次 staged 的 Rust 二进制取自一次**没有该环境变量**的构建。更关键的是：`Build-Staging.ps1` 虽然导出了该变量，
+  cargo 在自身输入未变时会**静默复用** profile 目录里的旧产物，脚本对此毫无感知，`Stage.ps1` 则装配它看到的任何东西 ——
+  **"构建脚本的环境变量"不等于"构建结果"**（AGENTS.md §48 意义上的静默回退）。
+- 判据陷阱：可执行文件里是否含 `'sherpa-onnx-c-api'` 字符串**不是**判据（`capi_lib_name.rs` 每次构建都 include 该名字）。
+  真实判据只有运行期行为，或 `_tmp/target/<profile>/build/ps-asr-*/output` 是否写着 `cargo:rustc-cfg=with_sherpa`。
+- 影响：`speech_open_plan`（`crates/ps-engine/src/lib.rs:1024`）第一道判定就是"未编译"，ASR 对最终用户永久不可用；
+  而模型下载页仍提供 ASR 工件下载，属于误导性 UI；违反"低资源个人搜索引擎应当真正可用"的产品约束。
+- 修复（不改 production code，改构建管线）：`tools/gui-verify/Build-Staging.ps1:67` 在 cargo 构建之后、GUI 构建之前扫描
+  `_tmp/target/<profile>/build/ps-asr-*/output`，按 mtime 取**最新**记录（即当前产物所属的那次 build-script 运行），
+  记录不含 `cargo:rustc-cfg=with_sherpa` 立即 `throw`，**完全没有记录同样 `throw`**（宁可失败也不放行未知产物）。
+  该脚本原本就因 `_tmp/runtime/sherpa` 缺库而拒绝运行（`:44`），所以这道守卫与其既有契约一致，不存在需要绕开的正当场景；
+  守卫与 `-SkipRust` 无关，只做装配的run同样会被校验。
+- 隔离逻辑验证：`_tmp/scratch/ki01/guardtest.ps1` 三分支 3/3 PASS —— 最新记录含 cfg 放行 / 最新记录为 stub 时抛含 "ASR stub" /
+  无记录时抛含 "no ps-asr build-script record"；`Parser::ParseFile` 对脚本 0 error。
+- 复验（重跑完整 staging 管线并重启后，本人实测）：`ps.exe <config> models` 输出
+  `models ready 0/6（未启用 2）` + `asr  缺少 Silero VAD 模型` —— 运行时已编译，新用户语义正确（先缺工件，而不是"永远不可编译"）。
+- 影响面：只改构建脚本与验证脚本，**零 IPC 线格式变更、零索引/持久化数据结构变更 ⇒ 无需重索引**。
+
+---
+
+## KI-2026-11-25-05 — llama.cpp 未随应用包装配、引擎也不解析 `runtime/llama`：新用户 VLM 车道永久不可用，诊断把缺运行时误报成缺权重
+
+- 严重性：P1（发布阻断：下载页把全部可下载工件都给到用户，VLM 仍然起不来，而唯一可见的诊断把责任指向权重）
+- 发现时间：2026-11-25 07:10 CST（新用户态 staging 模型状态复查）
+- 状态：**已修复（2026-11-25，构建期装配 + 运行期兜底解析 + 诊断拆分）**
+- 现象：新用户态模型面板 VLM 车道显示"VLM 工件缺失"，但用户无法通过 UI 消除它 —— 面板按设计根本不列 llama.cpp。
+- 根因（三段链条，逐条核对代码）：
+  - `crates/ps-model/src/catalog.rs:471` 声明 `llama_cpp` 工件 `dest_rel = runtime/llama/llama-server.exe`，`:482` `BUNDLED_IDS = ["llama_cpp"]`，`:492` `is_downloadable()` 将其排除
+    ⇒ 设计意图是**随应用包发布、不进下载列表**（GUI `apps/ps-gui-native/insights/ModelDownload.h:101` 正按此隐藏它）。
+  - 但没有任何构建步骤真的把它放进包里：`_tmp/runtime/` 此前只有 `sherpa/`，staging 树里没有 `llama-server`。
+  - 引擎也不去那里找：`open_vlm_session` 只在 `vlm_artifact_dir`（`PS_L2_MODEL_DIR` 或 `<data>/models/vlm`）根目录与其 `bin/` 下找 exe。
+- 修复（三部分）：
+  1. **构建期装配**：`tools/gui-verify/Build-Staging.ps1:55` 在 cargo 构建**之前**组装 `_tmp/runtime/llama` 并设硬守卫。必需集合 `llama-server.exe / llama-server-impl.dll / llama.dll / llama-common.dll / mtmd.dll / ggml.dll / ggml-base.dll / ggml-rpc.dll / libomp.dll / LICENSE-LLVM-OpenMP` 缺一不可，且必须至少存在一个 `ggml-cpu-*.dll` 分派体；缺失即 `throw` 并点名缺哪个文件（整目录缺失时给出"解压官方 win-x64 构建到 `_tmp/models/vlm/bin`"的可执行指引）。`ggml-cpu-*` 必须整套随包：装载哪一个由宿主机指令集在运行期决定，只给子集会在新旧 CPU 上加载失败。运行时本就在 `_tmp` 工作缓存里，脚本可从 `_tmp/models/vlm/bin` 或 `_tmp/models-fresh/vlm/bin` 播种，无需人工摆放（AGENTS.md §40）。
+  2. **运行期兜底解析**：`crates/ps-engine/src/lib.rs` 新增 `llama_server_bundle_dir`（`<exe_dir>/runtime/llama`）、`llama_server_candidates_in`（**硬上限 4 条候选**：工件根 → 工件 `bin/` → 随包根 → 随包 `bin/`，工件目录仍优先以保持既有行为）、以及纯接缝 `resolve_llama_server_exe`（显式 `server_path` 是**唯一答案**，不可用即返回 `None`，绝不静默回退到别处 —— AGENTS.md §48 禁止的静默回退）。`open_vlm_session` 与 `heavy_vlm_exe_present` 共用同一条解析链，展示与实际装载不可能得出不同结论。
+  3. **诊断拆分**：`heavy_vlm_artifacts_present` 拆为 `heavy_vlm_exe_present` ∧ `heavy_vlm_pair_present`，`model_status` 经新增 `Self::vlm_lane_status` 输出两条互斥文案 —— `缺少 llama-server 推理运行时（应用包 runtime/llama）` 与 `缺少 VLM 权重（GGUF 与 mmproj）`，不再用一句"工件缺失"混淆两种完全不同的修复动作。
+- 许可证：`llama.cpp` 为 MIT。仓库新增 `third_party/llama.cpp/LICENSE`（MIT 原文，
+  `Copyright (c) 2023-2026 The ggml authors`，sha256
+  `94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d`），构建期总是拷成
+  `runtime/llama/LICENSE-llama.cpp`；`libomp.dll` 随包同名
+  `LICENSE-LLVM-OpenMP`（Apache-2.0 WITH LLVM-exception）。`THIRD_PARTY.md` 增加条目，
+  `MODEL_BOM.json` 的 `llama_cpp` 条目补 `LICENSE-LLVM-OpenMP` 及其 sha256 与
+  `distribution_note`（BUNDLED/装配集/junction/解析顺序/两份 NOTICE）。
+  注意：预编译二进制不进 cargo deny 的 crate 依赖图，许可证合规由 BOM + NOTICE 承担。
+- 测试：新增 4 条单测 —— `llama_server_bundle_dir_sits_under_the_executable_directory`
+  （随包目录形状）、`resolve_llama_server_exe_honours_the_explicit_path_only`
+  （显式 `server_path` 是唯一答案，不可用即 `None`，绝不静默回退）、
+  `heavy_vlm_exe_present_honours_the_configured_path_only`、
+  `vlm_lane_status_names_the_missing_half`（四条分支文案互斥且唯一）。
+  `cargo fmt --all -- --check` 通过；`cargo clippy -p ps-engine --all-targets
+  --all-features -- -D warnings` 通过；`cargo test -p ps-engine --lib` 全绿。
+- 刻意权衡：不给"工件目录命中随包目录"这条分支写单测。`artifact_root()` 会被同 crate
+  其他测试的 `set_model_dir_override` 钉到 `_tmp/models`，任何依赖
+  `<data>/models/vlm/bin` 的断言都跨测试 flaky。改由纯接缝函数（可注入目录）+ 下面
+  的端到端实测共同覆盖，不用 flaky 断言换覆盖率。
+- 影响面：**零 IPC 线格式变更、零索引/持久化结构变更 ⇒ 无需重索引**。
+  `models` 帧只是 `detail` 文案变化，字段与顺序不变；`lanes` 帧不变。
+- 实测（2026-11-25，本机 Release staging，空索引 0 docs / 0 roots）：
+  1. 装配：`Build-Staging.ps1 -Configuration Release -SkipGui
+     -ModelsSource _tmp/models-fresh` 输出
+     `seeded llama.cpp runtime from _tmp/models/vlm/bin` +
+     `llama.cpp runtime ready`；`runtime/llama` = 25 文件 / 43.21 MB（含两份 NOTICE），
+     `Finished release in 3m28s` 零 warning。
+  2. 只随包运行时、无任何权重（新用户刚装完）：
+     `lanes --l2 true` 后 `models` 输出 `off vlm 缺少 VLM 权重（GGUF 与 mmproj）`
+     —— 修复前此处是笼统的"工件缺失"，用户会去下已经存在的运行时。
+  3. 仅补两份 gguf（`Qwen3.5-0.8B-Q4_K_M.gguf` + `mmproj-Q8_0.gguf`，
+     **不放 `bin/`**，即 `llama-server` 唯一来源就是 `runtime/llama`）：
+     `READY vlm 工件就绪，按需装载` 且 `index` 帧 `heavy_enabled=true`
+     —— 兜底解析生效的判定性证据。
+  4. 中间态（只补权重、未补文本向量 light plane）：
+     `off vlm 重型车道未运行（后台服务未启用）`。真实原因是
+     `heavy_available` 还要求 `models.is_some()`（缺 `model_quantized.onnx`），
+     文案把"基础工件缺失"说成"后台服务未启用"，属于误导 —— 另立
+     KI-2026-11-25-06 记录，本轮不改 production code。
+  5. 收尾：4 份副本用硬链接挂载后按 `File.Delete` 摘除，`_tmp/models` 原件字节数不变，
+     `models-fresh` 回到 0 文件，`lanes --l2 false` 恢复出厂默认
+     （`models ready 0/6（未启用 2）`），staging 保持可供 new-user 实测的状态。
+  6. `llama-server.exe` 只有 9216 B：它是 launcher stub，实体在
+     `llama-server-impl.dll`。这正是必需集必须同时包含两者的原因，缺其一即构建失败。
+
+---
+
+## KI-2026-11-25-06 — 只下载 VLM 权重而未下载文本向量时，VLM 车道文案误报为"后台服务未启用"
+
+- 严重性：P2（新用户可遇到：下载页可以只勾 VLM 两项；文案指向错误，用户会去找"后台服务"开关）
+- 发现时间：2026-11-25 22:40 CST（KI-2026-11-25-05 端到端验证过程中撞到的中间态）
+- 状态：**已记录，本轮不改 production code**（发布前只随 KI-2026-11-25-05 一并复核，避免在 UAT 门前动状态机）
+- 现象：`models-fresh` 里放 `vlm/Qwen3.5-0.8B-Q4_K_M.gguf` + `vlm/mmproj-Q8_0.gguf`、
+  但不放文本向量（根目录 `model_quantized.onnx` / `onnx_model_quantized.onnx`）时，
+  `lanes --l2 true` 后 `models` 显示
+  `off  vlm  重型车道未运行（后台服务未启用）`，而后台服务其实活着（`ping` 正常返回 pong）。
+- 根因：`crates/ps-engine/src/lib.rs:4359` 的
+  `heavy_available = models.is_some() && heavy_lanes_enabled() && heavy_artifacts_present(...)`
+  里 `models` 是 light plane，需要文本向量工件才能建立；文本向量缺失 ⇒ `heavy_queue = None`
+  ⇒ `heavy_enabled = false`。而 `vlm_lane_status` 的分支顺序是
+  `ready && !heavy_enabled` 先于 readiness，且该分支只有一句"后台服务未启用"，
+  无法区分"heavy worker 因基础工件缺失而未创建"与"用户真的关了后台服务"。
+- 判定性证据：同一目录树补上 `onnx_model_quantized.onnx` + `tokenizer.json` 后，
+  `index` 帧 `heavy_enabled=true`，VLM 立刻变成 `READY 工件就绪，按需装载`。
+- 建议修法（待批准）：把 heavy 不可用的原因做成显式枚举
+  （`LightPlaneMissing` / `GateOff` / `NoArtifacts`）并由 `vlm_lane_status` 消费，
+  让"缺少文本向量模型（下载页 BGE/向量项）"与"后台服务未启动"分开显示；
+  需要新的纯接缝入参与 4→6 条分支单测，属可测的纯函数改造。
+
+---
+
+## KI-2026-11-25-07 — 应用内模型下载完成后车道不热生效，且 bge 车道把"本进程从未装载"误报成"BGE工件缺失"
+
+- 严重性：P1（新用户主路径被误导；语义文本检索静默失效）
+- 发现时间：2026-11-25 10:03 CST
+- 状态：已记录（未修改 production code）
+- 现场：staging 实例 `OmniRepere.exe` 88400 / `personal-indexd` 130216，2026-11-25 07:35:37 本地启动。
+
+### 现象
+
+`ps.exe <config> models` 在 10:03 与 10:07 两次读数一致：
+
+```text
+off      bge      BGE工件缺失
+```
+
+但工件**确实在位且完整**：
+
+| 文件 | 实测字节 | `catalog.rs` 声明 `size` | 一致 |
+|---|---|---|---|
+| `models/onnx_model_quantized.onnx` | 118,308,185 | 118_308_185 | ✅ |
+| `models/tokenizer.json` | 17,082,730 | 17_082_730 | ✅ |
+
+### 证据链
+
+1. 工件落盘时刻：`models/onnx_model_quantized.onnx` CreationTime **07:54:56**、`models/tokenizer.json` **07:55:00**；即 indexd 启动（07:35:37）**之后 19 分钟**由用户通过"设置 → 模型"下载页取得。
+2. 工件根解析正确，排除"下载落点错"假设：`crates/ps-engine/src/lib.rs:380 artifact_root()` 优先级为 测试 override → `PS_MODEL_DIR` → `data_dir/model`（须为已存在目录）→ `<exe_dir>/models`。实测进程环境 `PS_MODEL_DIR` 为空；`data\model` **不存在**（`data` 下无 `model` 目录）；`<exe_dir>\models` 存在 ⇒ 解析结果就是下载落点。
+3. 车道名也匹配：`crates/ps-model/src/catalog.rs:169` `dest_rel: "onnx_model_quantized.onnx"`、`:187` `dest_rel: "tokenizer.json"`，均相对同一根。
+4. 真正的判据来源：`crates/ps-engine/src/lib.rs:4541`
+
+```rust
+let bge_ready = self.embedder.is_some();
+...
+bge: Self::model_lane_status(bge_ready, bge_ready, true, true, "BGE"),   // lib.rs:4599
+```
+
+   `model_lane_status(loaded, ready, enabled, heavy_enabled, name)` 的分支（`lib.rs:4615-4652`）在 `loaded=false, enabled=true, ready=false` 时落到最后一个 `else`，输出 `format!("{name}工件缺失")`。
+5. 唯一能给 `self.embedder` 赋值的是 `open_embedder()`（`lib.rs:4975`），它只在 engine 构造时调用；构造发生在 07:35，当时工件尚不存在 ⇒ 该进程生命周期内 `embedder` 恒为 `None`。
+6. 对照：其余车道在诊断时**会重新检查磁盘工件** —— `heavy_ocr_artifacts_present` / `heavy_det_artifacts_present`（`lib.rs:4603`）/ `heavy_clip_artifacts_present`（`:4554`）/ `heavy_vlm_pair_present`（`:4565`）。bge 是唯一"就绪度 = 本进程是否已装载"的车道，因此也是唯一会说出与磁盘事实相反结论的车道。
+
+### 根因
+
+两个独立缺陷叠加：
+
+- **A 无热生效**：应用内下载完成后没有任何路径重新打开模型平面；必须重启后台服务才生效。
+- **B 诊断编造原因**：bge 就绪度取自运行时装载状态，未与磁盘工件存在性交叉验证，导致把"本进程从未尝试装载"呈现为"工件缺失"。
+
+### 影响
+
+- 新用户按 README/GUI 指引"安装 → 设置 → 模型 → 下载"之后，文本语义检索仍处于关闭状态，而界面声称"工件缺失"，把用户推向"再下一遍"的死循环。
+- 任何依赖文本向量的召回（含单汉字语义补强、跨语言语义）在该次会话内静默缺失，日志零 ERROR，用户无从察觉。
+
+### 修复方向
+
+1. 新增 `Self::heavy_bge_artifacts_present(data_dir)`（复用 `MODEL_FILE_CANDIDATES` + `tokenizer.json`，`lib.rs:350-353`），照其它车道那样把 `ready` 与 `loaded` 分开传入，使 `loaded=false && ready=true` 正确显示为"工件就绪，按需装载"。
+2. 下载会话结束后提供显式生效路径：优先热挂载（重新执行 `open_embedder` 并原子替换 `self.embedder`，需与在途查询做代际隔离）；若不做热挂载，则文案必须为"下载完成，需重启后台服务后生效"，并提供一键重启。
+
+### 验收要点
+
+- 在**后台服务已运行**的前提下下载 bge 两个工件，`models` 页不得再出现"工件缺失"；要么车道转为就绪/已装载，要么明确提示需重启。
+- 下载完成后（允许一次重启）语义检索对该会话可见：用一个只有语义命中、无词法命中的查询验证 top-K 非空。
+- 单测：`loaded=false, ready(disk)=true` 必须走"工件就绪"分支；`loaded=false, ready(disk)=false` 才允许"工件缺失"。
+
+### 代码参考
+
+`crates/ps-engine/src/lib.rs:350-353`、`380-398`、`4541`、`4599`、`4615-4652`、`4975-4991`；`crates/ps-model/src/catalog.rs:165-200`。
+
+---
+
+## KI-2026-11-25-08 — ASR 诊断把"从未尝试打开"编造成 "ASR 打开失败"
+
+- 严重性：P1（诊断误导，掩盖 A 类"无热生效"缺陷）
+- 发现时间：2026-11-25 10:05 CST
+- 状态：已记录（未修改 production code）
+
+### 现象
+
+`ps.exe models` 报 `off  asr  ASR 打开失败`，暗示运行时存在但打开失败。实际从未尝试打开。
+
+### 证据
+
+1. `crates/ps-engine/src/lib.rs:4577-4595`：诊断在**呈现时**重新计算
+
+```rust
+let reason = speech_open_plan(
+        resolve_speech_artifacts(self.data_dir.as_path()),
+        asr_gate_off,
+        ps_asr::SHERPA_RUNTIME_COMPILED,
+    )
+    .err()
+    .unwrap_or("ASR 打开失败");
+```
+
+   现在工件齐全（实测 `models/silero/onnx_model.onnx` 2,243,022 B CreationTime 07:57:02；`models/dolphin/model.int8.onnx` 103,729,802 B 07:57:07；`models/dolphin/tokens.txt` 504,662 B 07:57:08），preflight 返回 `Ok` ⇒ `.err()` 为 `None` ⇒ `.unwrap_or(...)` **编造**出"ASR 打开失败"。
+2. 真正的一次性打开发生在 `open_speech()`（`lib.rs:4338`），仅在 engine 构造时执行；其 bail 原因写入 `tracing::debug!`（`lib.rs:5379`），在 INFO 级 `indexd.log` 中**完全不可见**。
+3. 全会话 324 行日志中 speech/VAD 相关 WARN 为 0；四个进程（OmniRepere 88400 / personal-indexd 130216 / personal-queryd 90776 / personal-searchd 88136）`Get-Process -Module` 均未加载任何 sherpa/onnx DLL。
+
+### 根因与修复方向
+
+与 KI-2026-11-25-07 同族：诊断重算的是"当前磁盘+编译期条件"，而不是"本进程实际发生了什么"。修复应把 `open_speech()` 的尝试结果（含未尝试、bail 原因文本）存入 engine 状态，诊断原样呈现；`Ok` 且未装载必须显示为"未尝试/需重启后台服务"，禁止 `unwrap_or` 造原因。
+
+### 验收要点
+
+- 无 sherpa 运行时 / 工件缺失 / 已装载 / 已尝试且真失败 四种现场各自给出不同且真实的文案。
+- "从未尝试"场景下诊断字符串不得包含"失败"。
+
+### 代码参考
+
+`crates/ps-engine/src/lib.rs:4338`、`4577-4595`、`5379`、`1040-1070`。
+
+---
+
+## KI-2026-11-25-09 — per-root `files` 进度计数长时间冻结后跳变，并与 `hashes` 口径矛盾
+
+- 严重性：P1（用户可见进度误导，正是用户多次反馈的"进度不对/卡住"）
+- 发现时间：2026-11-25 09:35 CST（10:14 复核）
+- 状态：已记录（未修改 production code）
+
+### 现象与实测读数
+
+同一 root（Z:）在 `index-status` 中同时给出两套互不相同的进度：
+
+| 本地时刻 | `files` | `hashes` | `expected` | 由 files 得 | 由 hashes 得 |
+|---|---|---|---|---|---|
+| 09:28 | 6,783 → 12,168（跳变） | ~11,300 | 36,471 | 18.6% → 33.4% | 31.0% |
+| 09:59:55 | 12,168 | 12,505 | 36,471 | 33.4% | 34.3% |
+| 10:13:54 | 12,168 | 14,227 | 36,471 | 33.4% | **39.0%** |
+
+`files` 自约 09:28 起**冻结 45 分钟**一动不动，`hashes` 同期以 ~123 文件/分钟稳定增长；此前还出现过 6,783 冻结 27 分钟后一次性 +5,385 的跳变。设置页显示的是 `files`，因此界面看起来"卡死"，而 CLI 的 `hashes` 却在正常推进。
+
+108 个采样点（08:39:47–10:29:49，59 s/点）的复核结论：`files`**不是滞后，而是只在批次边界一次性补数**，
+两次补数之间增量恒为 0。全会话只出现 4 次跳变：
+
+| 本地时刻 | `files` 跳变 | 同一采样点 `hashes` 增量 |
+|---|---|---|
+| 09:00:19 | +6,783 | +95 |
+| 09:41:23 | +5,385 | +80 |
+| 10:17:25 | +4,628 | +102 |
+| 10:29:49 | +1,727 | +108 |
+
+`hashes` 逐点增量稳定在 5～173（均值 ~112/分钟，110 分钟窗口合计 +12,245），而 `files` 相邻两次跳变间隔约 36–41 分钟，
+期间**完全冻结**。两口径的大小关系还会反转：09:59:55 `hashes` 12,505 > `files` 12,168；10:29:49 `files` 18,523 >
+`hashes` 15,962。⇒「冻结 + 阶跃 + 大小关系双向反转」三点同时成立，因此对外百分比无论取哪个口径，都会出现分钟级静止
+或倒退，必须统一为单一权威计数点（见下）。
+
+### 根因
+
+`crates/ps-engine/src/indexer.rs:3728-3732` 与 `:3763-3766`：per-root `files` 计数器只在 `progress_tracking == true` 时才 `fetch_add`；该标志仅在 `scan_complete` 分支置位（`:1798-1806`），并在 `apply_upserts` 之后清零。也就是说**计数器只在"完成态批处理"窗口内累计**，窗口之外 ingest 的文件全部不计数，窗口开启时一次性补上 ⇒ 必然表现为"冻结 + 跳变"。
+
+同时 `files`（受上述门控）与 `hashes`（每个内容哈希完成即计数）是两套独立口径，分母同为 `expected`，却在同一界面上被当作同一个进度解释。
+
+### 影响
+
+- 设置页"已索引 / 总数"在长时间窗口内静止，用户无法区分"卡住"与"在跑"，与 KI-2026-11-01-01（已修复的分母混用）是**不同**的缺陷。
+- 任何以 `files` 为基础的 ETA/吞吐估算不可用。
+
+### 修复方向
+
+单一进度权威：per-root 摄入进度应以"已完成 ingest 的唯一对象数"为唯一计数点，且在提交事务外也要累计（或直接把 `hashes` 提升为对外唯一口径，`files` 退为内部诊断）。两口径若必须共存，界面上必须分别命名并禁止合成一个百分比。
+
+### 验收要点
+
+- 长跑期间 per-root 进度**单调、连续**（采样窗口内不得出现 > 一个提交批次的静止）。
+- 同一 root 的对外百分比只能有一个来源；断言 `progress <= 100%` 且与吞吐积分一致（容差 ±1 批次）。
+- 回归：跨 `scan_complete` 边界（边界前/边界点/边界后）分别采样，进度增量与真实 ingest 数一致。
+
+### 代码参考
+
+`crates/ps-engine/src/indexer.rs:1798-1806`、`3728-3732`、`3763-3766`。
+
+### 复核补充（2026-11-25 12:33 CST，累计 190 个采样点）
+
+- `files` 自 **11:53**（23,518 → 29,022，单次 +5,504 跳变）起**再次冻结约 40 分钟**；同期 `hashes` 以 ~120/分钟稳定推进（28,867 → 29,530）。
+- 12:33 时 `files` 29,022（79.6%）对 `hashes` 29,530（81.0%），差 508；`files` 仍低于 `hashes`，与 09:59 观测到的大小关系反转同类。
+- 同一窗口 ingest 实际持续提交（`objects` 33,273 → 36,273，+3,000，`gen` 47 → 50），证明**冻结纯属计数口径问题，与流水线是否工作无关**。
+- 结论不变：对外百分比必须以单一权威计数点为准，`files` 退为内部诊断。
+
+---
+
+## KI-2026-11-25-10 — 名字以 `.` 开头的文件/目录无条件跳过，点号目录内真实媒体永久不可搜
+
+- 严重性：P2（召回损失；同时是与 Everything/Listary 的默认行为差异点）
+- 发现时间：2026-11-25 08:55 CST
+- 状态：已记录（待产品决策）
+
+### 规则位置
+
+`crates/ps-fs/src/portable.rs:119-124`：Windows `Hidden` 属性**或**名字以 `.` 开头即跳过；目录命中则整树剪枝。watcher 采用同一规则：`crates/ps-engine/src/watcher.rs:142`。
+
+### 实测跳过构成（census 已 `settled`，为终值）
+
+`scan expected_total=38,745 skipped_total=252`，独立复核为 **224 文件 + 28 目录**（与后端 `25 + 227` 完全一致）：
+
+| 类别 | 条目 | 字节 | 判定 |
+|---|---|---|---|
+| AppleDouble `._*` | 163 | 0.64 MB | 垃圾，应跳 |
+| `.DS_Store` | 41 | 0.31 MB | 垃圾，应跳 |
+| `.<40hex>.parts` | 17 | 28.32 MB | 下载器分片残留，应跳 |
+| 其他点文件 | 5 | 1.35 MB | 应跳 |
+| 点号目录 | 28（26 `.unwanted` + 2 `.xyz <标题>`） | — | **不应整树剪枝** |
+
+对 28 个点号目录内的真实内容实测枚举：**179 文件 / 1,169.5 MB，其中 84 个媒体文件 / 1,153.1 MB** 因祖先目录名以 `.` 开头而被剪枝，对搜索完全不可见。
+
+### 影响与决策点
+
+Everything / Listary 默认索引隐藏项，本项目更保守。当前实现的问题不是"跳隐藏"，而是**仅凭名字首字符 `.` 就整树剪枝**，且对目录内媒体与元数据垃圾不加区分。
+
+三个候选（待用户拍板，未动 production code）：
+
+1. 保持现状（召回损失固定存在，需文档说明）。
+2. 分档：已知垃圾文件名模式（`._*`、`.DS_Store`、`.*.parts`）直跳；其余按**真实 Hidden 属性**判定，不再以名字首字符作为剪枝依据。
+3. 增加高级设置开关"索引隐藏文件/点号目录"，默认关闭，并在设置页标注其对去重/预览的影响。
+
+### 验收要点
+
+- 三种策略各需覆盖：点号目录内的媒体可/不可检索、watcher 在 `.` 目录内新建文件的行为、以及 `._*` 与 `.DS_Store` 在三种策略下均不进索引。
+- 目录剪枝与文件跳过必须分别可观测（当前 `skipped=227/25` 两类混在一个计数里，无法判断剪枝规模）。
+
+### 代码参考
+
+`crates/ps-fs/src/portable.rs:119-124`；`crates/ps-engine/src/watcher.rs:142`。
+ 
+---
+ 
+## KI-2026-11-25-11 — 单字 CJK 查询延迟显著高于多字查询（"随文档数超线性增长"已反证）
+ 
+- 严重性：P3（性能观察；绝对值仍可用，但趋势与"低资源快搜索"目标相关）
+- 发现时间：2026-11-25 10:41 CST
+- 状态：已记录（未修改 production code，待拍板是否立项）
+ 
+### 实测（守护进程路径 `ps benchmark`，warmup 3 / rounds 40 / top-k 20，与 36k 文件满载 ingest 并发）
+ 
+| 查询 | p50 | p95 | p99 |
+|---|---|---|---|
+| `cat` | 7.04 ms | 8.97 ms | 9.79 ms |
+| `mp4` | 11.74 ms | 14.01 ms | 14.86 ms |
+| `高跟鞋` | 10.60 ms | 12.64 ms | 24.47 ms |
+| `狗` | 32.56 ms | 36.43 ms | 39.65 ms |
+| `猫` | 34.02 ms | 55.83 ms | 71.65 ms |
+ 
+同口径 CLI 端到端净耗时（基线 = `index-status` 往返）在 16 分钟内：`猫` +17.2 → +22.7 ms（+32%）、
+`狗` +20.9 → +30.3 ms（+45%），同期 object_docs 仅 +9%（19,047 → 20,774）；多字与扩展名查询同期仅 +4~5 ms。
+ 
+### 待验证假设（尚未证明，禁止当作结论）
+ 
+1. 单字 CJK 命中的是最高频词项，posting list 最长，展开与打分代价随文档数增长。
+2. 单字 CJK 可能走与多字不同的展开分支（前缀/通配展开），其 expansion cap 与 deadline 是否真正生效未经审计。
+3. 语义/向量车道在单字查询上是否被触发（本轮 `heavy_enabled=false`，embedding 未装载，需接入模型后复测）。
+ 
+### 影响
+ 
+- 稳定事实只有"单字 CJK 绝对延迟约为多字/ASCII 的 4 倍"；"随索引规模恶化"未复现（见 11:16 复测节），不得据此预估 100 ms+。用户已反馈"单个汉字查询不准确"，准确性问题独立于延迟，另案跟踪。
+- 与 AGENTS.md 33/1 的"热路径必须有 candidate hard cap 与 deadline"要求相比，当前**未证明** cap 作用于该分支。
+ 
+### 修复方向（未实施）
+ 
+先加可观测性：查询规划器输出 term 数、展开 term 数、被 cap 截断的 term 数、扫描 posting 数、是否触发 deadline；
+再决定收紧单字展开上限、提高单字 BM25 门槛，或把单字查询改为"文件名子串匹配优先 + 词项匹配限流"。
+ 
+### 验收要点
+ 
+- 36k 文档下单字 CJK p95 不超过多字查询 p95 的 2 倍。
+- 文档数 20k → 40k 时单字 CJK p99 增长不超过 1.5 倍（11:16 复测：文档数 +28.9% 时 p99 反而下降 51.7%，见复测节）。
+- 展开与打分受显式 cap + deadline 约束，并有指标证明 cap 生效。
+ 
+### 11:16 复测 —— "随文档数超线性增长"假设被反证（2026-11-25 11:16 CST，同实例同进程）
+ 
+同机同实例、同 `ps benchmark` 守护进程口径（本轮 rounds 20 / warmup 2，为降低对用户实测的干扰而减少轮次），
+与 ingest 并发：Z: hashes 21,164 / 36,471 = 58.0%，object_docs 26,769。
+ 
+| 查询 | p50 | p95 | p99 | 10:41 同口径 p99 |
+|---|---|---|---|---|
+| `cat` | 6.58 ms | 8.14 ms | 8.60 ms | 9.79 ms |
+| `高跟鞋` | 9.01 ms | 10.59 ms | 15.55 ms | 24.47 ms |
+| `狗` | 27.71 ms | 28.83 ms | 29.13 ms | 39.65 ms |
+| `猫` | 25.15 ms | 29.47 ms | 29.63 ms | 71.65 ms |
+ 
+同期 object_docs 20,774 → 26,769（+28.9%），四条查询 p50/p95/p99 **全部下降**，单字 CJK 降幅最大
+（`猫` p99 −51.7%）。CLI 端到端净耗时同向：`猫` +22.7 → +18.8 ms、`狗` +30.3 → +24.0 ms。
+ 
+结论修正：
+ 
+- 站得住的事实：单字 CJK p50 约为 ASCII/多字查询的 **3.8~4.2 倍**（25~28 ms vs 6.6~9.0 ms），在 46% 与 58% 两个进度点稳定复现。
+- **不成立**："随文档数超线性增长"。文档数更多的采样点延迟反而更低；此前 +32%/+45% 落在并发负载（NAS ingest 抖动、GUI 活动）噪声带内，不构成趋势证据。
+- 本 KI 的立项理由因此收敛为"单字 CJK 绝对延迟偏高 + 用户反馈准确性差"，**不再包含**恶化趋势预期，严重性维持 P3。
+- 方法学教训（写入 MONITOR 口径）：单点前后对比无法区分"索引规模效应"与"并发负载效应"。后续延迟趋势判定须在相近 ingest 速率下取 ≥5 个点，或等 ingest 结束后取静止基线复测。
+
+---
+ 
+## KI-2026-11-25-12 — GUI Private Bytes 在设置页打开期间单调线性增长（+0.185 MB/min，132/132 无一回落）
+ 
+- 严重性：P2（违反 AGENTS.md 1/37 的 bounded RAM / bounded cache 原则；设置页是每个新用户必经路径）
+- 发现时间：2026-11-25 10:29 CST 起疑，11:20 CST 完成统计确认
+- 状态：已记录（未修改 production code；机理未证明，禁止当作已定位泄漏）
+- 观测对象：用户 staging 实机实例 `OmniRepere.exe` pid 88400（会话 07:35:36 启动，未重启）
+ 
+### 实测（133 个采样点，08:39:47 - 11:04:59，61.5 s 间隔，`Get-Counter`/Process 私有字节）
+ 
+| 指标 | 值 |
+|---|---|
+| guiPriv 首/末 | 129.6 MB / 154.8 MB |
+| 线性回归斜率 | **+0.185 MB/min**（约 11.1 MB/小时） |
+| 单调性 | 132/132 相邻步非下降（0.1 MB 分辨率） |
+| 更早窗口（08:05:47-08:32:25，另一采样器） | 124.0 → 128.3 MB，+0.162 MB/min（同量级，跨采样器一致） |
+| 同期 indexd | Private 57.1-118.2 MB，均值 84.5 MB，**无单调趋势** |
+| 同期四进程 Private 合计 | 190.5 → 262.1 MB，末值 261.5 MB |
+ 
+关键判别：增长曲线**平滑**，而 `object_docs` 以 1000 为阶跃进（6251→7251→8251…），
+`hashes` 才是平滑增长量。因此增长源与"已提交文档数"无关，与 1 Hz 时钟源吻合；
+同时 132/132 非下降排除了"随机堆碎片"能解释的形态（碎片应出现平台期与回落）。
+ 
+### 与历史基线的差距
+ 
+11 月的静止基线采样（`_tmp/bench-results/resource-idle-*`，1-2 分钟窗口）GUI 私有提交为 **79.7 MB 且斜率≈0**。
+本轮为 129.6 → 154.8 MB。旧基线窗口太短，不能据此判定"新回归"，只能确认"本轮观测到的水位与增长速率在历史上没有对应记录"。
+ 
+### 未证明的候选机理（仅代码线索，未取证）
+ 
+1. `apps/ps-gui-native/SettingsWindow.cpp:924` 设置页存活期间每 1000 ms 触发 `SubmitServiceProbe`；
+   `SettingsWindow.cpp:630` `ProbeService` 每秒 `Ping()` + `GetIndexStatus()` 并复制 root 路径/计数向量。
+2. `SettingsWindow.cpp:3405-3407` 每秒重新 `box_value` 一个 tooltip 并 `ToolTipService::SetToolTip` 覆盖本地值——
+   每秒一次的 XAML 本地值替换是否按预期释放旧值，未经取证。
+3. 每秒 `RenderServiceState` 重建状态字符串 / `Text` 与按钮 `Content`；若存在未 revoke 的事件或容器复用问题，会表现为等速泄漏。
+4. `SettingsWindow.cpp:3238` `RenderRoots` 每次重建 `RootSettingsItem` 集合，但有 `lastRootSignature` 门（`SettingsWindow.cpp:3416`），
+   非每秒路径，优先级低。
+ 
+### 决定性复测方案（不改动 production code 即可执行）
+ 
+- A：ingest 结束后保持设置页打开 30 min 采样。若斜率仍 ≈+0.185 MB/min → 驱动是设置页 1 Hz 探测，与 ingest 无关。
+- B：关闭设置页 30 min 采样。若斜率归零 → 驱动确认在设置页存活期路径；若非零 → 转查 `MainWindow::StatusWorker`（`MainWindow.cpp:11849`，可见时每 5 s 一次）或托盘/通知路径。
+- C：确认分配形态：对 pid 88400 取两次 heap 快照对比（`Get-Process -Module`/PerfView/`VMMap` 均可），
+  区分"真实存活对象增长"与"高水位不回落"。
+ 
+### 影响
+ 
+- 8 GB 机器上，用户若长期停留在设置页观察索引，12 小时约 +133 MB 不可归还；与"后台几乎感觉不到存在"的产品目标冲突。
+- 不是崩溃级问题，也不影响检索正确性；本轮 ERROR=0，功能无异常。
+ 
+### 验收要点
+ 
+- 设置页连续打开 2 h，GUI Private Bytes 漂移不超过 +10 MB，且允许回落。
+- 若根因是每秒本地值/字符串 churn，修复后应给出 A/B 两条斜率曲线证明（不允许只靠"降低刷新频率"掩盖分配问题）。
+ 
+### 12:06 加固：201 点全窗回归（同实例，扫描 72.6% 时）
+ 
+- 全窗 08:39:47-12:06:00（201 点）GUI Private：min 129.6 / mean 148.68 / max **167.7** / last **167.7**（max == last，仍在创新高）。
+- 167 点子窗线性回归 **斜率 +0.1844 MB/min，R^2 = 0.99985**；166 个相邻步中 162 步有变化、**0 步回落**。
+- 同窗 indexd Private 57.1-118.2 MB（mean 88.87）**无单调趋势**；四进程合计 190.5-271.5 MB，末值 271.5 亦为新高。
+  => 分配源仅在 GUI 侧，且与 ingest 的 +1000 阶跃形态完全不同形，继续指向 **1 Hz 时钟驱动的每帧分配**。
+- 判据不变：A/B/C 三个复测在扫描结束后立即执行（A/B 各 30 min，C 取两次 heap 快照）。
+
+---
+
+## KI-2026-11-25-13 — 预览缓存受 256 MiB 字节预算硬约束且不可配置，大库下早期预览被 LRU 永久逐出
+
+状态：已确认（P3，可配置性 / 文档） 发现：2026-11-25 全新安装实机压测 负责人：待定  
+关联：压测资产索引（`_tmp/staging/OmniRepere/Release/data/previews`）长期保留
+
+### 现象
+
+实机扫描 3.6 万媒体文件期间，预览缓存增长到 **256 MiB 后立即停止**，之后条目数不增反降：
+
+| 本地时刻 | 条目数 | 字节 | 距 256 MiB 余量 |
+|---|---|---|---|
+| 11:36:30 | 25,251 | 268,427,810 | 7,646 B |
+| 11:39:21 | 25,228 | 268,432,172 | 3,284 B |
+| 12:01 | 25,053 | 268,432,290 | 3,166 B |
+
+170 s 精确差分：**删 413 / 增 390**；被删的 413 个条目 mtime **100% 落在最旧时间桶（08:10-08:19）**，
+即严格按最旧端逐出、无乱序。**LRU 机制本身正确**，问题在预算大小与不可配置。
+
+### 根因（代码取证，未改动）
+
+`crates/ps-engine/src/preview.rs:24` `PREVIEW_CACHE_BYTES = 256 * 1024 * 1024`；:25 `PREVIEW_MAX_ENTRIES = 32_768`。
+`over_limits`（:432-435）判定 `entries + 1 > MAX_ENTRIES` **或** `bytes + reserve > MAX_BYTES`，任一命中即由 LRU 从队头逐出（:406-430）；
+冷启动按 mtime 升序播种（:291-315），因此重启后也会把最旧一批先读回并再次撞上限。
+
+在当前平均 10.7 KB/条 下，条目上限需要约 3.4 GiB 才会先触发，**因此字节预算永远是实际约束**；
+此前把 32,768 当作绑定上限的推断作废。
+
+### 影响
+
+- 媒体库达到数万规模后，预览只覆盖"最近生成的约 2.5 万条"，更早的文件每次都要**现场重新生成**（NAS 场景即重新读取原文件）。
+- 表现为"预览越用越慢/越新的文件越快"，用户无法理解也无法调整——预算既不在配置文件中，也不在设置页。
+- 与 KI-2026-11-25-12 叠加时更明显：GUI 侧增长 + 预览侧反复重建。
+- 正确性无损，检索不受影响；属体验与可配置性缺口。
+
+### 修复方向（未实施）
+
+1. 预算进配置/高级设置（如 `preview_cache_mb`，建议默认 256，范围 64-2048，**必须有上限**以符合有界资源要求）。
+2. 或按库规模/可用内存自适应，但仍需保留硬上限与显式覆盖。
+3. 设置页明示当前预览覆盖条数与预算占用，避免"预览消失"被读成索引故障。
+4. 若考虑逐出策略改进：优先保留**用户实际查看过**的条目（frequency 参与 LRU 打分），而非纯 mtime。
+
+### 验收要点
+
+- 预算可配置且改动后无需重建索引即生效；越界输入（0 / 负数 / > 上限）被拒绝而非吞掉。
+- 给定预算下 `bytes <= budget` 恒成立（property test：随机插入/逐出序列不变量检查）。
+- 差分证据：构造 N+1 个条目，最旧一条被逐出、其余顺序不变。
+## KI-2026-11-25-14 — 单边超过 8192 px 的长截图被整体拒绝解码，OCR/CLIP/PicoDet/pHash 四条像素车道全部丢失
+
+状态：已确认（P2，召回损失） 发现：2026-11-25 全新安装实机压测 负责人：待定
+关联：KI-2026-11-25-15（同一批日志的文案缺陷）；AGENTS.md §4「Allocation」/§26「OOM 防护」
+
+### 现象
+
+本会话日志出现 2 条 `photo decode declined by policy; pixel lanes and metrics skipped`。这 2 个文件**只留下 header 级 L0 元数据**，
+OCR、CLIP 向量、PicoDet 概念、pHash 相似度四条车道同时静默跳过，UI 侧无任何提示（仅 INFO 日志）。
+
+### 取证（只读文件头，不打印路径）
+
+| 探针 | 编码 | 宽 | 高 | 像素总数 | 违反的上限 |
+|---|---|---|---|---|---|
+| A | JPEG | 504 | 17,700 | 8,920,800 | `PHOTO_DECODE_MAX_AXIS`=8,192（height） |
+| B | JPEG | 505 | 20,552 | 10,378,760 | `PHOTO_DECODE_MAX_AXIS`=8,192（height） |
+
+两者面积**都远小于** `PHOTO_DECODE_MAX_PIXELS`=24,000,000（分别只有其 37.2% 与 43.2%）。
+因此拒绝原因是**单边轴长**，不是面积，与日志文案（见 KI-15）不一致。
+
+内存反证：`PHOTO_DECODE_WORST_BYTES_PER_PIXEL`=12（`crates/ps-media/src/photo.rs:62`），
+两个被拒文件的最坏瞬时解码占用分别约 **107 MB / 125 MB**，
+而策略明确允许的 24 Mpx 对应 **288 MB**。也就是说，被拒的两个文件比被放行的一类文件**更省内存**。
+**axis 上限在这里不构成内存保护**，它只是把一个高价值类别挡在门外。
+
+### 影响
+
+- 长截图（聊天记录、网页整页、代码长卷、订单/账单流）是**文字密度最高、最应该可搜**的一类图像，恰好是被整条拒收的类别。
+- 用户视角：文件出现在结果里（L0 有路径命中），但内容永远搜不到、无预览图、不参与相似分组，且没有任何可解释的提示。
+- 计数不可观测：该拒绝只有 INFO 日志，没有独立计数器，无法回答「本库有多少图片因为轴长被跳过」。
+
+### 根因（代码取证，未改动 production code）
+
+- 常量：`PHOTO_DECODE_MAX_AXIS`=8,192 / `PHOTO_DECODE_MAX_PIXELS`=24,000,000（`photo.rs:32` / `:35`）。
+- 调用链唯一：`crates/ps-engine/src/indexer.rs:3945-3971` → `PhotoFrame::decode`（全局 caps）→ `note_photo_decode_failure`（`indexer.rs:1245-1264`）。
+- 轴长检查点：`photo.rs:775-783`（header 预检）、`:917-928`（decoder 复查）、`:1676-1682` / `:1803-1809`（两条 header 解析路径）。
+- 轴长检查发生在面积闸门**之前**，因此「面积优先 + 降采样」这条自然路径没有机会执行。
+
+### 修复方向（未实施，供拍板）
+
+1. 首选：**面积为主闸门**，轴长降级为解码降采样目标——面积 <= 24 Mpx 即放行，按 `min(1, 8192/max(w,h))` 缩放后再解码，
+   最坏瞬时占用仍受 24 Mpx × 12 B = 288 MB 约束，符合有界资源要求，且不损失文字车道。
+2. 配套：长图**分段切片 OCR**（按 8192 高切块，逐块 OCR 后拼接文本），避免降采样后小字号文字不可识别——
+   降采样与切片不是二选一：缩略图/CLIP 用降采样，OCR 用切片。
+3. 备选：轴长放宽到 32,768 并把内存判定完全交给 `decode_admission`（改动更小，但保留 24 Mpx 面积闸门的前提下收益不如方案 1）。
+4. 无论采用哪种，都需要新增可观测计数（`photo_decode_axis_declined` 等），并让 UI 在预览处显示「图片过大，仅建立文件名索引」级别的提示。
+
+### 验收要点
+
+- 同型 fixture（等价的 504×17,700、505×20,552 合成图，不含真实素材）必须**解码成功并产出 OCR 文本**。
+- 边界：axis 8,191 / 8,192 / 8,193，面积 24,000,000−1 / = / +1，各自行为与错误类型一一对应。
+- 峰值内存：长图降采样路径的瞬时解码缓冲不超过 `area_after_scale × 12 B`（property test + 峰值采样）。
+- 长图分段 OCR 的分段数必须有上限（例如 <= 16 段），超限降级为降采样单图，符合有界队列/有界 I/O 要求。
+
+---
+
+## KI-2026-11-25-15 — `MediaError::TooLarge` 三种成因共用一句文案，长图被拒时被报成「像素数超策略」，直接误导取证
+
+状态：已确认（P4，可诊断性） 发现：2026-11-25 全新安装实机压测 负责人：待定
+关联：KI-2026-11-25-14（本缺陷正是其归因困难的直接原因）；AGENTS.md §31「Error Type」/§32「日志」
+
+### 现象与误导性
+
+日志 `photo decode declined by policy; pixel lanes and metrics skipped` 的下一句语义是「N pixels above policy」，
+但 KI-14 已实测证明这两个文件是**轴长**越界、面积合规。文案与实际命中的上限不符。
+
+实际后果（本轮真实发生，非假设）：该文案把取证方向引向「制品与源码不一致 / 二进制里是旧的阈值」，
+按此错误假设核对了 git 历史与制品构建时间戳之后才被排除，**浪费一整轮排查**。
+AGENTS.md §31 明确禁止依赖错误字符串承载业务语义，这里的文案正是反面案例。
+
+### 根因（代码取证，未改动）
+
+`MediaError::TooLarge` 在 4 个语义不同的位置被构造，却共用一个 Display：
+
+| 构造点 | 真实含义 |
+|---|---|
+| `photo.rs:1806-1808` | header 尺寸为 0 或单边轴长超限 |
+| `photo.rs:1679-1681` | 同上（另一条 header 解析路径） |
+| `photo.rs:919-921` | decoder 阶段单边轴长超限 |
+| `photo.rs:926-927` | 总面积超限 |
+
+Display 只有一句（`photo.rs:215-217`），既不带 `w/h`，也不带「违反的是哪一个上限」。
+零尺寸（w=0 或 h=0，通常是损坏文件）会打印成「0 pixels above policy」——语义完全错误。
+
+### 修复方向（未实施）
+
+1. 拆分变体：`AxisExceeded { w, h, axis_cap }`、`AreaExceeded { w, h, area_cap }`、`ZeroDimensions { w, h }`；
+   保留 `TooLarge` 作为兼容别名或直接替换（内部错误类型，无外部契约）。
+2. 日志追加 `w`、`h`、`reason`、`limit` 四个字段；**默认级别不写完整路径**（§32）。
+3. 零尺寸不得再输出「N pixels above policy」，应输出「dimensions missing/zero」。
+4. 与 KI-14 的计数器合并：拒绝原因分布可直接从该日志聚合，无需再手工解析文件头。
+
+### 验收要点
+
+- 三类原因各有独立断言：轴超限 / 面积超限 / 零尺寸，Display 文本互不相同且各自含正确数值。
+- 边界：axis cap / cap+1，area cap / cap+1，w=0、h=0、w=0 且 h=0。
+- 日志回归：给定损坏 header，输出中不得出现「0 pixels」。
+- 属性测试：对任意 (w,h) 输入，错误变体与「实际被违反的上限」集合一致（无越界、无错标）。
+
+---
+
+
+## KI-2026-11-25-16 — 状态行 `hashes=Xc/0r` 漏算采样车道：14.3% 的文件"无归属"，「按设计采样」与「哈希静默失败」不可区分
+
+
+
+**优先级 P4（可观测性 / 计数口径）** ｜ **状态：已记录，未修改 production code** ｜ 发现方式：2026-11-25 新用户全新安装 staging 实机压测（5 h 10 m 首扫）+ 只读枚举独立对账。
+
+
+
+### 现象
+
+
+
+`ps-cli` 状态行按 root 打印 `hashes={computes}c/{reuses}r`。本次实机终值：
+
+
+
+```
+root #1  files=2,249   hashes=1,773c/0r
+root #2  files=36,244  hashes=31,204c/0r
+合计      files=38,493  computes=32,977  reuses=0
+差额      38,493 - 32,977 = 5,516 （14.3%）
+```
+
+
+读者看到"文件数 38,493 但只有 32,977 次哈希"时，无法判断这 5,516 个文件是：
+
+
+
+1. 按设计走了采样车道（正常），还是
+
+2. 哈希读取失败被吞掉（异常，且去重/相似分组对这些文件永久失效）。
+
+
+
+两者在状态行上完全同形，而失败路径只写 `tracing::debug!`，默认 INFO 级别下**一行都看不到**。
+
+
+
+### 证据：差额 5,516 与「> 64 MiB 文件数」逐位相同
+
+
+
+- 用只读枚举复刻扫描器策略（Hidden/点号整树剪枝、不跟随 reparse；`enumErr=0`、`denied=0`），实测可见文件中 `size > 64 MiB` 者 **n = 5,516**，与差额**完全一致**。
+
+- 因此本次运行 **哈希成功率 100%**：32,977 次全量 BLAKE3 + 5,516 个按设计采样 = 38,493，**不存在任何静默哈希失败**。
+
+- 也就是说：**结果是好的，但可观测性不足以证明它是好的** —— 这个结论此前只能靠外部枚举反推，属于典型的"审计成本被转嫁给读者"。
+
+
+
+### 代码定位
+
+
+
+| 位置 | 事实 |
+
+| --- | --- |
+
+| `crates/ps-engine/src/identity.rs:50,76` | `HASH_CAP_DEFAULT = SAMPLE_DEDUPE_MIN_BYTES = 64 MiB` |
+
+| `crates/ps-engine/src/identity.rs:1137-1139` | `should_sample(size, cap) = cap > 0 && size > SAMPLE_DEDUPE_MIN_BYTES && !should_hash(size, cap)`，在默认 cap 下等价于 `size > 64 MiB` |
+
+| `crates/ps-engine/src/indexer.rs:3164-3184` | 全量哈希车道：成功 `hash_computes += 1`（3177），stat-identical 复用 `hash_reuses += 1`（3170），失败仅 `debug!(path, error, "hash skipped")`（3181） |
+
+| `crates/ps-engine/src/indexer.rs:3185-3225` | 采样车道：`sample_hash_into()` 成功/失败**都不触碰任何计数器**，失败同样只是 `debug!(..., "sample skipped")`（3221） |
+
+| `crates/ps-ipc/src/messages.rs:728-730` | `RootStatus` 只有 `hash_reuses` / `hash_computes` 两个字段，没有 sampled / failed 位置 |
+
+| `apps/ps-cli/src/main.rs:1253` | 状态行格式 `hashes={}c/{}r`，因此缺的字段在 UI/CLI 上不可能补齐 |
+
+
+
+### 影响
+
+
+
+- **取证成本**：本次为判定"有没有静默失败"，额外做了 38k 条目的全树独立枚举（含 NAS 往返），若没有独立枚举手段就只能保守报成"疑似丢哈希"。
+
+- **同族缺陷已成模式**：KI-2026-11-25-01（进度 100% 混用普查分母与 heavy 深度分析）、KI-2026-11-25-15（三种拒绝成因共用一句文案）、本条（三条车道两条不计数）—— 共同根因是**状态行按实现内部结构命名，而不是按用户可判定的语义命名**。建议整改时统一按"每个被摄入的文件必须在某一车道有且仅有一个归属"作为设计约束。
+
+
+
+### 建议修法（不改语义，仅补观测）
+
+
+
+1. `RootStatus` 追加 `hash_samples: u64` 与 `hash_failures: u64`（wire 只在尾部追加字段，向后兼容）。
+
+2. `indexer.rs` 采样车道成功处 `hash_samples += 1`；两条失败路径统一 `hash_failures += 1`，并把 `hash skipped` / `sample skipped` 从 `debug` 升为 `warn`（带 `path`、`size`、`reason`、`error`），使"哈希失败"成为可被告警的事件。
+
+3. 状态行改为 `hashes={c}c/{r}r/{s}s/{f}f`，并保证不变量 `files == computes + reuses + samples + failures + below_min_unhashed`（把"既不哈希也不采样"的极小文件也显式化），不变量不成立时打印 `⚠ hashes accounting mismatch`。
+
+4. 设置页高级项暴露 `hash_cap_bytes`（当前 64 MiB 为常量），与"采样窗口 64 KiB 首/尾"一起展示，便于解释为什么大文件没有全量哈希。
+
+
+
+### 验收
+
+
+
+- 单测：`size = 64 MiB`（哈希车道，computes+1）/ `64 MiB + 1`（采样车道，samples+1）/ 注入读失败（failures+1 且出现 WARN）。
+
+- 不变量测试：任意混合语料摄入完成后，状态行满足上述等式；人为使 `samples` 不计数时不变量检查必须失败。
+
+- 实机回归：全新首扫后 `computes + reuses + samples + failures == files`；`hash_failures == 0` 时日志不得出现 hash/sample skipped WARN。
+
+
+
+### 附带 UAT 缺口（同次实机发现，非缺陷）
+
+
+
+- `hash_reuses` **全程为 0**：stat-identical 复用优化在 5 h 真实运行中从未触发（新用户全新首扫，没有旧 identity 可复用）。该分支目前只有单元测试证据，缺少真实集成证据。
+
+- 建议补一条增量 UAT：首扫完成 -> 触碰/重命名少量文件 -> 触发 watcher 增量重扫 -> 断言 `hash_reuses` 显著大于 0 且 `hash_computes` 增量远小于文件数。
+
+
+
+---
+
+
+## KI-2026-11-25-17 — 视频封面被预览缓存逐出后永久空白：查询侧只读、`ensure` 拒绝非图片扩展名、GUI 对视频跳过兜底解码
+
+状态：已确认（P2，用户可见功能缺陷） 发现：2026-11-25 staging 实机（沿用压测索引，未重建） 负责人：待定
+关联：KI-2026-11-25-13（本条**修正**其「影响」一节对视频的结论）；AGENTS.md §37「Cache」/§12「业务场景测试」/§13「性能测试」
+
+### 现象
+
+用户报告「有些视频的缩略图没有」。同一列表中图片行看起来完全正常，因此缺陷只在视频上暴露。
+
+### 现场读数（当前 staging 实例，压测索引原样沿用）
+
+`ps index-status`：`object_docs=38495 content_docs=43101 pending=0 heavy=0 heavy_enabled=true census_settled=true`
+两个启用根目录均已完成摄入（`#1 files=2249 expected=2274 skipped=25`，`#2 files=36244 expected=36471 skipped=227`），`skipped` 合计 252，**远小于**下面缺失的规模。
+
+对两个根目录做独立全树枚举（`_tmp/scratch/probe_thumb2.py`，按 `path_object_id` 的 FNV-1a over `lexical_normalize` OsStr 逐字节复刻，拼写以照片命中率 198/300 校准为原始盘符形式）：
+
+| 根目录 | 图片数 | 有封面 | 覆盖率 | 视频数 | 有封面 | 覆盖率 |
+|---|---|---|---|---|---|---|
+| #1 `W:\downloads\complete\other` | 1,434 | 0 | **0.0%** | 766 | 0 | **0.0%** |
+| #2 `Z:\Library\电影\Other` | 26,885 | 19,658 | 73.1% | 7,522 | 5,253 | 69.8% |
+
+`data/previews` 实际状态：**24,911 条目 / 268,423,617 B = 256.00 MiB，正好钉在 `PREVIEW_CACHE_BYTES` 上限**，平均 10,775 B/条。
+
+三条互相咬合的算术，排除了「从未生成」以外的解释：
+
+1. `19,658 + 5,253 = 24,911`，**恰好等于目录里的全部条目数** → 缓存 100% 被后摄入的 #2 独占，#1 一条不剩。
+2. 请求写入的媒体条目 = `2,200 (#1) + 34,407 (#2) = 36,607`；保留 24,911 → **逐出 11,696**，#1 的 2,200 条必然全部落在其中。
+3. 幸存条目 mtime 全部落在 **09:22:15–12:46:15** 单一窗口（小时桶 4576 / 7562 / 6838 / 5935），即只留下摄入末尾的一段连续时间，与 KI-13 已验证的「严格按最旧端逐出、无乱序」一致。
+
+**反证实验（证明写入链路对 #1 正常）**：`ps reanalyze 1 0xe585d9fa4b805dc6`（#1 内一张普通 137 KB 图片）→ `state=done error_code=0`，
+对应 `e585d9fa4b805dc6.jpg` 由 `不存在` 变为 `存在`；同时条目总数仍为 24,911、字节仍为 256 MiB，即**新 admit 立刻逐出了一条最旧条目**。
+故 #1 的封面在首扫时确实写入过，缺失只能来自逐出。
+
+### 根因（代码取证，未改动 production code）
+
+预览条目只有两个生产者，且**都只在摄入侧**：
+
+- 图片：`crates/ps-engine/src/indexer.rs:3250` `cache.insert_frame(...)`（共享解码路径），无帧时回退 `cache.ensure(...)`。
+- 视频封面：`crates/ps-engine/src/indexer.rs:2276` `store_video_cover()`，取 ffmpeg 首关键帧后 `insert_frame`；调用点 `:2450`（heavy `VideoAnalyze`）、`:4205`、`:4221`（light 单次 fan-out）。
+
+读取侧无法自愈，是三重叠加：
+
+1. `crates/ps-engine/src/lib.rs:4934`：查询进程 `preview: PreviewCache::open_read_only(data_dir)` —— 边界本身正确（写入权归摄入面）。
+2. `crates/ps-engine/src/preview.rs:183-189`：`ReadOnly` 下条目缺失直接 `Err(NotFound)`，永不生成。
+3. `crates/ps-engine/src/preview.rs:191-193`：**即便在 `Generate` 模式**，`!is_photo_ext(ext)` 直接 `Err(Unsupported)` —— 所以连摄入面的 `ensure` 也无法回填视频封面，视频封面唯一来源是再跑一次关键帧抽取。
+4. `apps/ps-gui-native/MainWindow.cpp:8449-8460`：GUI 的 WIC 兜底解码被 `sourceIsVideo` 显式跳过，注释即写明「the ingest plane's cached first keyframe is the only bitmap a video row ever shows. A miss therefore stays blank」。
+
+图片之所以看起来正常：同一处 `!sourceIsVideo && declared <= MaxPreviewFallbackSourceBytes` 分支会由显示层自己解码原文件（不回写缓存）。
+**同一份缓存预算、同一次逐出，图片有兜底、视频没有** —— 这就是「只有视频掉缩略图」的不对称来源。
+
+预算侧根因沿用 KI-13：`crates/ps-engine/src/preview.rs:24` `PREVIEW_CACHE_BYTES = 256 MiB` 为编译期常量、不可配置；
+在 10.8 KB/条均值下 :25 `PREVIEW_MAX_ENTRIES = 32_768` 需约 3.4 GiB 才会先触发，**字节预算永远是实际约束**，
+而 `preview.rs:21-23` 注释断言该预算「sized to outlive the corpus」在 ~3.6 万媒体文件处已被现场数据证伪。
+
+### 对 KI-2026-11-25-13 的修正
+
+KI-13「影响」一节写的「更早的文件每次都要**现场重新生成**」**只对图片成立**。对视频，重新生成在查询面根本不存在（根因 2/3/4），
+因此 KI-13 把本缺陷误判为纯「体验/可配置性缺口（P3）」：实际是**不可恢复的用户可见功能缺陷**，本条按 P2 单列，KI-13 的预算与可配置性结论仍然有效。
+
+### 影响
+
+- 媒体库超过约 2.5 万条预览后，**较早的视频行永久无缩略图**，重启、刷新、重新打开设置页都不会恢复；唯一恢复手段是重跑抽取（`reanalyze` / `reindex`）。
+- 多根目录场景下呈「整根目录全空」的观感（本例 #1 的 2,200 个媒体文件 0% 覆盖），用户极易读成「这个盘没索引上」，而 `index-status` 明确显示该根 2,249 个文件已摄入。
+- 检索、去重、相似度、正确性均无损；缺的只是展示层位图。
+- 违反 AGENTS.md §12 业务场景测试精神：真实多媒体目录 + 数万文件的展示面回归从未覆盖「缓存被逐出之后」这一状态。
+
+### 修复方向（未实施，待批准）
+
+1. **封面脱离图片字节预算**：视频封面尺寸固定（256 px q75，实测约 10 KB），给独立目录/独立 LRU 域与独立预算。按本例 8,288 个视频约 85 MB 即可**全覆盖**，不必与照片争抢同一 256 MiB。
+2. **预算进配置**（承接 KI-13 方向 1，`preview_cache_mb`，默认 256、范围 64–2048，必须保留硬上限以符合有界资源要求），并让注释与实测一致。
+3. **有界按需回填通道**：保持查询面 `ReadOnly` 边界不动，新增低优先级封面回填（复用 `reanalyze` 的单对象幂等语义，或由 GUI 兜底改走 ffmpeg 首关键帧并经摄入面写回）。必须单请求、带 wall/deadline 上界、走 MaintenancePool 预算，**不得在搜索/滚动热路径上同步等待**。
+4. **可观测性**：`PreviewCache` 暴露按类别逐出计数与「视频封面覆盖率 = 有封面视频数 / 视频对象数」，进 `doctor` / `index-status`，使缩略图缺失成为可判定读数而非靠肉眼发现（同族问题见 KI-2026-11-25-16「状态行按实现内部命名」）。
+5. **逐出打分改进**（KI-13 方向 4）：frequency 参与打分，用户实际查看过的条目优先保留。
+
+### 验收要点
+
+- 单测：`Generate` 模式对 `.mp4` 调 `ensure` 仍返回 `Unsupported`（不放宽既有边界）；新增回填入口对 `.mp4` 成功、对不可解码容器返回可判定错误且不 panic。
+- 边界测试：预算 = N 条封面时插入第 N+1 条，按所选策略（封面豁免 / 封面独立预算）断言保留对象与逐出顺序；`Boundary-1 / Boundary / Boundary+1` 三档。
+- 集成：把预算压到低于语料规模 → 触发逐出 → 再次查询同一视频必须拿到封面（自愈或回填后命中），且 `bytes <= budget` 恒成立（property test：随机插入/逐出序列不变量）。
+- 实机回归：staging 压测索引上「视频封面覆盖率」> 99%，且 #1 根目录不再为 0%。
+- 资源有界：并发搜索下回填使前台 p95 恶化 ≤ 10%，回填内存增量有硬上限，空闲时不驻留。
+
+### 代码参考
+
+`crates/ps-engine/src/preview.rs:24`（预算常量）/ `:163`（`entry_path`）/ `:167`（`ensure`）/ `:183-189`（ReadOnly 缺失即 NotFound）/
+`:191-193`（非图片扩展名 Unsupported）/ `:230`（`insert_frame`）；
+`crates/ps-engine/src/lib.rs:4934`（查询面 open_read_only）；
+`crates/ps-engine/src/indexer.rs:2276`（`store_video_cover`）/ `:2450`、`:4205`、`:4221`（视频封面调用点）/ `:3250`（图片预览写入）；
+`apps/ps-gui-native/MainWindow.cpp:8449-8460`（视频跳过兜底解码）；
+复现脚本 `_tmp/scratch/probe_thumb.py`、`_tmp/scratch/probe_thumb2.py`、`_tmp/scratch/pick_w2.py`（`_tmp` 可整体删除）。
+
+---
+
