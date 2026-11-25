@@ -375,24 +375,6 @@ pub const ARTIFACTS: &[ModelArtifact] = &[
         alternate_rel: &[],
     },
     ModelArtifact {
-        id: "vlm_q8",
-        display_name: "Qwen3.5-0.8B Q8_0",
-        lane: ModelLane::Vlm,
-        dest_rel: "vlm/Qwen3.5-0.8B-Q8_0.gguf",
-        size: 811_843_840,
-        sha256: "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c",
-        license: "Apache-2.0",
-        modelscope: Some(Origin::Repo(RepoFile::new(
-            "unsloth/Qwen3.5-0.8B-GGUF",
-            "Qwen3.5-0.8B-Q8_0.gguf",
-        ))),
-        huggingface: Some(Origin::Repo(RepoFile::new(
-            "unsloth/Qwen3.5-0.8B-GGUF",
-            "Qwen3.5-0.8B-Q8_0.gguf",
-        ))),
-        alternate_rel: &[],
-    },
-    ModelArtifact {
         id: "vlm_mmproj",
         display_name: "VLM 视觉投影 (F16)",
         lane: ModelLane::Vlm,

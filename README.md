@@ -42,12 +42,15 @@ personal-searchd.exe  兼容 launcher，仅监督 split 进程
 
 1. `OmniRepere-1.1.0-beta-win64.zip`（约 99 MB）解压得到 `OmniRepere\`，其中包含
    `OmniRepere.exe`、后端 `personal-*.exe`、`runtime/` 与 `config.toml`。
-2. 需要图片 / 音频 / 视频分析时，把 `OmniRepere-1.1.0-beta-models-win64.zip`
-   （约 1.04 GB）解压到同一 `OmniRepere\` 目录，得到 `OmniRepere\models\`。
+2. 需要图片 / 音频 / 视频分析时，两种等价来源任选其一：
+   - 应用内下载：进入「设置 → 模型与推理」，选择 ModelScope 或 HuggingFace（可填自己的镜像站点地址），
+     点击按钮直接下载缺失模型；支持断点续传与 SHA-256 校验，进度显示在按钮与每个模型行上。
+   - 离线模型包：把 `OmniRepere-1.1.0-beta-models-win64.zip`（约 1.04 GB）解压到同一 `OmniRepere\`
+     目录，得到 `OmniRepere\models\`。
 
 启动 `OmniRepere.exe` 即同时拉起索引与查询后端；`data/`（索引、状态、日志）在程序目录下
 首次启动时自动创建。仅解压应用包时，文件名 / 全文检索可用，分析车道显示「未就绪」，
-不会启动缺失的模型。当前 beta 只通过模型包提供权重；应用内下载计划在 1.1.1 提供。
+不会启动缺失的模型。
 
 应用包与模型包各自附带逐文件 SHA-256 manifest（`*-manifest.json`），
 `MODEL_BOM.json` 记录模型文件与许可证。
@@ -82,7 +85,7 @@ pwsh tools/gui-verify/Unit.ps1
 
 ## 模型
 
-模型不随源码仓库分发。当前 beta 通过 `OmniRepere-1.1.0-beta-models-win64.zip` 提供全部六个车道；下表为解压后的体积参考：
+模型不随源码仓库分发。可由应用内下载（「设置 → 模型与推理」）或离线模型包 `OmniRepere-1.1.0-beta-models-win64.zip` 提供全部六个车道；下表为解压后的体积参考：
 
 | 模型 | 分析能力 | 体积 |
 |---|---|---|
@@ -93,7 +96,7 @@ pwsh tools/gui-verify/Unit.ps1
 | PP-OCRv4 | 图片 / 文档文字识别 | 15.5 MB |
 | PicoDet-S | 图片概念检测 | 4.6 MB |
 | CLIP text + vision | 图片跨模态检索 | 850.8 MB |
-| Qwen3.5-0.8B Q8 | 图片描述（重型） | ~970 MB |
+| Qwen3.5-0.8B Q4_K_M + 视觉投影 | 图片描述（重型，出厂默认权重对） | 508 MB + 108 MB（Q8_0 投影；应用内下载为 F16 投影，约 195 MB） |
 
 状态查看：设置 → 高级 → 诊断输出会实时列出文本向量 / OCR / PicoDet / CLIP / VLM / ASR 六个车道的就绪状态；缺失工件只影响对应车道，不影响文件名与全文检索。文本向量车道使用 multilingual-e5-small（384 维，query/passage 非对称前缀），切换到它需要重建文本向量索引。模型文件的 SHA-256 与许可证见 `MODEL_BOM.json`。
 

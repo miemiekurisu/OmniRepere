@@ -233,7 +233,8 @@
     },
     {
       "name": "Qwen3.5-0.8B-Q8_0 + mmproj-Q8_0",
-      "role": "L2 VLM caption lane, historical high-quality baseline arm (superseded as shipped default by ADR-MODEL-005 section 6g)",
+      "role": "L2 VLM caption lane, RETIRED 2026-11-25 (user verdict): Q4_K_M is the only shipped quant; this arm is no longer offered by the in-app download catalog and is not staged",
+      "status": "retired measurement baseline (ADR-MODEL-005 6c/6d); local weights removed 2026-11-25, re-downloadable from unsloth/Qwen3.5-0.8B-GGUF, sha256 pinned below",
       "license": "Apache-2.0 (official Qwen model card; ADR-MODEL-005)",
       "files": [
         "Qwen3.5-0.8B-Q8_0.gguf",
@@ -259,23 +260,26 @@
       "license": "MIT",
       "files": [
         "bin/llama-server.exe",
-        "ggml DLL set"
+        "ggml DLL set",
+        "LICENSE-LLVM-OpenMP"
       ],
       "sha256": {
         "bin/llama-server.exe": "990a8a284fc0a476935cdd06d97506e7a5e0dc1e1e8cd00c648a0e8cc6150121",
-        "ggml DLL set": "not-in-working-cache"
+        "ggml DLL set": "not-in-working-cache",
+        "LICENSE-LLVM-OpenMP": "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4"
       },
       "source": "llama.cpp win-x64 release build",
       "constraint": "process boundary only; no VLM symbols linked into indexd",
       "dtype": "n/a (native runtime)",
-      "quant": "n/a"
+      "quant": "n/a",
+      "distribution_note": "Bundled with the application package rather than offered as a downloadable model: the ps-model catalog marks this artifact BUNDLED, so the GUI model panel deliberately hides it. tools/gui-verify/Build-Staging.ps1 assembles the minimal serving set - llama-server.exe, llama-server-impl/llama/llama-common/mtmd/ggml/ggml-base/ggml-rpc/libomp, every ggml-cpu-* dispatch build, LICENSE-LLVM-OpenMP - into _tmp/runtime/llama; Stage.ps1 exposes it as <install>/runtime/llama and ps-engine resolves <exe_dir>/runtime/llama after the model artifact directory. The MIT notice travels beside the binaries as LICENSE-llama.cpp, vendored at third_party/llama.cpp/LICENSE (sha256 94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d); libomp.dll is LLVM OpenMP under Apache-2.0 WITH LLVM-exception."
     }
   ],
   "conventions": {
     "dtype": "precision actually used at runtime, not the upstream upload form",
     "quant": "q8_0 | int8 | fp32 | n/a; 'none (open lever)' = quantisable, not yet decided",
     "sha256": "hash of the artifact inside working_cache; absent-from-cache files record 'not-in-working-cache' (they are download-time inputs, AGENTS 40)",
-    "working_cache": "_tmp/models + _tmp/runtime/sherpa, regenerable, never committed"
+    "working_cache": "_tmp/models + _tmp/runtime/sherpa + _tmp/runtime/llama, regenerable, never committed"
   },
   "quant_ladder_idle_ram": {
     "note": "Measured on the fixed Windows dev host, 2026-10-26, all lanes idle. Since ADR-MODEL-005 section 6g the shipped VLM pair is Qwen3.5-0.8B-Q4_K_M + mmproj-Q8_0; llama-server is spawned on demand and unloaded after the idle TTL, so it is absent from idle totals.",
