@@ -138,8 +138,9 @@ pub use identity::{
 pub use indexer::{Indexer, IndexerConfig, MAX_SEGMENTS_PER_FILE, seg_doc_id};
 pub use office::OFFICE_FORMATS;
 pub use preview::{
-    PREVIEW_CACHE_BYTES, PREVIEW_DIR_NAME, PREVIEW_MAX_ENTRIES, PREVIEW_MAX_ENTRY_BYTES,
-    PREVIEW_MAX_SIDE, PREVIEW_QUALITY, PreviewCache, PreviewError, PreviewMode,
+    COVER_CACHE_BYTES, COVER_DIR_NAME, COVER_MAX_ENTRIES, PREVIEW_CACHE_BYTES, PREVIEW_DIR_NAME,
+    PREVIEW_MAX_ENTRIES, PREVIEW_MAX_ENTRY_BYTES, PREVIEW_MAX_SIDE, PREVIEW_QUALITY, PreviewCache,
+    PreviewError, PreviewMode, Previews,
 };
 pub use service::{IndexService, IndexServiceConfig};
 pub use state::{FileRecord, RootState, STATE_VERSION};
@@ -432,6 +433,61 @@ fn vlm_artifact_dir(data_dir: &Path) -> PathBuf {
         Some(dir) => PathBuf::from(dir),
         None => artifact_root(data_dir).join("vlm"),
     }
+}
+
+/// Bundled llama.cpp runtime directory. The model catalog marks `llama_cpp`
+/// as a *bundled*, non-downloadable artifact, so a fresh install can only get
+/// the server from the application package (`<exe_dir>/runtime/llama`).
+/// Without this fallback a new user who downloaded the full weight set would
+/// still have a permanently unusable caption lane.
+fn llama_server_bundle_dir() -> Option<PathBuf> {
+    executable_dir().map(|dir| dir.join("runtime").join("llama"))
+}
+/// Every `llama-server` location worth probing, in resolution order: the L2
+/// artifact dir (root, then `bin/` - upstream release bundles both shapes)
+/// and then the bundled `runtime/llama` copy. The list is capped at four
+/// entries: no recursive search and no env fan-out (AGENTS.md 1 bounded I/O).
+fn llama_server_candidates_in(dir: &Path, bundle: Option<&Path>) -> Vec<PathBuf> {
+    let names: [&str; 2] = if cfg!(windows) {
+        ["llama-server.exe", "bin/llama-server.exe"]
+    } else {
+        ["llama-server", "bin/llama-server"]
+    };
+    let mut candidates = Vec::with_capacity(4);
+    for name in names {
+        candidates.push(dir.join(name));
+    }
+    if let Some(extra) = bundle {
+        for name in names {
+            candidates.push(extra.join(name));
+        }
+    }
+    candidates
+}
+
+/// Candidates for a live artifact root, appending the packaged bundle when the
+/// process can locate its own executable directory.
+fn llama_server_candidates(dir: &Path) -> Vec<PathBuf> {
+    llama_server_candidates_in(dir, llama_server_bundle_dir().as_deref())
+}
+
+/// Pick the `llama-server` binary. An operator-configured path is the only
+/// answer: when it is unusable the caption lane stays dark rather than
+/// silently launching a different build, which is the rule `open_vlm_session`
+/// already applies. Otherwise the candidate list is probed in the order it was
+/// built, so the artifact dir keeps winning over the packaged copy.
+fn resolve_llama_server_exe(explicit: Option<&Path>, candidates: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(path) = explicit {
+        return if path.is_file() {
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
+    }
+    candidates
+        .iter()
+        .find(|candidate| candidate.is_file())
+        .cloned()
 }
 /// OCR gate (ADR-MODEL-002): `PS_OCR=0` turns the photo OCR plane off; any
 /// other value (or unset) keeps it on, subject to artifact presence.
@@ -1600,19 +1656,9 @@ fn open_vlm_session(
             );
             return None;
         }
-        None => {
-            // Layout tolerance: llama-server may live at the dir root or
-            // under a bin/ subdir (upstream release bundles both shapes).
-            let exe_names: [&str; 2] = if cfg!(windows) {
-                ["llama-server.exe", "bin/llama-server.exe"]
-            } else {
-                ["llama-server", "bin/llama-server"]
-            };
-            exe_names
-                .iter()
-                .map(|name| dir.join(name))
-                .find(|candidate| candidate.is_file())?
-        }
+        None => llama_server_candidates(&dir)
+            .into_iter()
+            .find(|candidate| candidate.is_file())?,
     };
     // Elected weights (ADR-MODEL-005 §6g): Qwen3.5-0.8B Q4_K_M + mmproj Q8_0.
     // The historical Q8_0 pair and any bench arm stay resolvable, so the lane
@@ -2064,8 +2110,9 @@ pub struct Engine {
     concepts: Option<Arc<ps_concepts::ConceptStore>>,
     /// §49 ResourceGovernor policy (signals + mode + foreground counter).
     policy: Arc<ResourcePolicy>,
-    /// Photo L0 bounded thumbnail/preview cache.
-    preview: Option<Arc<PreviewCache>>,
+    /// Photo L0 bounded thumbnail cache, plus the video cover domain that shares
+    /// the same preview IPC (KI-2026-11-25-17: separate LRU budgets).
+    preview: Option<Arc<Previews>>,
     /// ADR-HEAVY-001: shared bounded heavy queue + worker lifecycle.
     heavy_queue: Option<Arc<heavy::HeavyQueue>>,
     heavy_stop: Arc<std::sync::atomic::AtomicBool>,
@@ -4301,7 +4348,7 @@ impl Engine {
                 None
             }
         };
-        let preview = match PreviewCache::open_generate(data_dir) {
+        let preview = match Previews::open_generate(data_dir) {
             Ok(cache) => Some(Arc::new(cache)),
             Err(e) => {
                 eprintln!("warn: preview cache open failed: {e}; photo previews disabled");
@@ -4512,8 +4559,13 @@ impl Engine {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let vlm_ready = l2_enabled
-            && Self::heavy_vlm_artifacts_present(self.data_dir.as_path(), Some(&vlm_runtime));
+        // Both halves stay observable: the runtime travels with the app
+        // package, the weights with the in-app download page, so a disabled
+        // lane must say which of the two a user is actually missing.
+        let vlm_exe_present =
+            Self::heavy_vlm_exe_present(self.data_dir.as_path(), Some(&vlm_runtime));
+        let vlm_pair_present = Self::heavy_vlm_pair_present(self.data_dir.as_path());
+        let vlm_ready = l2_enabled && vlm_exe_present && vlm_pair_present;
         let asr_ready = self.speech.is_some();
         let ocr_gate_off = std::env::var_os(OCR_GATE_ENV).is_some_and(|value| value == "0");
         let det_gate_off = std::env::var_os(L1_GATE_ENV).is_some_and(|value| value == "0");
@@ -4556,7 +4608,7 @@ impl Engine {
                 "PicoDet",
             ),
             clip: Self::model_lane_status(false, clip_ready, !clip_gate_off, heavy_enabled, "CLIP"),
-            vlm: Self::model_lane_status(false, vlm_ready, l2_enabled, heavy_enabled, "VLM"),
+            vlm: Self::vlm_lane_status(vlm_ready, l2_enabled, heavy_enabled, vlm_exe_present),
             asr,
         }
     }
@@ -4598,6 +4650,50 @@ impl Engine {
                 ready: false,
                 enabled: true,
                 detail: format!("{name}工件缺失"),
+            }
+        }
+    }
+
+    /// Pure VLM-lane projector. Branch order is identical to
+    /// `model_lane_status` (gate, then heavy worker, then readiness) but the
+    /// failure text names the missing half: the llama.cpp runtime ships with
+    /// the application package while the weights come from the in-app model
+    /// download page, so the two need different user actions.
+    fn vlm_lane_status(
+        ready: bool,
+        enabled: bool,
+        heavy_enabled: bool,
+        exe_present: bool,
+    ) -> ModelLaneStatus {
+        if !enabled {
+            ModelLaneStatus {
+                ready: false,
+                enabled: false,
+                detail: "未启用（可在设置开启）".to_owned(),
+            }
+        } else if ready && !heavy_enabled {
+            ModelLaneStatus {
+                ready: false,
+                enabled: true,
+                detail: "重型车道未运行（后台服务未启用）".to_owned(),
+            }
+        } else if ready {
+            ModelLaneStatus {
+                ready: true,
+                enabled: true,
+                detail: "工件就绪，按需装载".to_owned(),
+            }
+        } else if !exe_present {
+            ModelLaneStatus {
+                ready: false,
+                enabled: true,
+                detail: "缺少 llama-server 推理运行时（应用包 runtime/llama）".to_owned(),
+            }
+        } else {
+            ModelLaneStatus {
+                ready: false,
+                enabled: true,
+                detail: "缺少 VLM 权重（GGUF 与 mmproj）".to_owned(),
             }
         }
     }
@@ -4837,7 +4933,7 @@ impl Engine {
                     None
                 }
             },
-            preview: PreviewCache::open_read_only(data_dir).map(Arc::new),
+            preview: Previews::open_read_only(data_dir).map(Arc::new),
             // The query mirror is read-only: no ingest heavy lanes, but the
             // field shape stays total for both Engine planes.
             heavy_queue: None,
@@ -5054,23 +5150,26 @@ impl Engine {
         .all(|f| dir.join(f).exists())
     }
 
-    /// File-only VLM presence check. Mirrors `open_vlm_session` gates without
-    /// launching llama-server. `runtime` lets an operator-picked executable
-    /// arm the lane even when it lives outside the artifact dir.
+    /// File-only check for a usable `llama-server` executable. An explicit
+    /// operator path wins; otherwise the L2 artifact dir and the packaged
+    /// `runtime/llama` copy are probed in resolution order.
+    fn heavy_vlm_exe_present(data_dir: &Path, runtime: Option<&VlmRuntimeConfig>) -> bool {
+        let explicit = runtime.and_then(|cfg| cfg.server_path.as_deref());
+        let candidates = llama_server_candidates(&vlm_artifact_dir(data_dir));
+        resolve_llama_server_exe(explicit, &candidates).is_some()
+    }
+
+    /// File-only check for the VLM GGUF text/mmproj pair in the artifact dir.
+    /// Split from the executable probe so diagnostics can name the missing half.
+    fn heavy_vlm_pair_present(data_dir: &Path) -> bool {
+        read_gguf_pair(&vlm_artifact_dir(data_dir)).is_some()
+    }
+    /// File-only VLM presence check: an executable that can be found and a
+    /// weight pair that can be read. Both halves stay independently
+    /// observable so diagnostics never blame the weights for a missing
+    /// runtime (or the other way round).
     fn heavy_vlm_artifacts_present(data_dir: &Path, runtime: Option<&VlmRuntimeConfig>) -> bool {
-        let dir = vlm_artifact_dir(data_dir);
-        let exe_present = match runtime.and_then(|cfg| cfg.server_path.as_deref()) {
-            Some(path) => path.is_file(),
-            None => {
-                let exe_names: [&str; 2] = if cfg!(windows) {
-                    ["llama-server.exe", "bin/llama-server.exe"]
-                } else {
-                    ["llama-server", "bin/llama-server"]
-                };
-                exe_names.iter().any(|name| dir.join(name).is_file())
-            }
-        };
-        exe_present && read_gguf_pair(&dir).is_some()
+        Self::heavy_vlm_exe_present(data_dir, runtime) && Self::heavy_vlm_pair_present(data_dir)
     }
 
     /// ADR-HEAVY-001 gate: heavy lanes are worth a worker only when the
@@ -16672,6 +16771,120 @@ mod tests {
         assert!(lane(false, true, true, true).ready);
         assert_eq!(lane(false, false, true, true).detail, "Lane工件缺失");
         assert!(!lane(false, false, true, true).ready);
+    }
+
+    #[test]
+    fn llama_server_candidate_order_is_bounded_and_artifact_first() {
+        let exe = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        let bin_exe = if cfg!(windows) {
+            "bin/llama-server.exe"
+        } else {
+            "bin/llama-server"
+        };
+        let artifact = Path::new("artifact-root/vlm");
+        let bundle = Path::new("package/runtime/llama");
+        assert_eq!(
+            llama_server_candidates_in(artifact, None).len(),
+            2,
+            "no bundle known: only the two artifact-dir shapes"
+        );
+        let probes = llama_server_candidates_in(artifact, Some(bundle));
+        assert_eq!(
+            probes.len(),
+            4,
+            "hard cap: artifact root/bin then bundle root/bin"
+        );
+        assert_eq!(probes[0], artifact.join(exe));
+        assert_eq!(probes[1], artifact.join(bin_exe));
+        assert_eq!(probes[2], bundle.join(exe));
+        assert_eq!(probes[3], bundle.join(bin_exe));
+        // The live probe always knows a bundle dir, so it hits the same cap.
+        assert_eq!(llama_server_candidates(artifact).len(), 4);
+    }
+    #[test]
+    fn llama_server_resolution_falls_back_to_the_packaged_copy() {
+        let dir = tmp_dir("ps-engine", "llama-server-resolution");
+        let artifact = dir.join("vlm");
+        let bundle = dir.join("llama-package");
+        std::fs::create_dir_all(artifact.join("bin")).expect("fixture artifact dir");
+        std::fs::create_dir_all(&bundle).expect("fixture bundle dir");
+        let exe = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        let bin_exe = if cfg!(windows) {
+            "bin/llama-server.exe"
+        } else {
+            "bin/llama-server"
+        };
+        let probes = || llama_server_candidates_in(&artifact, Some(bundle.as_path()));
+        // Nothing on disk: the lane stays dark instead of launching a guess.
+        assert_eq!(resolve_llama_server_exe(None, &probes()), None);
+        // Only the packaged copy exists: the exact case a fresh install hits.
+        std::fs::write(bundle.join(exe), b"stub").expect("fixture bundle exe");
+        assert_eq!(
+            resolve_llama_server_exe(None, &probes()),
+            Some(bundle.join(exe))
+        );
+        // An artifact-dir copy wins over the package (bench arm / operator dir).
+        std::fs::write(artifact.join(bin_exe), b"stub").expect("fixture artifact exe");
+        assert_eq!(
+            resolve_llama_server_exe(None, &probes()),
+            Some(artifact.join(bin_exe))
+        );
+        // A configured path that is gone is a hard no, never a silent fallback.
+        let gone = dir.join("operator-picked.exe");
+        assert_eq!(
+            resolve_llama_server_exe(Some(gone.as_path()), &probes()),
+            None
+        );
+    }
+    #[test]
+    fn heavy_vlm_exe_present_honours_the_configured_path_only() {
+        let dir = tmp_dir("ps-engine", "heavy-vlm-exe-configured");
+        let picked = dir.join("custom-server.exe");
+        std::fs::write(&picked, b"stub").expect("fixture exe");
+        let configured = VlmRuntimeConfig {
+            server_path: Some(picked),
+            ..VlmRuntimeConfig::default()
+        };
+        // An operator path arms the lane even with an empty artifact tree.
+        assert!(Engine::heavy_vlm_exe_present(&dir, Some(&configured)));
+        let broken = VlmRuntimeConfig {
+            server_path: Some(dir.join("absent.exe")),
+            ..VlmRuntimeConfig::default()
+        };
+        assert!(!Engine::heavy_vlm_exe_present(&dir, Some(&broken)));
+    }
+
+    #[test]
+    fn vlm_lane_status_names_the_missing_half() {
+        let lane = |ready, enabled, heavy, exe| Engine::vlm_lane_status(ready, enabled, heavy, exe);
+        let gated = lane(false, false, true, true);
+        assert_eq!(gated.detail, "未启用（可在设置开启）");
+        assert!(!gated.ready && !gated.enabled);
+        let no_worker = lane(true, true, false, true);
+        assert_eq!(no_worker.detail, "重型车道未运行（后台服务未启用）");
+        assert!(!no_worker.ready && no_worker.enabled);
+        let armed = lane(true, true, true, true);
+        assert_eq!(armed.detail, "工件就绪，按需装载");
+        assert!(armed.ready && armed.enabled);
+        // Gate open but no runtime: blame the application package, not weights.
+        let no_runtime = lane(false, true, true, false);
+        assert_eq!(
+            no_runtime.detail,
+            "缺少 llama-server 推理运行时（应用包 runtime/llama）"
+        );
+        assert!(!no_runtime.ready && no_runtime.enabled);
+        // Runtime present, weights absent: blame the download page.
+        let no_weights = lane(false, true, true, true);
+        assert_eq!(no_weights.detail, "缺少 VLM 权重（GGUF 与 mmproj）");
+        assert!(!no_weights.ready && no_weights.enabled);
     }
 
     #[test]

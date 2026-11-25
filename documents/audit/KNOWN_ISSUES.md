@@ -112,7 +112,7 @@
 | KI-2026-11-25-14 | 单边 > 8192 px 的超长竖屏截图被 axis 上限整体拒绝，OCR/CLIP/PicoDet/pHash 全部永久缺失，而其面积与解码内存需求都低于策略允许值 | P2 | 已记录（待产品决策） |
 | KI-2026-11-25-15 | 解码策略拒绝的诊断把 axis / 零尺寸 / 面积三种原因统一打印成 "N pixels above policy"，取证时看似自相矛盾 | P4 | 已记录（未修改 production code） |
 | KI-2026-11-25-16 | 状态行 hashes=Xc/0r 只统计全文件 BLAKE3，超过 64 MiB 走采样车道的文件（本次 5,516 个 / 14.3%）在状态行完全无归属，「按设计采样」与「哈希静默失败」不可区分 | P4 | 已记录（未修改 production code） |
-| KI-2026-11-25-17 | 视频封面被预览缓存逐出后**永久空白**：查询侧只读、`ensure` 对非图片扩展名返回 `Unsupported`、GUI 对视频扩展名显式跳过兜底解码 —— 图片自愈而视频不自愈（修正 KI-13 的「每次都会现场重建」结论） | P2 | 已确认（未修改 production code） |
+| KI-2026-11-25-17 | 视频封面被预览缓存逐出后**永久空白**：查询侧只读、`ensure` 对非图片扩展名返回 `Unsupported`、GUI 对视频扩展名显式跳过兜底解码 —— 图片自愈而视频不自愈（修正 KI-13 的「每次都会现场重建」结论） | P2 | 已修复（双域缓存；历史已驱逐封面待有界回填通道，见下文「修复（2026-11-26）」） |
 
 ---
 
@@ -4579,7 +4579,7 @@ n == min(k, 通过 floor 的候选数)，且该候选数与 k 无关
 
 **剩余风险**：高对比度主题下代码设置的强调色不走系统色（与既有 EnsureHighlightBrushes 行为一致，未在本轮扩大改动范围）。
 
-**代码参考**：pps/ps-gui-native/MainWindow.xaml（ToastHost）、pps/ps-gui-native/MainWindow.cpp（ShowToast、HideToast、EnsureToastBrushes、DuplicateDeleteWorker、SetLauncherChrome、HideLauncher）、pps/ps-gui-native/MainWindow.h。
+**代码参考**：apps/ps-gui-native/MainWindow.xaml（ToastHost）、apps/ps-gui-native/MainWindow.cpp（ShowToast、HideToast、EnsureToastBrushes、DuplicateDeleteWorker、SetLauncherChrome、HideLauncher）、apps/ps-gui-native/MainWindow.h。
 
 ---
 
@@ -5940,7 +5940,20 @@ KI-13「影响」一节写的「更早的文件每次都要**现场重新生成*
 - 检索、去重、相似度、正确性均无损；缺的只是展示层位图。
 - 违反 AGENTS.md §12 业务场景测试精神：真实多媒体目录 + 数万文件的展示面回归从未覆盖「缓存被逐出之后」这一状态。
 
-### 修复方向（未实施，待批准）
+### 修复（2026-11-26 实施，未改 index / IPC 结构）
+
+采用方向 1 的独立域方案，不改索引格式与 IPC 协议，**既有 staging 索引无需重建**：
+
+- `crates/ps-engine/src/preview.rs`：新增 `COVER_DIR_NAME = "covers"`、`COVER_CACHE_BYTES = 128 MiB`、`COVER_MAX_ENTRIES = 65_536`；`PreviewCache` 的字节/条目上限从编译期常量改为实例字段（`budget_bytes` / `max_entries`，`with_dir` → `with_domain`），LRU 账本、扫描重建与逐出全部按所在域计算。
+- 新增 `Previews` 聚合：照片预览沿用 `data/previews`（256 MiB），视频封面写入 `data/covers`；`insert_cover()` 只进封面域，`ensure(video)` 先查封面域、再回退照片域以兼容旧库中尚未被逐出的封面；`remove()` / `clear()` 覆盖两域。
+- `indexer.rs store_video_cover()` 改写 `insert_cover()`；查询面 `open_read_only()` 在封面域不存在时返回可服务的只读实例，但不创建目录（目录由下一次摄入写入时创建）。
+- 域隔离的直接回归：`photo_traffic_cannot_evict_a_video_cover`。照片洪峰造成的 11,696 次逐出不再触及封面域。
+
+验证：`cargo fmt --check`、`cargo clippy -p ps-engine --all-targets --all-features -- -D warnings` 通过；`preview::tests` 39 项全通过；`preview.rs` 行覆盖 1050/1050（`cargo llvm-cov`，报告 `_tmp/coverage/preview.lcov`）。逐行审计记录见 `_tmp/audit/preview/`。
+
+未完成（需产品决策 / 涉及 IPC）：`data/covers` 只能由摄入面写入，**本次修复前已被逐出的约 3,000 个历史封面**不会自行恢复。要补回它们需要方向 3 的「有界空闲回填通道」：新增幂等 IPC 命令 + MaintenancePool 预算，单请求、带 deadline，不在搜索热路径同步等待；该通道会改动 `ps-ipc`，需与相关模块负责人协调后再实施。预算配置化（方向 2，`preview_cache_mb`）一并延后。
+
+### 后续方向（部分未实施，待批准）
 
 1. **封面脱离图片字节预算**：视频封面尺寸固定（256 px q75，实测约 10 KB），给独立目录/独立 LRU 域与独立预算。按本例 8,288 个视频约 85 MB 即可**全覆盖**，不必与照片争抢同一 256 MiB。
 2. **预算进配置**（承接 KI-13 方向 1，`preview_cache_mb`，默认 256、范围 64–2048，必须保留硬上限以符合有界资源要求），并让注释与实测一致。

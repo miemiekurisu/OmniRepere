@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ps_media::photo::{PhotoError, PhotoFrame, frame_jpeg_bounded, is_photo_ext};
+use ps_media::video::is_video_ext;
 
 pub const PREVIEW_DIR_NAME: &str = "previews";
 pub const PREVIEW_MAX_SIDE: u32 = 256;
@@ -13,17 +14,31 @@ pub const PREVIEW_QUALITY: u8 = 75;
 // Declared per AGENTS 37 --
 //   purpose    : answer a preview request without decoding the source photo;
 //   key        : object id, one `<16 hex>.jpg` file per object;
-//   max bytes  : PREVIEW_CACHE_BYTES for the directory, PREVIEW_MAX_ENTRY_BYTES
+//   max bytes  : the domain budget for the directory, PREVIEW_MAX_ENTRY_BYTES
 //                for a single entry;
-//   max entries: PREVIEW_MAX_ENTRIES;
+//   max entries: the domain entry cap;
 //   eviction   : LRU, kept in memory (see `CacheState::order`) so admitting one
 //                entry never re-reads the cache directory.
-// The budget is sized to outlive the corpus it serves: a 256 px q75 JPEG costs a
-// few tens of kilobytes, so the cap holds tens of thousands of photos and a
-// browsing pass through the library stops evicting anything at all.
+// Photos and video covers are separate domains with separate budgets
+// (KI-2026-11-25-17).  They used to share one, and that was wrong on both
+// counts: a photo library runs one to two orders of magnitude larger than a
+// video library, so an ordinary browsing pass through the photos evicted every
+// video cover; and a cover, unlike a photo, can never be rebuilt by `ensure`,
+// which only decodes photo sources.  Eviction was therefore permanent -- the
+// thumbnail stayed blank for the rest of the library's life.  Separate budgets
+// mean photo traffic can no longer evict a cover, and each domain below is
+// bounded by its own numbers.
 pub const PREVIEW_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const PREVIEW_MAX_ENTRIES: usize = 32_768;
 pub const PREVIEW_MAX_ENTRY_BYTES: u64 = 512 * 1024;
+/// Video cover domain: `data/covers`, addressed by the same object id as a
+/// photo preview.  A 256 px q75 cover measured 10.8 kB mean in the 2026-11-25
+/// staging corpus, so the byte budget holds roughly 12,000 covers; the entry
+/// cap bounds the in-memory ledger (about 1 MB of records) and the file count
+/// above that, so the byte budget is the limit that binds first.
+pub const COVER_DIR_NAME: &str = "covers";
+pub const COVER_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+pub const COVER_MAX_ENTRIES: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewMode {
@@ -81,9 +96,9 @@ struct CacheState {
     bytes: u64,
     /// LRU order, oldest first: `(object id, bytes charged)`.  Declared per
     /// AGENTS 37 -- purpose (evict without re-reading the directory), key
-    /// (object id, at most one record per entry), max size (`PREVIEW_MAX_ENTRIES`
-    /// records, half a megabyte at the cap), eviction (the oldest end, drained
-    /// by `prune_locked`).
+    /// (object id, at most one record per entry), max size (the domain entry
+    /// cap, about a megabyte of records), eviction (the oldest end, drained by
+    /// `prune_locked`).
     order: VecDeque<(u64, u64)>,
 }
 
@@ -98,6 +113,10 @@ struct CacheFile {
 pub struct PreviewCache {
     dir: PathBuf,
     mode: PreviewMode,
+    /// Byte budget for this domain's directory.
+    budget_bytes: u64,
+    /// Entry cap for this domain's ledger.
+    max_entries: usize,
     state: Mutex<CacheState>,
     temp_seq: AtomicU64,
 }
@@ -106,19 +125,56 @@ impl PreviewCache {
     pub fn open_generate(data_dir: &Path) -> Result<Self, PreviewError> {
         let dir = data_dir.join(PREVIEW_DIR_NAME);
         fs::create_dir_all(&dir)?;
-        Ok(Self::with_dir(dir, PreviewMode::Generate))
+        Ok(Self::with_domain(
+            dir,
+            PreviewMode::Generate,
+            PREVIEW_CACHE_BYTES,
+            PREVIEW_MAX_ENTRIES,
+        ))
     }
 
     pub fn open_read_only(data_dir: &Path) -> Option<Self> {
         let dir = data_dir.join(PREVIEW_DIR_NAME);
-        dir.is_dir()
-            .then(|| Self::with_dir(dir, PreviewMode::ReadOnly))
+        dir.is_dir().then(|| {
+            Self::with_domain(
+                dir,
+                PreviewMode::ReadOnly,
+                PREVIEW_CACHE_BYTES,
+                PREVIEW_MAX_ENTRIES,
+            )
+        })
     }
 
-    fn with_dir(dir: PathBuf, mode: PreviewMode) -> Self {
+    /// The cover domain, read-only: a domain that does not exist yet is simply
+    /// an empty one.  The query plane must still serve photo previews for a
+    /// library that has never held a video, and a read against a missing
+    /// directory only ever misses.
+    fn open_cover_read_only(data_dir: &Path) -> Self {
+        Self::with_domain(
+            data_dir.join(COVER_DIR_NAME),
+            PreviewMode::ReadOnly,
+            COVER_CACHE_BYTES,
+            COVER_MAX_ENTRIES,
+        )
+    }
+
+    fn open_cover_generate(data_dir: &Path) -> Result<Self, PreviewError> {
+        let dir = data_dir.join(COVER_DIR_NAME);
+        fs::create_dir_all(&dir)?;
+        Ok(Self::with_domain(
+            dir,
+            PreviewMode::Generate,
+            COVER_CACHE_BYTES,
+            COVER_MAX_ENTRIES,
+        ))
+    }
+
+    fn with_domain(dir: PathBuf, mode: PreviewMode, budget_bytes: u64, max_entries: usize) -> Self {
         Self {
             dir,
             mode,
+            budget_bytes,
+            max_entries,
             state: Mutex::new(CacheState::default()),
             temp_seq: AtomicU64::new(1),
         }
@@ -164,21 +220,33 @@ impl PreviewCache {
         self.dir.join(format!("{object_id:016x}.jpg"))
     }
 
+    /// Serves an entry this domain is known to hold.  A replayed preview must
+    /// cost one stat and nothing else: the recency bookkeeping lives in memory,
+    /// so there is no SetFileTime and no second handle on the hot path.
+    fn serve_hit(&self, object_id: u64, entry: PathBuf) -> Result<PathBuf, PreviewError> {
+        crate::query_trace::mark("preview_hit", "");
+        if self.mode == PreviewMode::Generate {
+            let mut state = self.lock_state();
+            self.init_state_locked(&mut state)?;
+            Self::lru_touch_locked(&mut state, object_id);
+        }
+        Ok(entry)
+    }
+
+    /// Serves the entry for an object when this domain already holds it, and
+    /// never decodes the source.  This is how a video thumbnail is read: the
+    /// ingest plane derives the cover from a keyframe it already had in hand,
+    /// so a reader only needs to know whether the file is there.
+    fn serve_existing(&self, object_id: u64) -> Result<PathBuf, PreviewError> {
+        let entry = self.entry_path(object_id);
+        self.validate_entry(&entry)?;
+        self.serve_hit(object_id, entry)
+    }
+
     pub fn ensure(&self, object_id: u64, source: &Path) -> Result<PathBuf, PreviewError> {
         let entry = self.entry_path(object_id);
         match self.validate_entry(&entry) {
-            Ok(()) => {
-                crate::query_trace::mark("preview_hit", "");
-                // A replayed preview must cost one stat and nothing else: the
-                // recency bookkeeping lives in memory, so there is no
-                // SetFileTime and no second handle on the hot path.
-                if self.mode == PreviewMode::Generate {
-                    let mut state = self.lock_state();
-                    self.init_state_locked(&mut state)?;
-                    Self::lru_touch_locked(&mut state, object_id);
-                }
-                return Ok(entry);
-            }
+            Ok(()) => return self.serve_hit(object_id, entry),
             Err(PreviewError::NotFound | PreviewError::EntryTooLarge)
                 if self.mode == PreviewMode::Generate => {}
             Err(PreviewError::NotFound) => return Err(PreviewError::NotFound),
@@ -302,7 +370,7 @@ impl PreviewCache {
         // An oversized directory is still counted in full, so the first prune
         // knows it has work to do; only the tracked tail is kept, because that
         // is the whole capacity the LRU can ever hold.
-        let forget = files.len().saturating_sub(PREVIEW_MAX_ENTRIES);
+        let forget = files.len().saturating_sub(self.max_entries);
         state.order.clear();
         state.order.extend(
             files
@@ -404,7 +472,7 @@ impl PreviewCache {
     }
 
     fn prune_locked(&self, state: &mut CacheState, reserve: u64) -> Result<(), PreviewError> {
-        while Self::over_limits(state, reserve) {
+        while self.over_limits(state, reserve) {
             if let Some((object_id, bytes)) = state.order.pop_front() {
                 if self.remove_file(CacheFile {
                     path: self.entry_path(object_id),
@@ -420,7 +488,7 @@ impl PreviewCache {
             // another process, or the caps came down since.  The scan is the
             // authority and it runs at most once per admission, not per victim.
             if !self.prune_by_scan_locked(state, reserve)? {
-                if reserve > PREVIEW_CACHE_BYTES || PREVIEW_MAX_ENTRIES == 0 {
+                if reserve > self.budget_bytes || self.max_entries == 0 {
                     return Err(PreviewError::Limit);
                 }
                 return Ok(());
@@ -429,9 +497,13 @@ impl PreviewCache {
         Ok(())
     }
 
-    const fn over_limits(state: &CacheState, reserve: u64) -> bool {
-        state.entries.saturating_add(1) > PREVIEW_MAX_ENTRIES
-            || state.bytes.saturating_add(reserve) > PREVIEW_CACHE_BYTES
+    /// Whether admitting one more entry of `reserve` bytes would break this
+    /// domain's own caps.  The caps are per domain (KI-2026-11-25-17): photo
+    /// traffic must not evict a video cover, so the two domains never share a
+    /// ledger and never charge each other.
+    fn over_limits(&self, state: &CacheState, reserve: u64) -> bool {
+        state.entries.saturating_add(1) > self.max_entries
+            || state.bytes.saturating_add(reserve) > self.budget_bytes
     }
 
     /// Drops the oldest entries on disk until the ledger fits and re-seeds the
@@ -464,7 +536,7 @@ impl PreviewCache {
         for file in files {
             let file_bytes = file.bytes;
             let object_id = entry_object_id(&file.path);
-            if Self::over_limits(state, reserve) {
+            if self.over_limits(state, reserve) {
                 if self.remove_file(file)? {
                     state.entries = state.entries.saturating_sub(1);
                     state.bytes = state.bytes.saturating_sub(file_bytes);
@@ -520,6 +592,94 @@ impl PreviewCache {
                 Err(PreviewError::Io(e.to_string()))
             }
         }
+    }
+}
+
+/// Photos and video covers behind one handle, so the routing rule (a video
+/// thumbnail lives in the cover domain) exists in exactly one place.
+///
+/// Why a video needs its own domain: a photo preview is regenerable from its
+/// source, so losing one costs one decode.  A video cover is not regenerable
+/// here at all -- ensure decodes photos, not containers -- so losing one
+/// blanked the thumbnail permanently (KI-2026-11-25-17).  Sharing one LRU
+/// budget between a large photo library and a much smaller video library meant
+/// browsing the photos evicted the covers.
+#[derive(Debug)]
+pub struct Previews {
+    photos: PreviewCache,
+    covers: PreviewCache,
+}
+
+impl Previews {
+    pub fn open_generate(data_dir: &Path) -> Result<Self, PreviewError> {
+        Ok(Self {
+            photos: PreviewCache::open_generate(data_dir)?,
+            covers: PreviewCache::open_cover_generate(data_dir)?,
+        })
+    }
+
+    pub fn open_read_only(data_dir: &Path) -> Option<Self> {
+        let photos = PreviewCache::open_read_only(data_dir)?;
+        Some(Self {
+            photos,
+            covers: PreviewCache::open_cover_read_only(data_dir),
+        })
+    }
+
+    /// Serves the thumbnail for source, generating a photo preview when this
+    /// plane may.  A video never generates on this path: its cover is derived by
+    /// the ingest pass that already holds a decoded keyframe.  A video is looked
+    /// up in the cover domain first, then in the photo domain, which is where
+    /// the covers of a library ingested before the split still live, so an
+    /// existing index keeps answering without a re-index.
+    pub fn ensure(&self, object_id: u64, source: &Path) -> Result<PathBuf, PreviewError> {
+        if is_video_ext(&extension(source)) {
+            match self.covers.serve_existing(object_id) {
+                Ok(entry) => return Ok(entry),
+                Err(PreviewError::NotFound) => {}
+                Err(other) => return Err(other),
+            }
+        }
+        self.photos.ensure(object_id, source)
+    }
+
+    pub fn insert_frame(
+        &self,
+        object_id: u64,
+        frame: &PhotoFrame,
+    ) -> Result<PathBuf, PreviewError> {
+        self.photos.insert_frame(object_id, frame)
+    }
+
+    pub fn insert_cover(
+        &self,
+        object_id: u64,
+        frame: &PhotoFrame,
+    ) -> Result<PathBuf, PreviewError> {
+        self.covers.insert_frame(object_id, frame)
+    }
+
+    /// Drops one object's entry from both domains: an object id is derived from
+    /// the path, so a stale thumbnail has to go wherever it happens to live.
+    /// Reports the first failure it saw.
+    pub fn remove(&self, object_id: u64) -> Result<(), PreviewError> {
+        self.photos
+            .remove(object_id)
+            .and(self.covers.remove(object_id))
+    }
+
+    pub fn clear(&self) -> Result<(), PreviewError> {
+        self.photos.clear().and(self.covers.clear())
+    }
+
+    #[must_use]
+    pub fn entry_path(&self, object_id: u64) -> PathBuf {
+        self.photos.entry_path(object_id)
+    }
+
+    #[must_use]
+    pub fn cover_entry_path(&self, object_id: u64) -> PathBuf {
+        self.covers.entry_path(object_id)
     }
 }
 
@@ -1173,6 +1333,203 @@ mod tests {
 
         assert!(matches!(
             cache.delete_entry_locked(&mut state, 5),
+            Err(PreviewError::Io(_))
+        ));
+    }
+
+    fn data_frame(root: &Path, name: &str, value: u8) -> PhotoFrame {
+        let source = root.join(name);
+        write_photo(&source, 16, value);
+        PhotoFrame::decode(&source).expect("decode frame")
+    }
+
+    #[test]
+    fn insert_cover_lands_in_the_cover_domain_and_serves_the_video() {
+        let data = tmp_dir("previews-cover-domain");
+        let previews = Previews::open_generate(&data).expect("generate");
+        let frame = data_frame(&data, "frame.png", 40);
+
+        let cover = previews.insert_cover(0x1234, &frame).expect("store cover");
+        assert_eq!(cover, previews.cover_entry_path(0x1234));
+        assert!(cover.starts_with(data.join(COVER_DIR_NAME)));
+        assert!(
+            !previews.entry_path(0x1234).exists(),
+            "a cover must not land in the photo domain"
+        );
+
+        let video = data.join("clip.mp4");
+        assert_eq!(previews.ensure(0x1234, &video).expect("cover hit"), cover);
+        let mirror = Previews::open_read_only(&data).expect("read-only mirror");
+        assert_eq!(mirror.ensure(0x1234, &video).expect("mirror hit"), cover);
+    }
+
+    #[test]
+    fn a_cover_left_in_the_photo_domain_still_answers_without_a_re_index() {
+        let data = tmp_dir("previews-legacy-cover");
+        let previews = Previews::open_generate(&data).expect("generate");
+        let frame = data_frame(&data, "frame.png", 60);
+        // Libraries ingested before the domain split keep their covers here.
+        let legacy = previews
+            .photos
+            .insert_frame(0x77, &frame)
+            .expect("legacy cover");
+        assert_eq!(legacy, previews.entry_path(0x77));
+
+        let video = data.join("clip.mp4");
+        assert_eq!(previews.ensure(0x77, &video).expect("legacy hit"), legacy);
+    }
+
+    #[test]
+    fn generate_plane_never_derives_a_video_cover() {
+        let data = tmp_dir("previews-no-cover-generated");
+        let previews = Previews::open_generate(&data).expect("generate");
+        assert!(matches!(
+            previews.ensure(0x55, &data.join("clip.mp4")),
+            Err(PreviewError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn read_only_plane_serves_a_missing_cover_domain_without_creating_it() {
+        let data = tmp_dir("previews-read-only-covers-absent");
+        let generator = Previews::open_generate(&data).expect("generate");
+        let frame = data_frame(&data, "frame.png", 20);
+        generator.insert_frame(1, &frame).expect("photo preview");
+        fs::remove_dir_all(data.join(COVER_DIR_NAME)).expect("drop the cover domain");
+
+        let read_only = Previews::open_read_only(&data).expect("read-only mirror");
+        assert!(matches!(
+            read_only.ensure(2, &data.join("clip.mp4")),
+            Err(PreviewError::NotFound)
+        ));
+        assert!(
+            !data.join(COVER_DIR_NAME).exists(),
+            "a read must never create the cover domain"
+        );
+    }
+
+    #[test]
+    fn read_only_plane_is_absent_without_a_photo_domain() {
+        let data = tmp_dir("previews-read-only-absent");
+        fs::create_dir_all(data.join(COVER_DIR_NAME)).expect("only covers exist");
+        assert!(Previews::open_read_only(&data).is_none());
+    }
+
+    #[test]
+    fn oversized_cover_entry_is_reported_not_treated_as_a_miss() {
+        let data = tmp_dir("previews-oversized-cover");
+        let previews = Previews::open_generate(&data).expect("generate");
+        let oversized = usize::try_from(PREVIEW_MAX_ENTRY_BYTES + 1).expect("fits usize");
+        fs::write(previews.cover_entry_path(3), vec![0u8; oversized]).expect("oversized entry");
+
+        assert!(matches!(
+            previews.ensure(3, &data.join("clip.mp4")),
+            Err(PreviewError::EntryTooLarge)
+        ));
+    }
+
+    #[test]
+    fn photo_traffic_cannot_evict_a_video_cover() {
+        let data = tmp_dir("previews-domain-isolation");
+        fs::create_dir_all(data.join(PREVIEW_DIR_NAME)).expect("photo domain");
+        fs::create_dir_all(data.join(COVER_DIR_NAME)).expect("cover domain");
+        let previews = Previews {
+            photos: PreviewCache::with_domain(
+                data.join(PREVIEW_DIR_NAME),
+                PreviewMode::Generate,
+                PREVIEW_CACHE_BYTES,
+                2,
+            ),
+            covers: PreviewCache::with_domain(
+                data.join(COVER_DIR_NAME),
+                PreviewMode::Generate,
+                COVER_CACHE_BYTES,
+                2,
+            ),
+        };
+        let frame = data_frame(&data, "frame.png", 30);
+        let cover = previews.insert_cover(0x9001, &frame).expect("store cover");
+        for object_id in 0..8u64 {
+            previews
+                .insert_frame(object_id, &frame)
+                .expect("photo churn");
+        }
+
+        // The photo domain really did evict, so the assertion below proves
+        // something: only a shared budget could have taken the cover too.
+        assert!(
+            !previews.entry_path(0).exists(),
+            "the photo domain must evict"
+        );
+        assert_eq!(
+            previews
+                .ensure(0x9001, &data.join("clip.mp4"))
+                .expect("cover hit"),
+            cover
+        );
+    }
+
+    #[test]
+    fn over_limits_counts_only_the_domain_it_belongs_to() {
+        let data = tmp_dir("previews-over-limits");
+        let cache = PreviewCache::with_domain(data.clone(), PreviewMode::Generate, 100, 1);
+        let mut state = CacheState {
+            bytes: 90,
+            ..Default::default()
+        };
+        assert!(
+            !cache.over_limits(&state, 10),
+            "exactly at the byte cap fits"
+        );
+        assert!(
+            cache.over_limits(&state, 11),
+            "one byte past the cap does not"
+        );
+
+        state.entries = 0;
+        assert!(
+            !cache.over_limits(&state, 10),
+            "an empty ledger admits one entry"
+        );
+        state.entries = 1;
+        assert!(
+            cache.over_limits(&state, 0),
+            "the entry cap itself is the limit"
+        );
+
+        let loose = PreviewCache::with_domain(data, PreviewMode::Generate, 101, 1);
+        state.entries = 0;
+        assert!(
+            !loose.over_limits(&state, 11),
+            "a domain with a bigger budget does not charge the smaller one"
+        );
+    }
+
+    #[test]
+    fn remove_and_clear_reach_both_domains() {
+        let data = tmp_dir("previews-both-domains");
+        let previews = Previews::open_generate(&data).expect("generate");
+        let frame = data_frame(&data, "frame.png", 90);
+        previews.insert_frame(11, &frame).expect("photo preview");
+        previews.insert_cover(11, &frame).expect("cover");
+
+        previews.remove(11).expect("remove both domains");
+        assert!(!previews.entry_path(11).exists());
+        assert!(!previews.cover_entry_path(11).exists());
+
+        previews.insert_frame(12, &frame).expect("photo preview");
+        previews.insert_cover(13, &frame).expect("cover");
+        previews.clear().expect("clear both domains");
+        assert!(!previews.entry_path(12).exists());
+        assert!(!previews.cover_entry_path(13).exists());
+    }
+
+    #[test]
+    fn generate_plane_reports_a_domain_it_cannot_create() {
+        let data = tmp_dir("previews-generate-error");
+        fs::write(data.join(COVER_DIR_NAME), b"not a directory").expect("blocking file");
+        assert!(matches!(
+            Previews::open_generate(&data),
             Err(PreviewError::Io(_))
         ));
     }

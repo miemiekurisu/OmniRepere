@@ -883,7 +883,7 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// Photo L0 preview cache (thumbnail plane). Injected by the Engine so
     /// first ingest can populate bounded previews; absent leaves the photo
     /// identity lane working with no thumbnail side effects.
-    preview: Mutex<Option<Arc<crate::PreviewCache>>>,
+    preview: Mutex<Option<Arc<crate::Previews>>>,
     /// Concept-ledger fault counter (store write failures degrade only
     /// that photo's ledger row; never failures of the index itself).
     concept_errors: AtomicU64,
@@ -1228,7 +1228,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         self.ocr_resource_deferred.load(Ordering::Relaxed)
     }
 
-    /// Sum of every plan withheld under commit pressure. orce_rescan is a
+    /// Sum of every plan withheld under commit pressure. force_rescan is a
     /// single-plan pass under the upsert lock, so a delta across one call is
     /// exactly "this plan was deferred".
     fn commit_deferred_total(&self) -> u64 {
@@ -2225,14 +2225,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
     }
 
-    pub(crate) fn set_preview_cache(&self, cache: Arc<crate::PreviewCache>) {
+    pub(crate) fn set_preview_cache(&self, cache: Arc<crate::Previews>) {
         *self
             .preview
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(cache);
     }
 
-    fn preview_snapshot(&self) -> Option<Arc<crate::PreviewCache>> {
+    fn preview_snapshot(&self) -> Option<Arc<crate::Previews>> {
         self.preview
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -2304,7 +2304,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let Some(cache) = self.preview_snapshot() else {
             return;
         };
-        if let Err(e) = cache.insert_frame(object_id, &decoded) {
+        if let Err(e) = cache.insert_cover(object_id, &decoded) {
             tracing::debug!(error = %e, "video cover not stored");
         }
     }
@@ -9200,7 +9200,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             ps_media::photo::test_photo_jpeg_bytes(32, 30),
         );
         let indexer = make_indexer("photo-preview-ingest", &root);
-        let preview = Arc::new(crate::PreviewCache::open_generate(&data).expect("preview cache"));
+        let preview = Arc::new(crate::Previews::open_generate(&data).expect("preview cache"));
         indexer.set_preview_cache(Arc::clone(&preview));
 
         indexer.enqueue(&[(path.clone(), PendingKind::Touch)]);
@@ -12960,7 +12960,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             },
         );
         let preview = Arc::new(
-            crate::PreviewCache::open_generate(&tmp_dir("vheavy-def", "preview"))
+            crate::Previews::open_generate(&tmp_dir("vheavy-def", "preview"))
                 .expect("preview cache"),
         );
         indexer.set_preview_cache(Arc::clone(&preview));
