@@ -21,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <shlobj.h>
@@ -873,6 +874,7 @@ namespace winrt::OmniRepere::implementation
                 L"SaveVlmSettingsButton", L"ModelLinksPanel",
                 L"RefreshModelStatusButton", L"ModelStatusSummaryText", L"ModelStatusPanel",
                 L"ModelDownloadSourceCombo", L"ModelDownloadMirrorBox",
+                L"ModelDownloadMirrorHintText", L"ModelDownloadOverallProgressBar",
                 L"ModelDownloadAllButton", L"ModelDownloadRefreshButton",
                 L"ModelDownloadSummaryText", L"ModelDownloadPanel"
             };
@@ -889,14 +891,14 @@ namespace winrt::OmniRepere::implementation
         // model added to the shipped configuration cannot leave the surface silently stale.
         BuildModelLinks();
         // The source combo is populated here rather than in XAML so the labels live beside the
-        // catalog, and the mirror box starts on the shipped HuggingFace template: an empty box
-        // must never be mistaken for "use the daemon default".
+        // catalog.  The mirror box starts empty: empty means "use the built-in mirror", and the
+        // placeholder names that address instead of putting it in the user's mouth.
         ModelDownloadSourceCombo().Items().Append(winrt::box_value(
             insights::DownloadSourceLabel(insights::DownloadSource::ModelScope)));
         ModelDownloadSourceCombo().Items().Append(winrt::box_value(
             insights::DownloadSourceLabel(insights::DownloadSource::HuggingFace)));
         ModelDownloadSourceCombo().SelectedIndex(0);
-        ModelDownloadMirrorBox().Text(winrt::hstring{ insights::DefaultHfMirrorTemplate });
+        RefreshMirrorBoxAvailability();
         // 31.1: the settings window carries the same first-party glyph as the launcher and
         // the tray. LoadIconW returns a shared handle owned by the resource loader, so it
         // is never destroyed here.
@@ -1152,12 +1154,10 @@ namespace winrt::OmniRepere::implementation
                                 storedSource = L"modelscope";
                             }
                             downloadSourceKind = std::move(storedSource);
-                            std::wstring storedMirror =
-                                client.GetSetting(insights::ModelDownloadMirrorSetting);
-                            if (storedMirror.empty()) {
-                                storedMirror = insights::DefaultHfMirrorTemplate;
-                            }
-                            downloadMirror = std::move(storedMirror);
+                            // Empty stays empty.  The box spells the built-in mirror out
+                            // through its placeholder, so nothing gets persisted that the
+                            // user never typed.
+                            downloadMirror = client.GetSetting(insights::ModelDownloadMirrorSetting);
                             std::wstring failure;
                             std::vector<omni::ipc::ModelDownloadRow> rows =
                                 client.QueryModelDownloadStatus(failure);
@@ -1728,8 +1728,10 @@ namespace winrt::OmniRepere::implementation
                         break;
                     }
                     // The GUI validates the request before it leaves: every id must be in
-                    // the panel catalog, and a HuggingFace template must satisfy the same
-                    // grammar the daemon enforces.  A rejection here costs no round-trip.
+                    // the panel catalog, and a HuggingFace mirror must resolve to a template
+                    // the daemon accepts.  A rejection here costs no round-trip.
+                    // action.downloadMirror carries what the text box held -- a site address,
+                    // or a template saved by an older panel -- never the assembled template.
                     case ActionKind::ModelDownloadStart:
                     {
                         bool requestValid = !action.downloadIds.empty()
@@ -1742,25 +1744,30 @@ namespace winrt::OmniRepere::implementation
                         }
                         const std::optional<insights::DownloadSource> source =
                             insights::DownloadSourceFromKey(action.downloadSourceKind);
-                        std::wstring mirror = insights::TrimAsciiSpace(action.downloadMirror);
+                        const std::wstring typed = insights::TrimAsciiSpace(action.downloadMirror);
+                        std::wstring mirror;
                         if (!source.has_value()) {
                             isError = true;
                             status = L"下载站点参数无效，已拒绝。";
                             requestValid = false;
                         }
                         else if (*source == insights::DownloadSource::HuggingFace) {
-                            if (mirror.empty()) {
-                                mirror = insights::DefaultHfMirrorTemplate;
-                            }
-                            const insights::MirrorTemplateVerdict verdict =
-                                insights::ValidateMirrorTemplate(mirror);
-                            if (verdict != insights::MirrorTemplateVerdict::Ok) {
+                            const insights::MirrorResolution resolution =
+                                insights::ResolveMirrorInput(typed);
+                            if (!resolution.rejection.empty()) {
                                 isError = true;
-                                status = insights::MirrorTemplateMessage(verdict);
+                                status = resolution.rejection;
                                 requestValid = false;
+                            }
+                            else {
+                                mirror = resolution.mirrorTemplate;
                             }
                         }
                         else {
+                            // ModelScope's endpoint is built into the daemon; a mirror for it
+                            // would be ignored, so none is sent.  Whatever the box held is
+                            // still persisted below so switching back to HuggingFace restores
+                            // the address the user chose.
                             mirror.clear();
                         }
                         if (!requestValid) {
@@ -1772,9 +1779,9 @@ namespace winrt::OmniRepere::implementation
                         }
                         client.PutSetting(insights::ModelDownloadSourceSetting,
                             insights::DownloadSourceKey(*source));
-                        client.PutSetting(insights::ModelDownloadMirrorSetting, mirror);
+                        client.PutSetting(insights::ModelDownloadMirrorSetting, typed);
                         downloadSourceKind = insights::DownloadSourceKey(*source);
-                        downloadMirror = mirror;
+                        downloadMirror = typed;
                         std::wstring failure;
                         if (client.StartModelDownload(action.downloadIds,
                                 std::wstring{ insights::DownloadSourceKey(*source) }, mirror,
@@ -2457,11 +2464,35 @@ namespace winrt::OmniRepere::implementation
         SubmitRefreshModelStatus();
     }
 
-    void SettingsWindow::OnModelDownloadAllClick(
-        winrt::Windows::Foundation::IInspectable const&,
-        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    void SettingsWindow::RefreshMirrorBoxAvailability()
     {
-        if (!implementation) {
+        if (ModelDownloadMirrorBox() == nullptr || ModelDownloadSourceCombo() == nullptr) {
+            return;
+        }
+        const std::optional<insights::DownloadSource> source =
+            insights::DownloadSourceFromIndex(ModelDownloadSourceCombo().SelectedIndex());
+        const insights::DownloadSource shown = source.value_or(insights::DownloadSource::ModelScope);
+        if (ModelDownloadMirrorHintText() != nullptr) {
+            ModelDownloadMirrorHintText().Text(
+                winrt::hstring{ insights::MirrorBoxHint(shown) });
+        }
+        // Both the selection handler and SetBusy land here, so the two can never undo
+        // each other: a HuggingFace address is editable while the window is idle, and
+        // ModelScope has no address to edit at all.
+        const bool busy = implementation && implementation->serviceBusy;
+        ModelDownloadMirrorBox().IsEnabled(shown == insights::DownloadSource::HuggingFace && !busy);
+    }
+
+    void SettingsWindow::OnModelDownloadSourceChanged(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&)
+    {
+        RefreshMirrorBoxAvailability();
+    }
+
+    void SettingsWindow::SubmitModelDownloadForIds(std::vector<std::wstring> ids)
+    {
+        if (!implementation || ids.empty()) {
             return;
         }
         const std::optional<insights::DownloadSource> source =
@@ -2470,29 +2501,44 @@ namespace winrt::OmniRepere::implementation
             RenderStatus(L"请先选择下载站点。", true);
             return;
         }
-        std::wstring mirror = insights::TrimAsciiSpace(
+        // Checked here as well so a bad address is reported without a round-trip; the
+        // worker checks again because it is the last place that knows both flags.
+        const std::wstring typed = insights::TrimAsciiSpace(
             std::wstring{ ModelDownloadMirrorBox().Text().c_str() });
         if (*source == insights::DownloadSource::HuggingFace) {
-            if (mirror.empty()) {
-                mirror = insights::DefaultHfMirrorTemplate;
-            }
-            const insights::MirrorTemplateVerdict verdict =
-                insights::ValidateMirrorTemplate(mirror);
-            if (verdict != insights::MirrorTemplateVerdict::Ok) {
-                RenderStatus(insights::MirrorTemplateMessage(verdict), true);
+            const insights::MirrorResolution resolution = insights::ResolveMirrorInput(typed);
+            if (!resolution.rejection.empty()) {
+                RenderStatus(resolution.rejection, true);
                 return;
             }
         }
-        else {
-            mirror.clear();
+        std::vector<std::wstring> missing;
+        missing.reserve(insights::ModelDownloadArtifactCount);
+        for (std::wstring const& id : ids) {
+            if (insights::FindDownloadArtifact(id) == nullptr) {
+                RenderStatus(L"该模型不在下载清单中，已拒绝。", true);
+                return;
+            }
+            missing.emplace_back(id);
         }
+        // The worker receives the box contents, not the assembled template, so what it
+        // persists is what the box will show on the next open.
+        SubmitModelDownloadStart(std::move(missing),
+            std::wstring{ insights::DownloadSourceKey(*source) }, std::wstring{ typed });
+    }
+
+    void SettingsWindow::OnModelDownloadAllClick(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        // "补齐" is the daemon's job: every catalog id is submitted and rows that are
+        // already on disk finish without a byte being fetched again.
         std::vector<std::wstring> ids;
         ids.reserve(insights::ModelDownloadArtifactCount);
         for (std::size_t index = 0; index < insights::ModelDownloadArtifactCount; ++index) {
             ids.emplace_back(insights::ModelDownloadArtifacts[index].id);
         }
-        SubmitModelDownloadStart(std::move(ids),
-            std::wstring{ insights::DownloadSourceKey(*source) }, std::move(mirror));
+        SubmitModelDownloadForIds(std::move(ids));
     }
 
     void SettingsWindow::OnModelDownloadRefreshClick(
@@ -3484,6 +3530,12 @@ namespace winrt::OmniRepere::implementation
             // explicit refresh.
             ModelDownloadSummaryText().Text(
                 winrt::hstring{ L"后台没有回答下载状态：" + failure });
+            // Nothing was measured, so nothing may still look measured: a bar frozen at
+            // the last poll would read as a stalled download.
+            if (ModelDownloadOverallProgressBar() != nullptr) {
+                ModelDownloadOverallProgressBar().Visibility(
+                    Microsoft::UI::Xaml::Visibility::Collapsed);
+            }
             if (implementation) {
                 std::lock_guard lock{ implementation->mutex };
                 implementation->downloadActive = false;
@@ -3534,14 +3586,68 @@ namespace winrt::OmniRepere::implementation
         }
         const winrt::weak_ref<SettingsWindow> weak = get_weak();
         for (insights::ModelDownloadRow const& row : view) {
-            auto line = Microsoft::UI::Xaml::Controls::StackPanel();
-            line.Orientation(Microsoft::UI::Xaml::Controls::Orientation::Horizontal);
-            line.Spacing(8);
+            // Four columns: identity, this row's own progress bar, status text, actions.
+            // Both text columns share the remaining width as star columns so a long
+            // failure message wraps instead of pushing the buttons off the panel, and the
+            // bar has a fixed track so rows do not jiggle while states change.
+            auto line = Microsoft::UI::Xaml::Controls::Grid();
+            constexpr Microsoft::UI::Xaml::GridUnitType units[]{
+                Microsoft::UI::Xaml::GridUnitType::Star,
+                Microsoft::UI::Xaml::GridUnitType::Pixel,
+                Microsoft::UI::Xaml::GridUnitType::Star,
+                Microsoft::UI::Xaml::GridUnitType::Auto,
+            };
+            constexpr double widths[]{ 1.0, 170.0, 1.0, 0.0 };
+            for (std::size_t column = 0; column < std::size(units); ++column) {
+                auto definition = Microsoft::UI::Xaml::Controls::ColumnDefinition();
+                definition.Width(Microsoft::UI::Xaml::GridLength{ widths[column], units[column] });
+                line.ColumnDefinitions().Append(definition);
+            }
             auto text = Microsoft::UI::Xaml::Controls::TextBlock();
-            text.Text(winrt::hstring{ insights::FormatDownloadRow(row) });
+            text.Text(winrt::hstring{ insights::DownloadRowTitle(row) });
             text.VerticalAlignment(Microsoft::UI::Xaml::VerticalAlignment::Center);
-            text.TextWrapping(Microsoft::UI::Xaml::TextWrapping::Wrap);
+            text.TextTrimming(Microsoft::UI::Xaml::TextTrimming::CharacterEllipsis);
+            Microsoft::UI::Xaml::Controls::Grid::SetColumn(text, 0);
             line.Children().Append(text);
+            // A row with no declared size has nothing to measure, so it shows text only;
+            // everything else gets a bar even at zero, which is how a queued artifact and
+            // a finished one stay visible side by side.
+            if (insights::DownloadRowSize(row) != 0) {
+                auto bar = Microsoft::UI::Xaml::Controls::ProgressBar();
+                bar.Minimum(0.0);
+                bar.Maximum(100.0);
+                bar.Width(170.0);
+                bar.Height(14.0);
+                bar.VerticalAlignment(Microsoft::UI::Xaml::VerticalAlignment::Center);
+                bar.Value(static_cast<double>(insights::DownloadRowPermille(row)) / 10.0);
+                Microsoft::UI::Xaml::Controls::Grid::SetColumn(bar, 1);
+                line.Children().Append(bar);
+            }
+            auto status = Microsoft::UI::Xaml::Controls::TextBlock();
+            status.Text(winrt::hstring{ insights::DownloadRowStatus(row) });
+            status.VerticalAlignment(Microsoft::UI::Xaml::VerticalAlignment::Center);
+            status.TextWrapping(Microsoft::UI::Xaml::TextWrapping::Wrap);
+            Microsoft::UI::Xaml::Controls::Grid::SetColumn(status, 2);
+            line.Children().Append(status);
+            auto actions = Microsoft::UI::Xaml::Controls::StackPanel();
+            actions.Orientation(Microsoft::UI::Xaml::Controls::Orientation::Horizontal);
+            actions.Spacing(6);
+            Microsoft::UI::Xaml::Controls::Grid::SetColumn(actions, 3);
+            if (wchar_t const* retry = insights::DownloadRowActionLabel(row.state);
+                retry != nullptr && retry[0] != L'\0')
+            {
+                auto again = Microsoft::UI::Xaml::Controls::Button();
+                again.Content(winrt::box_value(winrt::hstring{ retry }));
+                again.Tag(winrt::box_value(winrt::hstring{ row.id }));
+                const std::wstring id = row.id;
+                again.Click([weak, id](winrt::Windows::Foundation::IInspectable const&,
+                    Microsoft::UI::Xaml::RoutedEventArgs const&) {
+                    if (auto window = weak.get()) {
+                        window->SubmitModelDownloadForIds({ id });
+                    }
+                });
+                actions.Children().Append(again);
+            }
             if (insights::IsDownloadActive(row.state)) {
                 auto cancel = Microsoft::UI::Xaml::Controls::Button();
                 cancel.Content(winrt::box_value(winrt::hstring{ L"取消" }));
@@ -3553,11 +3659,32 @@ namespace winrt::OmniRepere::implementation
                         window->SubmitModelDownloadCancel({ id });
                     }
                 });
-                line.Children().Append(cancel);
+                actions.Children().Append(cancel);
+            }
+            if (actions.Children().Size() != 0) {
+                line.Children().Append(actions);
             }
             panel.Children().Append(line);
         }
         ModelDownloadSummaryText().Text(winrt::hstring{ insights::FormatDownloadSummary(view) });
+        // One byte-weighted bar for the batch, and the button states what pressing it
+        // would do right now: a user who never scrolls the list still sees how far the
+        // whole download has to go.
+        if (ModelDownloadAllButton() != nullptr) {
+            ModelDownloadAllButton().Content(winrt::box_value(winrt::hstring{
+                insights::FormatDownloadButtonLabel(view) }));
+        }
+        if (ModelDownloadOverallProgressBar() != nullptr) {
+            const std::uint64_t batchTotal = insights::TotalDownloadBytes(view).total;
+            const bool show = batchTotal != 0;
+            ModelDownloadOverallProgressBar().Visibility(show
+                ? Microsoft::UI::Xaml::Visibility::Visible
+                : Microsoft::UI::Xaml::Visibility::Collapsed);
+            if (show) {
+                ModelDownloadOverallProgressBar().Value(
+                    static_cast<double>(insights::DownloadBatchPermille(view)) / 10.0);
+            }
+        }
         if (implementation) {
             std::lock_guard lock{ implementation->mutex };
             implementation->downloadActive = active;
@@ -3600,8 +3727,6 @@ namespace winrt::OmniRepere::implementation
               L"https://huggingface.co/Xenova/clip-vit-base-patch32", L"ModelLinkClipVision" },
             { L"Qwen3.5-0.8B Q4_K_M + mmproj Q8 · 图片/视频描述（默认）· Apache-2.0 · 616.1 MB",
               L"https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF", L"ModelLinkVlmQ4" },
-            { L"Qwen3.5-0.8B Q8_0 + mmproj Q8 · 图片/视频描述（高质量基线）· Apache-2.0 · 882.5 MB",
-              L"https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF", L"ModelLinkVlmQ8" },
             { L"llama.cpp llama-server · VLM 宿主运行时 · MIT",
               L"https://github.com/ggml-org/llama.cpp/releases", L"ModelLinkLlamaCpp" },
         };
@@ -3689,7 +3814,10 @@ namespace winrt::OmniRepere::implementation
         SaveVlmSettingsButton().IsEnabled(!busy);
         RefreshModelStatusButton().IsEnabled(!busy);
         ModelDownloadSourceCombo().IsEnabled(!busy);
-        ModelDownloadMirrorBox().IsEnabled(!busy);
+        // Goes through the same helper as the selection handler: the mirror box is parked
+        // for ModelScope whatever the busy flag says, and neither caller may un-park the
+        // other's decision.
+        RefreshMirrorBoxAvailability();
         ModelDownloadAllButton().IsEnabled(!busy);
         ModelDownloadRefreshButton().IsEnabled(!busy);
         if (busy) {
@@ -3981,9 +4109,17 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"ModelDownloadSourceCombo") {
             ModelDownloadSourceCombo(target.as<Microsoft::UI::Xaml::Controls::ComboBox>());
+            ModelDownloadSourceCombo().SelectionChanged(
+                { self, &SettingsWindow::OnModelDownloadSourceChanged });
         }
         else if (name == L"ModelDownloadMirrorBox") {
             ModelDownloadMirrorBox(target.as<Microsoft::UI::Xaml::Controls::TextBox>());
+        }
+        else if (name == L"ModelDownloadMirrorHintText") {
+            ModelDownloadMirrorHintText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
+        }
+        else if (name == L"ModelDownloadOverallProgressBar") {
+            ModelDownloadOverallProgressBar(target.as<Microsoft::UI::Xaml::Controls::ProgressBar>());
         }
         else if (name == L"ModelDownloadAllButton") {
             ModelDownloadAllButton(target.as<Microsoft::UI::Xaml::Controls::Button>());

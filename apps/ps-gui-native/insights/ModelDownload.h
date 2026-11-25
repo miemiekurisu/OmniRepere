@@ -16,6 +16,8 @@
 // Nothing here touches WinUI or IPC, so LogicProbe exercises every boundary
 // without a window or a daemon.
 
+#include "insights/IndexStats.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -112,7 +114,6 @@ namespace omni::insights
         { L"clip_text", L"CLIP 多语言文本塔", L"CLIP 语义", 135'336'307 },
         { L"clip_text_dense", L"CLIP 文本投影层", L"CLIP 语义", 1'572'984 },
         { L"vlm_q4", L"Qwen3.5-0.8B Q4_K_M", L"图片/视频描述", 532'517'120 },
-        { L"vlm_q8", L"Qwen3.5-0.8B Q8_0", L"图片/视频描述", 811'843'840 },
         { L"vlm_mmproj", L"VLM 视觉投影 (F16)", L"图片/视频描述", 204'987'232 },
         { L"silero", L"Silero VAD", L"语音识别", 2'243'022 },
         { L"dolphin_model", L"Dolphin 多语言语音模型", L"语音识别", 103'729'802 },
@@ -280,6 +281,167 @@ namespace omni::insights
         return L"镜像模板无效。";
     }
 
+    // The panel asks for a site address, not a template: the placeholder grammar
+    // is an implementation detail of the transport.  A user types
+    // "https://hf-mirror.com", the panel appends the fixed suffix, and whatever
+    // sits in the text box stays readable when it is read back later.
+    inline constexpr std::wstring_view DefaultHfMirrorBaseUrl = L"https://hf-mirror.com";
+    inline constexpr std::wstring_view HfTemplateSuffix = L"/{repo}/resolve/{revision}/{path}";
+
+    // The daemon caps the assembled template, so the base URL has to leave room
+    // for the suffix.  Derived, so the two limits cannot drift apart.
+    inline constexpr std::size_t MaxMirrorBaseUrlChars =
+        MaxMirrorTemplateChars - HfTemplateSuffix.size();
+
+    enum class MirrorBaseUrlVerdict
+    {
+        Ok,
+        TooLong,
+        NotHttp,
+        HasWhitespace,
+        EmptyAuthority,
+        HasQueryOrFragment,
+        HasUserInfo,
+        HasPlaceholder,
+    };
+
+    inline std::wstring MirrorBaseUrlMessage(MirrorBaseUrlVerdict verdict)
+    {
+        switch (verdict) {
+        case MirrorBaseUrlVerdict::Ok:
+            return std::wstring();
+        case MirrorBaseUrlVerdict::TooLong:
+            return L"镜像站点地址过长，展开后超过 " + std::to_wstring(MaxMirrorTemplateChars)
+                + L" 个字符，没有提交。";
+        case MirrorBaseUrlVerdict::NotHttp:
+            return L"镜像站点地址必须以 http:// 或 https:// 开头。";
+        case MirrorBaseUrlVerdict::HasWhitespace:
+            return L"镜像站点地址不能包含空格或控制字符。";
+        case MirrorBaseUrlVerdict::EmptyAuthority:
+            return L"镜像站点地址缺少主机名，例如 https://hf-mirror.com。";
+        case MirrorBaseUrlVerdict::HasQueryOrFragment:
+            return L"镜像站点地址只填站点根地址，不要带查询参数或锚点。";
+        case MirrorBaseUrlVerdict::HasUserInfo:
+            return L"镜像站点地址不能包含用户名和密码。";
+        case MirrorBaseUrlVerdict::HasPlaceholder:
+            return L"镜像站点地址不需要占位符，只填站点根地址即可。";
+        }
+        return L"镜像站点地址无效。";
+    }
+
+    // Scheme + authority + optional path prefix, no placeholders.  Everything the
+    // suffix would turn into a malformed URL is rejected here instead of being
+    // discovered by the daemon after the request has left the GUI.
+    inline MirrorBaseUrlVerdict ValidateMirrorBaseUrl(std::wstring_view baseUrl) noexcept
+    {
+        if (Utf8ByteLength(baseUrl) > MaxMirrorBaseUrlChars) {
+            return MirrorBaseUrlVerdict::TooLong;
+        }
+        const bool https = baseUrl.starts_with(L"https://");
+        if (!https && !baseUrl.starts_with(L"http://")) {
+            return MirrorBaseUrlVerdict::NotHttp;
+        }
+        for (wchar_t unit : baseUrl) {
+            if (unit <= L' ' || unit == L'\x7f') {
+                return MirrorBaseUrlVerdict::HasWhitespace;
+            }
+        }
+        // The authority starts after the "//" as well, so the whole prefix counts:
+        // "https://" is 8 units and "http://" is 7.  Counting "http:" alone would
+        // land on the first slash and report every plain-HTTP LAN mirror as
+        // missing a host.
+        const std::size_t schemeLength = https ? 8u : 7u;
+        const std::size_t pathStart = baseUrl.find(L'/', schemeLength);
+        const std::wstring_view authority = pathStart == std::wstring_view::npos
+            ? baseUrl.substr(schemeLength)
+            : baseUrl.substr(schemeLength, pathStart - schemeLength);
+        if (authority.empty()) {
+            return MirrorBaseUrlVerdict::EmptyAuthority;
+        }
+        if (baseUrl.find_first_of(L"?#") != std::wstring_view::npos) {
+            return MirrorBaseUrlVerdict::HasQueryOrFragment;
+        }
+        if (authority.find(L'@') != std::wstring_view::npos) {
+            return MirrorBaseUrlVerdict::HasUserInfo;
+        }
+        // ResolveMirrorInput routes anything containing braces to the template
+        // grammar before it ever calls this function, so the panel cannot reach
+        // this branch.  It stays because this is a public entry point: a caller
+        // that skips ResolveMirrorInput must still not hand back a base URL
+        // whose braces would survive into the assembled template.
+        if (baseUrl.find_first_of(L"{}") != std::wstring_view::npos) {
+            return MirrorBaseUrlVerdict::HasPlaceholder;
+        }
+        return MirrorBaseUrlVerdict::Ok;
+    }
+
+    inline std::wstring MirrorTemplateFromBaseUrl(std::wstring_view baseUrl)
+    {
+        std::wstring base{ baseUrl };
+        while (!base.empty() && base.back() == L'/') {
+            base.pop_back();
+        }
+        base.append(HfTemplateSuffix);
+        return base;
+    }
+
+    enum class MirrorInputKind
+    {
+        Default,
+        BaseUrl,
+        Template,
+    };
+
+    struct MirrorResolution
+    {
+        MirrorInputKind kind{ MirrorInputKind::Default };
+        std::wstring mirrorTemplate;
+        std::wstring rejection;
+    };
+
+    // Decide what the user actually typed: nothing means the built-in mirror,
+    // braces mean a template saved by an earlier build of the panel, and
+    // anything else is a site address.  On success the template is always one
+    // ps_model::catalog::validate_template accepts, so nothing validates it a
+    // second time on the way to the daemon.
+    inline MirrorResolution ResolveMirrorInput(std::wstring_view input)
+    {
+        const std::wstring trimmed = TrimAsciiSpace(input);
+
+        MirrorResolution resolution;
+        if (trimmed.empty()) {
+            resolution.kind = MirrorInputKind::Default;
+            resolution.mirrorTemplate = MirrorTemplateFromBaseUrl(DefaultHfMirrorBaseUrl);
+            return resolution;
+        }
+        if (trimmed.find_first_of(L"{}") != std::wstring_view::npos) {
+            resolution.kind = MirrorInputKind::Template;
+            const MirrorTemplateVerdict verdict = ValidateMirrorTemplate(trimmed);
+            if (verdict != MirrorTemplateVerdict::Ok) {
+                resolution.rejection = MirrorTemplateMessage(verdict);
+                return resolution;
+            }
+            resolution.mirrorTemplate = trimmed;
+            return resolution;
+        }
+        resolution.kind = MirrorInputKind::BaseUrl;
+        const MirrorBaseUrlVerdict verdict = ValidateMirrorBaseUrl(trimmed);
+        if (verdict != MirrorBaseUrlVerdict::Ok) {
+            resolution.rejection = MirrorBaseUrlMessage(verdict);
+            return resolution;
+        }
+        resolution.mirrorTemplate = MirrorTemplateFromBaseUrl(trimmed);
+        return resolution;
+    }
+
+    inline wchar_t const* MirrorBoxHint(DownloadSource source) noexcept
+    {
+        if (source == DownloadSource::ModelScope) {
+            return L"ModelScope 官方接口地址已内置，无需填写。";
+        }
+        return L"留空即使用 https://hf-mirror.com，也可以填写你自己的镜像站点地址。";
+    }
+
     // messages.rs ModelDownloadState, declaration order preserved because the
     // wire carries the postcard ordinal rather than a name.
     enum class DownloadState
@@ -398,7 +560,38 @@ namespace omni::insights
         return std::to_wstring(bytes) + L" B";
     }
 
-    inline std::wstring FormatDownloadRow(ModelDownloadRow const& row)
+    // A row splits into a stable identity (name, lane, size) and a changing
+    // status so the panel can put the number in a ProgressBar and the words in a
+    // TextBlock without either one re-deriving the other.  Joining the two with
+    // " · " reproduces the single-line text the panel showed before.
+    inline std::uint64_t DownloadRowSize(ModelDownloadRow const& row) noexcept
+    {
+        if (row.total != 0) {
+            return row.total;
+        }
+        if (ModelDownloadArtifact const* artifact = FindDownloadArtifact(row.id);
+            artifact != nullptr) {
+            return artifact->expectedBytes;
+        }
+        return 0;
+    }
+
+    // Permille driving the row's ProgressBar.  A finished row reads full even
+    // when no size was ever declared, which is how a verified artifact looks
+    // once the transport is done with it.
+    inline std::uint32_t DownloadRowPermille(ModelDownloadRow const& row) noexcept
+    {
+        const std::uint64_t size = DownloadRowSize(row);
+        if (size == 0) {
+            return 0;
+        }
+        if (row.state == DownloadState::Done) {
+            return 1000;
+        }
+        return ProgressPermille(row.done, size);
+    }
+
+    inline std::wstring DownloadRowTitle(ModelDownloadRow const& row)
     {
         std::wstring text = DownloadArtifactName(row.id);
         if (ModelDownloadArtifact const* artifact = FindDownloadArtifact(row.id);
@@ -406,23 +599,21 @@ namespace omni::insights
             text += L" · ";
             text += artifact->lane;
         }
-        std::uint64_t size = row.total;
-        if (size == 0) {
-            if (ModelDownloadArtifact const* artifact = FindDownloadArtifact(row.id);
-                artifact != nullptr) {
-                size = artifact->expectedBytes;
-            }
-        }
+        const std::uint64_t size = DownloadRowSize(row);
         if (size != 0) {
             text += L" · ";
             text += FormatBytes(size);
         }
+        return text;
+    }
+
+    inline std::wstring DownloadRowStatus(ModelDownloadRow const& row)
+    {
+        std::wstring text;
         if (row.state == DownloadState::Downloading || row.state == DownloadState::Verifying) {
-            text += L" · ";
-            text += std::to_wstring(ProgressPermille(row.done, size) / 10);
-            text += L"%";
+            text += std::to_wstring(ProgressPermille(row.done, DownloadRowSize(row)) / 10);
+            text += L"% · ";
         }
-        text += L" · ";
         text += DownloadStateText(row.state);
         if (row.resumeBytes != 0 && IsDownloadActive(row.state)) {
             text += L" · 复用 ";
@@ -433,6 +624,22 @@ namespace omni::insights
             text += row.message;
         }
         return text;
+    }
+
+    inline std::wstring FormatDownloadRow(ModelDownloadRow const& row)
+    {
+        return DownloadRowTitle(row) + L" · " + DownloadRowStatus(row);
+    }
+
+    // Only a terminal state gets a button.  A queued row advances on its own,
+    // and nothing here proves that re-submitting a row the daemon still lists as
+    // queued is idempotent, so the panel does not offer that.
+    inline wchar_t const* DownloadRowActionLabel(DownloadState state) noexcept
+    {
+        if (state == DownloadState::Failed || state == DownloadState::Cancelled) {
+            return L"重试";
+        }
+        return L"";
     }
 
     struct DownloadSummary
@@ -476,5 +683,61 @@ namespace omni::insights
             text += L" · 失败 " + std::to_wstring(summary.failed);
         }
         return text;
+    }
+
+    struct DownloadByteProgress
+    {
+        std::uint64_t done{};
+        std::uint64_t total{};
+    };
+
+    // Batch progress weighs bytes, not rows.  The catalog pairs a 4.6 MB
+    // detector with a 774 MB language model, so a row counter would sit close to
+    // complete for most of a download and then appear to stall on the big file.
+    // SaturatingAdd comes from insights/IndexStats.h: a peer that lies about byte
+    // counts must saturate rather than wrap into a smaller total (repo rule: never
+    // rely on release-mode wrap).
+    inline DownloadByteProgress TotalDownloadBytes(
+        std::vector<ModelDownloadRow> const& rows) noexcept
+    {
+        DownloadByteProgress progress;
+        for (ModelDownloadRow const& row : rows) {
+            const std::uint64_t size = DownloadRowSize(row);
+            if (size == 0) {
+                continue;
+            }
+            progress.total = SaturatingAdd(progress.total, size);
+            const std::uint64_t done = row.state == DownloadState::Done
+                ? size
+                : (row.done > size ? size : row.done);
+            progress.done = SaturatingAdd(progress.done, done);
+        }
+        return progress;
+    }
+
+    inline std::uint32_t DownloadBatchPermille(
+        std::vector<ModelDownloadRow> const& rows) noexcept
+    {
+        const DownloadByteProgress progress = TotalDownloadBytes(rows);
+        return ProgressPermille(progress.done, progress.total);
+    }
+
+    inline constexpr wchar_t ModelDownloadAllLabel[] = L"下载/补齐全部模型";
+
+    // The button carries the batch readout as well: it states what pressing it
+    // would do now, and what is already finished.
+    inline std::wstring FormatDownloadButtonLabel(std::vector<ModelDownloadRow> const& rows)
+    {
+        if (rows.empty()) {
+            return ModelDownloadAllLabel;
+        }
+        const DownloadSummary summary = SummariseDownloads(rows);
+        if (summary.ready == summary.total) {
+            return L"全部模型已就绪";
+        }
+        if (summary.active != 0) {
+            return L"下载中 " + std::to_wstring(DownloadBatchPermille(rows) / 10) + L"%";
+        }
+        return ModelDownloadAllLabel;
     }
 }

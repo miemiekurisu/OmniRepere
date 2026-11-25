@@ -146,6 +146,7 @@ namespace winrt::OmniRepere::implementation
         void OnRefreshModelStatusClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnModelDownloadAllClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnModelDownloadRefreshClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnModelDownloadSourceChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
         void OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceControlClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceRestartClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -206,6 +207,13 @@ namespace winrt::OmniRepere::implementation
         // last picked even if the request is rejected.
         void SubmitModelDownloadStart(std::vector<std::wstring> ids, std::wstring sourceKind,
             std::wstring mirror);
+        // One submit path for "fetch these ids", shared by the batch button and the per-row
+        // retry.  The mirror box holds a site address rather than a template, so it is
+        // resolved here for instant feedback and resolved again by the worker.
+        void SubmitModelDownloadForIds(std::vector<std::wstring> ids);
+        // Mirror box availability follows the selected site and the busy flag together;
+        // the selection handler and SetBusy both call this so neither can undo the other.
+        void RefreshMirrorBoxAvailability();
         void SubmitModelDownloadCancel(std::vector<std::wstring> ids);
         // quiet is used by the 1 Hz probe: it must not overwrite the action line while the
         // user is watching something else, and it never parks the page.

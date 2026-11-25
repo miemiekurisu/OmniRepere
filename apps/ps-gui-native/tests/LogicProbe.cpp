@@ -13355,7 +13355,7 @@ namespace omni::diagnostics
         wchar_t const* const expectedIds[] = {
             L"bge_model", L"bge_tokenizer", L"ocr_det", L"ocr_rec", L"ocr_cls",
             L"ocr_dict", L"picodet", L"clip_vision", L"clip_tokenizer", L"clip_text",
-            L"clip_text_dense", L"vlm_q4", L"vlm_q8", L"vlm_mmproj", L"silero",
+            L"clip_text_dense", L"vlm_q4", L"vlm_mmproj", L"silero",
             L"dolphin_model", L"dolphin_tokens",
         };
         CheckCount(sizeof(expectedIds) / sizeof(expectedIds[0]), md::ModelDownloadArtifactCount,
@@ -13388,9 +13388,9 @@ namespace omni::diagnostics
             L"modeldownload.size_bge_model");
         Check(md::ModelDownloadArtifacts[9].expectedBytes == 135336307ULL,
             L"modeldownload.size_clip_text");
-        Check(md::ModelDownloadArtifacts[12].expectedBytes == 811843840ULL,
-            L"modeldownload.size_vlm_q8");
-        Check(md::ModelDownloadArtifacts[15].expectedBytes == 103729802ULL,
+        Check(md::ModelDownloadArtifacts[11].expectedBytes == 532517120ULL,
+            L"modeldownload.size_vlm_q4");
+        Check(md::ModelDownloadArtifacts[14].expectedBytes == 103729802ULL,
             L"modeldownload.size_dolphin_model");
 
         // Source keys are what the panel persists and what the daemon accepts.
@@ -13652,6 +13652,404 @@ namespace omni::diagnostics
             L"已就绪 2/6 · 进行中 2 · 失败 1", L"modeldownload.summary_text");
         CheckEq(md::FormatDownloadSummary({ mixed[0] }), L"已就绪 1/1",
             L"modeldownload.summary_all_ready_text");
+        // --- site address input: the panel asks for a host, not a template ---
+        CheckEq(std::wstring{ md::DefaultHfMirrorBaseUrl }, L"https://hf-mirror.com",
+            L"modeldownload.default_site_address_is_the_public_mirror");
+        // The base URL budget is the template budget minus the fixed suffix.  Pinning the
+        // suffix length means a suffix edit cannot silently shrink the accepted input.
+        CheckCount(md::HfTemplateSuffix.size(), 33u,
+            L"modeldownload.hf_suffix_length_pinned");
+        CheckCount(md::MaxMirrorBaseUrlChars, md::MaxMirrorTemplateChars - 33u,
+            L"modeldownload.site_address_room_is_derived_from_the_template_cap");
+        CheckEq(md::MirrorTemplateFromBaseUrl(md::DefaultHfMirrorBaseUrl),
+            std::wstring{ md::DefaultHfMirrorTemplate },
+            L"modeldownload.default_site_address_assembles_the_shipped_template");
+        CheckEq(md::MirrorTemplateFromBaseUrl(L"https://x"),
+            std::wstring{ L"https://x" } + std::wstring{ md::HfTemplateSuffix },
+            L"modeldownload.site_address_gets_the_suffix");
+        CheckEq(md::MirrorTemplateFromBaseUrl(L"https://x/"),
+            std::wstring{ L"https://x" } + std::wstring{ md::HfTemplateSuffix },
+            L"modeldownload.one_trailing_slash_is_stripped");
+        CheckEq(md::MirrorTemplateFromBaseUrl(L"https://x///"),
+            std::wstring{ L"https://x" } + std::wstring{ md::HfTemplateSuffix },
+            L"modeldownload.every_trailing_slash_is_stripped");
+
+        wchar_t const* const acceptedSites[] = {
+            L"https://hf-mirror.com",
+            L"http://x",
+            // A plain-HTTP LAN mirror is legal, and it is the only shape that measures
+            // the http scheme length: "http:" alone would put the authority at the slash.
+            L"http://192.168.1.10:8080/mirror",
+            L"https://hf-mirror.com/",
+            L"https://mirror.internal:8443",
+            L"https://mirror.example.cn/prefix",
+            L"https://xn--fiqs8s",
+            L"https://x/a/b/c",
+        };
+        for (std::size_t index = 0; index < sizeof(acceptedSites) / sizeof(acceptedSites[0]);
+            ++index) {
+            const std::wstring site{ acceptedSites[index] };
+            Check(md::ValidateMirrorBaseUrl(site) == md::MirrorBaseUrlVerdict::Ok,
+                L"modeldownload.site_address_accepted", site);
+            // Anything the panel calls a site address must assemble into a template the
+            // daemon grammar accepts, otherwise the rejection arrives one round-trip late.
+            Check(md::ValidateMirrorTemplate(md::MirrorTemplateFromBaseUrl(site))
+                == md::MirrorTemplateVerdict::Ok,
+                L"modeldownload.accepted_site_assembles_a_valid_template", site);
+        }
+
+        struct SiteCase
+        {
+            wchar_t const* site;
+            md::MirrorBaseUrlVerdict verdict;
+        };
+        constexpr SiteCase rejectedSites[] = {
+            { L"", md::MirrorBaseUrlVerdict::NotHttp },
+            { L"hf-mirror.com", md::MirrorBaseUrlVerdict::NotHttp },
+            { L"ftp://x", md::MirrorBaseUrlVerdict::NotHttp },
+            { L"https:/x", md::MirrorBaseUrlVerdict::NotHttp },
+            { L" https://x", md::MirrorBaseUrlVerdict::NotHttp },
+            { L"https://a b", md::MirrorBaseUrlVerdict::HasWhitespace },
+            { L"https://a\tb", md::MirrorBaseUrlVerdict::HasWhitespace },
+            { L"https://a\x7f" "b", md::MirrorBaseUrlVerdict::HasWhitespace },
+            { L"https:// ", md::MirrorBaseUrlVerdict::HasWhitespace },
+            { L"https://", md::MirrorBaseUrlVerdict::EmptyAuthority },
+            { L"http://", md::MirrorBaseUrlVerdict::EmptyAuthority },
+            { L"https:///path", md::MirrorBaseUrlVerdict::EmptyAuthority },
+            { L"https://x?a=1", md::MirrorBaseUrlVerdict::HasQueryOrFragment },
+            { L"https://x#frag", md::MirrorBaseUrlVerdict::HasQueryOrFragment },
+            { L"https://x/p?y=1", md::MirrorBaseUrlVerdict::HasQueryOrFragment },
+            { L"https://x/p#frag", md::MirrorBaseUrlVerdict::HasQueryOrFragment },
+            { L"https://u:p@x", md::MirrorBaseUrlVerdict::HasUserInfo },
+            { L"https://u@x", md::MirrorBaseUrlVerdict::HasUserInfo },
+            { L"https://x/{repo}/resolve/{revision}/{path}",
+                md::MirrorBaseUrlVerdict::HasPlaceholder },
+        };
+        std::set<std::wstring> rejectedSiteMessages;
+        for (SiteCase const& entry : rejectedSites) {
+            const std::wstring site{ entry.site };
+            Check(md::ValidateMirrorBaseUrl(site) == entry.verdict,
+                L"modeldownload.site_address_rejected_with_the_pinned_verdict", site);
+            // Rejections arrive at ResolveMirrorInput too, so a verdict that mapped to an
+            // empty sentence would reach the panel as a silent refusal.
+            Check(!md::MirrorBaseUrlMessage(entry.verdict).empty(),
+                L"modeldownload.site_rejection_has_a_message", site);
+            if (entry.verdict != md::MirrorBaseUrlVerdict::Ok) {
+                rejectedSiteMessages.insert(md::MirrorBaseUrlMessage(entry.verdict));
+            }
+        }
+        // The validator is a public entry point, so its own contract is pinned even where
+        // the panel routes around it: braces are refused here, while ResolveMirrorInput
+        // sends them to the template grammar instead.
+        Check(md::MirrorBaseUrlMessage(md::MirrorBaseUrlVerdict::Ok).empty(),
+            L"modeldownload.accepted_site_has_no_message");
+        CheckCount(rejectedSiteMessages.size(), 6u,
+            L"modeldownload.table_rejections_have_distinct_messages");
+        // Completeness comes from the enum, not from the table above: TooLong is exercised
+        // separately below, so a table-derived count would silently under-report the
+        // contract.  Every refusal the validator can return needs its own sentence,
+        // otherwise the panel has to invent wording for it at the point of display.
+        constexpr md::MirrorBaseUrlVerdict everyRejection[] = {
+            md::MirrorBaseUrlVerdict::TooLong,
+            md::MirrorBaseUrlVerdict::NotHttp,
+            md::MirrorBaseUrlVerdict::HasWhitespace,
+            md::MirrorBaseUrlVerdict::EmptyAuthority,
+            md::MirrorBaseUrlVerdict::HasQueryOrFragment,
+            md::MirrorBaseUrlVerdict::HasUserInfo,
+            md::MirrorBaseUrlVerdict::HasPlaceholder,
+        };
+        std::set<std::wstring> everyRejectionMessage;
+        for (std::size_t index = 0; index < sizeof(everyRejection) / sizeof(everyRejection[0]);
+            ++index) {
+            const std::wstring message = md::MirrorBaseUrlMessage(everyRejection[index]);
+            Check(!message.empty(), L"modeldownload.every_rejection_has_a_sentence",
+                std::to_wstring(index));
+            everyRejectionMessage.insert(message);
+        }
+        CheckCount(everyRejectionMessage.size(),
+            sizeof(everyRejection) / sizeof(everyRejection[0]),
+            L"modeldownload.site_messages_are_one_per_verdict");
+        CheckCount(static_cast<std::size_t>(md::MirrorBaseUrlVerdict::HasPlaceholder) + 1u, 8u,
+            L"modeldownload.site_verdict_count_is_pinned");
+        // Length is measured the way ps_model::catalog::validate_template measures it:
+        // UTF-8 bytes, not UTF-16 units.  Both sides of the derived limit are tested, and
+        // the accepted one must still assemble into an acceptable template.
+        const std::wstring siteAtLimit = std::wstring{ L"https://" }
+            + std::wstring(md::MaxMirrorBaseUrlChars - 8u, L'a');
+        CheckCount(md::Utf8ByteLength(siteAtLimit), md::MaxMirrorBaseUrlChars,
+            L"modeldownload.site_address_limit_is_inclusive");
+        Check(md::ValidateMirrorBaseUrl(siteAtLimit) == md::MirrorBaseUrlVerdict::Ok,
+            L"modeldownload.site_address_at_limit_is_accepted");
+        Check(md::ValidateMirrorTemplate(md::MirrorTemplateFromBaseUrl(siteAtLimit))
+            == md::MirrorTemplateVerdict::Ok,
+            L"modeldownload.site_address_at_limit_assembles_inside_the_template_cap");
+        const std::wstring siteOverLimit = siteAtLimit + L"a";
+        Check(md::ValidateMirrorBaseUrl(siteOverLimit) == md::MirrorBaseUrlVerdict::TooLong,
+            L"modeldownload.site_address_above_limit_is_refused");
+        const std::wstring cjkAtLimit = std::wstring{ L"https://" }
+            + std::wstring(157u, L'\u4f8b');
+        CheckCount(md::Utf8ByteLength(cjkAtLimit), md::MaxMirrorBaseUrlChars,
+            L"modeldownload.site_address_counts_utf8_bytes_not_units");
+        Check(md::ValidateMirrorBaseUrl(cjkAtLimit) == md::MirrorBaseUrlVerdict::Ok,
+            L"modeldownload.cjk_site_address_at_limit_is_accepted");
+        const std::wstring cjkOverLimit = std::wstring{ L"https://" }
+            + std::wstring(158u, L'\u4f8b');
+        Check(md::ValidateMirrorBaseUrl(cjkOverLimit) == md::MirrorBaseUrlVerdict::TooLong,
+            L"modeldownload.cjk_site_address_above_limit_is_refused");
+
+        // --- what the typed box means ---
+        const md::MirrorResolution emptyInput = md::ResolveMirrorInput(L"");
+        Check(emptyInput.kind == md::MirrorInputKind::Default && emptyInput.rejection.empty(),
+            L"modeldownload.empty_input_selects_the_built_in_mirror");
+        CheckEq(emptyInput.mirrorTemplate, std::wstring{ md::DefaultHfMirrorTemplate },
+            L"modeldownload.empty_input_uses_the_shipped_template");
+        const md::MirrorResolution blankInput = md::ResolveMirrorInput(L"  \t\r\n ");
+        Check(blankInput.kind == md::MirrorInputKind::Default
+            && blankInput.mirrorTemplate == emptyInput.mirrorTemplate,
+            L"modeldownload.whitespace_only_input_is_the_same_as_empty");
+        // Trimming happens before validation, so padding is not a defect; and trimming can
+        // remove the only whitespace, which changes the verdict the box would get untrimmed.
+        const md::MirrorResolution paddedSite = md::ResolveMirrorInput(L"  https://x/  ");
+        Check(paddedSite.kind == md::MirrorInputKind::BaseUrl && paddedSite.rejection.empty(),
+            L"modeldownload.padded_site_address_is_trimmed_not_refused");
+        CheckEq(paddedSite.mirrorTemplate, md::MirrorTemplateFromBaseUrl(L"https://x/"),
+            L"modeldownload.trimmed_site_address_assembles_the_template");
+        Check(md::ResolveMirrorInput(L"https:// ").kind == md::MirrorInputKind::BaseUrl
+            && md::ValidateMirrorBaseUrl(L"https://" )
+                == md::MirrorBaseUrlVerdict::EmptyAuthority,
+            L"modeldownload.trim_reveals_the_missing_host");
+
+        struct SiteResolveCase
+        {
+            wchar_t const* typed;
+            md::MirrorBaseUrlVerdict verdict;
+        };
+        constexpr SiteResolveCase resolverRejections[]{
+            { L"https://a b", md::MirrorBaseUrlVerdict::HasWhitespace },
+            { L"https://", md::MirrorBaseUrlVerdict::EmptyAuthority },
+            { L"https://x?a=1", md::MirrorBaseUrlVerdict::HasQueryOrFragment },
+            { L"https://u:p@x", md::MirrorBaseUrlVerdict::HasUserInfo },
+        };
+        for (SiteResolveCase const& entry : resolverRejections) {
+            const md::MirrorResolution resolution = md::ResolveMirrorInput(entry.typed);
+            Check(resolution.kind == md::MirrorInputKind::BaseUrl
+                    && resolution.mirrorTemplate.empty(),
+                L"modeldownload.rejected_site_address_sends_nothing", std::wstring{ entry.typed });
+            // One sentence for one defect: the panel must not paraphrase the validator.
+            CheckEq(resolution.rejection, std::wstring{ md::MirrorBaseUrlMessage(entry.verdict) },
+                L"modeldownload.panel_and_validator_share_one_sentence");
+        }
+
+        // Braces belong to the template grammar.  A template written by an older build of
+        // this panel must keep working, so this is the one input the validator refuses and
+        // the resolver accepts.
+        const std::wstring legacyTemplate = L"https://x/{repo}/resolve/{revision}/{path}";
+        Check(md::ValidateMirrorBaseUrl(legacyTemplate)
+            == md::MirrorBaseUrlVerdict::HasPlaceholder,
+            L"modeldownload.validator_refuses_braces_directly");
+        const md::MirrorResolution legacy = md::ResolveMirrorInput(L"  " + legacyTemplate + L" ");
+        Check(legacy.kind == md::MirrorInputKind::Template && legacy.rejection.empty(),
+            L"modeldownload.legacy_template_still_downloads");
+        CheckEq(legacy.mirrorTemplate, legacyTemplate,
+            L"modeldownload.legacy_template_is_passed_through_verbatim");
+        const md::MirrorResolution brokenTemplate = md::ResolveMirrorInput(
+            L"https://x/{repo}/resolve/{revision}");
+        Check(brokenTemplate.kind == md::MirrorInputKind::Template
+                && brokenTemplate.mirrorTemplate.empty(),
+            L"modeldownload.broken_template_sends_nothing");
+        CheckEq(brokenTemplate.rejection, std::wstring{ md::MirrorTemplateMessage(
+            md::MirrorTemplateVerdict::MissingPlaceholder) },
+            L"modeldownload.broken_template_reports_the_missing_placeholder");
+
+        Check(std::wstring{ md::MirrorBoxHint(md::DownloadSource::HuggingFace) }
+            .find(L"hf-mirror.com") != std::wstring::npos,
+            L"modeldownload.hugging_face_hint_names_the_default_mirror");
+        Check(!std::wstring{ md::MirrorBoxHint(md::DownloadSource::ModelScope) }.empty(),
+            L"modeldownload.model_scope_hint_explains_the_disabled_box");
+        Check(std::wstring{ md::MirrorBoxHint(md::DownloadSource::HuggingFace) }
+            != std::wstring{ md::MirrorBoxHint(md::DownloadSource::ModelScope) },
+            L"modeldownload.hints_differ_per_site");
+        // --- one row, three readouts ---
+        // The ProgressBar and the status TextBlock are built from the same row, so joining
+        // the two parts has to reproduce the single-line string the panel showed before.
+        md::ModelDownloadRow joinedRow;
+        joinedRow.id = L"bge_model";
+        joinedRow.state = md::DownloadState::Downloading;
+        joinedRow.done = 300;
+        joinedRow.total = 1000;
+        joinedRow.resumeBytes = 64;
+        joinedRow.message = L"boom";
+        CheckEq(md::FormatDownloadRow(joinedRow),
+            md::DownloadRowTitle(joinedRow) + L" \xB7 " + md::DownloadRowStatus(joinedRow),
+            L"modeldownload.row_parts_join_into_the_old_single_line");
+        Check(md::DownloadRowTitle(joinedRow).find(L"1000 B") != std::wstring::npos
+                && md::DownloadRowTitle(joinedRow).find(L"30%") == std::wstring::npos,
+            L"modeldownload.row_title_carries_size_but_no_progress");
+        Check(md::DownloadRowStatus(joinedRow).find(L"30%") != std::wstring::npos
+                && md::DownloadRowStatus(joinedRow).find(L"64 B") != std::wstring::npos
+                && md::DownloadRowStatus(joinedRow).find(L"boom") != std::wstring::npos,
+            L"modeldownload.row_status_carries_progress_resume_and_message");
+        Check(md::DownloadRowTitle(joinedRow).find(L"boom") == std::wstring::npos,
+            L"modeldownload.row_title_ignores_the_failure_text");
+
+        md::ModelDownloadRow unknownRow;
+        unknownRow.id = L"future_model";
+        unknownRow.state = md::DownloadState::Queued;
+        CheckCount(md::DownloadRowSize(unknownRow), 0u,
+            L"modeldownload.unknown_row_has_no_measurable_size");
+        CheckCount(md::DownloadRowPermille(unknownRow), 0u,
+            L"modeldownload.sizeless_row_progress_reads_zero");
+        CheckEq(md::DownloadRowTitle(unknownRow), std::wstring{ unknownRow.id },
+            L"modeldownload.unknown_row_title_is_the_id_verbatim");
+
+        md::ModelDownloadRow halfRow;
+        halfRow.id = L"picodet";
+        halfRow.state = md::DownloadState::Downloading;
+        halfRow.done = 500;
+        halfRow.total = 1000;
+        CheckCount(md::DownloadRowPermille(halfRow), 500u,
+            L"modeldownload.row_permille_is_permille_not_percent");
+        md::ModelDownloadRow overrunRow;
+        overrunRow.id = L"picodet";
+        overrunRow.state = md::DownloadState::Downloading;
+        overrunRow.done = 2000;
+        overrunRow.total = 1000;
+        CheckCount(md::DownloadRowPermille(overrunRow), 1000u,
+            L"modeldownload.row_permille_clamps_reported_overrun");
+        md::ModelDownloadRow doneRow;
+        doneRow.id = L"picodet";
+        doneRow.state = md::DownloadState::Done;
+        Check(md::DownloadRowSize(doneRow) > 0u,
+            L"modeldownload.finished_row_falls_back_to_the_catalog_size");
+        CheckCount(md::DownloadRowPermille(doneRow), 1000u,
+            L"modeldownload.finished_row_bar_is_full");
+        CheckCount(md::DownloadRowPermille(md::ModelDownloadRow{}), 0u,
+            L"modeldownload.default_row_bar_is_empty");
+
+        // Only a terminal failure offers a retry.  Re-submitting a row the daemon still
+        // lists as queued is not known to be idempotent, so no button appears for it.
+        CheckEq(std::wstring{ md::DownloadRowActionLabel(md::DownloadState::Failed) },
+            L"\u91cd\u8bd5", L"modeldownload.failed_row_offers_retry");
+        CheckEq(std::wstring{ md::DownloadRowActionLabel(md::DownloadState::Cancelled) },
+            L"\u91cd\u8bd5", L"modeldownload.cancelled_row_offers_retry");
+        Check(md::DownloadRowActionLabel(md::DownloadState::Queued)[0] == L'\0'
+                && md::DownloadRowActionLabel(md::DownloadState::Downloading)[0] == L'\0'
+                && md::DownloadRowActionLabel(md::DownloadState::Verifying)[0] == L'\0'
+                && md::DownloadRowActionLabel(md::DownloadState::Done)[0] == L'\0',
+            L"modeldownload.non_terminal_rows_offer_nothing");
+
+        // --- batch progress ---
+        CheckCount(md::SaturatingAdd(0u, 0u), 0u, L"modeldownload.saturating_add_zero");
+        CheckCount(md::SaturatingAdd(5u, 5u), 10u, L"modeldownload.saturating_add_plain");
+        const std::uint64_t maxBytes = (std::numeric_limits<std::uint64_t>::max)();
+        CheckCount(md::SaturatingAdd(maxBytes - 1u, 2u), maxBytes,
+            L"modeldownload.saturating_add_clamps_at_the_ceiling");
+
+        md::ModelDownloadRow bigRow;
+        bigRow.id = L"vlm_q4";
+        bigRow.state = md::DownloadState::Downloading;
+        bigRow.done = 500;
+        bigRow.total = 1000;
+        md::ModelDownloadRow tinyRow;
+        tinyRow.id = L"picodet";
+        tinyRow.state = md::DownloadState::Done;
+        tinyRow.total = 1;
+        std::vector<md::ModelDownloadRow> batchRows;
+        batchRows.push_back(bigRow);
+        batchRows.push_back(tinyRow);
+        batchRows.push_back(unknownRow);
+        // Bytes, not rows: two of three rows are finished or untouched, yet the batch is
+        // half done because one artifact is a thousand times the size of the other.
+        CheckCount(md::TotalDownloadBytes(batchRows).total, 1001u,
+            L"modeldownload.batch_total_skips_unmeasurable_rows");
+        CheckCount(md::TotalDownloadBytes(batchRows).done, 501u,
+            L"modeldownload.batch_done_counts_a_finished_row_in_full");
+        CheckCount(md::DownloadBatchPermille(batchRows), 500u,
+            L"modeldownload.batch_permille_is_byte_weighted");
+        md::ModelDownloadRow lyingRow;
+        lyingRow.id = L"bge_model";
+        lyingRow.state = md::DownloadState::Downloading;
+        lyingRow.done = 5000;
+        lyingRow.total = 1000;
+        std::vector<md::ModelDownloadRow> lyingRows;
+        lyingRows.push_back(lyingRow);
+        CheckCount(md::TotalDownloadBytes(lyingRows).done, 1000u,
+            L"modeldownload.batch_done_clamps_a_reported_overrun");
+        md::ModelDownloadRow hugeRow;
+        hugeRow.id = L"unlisted";
+        hugeRow.state = md::DownloadState::Queued;
+        hugeRow.total = maxBytes;
+        std::vector<md::ModelDownloadRow> hugeRows;
+        hugeRows.push_back(hugeRow);
+        hugeRows.push_back(hugeRow);
+        CheckCount(md::TotalDownloadBytes(hugeRows).total, maxBytes,
+            L"modeldownload.batch_total_saturates_instead_of_wrapping");
+        CheckCount(md::DownloadBatchPermille(hugeRows), 0u,
+            L"modeldownload.batch_permille_stays_in_range_at_the_ceiling");
+        // --- the button states what pressing it would do right now ---
+        std::vector<md::ModelDownloadRow> btnRows;
+        CheckEq(md::FormatDownloadButtonLabel(btnRows), std::wstring{ md::ModelDownloadAllLabel },
+            L"modeldownload.button_label_before_first_poll_is_the_action");
+        md::ModelDownloadRow readyRow;
+        readyRow.id = L"picodet";
+        readyRow.state = md::DownloadState::Done;
+        readyRow.total = 4608u;
+        std::vector<md::ModelDownloadRow> readyRows;
+        readyRows.push_back(readyRow);
+        CheckEq(md::FormatDownloadButtonLabel(readyRows), L"\u5168\u90e8\u6a21\u578b\u5df2\u5c31\u7eea",
+            L"modeldownload.button_label_says_ready_when_nothing_is_left");
+        // Byte weighting decides the percentage: the half-finished 1000 B row dominates
+        // the finished 1 B row, so the batch reads 50% rather than 1/2 rows done.
+        md::ModelDownloadRow downRow;
+        downRow.id = L"vlm_q4";
+        downRow.state = md::DownloadState::Downloading;
+        downRow.total = 1000u;
+        downRow.done = 500u;
+        md::ModelDownloadRow smallRow;
+        smallRow.id = L"picodet";
+        smallRow.state = md::DownloadState::Done;
+        smallRow.total = 1u;
+        std::vector<md::ModelDownloadRow> activeRows;
+        activeRows.push_back(downRow);
+        activeRows.push_back(smallRow);
+        CheckCount(md::DownloadBatchPermille(activeRows), 500u,
+            L"modeldownload.button_permille_weights_bytes");
+        CheckEq(md::FormatDownloadButtonLabel(activeRows), L"\u4e0b\u8f7d\u4e2d 50%",
+            L"modeldownload.button_label_reports_batch_percentage");
+        // Queued or verifying rows are still active, so the button keeps showing progress.
+        md::ModelDownloadRow stalledRow;
+        stalledRow.id = L"clip_text";
+        stalledRow.state = md::DownloadState::Queued;
+        stalledRow.total = 0u;
+        std::vector<md::ModelDownloadRow> stalledRows;
+        stalledRows.push_back(stalledRow);
+        stalledRows.push_back(smallRow);
+        Check(md::FormatDownloadButtonLabel(stalledRows)
+                != std::wstring{ md::ModelDownloadAllLabel },
+            L"modeldownload.button_label_stays_busy_while_queued");
+        // Nothing running and nothing complete: the button offers the action again.
+        md::ModelDownloadRow failedRow;
+        failedRow.id = L"ocr_det";
+        failedRow.state = md::DownloadState::Failed;
+        failedRow.total = 2048u;
+        std::vector<md::ModelDownloadRow> failedRows;
+        failedRows.push_back(failedRow);
+        failedRows.push_back(readyRow);
+        CheckEq(md::FormatDownloadButtonLabel(failedRows),
+            std::wstring{ md::ModelDownloadAllLabel },
+            L"modeldownload.button_label_offers_retry_after_a_partial_batch");
+        // The percentage never leaves the 0..100 band even when the daemon lies.
+        md::ModelDownloadRow pinnedRow;
+        pinnedRow.id = L"clip_vision";
+        pinnedRow.state = md::DownloadState::Downloading;
+        pinnedRow.total = 10u;
+        pinnedRow.done = 100u;
+        std::vector<md::ModelDownloadRow> pinnedRows;
+        pinnedRows.push_back(pinnedRow);
+        CheckCount(md::DownloadBatchPermille(pinnedRows), 1000u,
+            L"modeldownload.button_permille_pins_overreported_bytes");
+        CheckEq(md::FormatDownloadButtonLabel(pinnedRows), L"\u4e0b\u8f7d\u4e2d 100%",
+            L"modeldownload.button_label_stays_in_range_on_bad_input");
     }
     void RunResultContextMenu()
     {
