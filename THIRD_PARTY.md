@@ -23,6 +23,13 @@ Workspace in-code third-party dependency inventory.
   declared-size header cannot drive an infallible allocation.
   Rationale/scope/upgrade policy in that directory's
   `OMNIREPERE_PATCH.md`; `cargo deny check` covers it as a path dependency.
+- Bundled native inference runtime (2026-11-25): `llama.cpp` (`ggml-org/llama.cpp`, MIT)
+  ships as binaries inside the application package under `runtime/llama`
+  (`llama-server` plus the `ggml`/`llama`/`mtmd` shared libraries). It is not a
+  workspace dependency, so `cargo deny` does not cover it; version and hashes live in
+  `MODEL_BOM.json`. Vendored MIT text: `third_party/llama.cpp/LICENSE`, shipped beside
+  the binaries as `runtime/llama/LICENSE-llama.cpp`. `libomp.dll` is LLVM OpenMP,
+  Apache-2.0 WITH LLVM-exception, notice shipped as `runtime/llama/LICENSE-LLVM-OpenMP`.
 - Gates: `deny.toml` (licenses/bans/sources/advisories); `cargo deny --offline check`
   all-green on 2026-10-18 (advisories/bans/licenses/sources ok). Pre-existing duplicate-version
   warnings remain and are not gating.

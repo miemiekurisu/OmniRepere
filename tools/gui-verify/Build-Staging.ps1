@@ -52,6 +52,62 @@ if (-not (Test-Path -LiteralPath (Join-Path $sherpaDir 'onnxruntime.dll') -PathT
     throw "onnxruntime runtime missing under $sherpaDir"
 }
 
+# llama.cpp travels inside the application package: catalog.rs marks the artifact
+# BUNDLED, so the model panel deliberately offers no download for it and the
+# engine resolves it from <exe_dir>/runtime/llama.  Without this assembly step a
+# brand-new install that downloads every artifact the UI offers still cannot open
+# the VLM lane, and the diagnostic used to blame the weights.
+$llamaDir = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\runtime\llama'))
+if (-not $llamaDir.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "llama.cpp runtime escaped _tmp: $llamaDir"
+}
+$llamaRequired = @(
+    'llama-server.exe', 'llama-server-impl.dll', 'llama.dll', 'llama-common.dll',
+    'mtmd.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-rpc.dll', 'libomp.dll',
+    'LICENSE-LLVM-OpenMP'
+)
+function Get-MissingLlamaFile([string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return @($llamaRequired) }
+    @($llamaRequired | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Dir $_) -PathType Leaf) })
+}
+$missing = @(Get-MissingLlamaFile $llamaDir)
+if ($missing.Count -gt 0) {
+    # The runtime is a build input we already keep in the working cache; seed it
+    # from there instead of asking the user to place files by hand.
+    $llamaSeed = @((Join-Path $repo '_tmp\models\vlm\bin'), (Join-Path $repo '_tmp\models-fresh\vlm\bin')) |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'llama-server.exe') -PathType Leaf } |
+        Select-Object -First 1
+    if ($llamaSeed) {
+        New-Item -ItemType Directory -Path $llamaDir -Force | Out-Null
+        # Every ggml-cpu dispatch build travels with ggml.dll: which one loads is
+        # chosen at runtime from the host instruction set, so a subset breaks
+        # older CPUs.
+        foreach ($cpu in @(Get-ChildItem -LiteralPath $llamaSeed -File -Filter 'ggml-cpu-*.dll')) {
+            Copy-Item -LiteralPath $cpu.FullName -Destination $llamaDir -Force
+        }
+        foreach ($name in $llamaRequired) {
+            $from = Join-Path $llamaSeed $name
+            if (Test-Path -LiteralPath $from -PathType Leaf) {
+                Copy-Item -LiteralPath $from -Destination $llamaDir -Force
+            }
+        }
+        Write-Host "[staging] seeded llama.cpp runtime from $llamaSeed"
+    }
+}
+New-Item -ItemType Directory -Path $llamaDir -Force | Out-Null
+# The MIT notice is authored in-repo, so the shipped package carries it even when
+# the binaries were seeded from a cache that never had a notice file.
+Copy-Item -LiteralPath (Join-Path $repo 'third_party\llama.cpp\LICENSE') -Destination (Join-Path $llamaDir 'LICENSE-llama.cpp') -Force
+$missing = @(Get-MissingLlamaFile $llamaDir)
+if ($missing.Count -gt 0) {
+    throw ('llama.cpp runtime incomplete under ' + $llamaDir + ': missing ' + ($missing -join ', ') +
+        '. Extract the official Windows llama.cpp build (server + ggml + libomp) into _tmp\models\vlm\bin and re-run.')
+}
+if (@(Get-ChildItem -LiteralPath $llamaDir -File -Filter 'ggml-cpu-*.dll').Count -eq 0) {
+    throw "llama.cpp runtime incomplete: no ggml-cpu-*.dll dispatch build under $llamaDir"
+}
+Write-Host "[staging] llama.cpp runtime ready under $llamaDir"
+
 $started = Get-Date
 $env:SHERPA_ONNX_DLL_DIR = $sherpaDir
 
@@ -63,6 +119,30 @@ if (-not $SkipRust) {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 }
+
+# A build-script env is not a build result.  SHERPA_ONNX_DLL_DIR above only makes
+# *this* cargo invocation compile the real FFI; artifacts a previous invocation
+# left in the profile dir are silently reused when nothing about their own inputs
+# changed, and Stage.ps1 assembles whatever is there.  The result shipped as a
+# "release" build whose ps_asr::SHERPA_RUNTIME_COMPILED is false: the model panel
+# then offers every ASR artifact for download while speech can never start.
+# Observed 2026-11-25 -- queryd answered the model panel with the stub message
+# even though this script had exported the env, because the staged queryd.exe
+# predated the export.  Cargo records the exact cfg each build-script run emitted,
+# and the newest record for a profile is the one its current artifacts came from.
+$asrRecordDir = Join-Path $targetDir 'build'
+$asrRecords = @(Get-ChildItem -LiteralPath $asrRecordDir -Directory -Filter 'ps-asr-*' -ErrorAction SilentlyContinue |
+    ForEach-Object { Join-Path $_.FullName 'output' } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+    Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending)
+if ($asrRecords.Count -eq 0) {
+    throw "no ps-asr build-script record under $asrRecordDir; cannot prove the staged binaries carry the sherpa runtime"
+}
+if (-not (Select-String -LiteralPath $asrRecords[0] -Pattern 'cargo:rustc-cfg=with_sherpa' -Quiet)) {
+    throw ("ps-asr was last compiled without SHERPA_ONNX_DLL_DIR, so the staged binaries would be the ASR stub " +
+        "(record: $($asrRecords[0])). Rebuild the Rust crates with the env this script exports.")
+}
+Write-Host "[staging] ps-asr compiled with the sherpa runtime ($($asrRecords[0]))"
 
 if (-not $SkipGui) {
     $buildArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Build.ps1'),
@@ -160,6 +240,7 @@ $summary = [ordered]@{
     finished_at = (Get-Date).ToUniversalTime().ToString('o')
     sherpa_dir = $sherpaDir
     sherpa_compiled_gate = $env:SHERPA_ONNX_DLL_DIR
+    llama_runtime_dir = $llamaDir
     advanced_analysis = [bool]$AdvancedAnalysis
     commit = (& git -C $repo rev-parse HEAD)
     dirty = ((& git -C $repo status --porcelain | Measure-Object).Count -gt 0)
