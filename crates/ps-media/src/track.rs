@@ -199,35 +199,46 @@ mod tests {
         crate::frames::FfmpegFrames::discover().map(|b| b.binary().to_path_buf())
     }
 
-    fn synth_video_with_audio(dir: &Path, name: &str, secs: u32) -> Option<PathBuf> {
-        let binary = ffmpeg_binary()?;
+    fn synth_video_with_audio(dir: &Path, name: &str, secs: u32) -> PathBuf {
+        let binary = ffmpeg_binary().expect("ffmpeg must be on PATH for the track tests");
         let path = dir.join(name);
         // lavfi sources ignore the `-t` input option: durations MUST live
         // inside the source expressions (a bare `sine` runs forever and
         // this exact bug once wrote a 661 MB mp4 inside a test run).
-        let ok = Command::new(&binary)
+        // Both streams come from their OWN lavfi input: `-map 1:v` with a
+        // single input makes ffmpeg exit "Invalid input file index: 1.",
+        // which previously made every decode test skip itself silently.
+        let video_src = format!("testsrc=duration={secs}:size=64x64:rate=5");
+        let audio_src = format!("sine=frequency=440:duration={secs}");
+        let out = Command::new(&binary)
             .args([
+                "-hide_banner",
                 "-v",
                 "error",
                 "-f",
                 "lavfi",
                 "-i",
-                &format!("sine=frequency=440:duration={secs}"),
+                &video_src,
+                "-f",
+                "lavfi",
+                "-i",
+                &audio_src,
             ])
             .args([
-                "-map", "1:v", "-map", "0:a", "-c:a", "aac", "-c:v", "libx264", "-y",
+                "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "5",
+                "-c:a", "aac", "-y",
             ])
             .arg(&path)
             .stdin(Stdio::null())
             .output()
-            .map(|out| out.status.success())
-            .ok()?;
-
-        if !ok {
-            eprintln!("skip: aac mux unavailable");
-            return None;
-        }
-        Some(path)
+            .expect("spawn ffmpeg to build the track fixture");
+        assert!(
+            out.status.success(),
+            "track fixture mux failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(path.is_file(), "track fixture missing");
+        path
     }
 
     struct TempTestDir(PathBuf);
@@ -264,14 +275,9 @@ mod tests {
 
     #[test]
     fn track_decode_caps_samples_and_flags_truncation() {
-        let Some(binary) = ffmpeg_binary() else {
-            eprintln!("skip: ffmpeg absent");
-            return;
-        };
+        let binary = ffmpeg_binary().expect("ffmpeg must be on PATH for the track tests");
         let dir = tmp_dir("track-cap");
-        let Some(video) = synth_video_with_audio(dir.path(), "with-audio.mp4", 3) else {
-            return;
-        };
+        let video = synth_video_with_audio(dir.path(), "with-audio.mp4", 3);
         // cap 1s < 3s source: exactly the cap, flagged truncated
         let decoded = audio_track_f32_bounded(&video, &binary, 0, 1, Duration::from_secs(10))
             .expect("decode");
@@ -287,10 +293,7 @@ mod tests {
 
     #[test]
     fn track_no_audio_and_junk_fail_structured() {
-        let Some(binary) = ffmpeg_binary() else {
-            eprintln!("skip: ffmpeg absent");
-            return;
-        };
+        let binary = ffmpeg_binary().expect("ffmpeg must be on PATH for the track tests");
         let dir = tmp_dir("track-fail");
         // video-only container
         let bare = dir.path().join("bare.mp4");
@@ -333,14 +336,9 @@ mod tests {
 
     #[test]
     fn track_offset_seek_reads_tail_window() {
-        let Some(binary) = ffmpeg_binary() else {
-            eprintln!("skip: ffmpeg absent");
-            return;
-        };
+        let binary = ffmpeg_binary().expect("ffmpeg must be on PATH for the track tests");
         let dir = tmp_dir("track-seek");
-        let Some(video) = synth_video_with_audio(dir.path(), "with-audio.mp4", 3) else {
-            return;
-        };
+        let video = synth_video_with_audio(dir.path(), "with-audio.mp4", 3);
         // start 1s, cap 1s: a mid-container window of exactly the cap
         let mid =
             audio_track_f32_bounded(&video, &binary, 1, 1, Duration::from_secs(10)).expect("seek");
