@@ -1225,3 +1225,48 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 - 内存：llama-server WS 910 MB / Private 1,363 MB；indexd WS 883 MB / Private 1,323 MB；queryd Private 490 MB。
 - D 盘剩余 66.06 GiB；最近 15 min save metas 724 次（48.3/min）、merge 158 次（10.5/min），KI-04 提交放大未收敛。
 - indexd 最近 15 min 新增 WARN/ERROR = 0；heavy deferred/abandoned/failed = 0。
+---
+
+## 50. 23:31 检查点：13.6/min；indexd Private 呈缓慢线性上升（约 9-12 MB/h），需持续观察
+
+### 50.1 索引推进
+
+| 时间 | heavy backlog | heavy_done | content_docs |
+|---|---|---|---|
+| 23:21:17 | 18,236 | 17,835 | 149,577 |
+| 23:26:18 | 18,170 | 17,901 | 149,892（约） |
+| 23:31:18 | 18,100 | 17,971 | 150,208 |
+
+- 23:21 到 23:31 完成 136 / 10 min = 13.58/min；20 min 13.68、30 min 13.64、60 min 13.80 /min。
+- backlog 18,100；完成率 17,971 / 36,071 = 49.8%；按 13.6/min 约 22.2 h 剩余。
+
+### 50.2 分类型（caption 侧车代理）
+
+- 最近 10 min：video 2.50/min（约 24.0 s/个），photo 11.08/min（约 5.4 s/张）。
+- 60 min 口径：video 2.63/min、photo 11.18/min；video 速率的小幅下降对应本窗口视频批次占比升高，photo 端保持稳定。
+
+### 50.3 内存趋势（934 个采样，07:42-23:24）
+
+| 进程 | Private min/avg/max | 小时均值走势 |
+|---|---|---|
+| personal-indexd | 1,068 / 1,207 / 1,358 MB | 1,076 → 1,131 → 1,169 → 1,200 → 1,228 → 1,248 → 1,261 → 1,270 MB |
+| llama-server | 1,295 / 1,300 / 1,304 MB | 全程平稳，波动 < 10 MB |
+
+- indexd Private 自 08 时后以约 9-12 MB/h 缓慢上升，斜率逐小时略降（07→08 +55 MB 为启动预热段）。
+- 该趋势暂未出现加速或锯齿外跳；与段数量增长（见 50.4）方向一致，倾向为段元数据/索引缓存增长，但仍列为潜在泄漏候选，索引结束后需观察是否回落。
+- WS 波动区间 748-1,348 MB，属 Windows working-set 修剪，不代表真实占用。
+
+### 50.4 索引段统计（KI-04 佐证）
+
+| 索引 | 文件数 | 总大小 | <1 MB 文件 | 大小中位数 |
+|---|---|---|---|---|
+| object-index | 79 | 103.5 MB | 71 | 5.6 KB |
+| content-index | 174 | 234.6 MB | 137 | 11.1 KB |
+
+- 绝大多数段小于 1 MB，中位仅 5.6/11.1 KB，与 save metas 47.6/min、merge 10.4/min 的频繁小段合并一致。
+
+### 50.5 资源与健康
+
+- CPU 最近 10 min：合计 276.8%（2.77 核），llama-server 225.6%（峰值 283.0%）、indexd 51.2%（峰值 71.8%）。
+- 内存快照：llama-server WS 912 MB / Private 1,364 MB；indexd WS 899 MB / Private 1,338 MB；queryd Private 490 MB。
+- D 盘剩余 66.05 GiB；最近 15 min 新增 WARN/ERROR = 0；heavy deferred/abandoned/failed = 0。
