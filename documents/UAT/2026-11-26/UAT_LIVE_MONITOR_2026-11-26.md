@@ -1087,3 +1087,14 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 
 - indexd WARN 17（旧会话）、ERROR 0、panic 0；queryd panic 118 无新增；heavy deferred/abandoned/failed = 0。
 - D 盘剩余 66.13 GiB，30 min 内 -0.01 GiB，属正常索引增长。
+---
+
+## 45. 22:40 检查点：吞吐恢复至 15.0/min，VLM 健康
+
+- 22:36:11：heavy_done=17217、heavy backlog=18854、content_docs=145388；22:26 到 22:36 完成 150 / 10 min = 15.0/min。
+- 窗口速率：10 min 14.98、20 min 14.81、30 min 14.33、60 min 14.35 /min，已回到长跑均值附近。
+- 分类型（最近 10 min）：video caption 新增 23 = 2.3/min（约 26 s/个）；photo 推导约 12.7/min（约 4.7 s/张）。
+- llama-server 健康检查返回 status ok；瞬时 CPU 245.5%，indexd 41.4%，合计约 2.87 核。
+- 内存：llama 870 / 1,302 MB，indexd 804 / 1,248 MB，均平稳。
+- 日志：indexd WARN 17（旧会话）、ERROR 0、panic 0；queryd panic 118 无新增；heavy deferred/abandoned/failed = 0。
+- D 盘剩余 66.12 GiB。完成率 17,217 / 36,572 = 47.1%，剩余约 21.8 h。
