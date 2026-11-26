@@ -1270,3 +1270,61 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 - CPU 最近 10 min：合计 276.8%（2.77 核），llama-server 225.6%（峰值 283.0%）、indexd 51.2%（峰值 71.8%）。
 - 内存快照：llama-server WS 912 MB / Private 1,364 MB；indexd WS 899 MB / Private 1,338 MB；queryd Private 490 MB。
 - D 盘剩余 66.05 GiB；最近 15 min 新增 WARN/ERROR = 0；heavy deferred/abandoned/failed = 0。
+## 51. 23:41 检查点：两类重任务与分类型平均速度
+
+### 51.1 当前重任务只有两类
+
+| HeavyKind | 对象 | 实际工作 |
+|---|---|---|
+| PhotoAnalyze | 图片 | force_rescan：解码 -> OCR -> PicoDet -> CLIP -> VLM caption |
+| VideoAnalyze | 视频 | 容器解析 -> ffmpeg 抽帧(<=8) -> pHash 折叠(门限 8) -> 每帧 PicoDet + VLM |
+
+- OCR / PicoDet / CLIP / VLM / ASR 都不是独立 heavy kind，而是上面两类任务内部的流水阶段。
+- ASR 属于 light pass，VideoAnalyze 不会重跑 ASR。
+- 定义见 crates/ps-engine/src/heavy.rs:36-51；HEAVY_BATCH = 16；VIDEO_VISUAL_SEGS_MAX = 64；KEYFRAME_CAPTION_MIN_HAMMING = 8。
+
+### 51.2 分类型平均速度（caption 侧车代理 video）
+
+| 窗口 | 总速率 | video | video 单任务 | photo | photo 单任务 |
+|---|---|---|---|---|---|
+| 10 min | 12.76/min | 1.99/min | 30.1 s | 10.76/min | 5.6 s |
+| 20 min | 13.17/min | 2.24/min | 26.7 s | 10.92/min | 5.5 s |
+| 30 min | 13.37/min | 2.43/min | 24.7 s | 10.94/min | 5.5 s |
+| 60 min | 13.42/min | 2.59/min | 23.1 s | 10.83/min | 5.5 s |
+| 120 min | 13.91/min | 2.77/min | 21.7 s | 11.14/min | 5.4 s |
+
+- 稳定区间：photo 10.8-11.1/min（约 5.4-5.6 s/张），video 2.6-2.8/min（约 21.7-23.1 s/个）。
+- 窗口越短 video 越慢，是因为 backlog 中视频占比在升高，不是引擎退化；photo 端基本恒定。
+
+### 51.3 每小时吞吐（index.csv 全量回放）
+
+| 小时 | 完成增量 | 速率 |
+|---|---|---|
+| 08 | 1,076 | 17.9/min |
+| 10 | 1,071 | 17.8/min |
+| 12 | 1,062 | 17.7/min |
+| 15 | 1,049 | 17.4/min |
+| 18 | 1,094 | 18.2/min |
+| 20 | 926 | 15.4/min |
+| 22 | 852 | 14.2/min |
+| 23 (45 min) | 605 | 13.4/min |
+
+- 上午约 18/min，下午开始单边下降，22 时后 13-14/min；与视频占比随时间上升一致。
+
+### 51.4 剩余构成与 ETA 修正
+
+- heavy 分母 36,071（普查 image+video 36,572 中有 501 个不进入 heavy，如解码策略拒绝）。
+- 已完成 18,099 / 36,071 = 50.2%，剩余 17,972，in-flight 16，saturated=false。
+- 本次会话新增 caption 3,703（总 4,102，会话前 399）=> video 已完成约 3,703。
+- 剩余估算：video 约 4,550（25.3%），photo 约 13,422（74.7%）。
+- 单类型外推：photo 13,422 / 10.83 = 20.7 h；video 4,550 / 2.59 = 29.3 h。
+- 结论：此前按混合速率直接除得到的 22.2 h 偏乐观；由于剩余 backlog 比已完成部分更偏视频，真实剩余预计 24-30 h，后续每 10-15 min 复测修正。
+
+### 51.5 资源与健康（23:41 采样）
+
+- CPU 最近 10 min：合计 289.6%（2.90 核）；llama-server 241.1%（峰值 273.6%）；indexd 48.5%（峰值 56.6%）。
+- 内存：llama-server WS 912 MB / Private 1,364 MB；indexd WS 886 MB / Private 1,324 MB；queryd Private 490 MB；GUI WS 203 MB。
+- D 盘剩余 66.05 GiB；本窗口新增 WARN/ERROR 0；indexd ERROR 0、panic 0、WARN 累计 17（均为 11-24/11-25 旧会话）。
+- heavy deferred / abandoned / failed 均为 0；heavy_dropped_oldest = 0；extract_errors_session = 0。
+- queryd panic 累计 118（KI-2026-11-26-01），stderr 自 21:15:57 起无新增。
+- 运行时长 16 h 35 min，无重启、无崩溃。
