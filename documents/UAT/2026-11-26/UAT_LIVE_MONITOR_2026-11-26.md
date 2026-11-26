@@ -1363,3 +1363,50 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 - 内存（MiB）：llama-server WS 870 / Private 1,302；indexd WS 849 / Private 1,266；queryd Private 468。
 - D 盘剩余 66.03 GiB；本窗口新增 WARN/ERROR 0；heavy deferred/abandoned/failed 仍为 0。
 - indexd Private 小时均值：21 时 1,252、22 时 1,261、23 时 1,271（KI-05 增速维持约 9-10 MB/h）。
+## 53. 00:01 检查点：VLM 单槽串行与 I/O 归属确认
+
+### 53.1 队列
+
+- heavy=17,681，heavy_done=18,390，in_flight=16，pending=0，saturated=false。
+- 完成率 18,390 / 36,071 = 51.0%，剩余 17,681。
+- content_docs=152,892（23:56 为 152,427，10 min +465）；object_docs=38,486 不变。
+- generations：object 18,467 / content 18,373。
+
+### 53.2 分类型速度（00:01）
+
+| 窗口 | 总速率 | video | video 单任务 | photo | photo 单任务 |
+|---|---|---|---|---|---|
+| 10 min | 14.68/min | 3.29/min | 18.2 s | 11.38/min | 5.3 s |
+| 20 min | 14.53/min | 3.14/min | 19.1 s | 11.38/min | 5.3 s |
+| 30 min | 13.94/min | 2.76/min | 21.7 s | 11.18/min | 5.4 s |
+| 60 min | 13.79/min | 2.71/min | 22.1 s | 11.08/min | 5.4 s |
+| 120 min | 13.92/min | 2.69/min | 22.3 s | 11.23/min | 5.3 s |
+
+- photo 稳定在 11.1-11.4/min（5.3 s/张）；video 随批次占比在 2.7-3.3/min 波动（18-22 s/个）。
+- Caption 落盘速率：10 min 3.90/min、30 min 2.97/min、120 min 2.72/min；累计 caption 4,157。caption 速率明显低于 photo 完成率，说明并非每张图片都会产生 caption，需在健康性审计中确认门控条件。
+
+### 53.3 VLM 单 slot 串行确认
+
+- llama-server 启动参数：-t 4 --threads-batch 4 -c 8192 -np 1 --threads-http 1 --ctx-checkpoints 0 --cache-ram 0。
+- /slots 仅返回 1 个 slot；60 s 采样 id_task 增量 662，busy 采样 7/13。
+- 结论：VLM 请求完全串行，16 个 in_flight 的 heavy 任务中同时只有一个在调用模型；photo 5.3 s/张基本等于单次 VLM 调用耗时，其余并发被序列化等待。
+- /metrics 返回 501 Not Implemented，该 llama.cpp 构建不支持 Prometheus 指标，只能通过 /slots 差分测量。
+
+### 53.4 I/O 归属
+
+- 探针 30.5 s：indexd Read 1.22 MB/s、Write 0.07 MB/s；llama-server Read/Write 均为 0（权重已在内存/缓存）。
+- 采样时 ffmpeg 子进程数为 0，说明视频帧解码在短时批量爆发完成，进程级 I/O 计数窗口难以捕获峰值。
+- 结论：indexd 进程自身 I/O 很低，大文件读取发生在 ffmpeg 子进程与 SMB 重定向器路径，后续需要按 ffmpeg 存在时段采样才能量化网络存储吞吐。
+- 数据源确认：Z: = \\192.168.2.100\storage（DriveType 4 / SMB，NTFS，15.9 TB 总量，剩 2.1 TB）；W: = \\192.168.2.29\share。video 单任务 22 s 与网络随机读特性一致。
+
+### 53.5 资源与健康（00:03）
+
+- CPU 最近 10 min：合计 290.8%（2.91 核）；llama-server 235.6%（峰值 267.1%）；indexd 55.2%（峰值 73.1%）；GUI / queryd / searchd 均约 0%。
+- 内存：llama-server WS 871 / Private 1,303 MiB；indexd WS 848 / Private 1,264 MiB；queryd WS 167 / Private 468 MiB；GUI WS 194 / Private 182 MiB；searchd 约 6 MiB。
+- D 盘剩余 66.02 GiB；parse_failures=0；extract_errors_session=0；heavy_dropped_oldest=0；deferred/abandoned/failed 均为 0。
+- 运行时长 16 h 57 min，无重启、无崩溃；queryd panic 累计仍为 118，无新增。
+
+### 53.6 ETA
+
+- 剩余 17,681；按当前 video 占比约 25% 估算，photo 约 13,300、video 约 4,400。
+- photo 侧约 20 h，video 侧约 27 h，混合后预计 24-29 h 完成。
