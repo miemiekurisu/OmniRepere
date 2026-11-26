@@ -1193,3 +1193,35 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 - 内存：llama-server WS 911 MB / Private 1,364 MB；indexd WS 892 MB / Private 1,334 MB；queryd Private 490 MB。
 - D 盘剩余 66.06 GiB；最近 15 min save metas 692 次（46.1/min）、merge 152 次（10.1/min），提交放大问题（KI-04）持续。
 - indexd 最近 15 min 新增 WARN/ERROR = 0；heavy 队列 16 并发保持满载，deferred/abandoned/failed = 0。
+---
+
+## 49. 23:21 检查点：13.8/min，caption 侧车格式复核无误
+
+### 49.1 索引推进
+
+| 时间 | heavy backlog | heavy_done | content_docs |
+|---|---|---|---|
+| 23:11:16 | 18,374 | 17,697 | 148,560 |
+| 23:16:16 | 18,310 | 17,761 | 149,065（约） |
+| 23:21:17 | 18,236 | 17,835 | 149,577 |
+
+- 23:11 到 23:21 完成 138 / 10 min = 13.78/min；20 min 13.67、30 min 13.57、60 min 13.94 /min。
+- backlog 18,236；完成率 17,835 / 36,071 = 49.4%；按 13.6/min 约 22.3 h 剩余。
+
+### 49.2 分类型（caption 侧车代理）
+
+- 最近 10 min：video 2.80/min（约 21.5 s/个），photo 10.98/min（约 5.5 s/张）。
+- 60 min 口径：video 2.74/min、photo 11.19/min；分类型速率稳定，波动来自视频占比而非引擎退化。
+
+### 49.3 caption 侧车完整性复核（纠正此前格式记录）
+
+- 实际格式为：u32 块数 + 每块 8 字节头部（两段 f32/保留字段）+ u16 文本长度 + UTF-8 文本，并非此前记录的 u32 长度。
+- 对最近 200 个 caption 文件解析：439 个块，空块 0、截断 0、尾部残留 0；每文件块数 1-8，文本长度 12-249 字节（中位 105）。
+- 结论：VLM caption 写入无损坏，块数 >1 对应视频多关键帧段落。
+
+### 49.4 资源与健康
+
+- CPU 最近 10 min：合计 290.9%（2.91 核），llama-server 237.2%（峰值 251.6%）、indexd 53.7%（峰值 64.2%）。
+- 内存：llama-server WS 910 MB / Private 1,363 MB；indexd WS 883 MB / Private 1,323 MB；queryd Private 490 MB。
+- D 盘剩余 66.06 GiB；最近 15 min save metas 724 次（48.3/min）、merge 158 次（10.5/min），KI-04 提交放大未收敛。
+- indexd 最近 15 min 新增 WARN/ERROR = 0；heavy deferred/abandoned/failed = 0。
