@@ -6077,3 +6077,40 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 **验收**：同等任务量下提交次数降低 3-10 倍；indexd CPU 与磁盘写放大下降；索引结果、可恢复性与现有 contract test 全部保持通过；重索引对比基线（本次 staging 索引）速度不下降。
 
 ---
+---
+
+## KI-2026-11-26-05 personal-indexd Private 内存缓慢线性上升（P3，观察项）
+
+**发现**：2026-11-26 23:24 CST，staging 压测实例（连续运行 16 h 以上，无重启）。
+
+**现象**：`_tmp/monitor/watch.csv` 934 个采样（07:42-23:24）按小时平均的 personal-indexd Private：
+
+| 小时 | Private 均值 |
+|---|---|
+| 07 | 1,076 MB |
+| 08 | 1,131 MB |
+| 09 | 1,157 MB |
+| 10 | 1,169 MB |
+| 12 | 1,183 MB |
+| 14 | 1,205 MB |
+| 16 | 1,220 MB |
+| 18 | 1,232 MB |
+| 20 | 1,248 MB |
+| 22 | 1,261 MB |
+| 23 | 1,270 MB |
+
+- 08 时后稳定在约 +9-12 MB/h，斜率逐小时略降；07→08 的 +55 MB 属启动预热，不计入趋势。
+- 同期 llama-server Private 全程 1,295-1,304 MB，几乎不动；Working Set 的 748-1,348 MB 波动属 Windows 修剪，不代表真实占用。
+
+**影响**：按当前斜率 24 h 约 +220 MB，暂不构成 OOM 风险，但与"低资源常驻"目标相悖；若斜率不随时间衰减，长跑数日会累积。方向与索引段数量增长一致（KI-2026-11-26-04），倾向为段元数据/索引缓存增长，尚未定性为泄漏。
+
+**修复/验证方向**：
+
+1. 索引结束（heavy backlog=0）后观察 60 min：若 Private 不回落且继续增长，定性为泄漏。
+2. 对照段数量与 `segment_metadata` 内存；确认 tantivy reader/writer 缓存是否按 bytes 有硬上限（AGENTS.md §37 要求缓存必须声明 max bytes）。
+3. 若为缓存增长，改为按 bytes 上限 + LRU；若为段元数据，随 compaction 收敛。
+4. 补一个长跑内存回归测试：固定任务流 2 h，Private 斜率 < 5 MB/h 或呈平台期。
+
+**验收**：空闲 60 min 后 Private 稳定或回落；24 h 长跑斜率 < 5 MB/h；无 OOM、无强制 GC 抖动。
+
+---
