@@ -695,3 +695,94 @@ CPU 与内存均处于设计预算内（3.1–3.2 核、3.1 GB 私有内存）�
 - 整体资源处于设计预算内：**3.2 核（20%）、3.25 GB private、792 MB data**，13 h 58 min 无崩溃。
 - VLM 占 81% CPU，是 heavy 剩余 20,224 个任务的主要耗时；这为 Q4/336px 轻量化实验提供了直接基线（10.15 核秒/任务）。
 - 待跟踪项：indexd private 在批量提交窗口 +60 MB 是否回落；stderr 日志无轮转；queryd CLIP 文本塔 P0（方案待批准）。
+
+
+---
+
+## 37. 重任务分类型测速（截至 2026-11-26 21:41 CST，运行 14 h 35 min）
+
+**触发背景**：用户提问「重任务现在有哪些？每种平均速度多少」。本节给出重任务分类、实测速率、间接测量方法与口径缺口，供人工审查。
+
+### 37.1 重任务只有两类
+
+| HeavyKind | `as_str` | 触发对象 | 执行路径 |
+|---|---|---|---|
+| `PhotoAnalyze` | `photo` | 图片（jpg/png/heic/tiff…） | `force_rescan()`：**整条 light+heavy 流水线重跑**（OCR → PicoDet → CLIP → VLM caption）；`indexer.rs:6215` |
+| `VideoAnalyze` | `video` | 视频（mp4/mkv/avi/mov…） | `video_heavy_rescan()`：关键帧-only 更新器；**不重跑字幕/ASR**，不需要 live plane；`indexer.rs:6240` |
+
+- OCR、PicoDet、CLIP、VLM、ASR **都不是独立 heavy kind**：前四者内联在 `PhotoAnalyze` 的 fan-out 中；ASR 属于 light pass，video heavy 从不重跑它。
+- `HeavyKind` 定义：`crates/ps-engine/src/heavy.rs:36-51`；调度批大小 `HEAVY_BATCH = 16`（`crates/ps-engine/src/lib.rs:58`）。
+- 视频关键帧上限：8 个关键帧 / 视觉块 64 段（`VIDEO_VISUAL_SEGS_MAX`，`indexer.rs:265`）；pHash 近重复门限 `KEYFRAME_CAPTION_MIN_HAMMING = 8`（`indexer.rs:281`），用于跳过同一镜头的重复帧。
+
+### 37.2 整体完成率（photo + video 合计，`heavy_done`）
+
+数据源：`_tmp/monitor/index.csv`（每 5 min 采样），末行 21:41:04：`heavy=19645 heavy_in_flight=16 heavy_done=16426`。
+
+| 窗口 | 完成数 | 实测跨度 | 速率 |
+|---|---|---|---|
+| 30 min | 449 | 30.1 min | 14.9/min |
+| 60 min | 935 | 60.1 min | 15.5/min |
+| 90 min | 1383 | 90.2 min | 15.3/min |
+| 180 min | 2932 | 180.3 min | 16.3/min |
+| 360 min | 6202 | 360.7 min | 17.2/min |
+| 720 min | 12547 | 723.0 min | 17.4/min |
+
+- 结论：混合吞吐稳定在 **15.0–15.5/min（近期）**，全周期均值 **17.4/min**；越早越快是因为 backlog 中 photo 比例与缓存命中不同，且 GUI 交互开始后（20:07 起）速率下探约 10%–15%。
+
+### 37.3 分类型速率（间接测量，方法与证据）
+
+`heavy_done` 是两类合计（`HEAVY_DONE_KIND_PHOTO` + `HEAVY_DONE_KIND_VIDEO`，`state.rs:702-703`），**没有 per-kind 计数器**，因此分类型速率采用两条独立证据链：
+
+**Video 侧（直接代理指标）**：`store_caption_block` 只在 `video_heavy_rescan` 内调用（`indexer.rs:2708`，写入"video visual block"提交之后），每次视频 heavy 都写一个 caption 侧车文件；photo 不写 caption 侧车。
+
+- 目录：`_tmp/staging/OmniRepere/Release/data/captions`，当前 **3759 个文件，0 个空块、0 个损坏块**（按 `captions.rs` 的 u32 count + row 格式解析）。
+- 每个视频 caption 行数：mean **2.23**、median **2**、max **9**；分布 `1→868, 2→1848, 3→785, 4→119, 5→38, 8→98, 6/7/9→各1`。8 行档来自 pHash 门限未折叠的镜头切换视频。
+- 近 60 min 新增 **197 个 caption 文件**（21:41 采样），rate = **3.28/min**。
+
+| 窗口 | caption 新增 | video 速率 | 推导 photo 速率（混合 − video） |
+|---|---|---|---|
+| 30 min | 87 | 2.90/min | 12.0/min |
+| 60 min | 194 | 3.23/min | 12.3/min |
+| 90 min | 285 | 3.17/min | 12.1/min |
+| 180 min | 611 | 3.39/min | 12.9/min |
+| 360 min | 1296 | 3.60/min | 13.6/min |
+
+**误差说明**：caption 写入发生在 `finish_heavy_job` 之前，因此 caption 计数相对 `heavy_done` 略超前，最多 1 个批次（16 个任务）≈ 1 分钟窗口误差，不影响量级结论。
+
+### 37.4 单任务平均耗时（wall-clock，含排队与 plane 持有）
+
+| 类型 | 速率 | 平均单任务耗时 | 说明 |
+|---|---|---|---|
+| `PhotoAnalyze` | ≈12.1–12.3/min | ≈ **4.9 s/张** | 含 1 次解码 + OCR + PicoDet + CLIP + VLM caption；VLM 单张 2.2–2.8 s 是主要项（§36：10.15 核秒/任务） |
+| `VideoAnalyze` | ≈3.2/min | ≈ **18.8 s/个** | ffmpeg 关键帧抽取（含 I/O）+ pHash + 每视频约 2.2 个关键帧过 PicoDet+VLM；8 帧为硬上限 |
+
+- video 的 wall-clock 明显高于 photo，但每个视频只付一次容器解析 + 关键帧抽取，且 pHash 门限把同镜头帧折叠到 1–2 帧，因此”每秒有效推理帧数”并不低于 photo。
+- 视频速率受 I/O 影响更大（`Z:` 盘为外部/网络式挂载，`os.walk` 36k 文件耗时约 100 s，说明随机路径遍历本身慢）。
+
+### 37.5 分母与守恒交叉验证（21:41 实测文件盘点）
+
+| 根目录 | video | image | doc | other |
+|---|---|---|---|---|
+| `W:\downloads\complete\other` | 759 | 1434 | 64 | 55 |
+| `Z:\Library\电影\Other` | 7494 | 26885 | 934 | 1248 |
+| **合计** | **8253** | **28319** | 998 | 1303 |
+
+- heavy 分母 ≈ image + video = **36,572**；已完成 16,426 → **44.9%**。
+- 结构占比：video **22.6%**、photo **77.4%**，与速率推导（3.2 / 15.4 ≈ 20.8% video）一致，交叉验证通过。
+- 剩余 19,645 个（`heavy=19645`，含 16 个 in-flight）：
+  - photo ≈ 15,200 → /12.2 ≈ 20.8 h；
+  - video ≈ 4,450 → /3.2 ≈ 23.2 h；
+  - 同一 worker 池串行消费，整体 **≈ 19,645 / 15.4 ≈ 21.3 h**，与 20–22 h 的既有 ETA 一致。
+
+### 37.6 测量口径声明（必须与报告一起审查）
+
+1. **`PS_INDEX_TIMING` 探针本次未启用**：启动时未设置该环境变量，5 个日志文件（`indexd.log`、`indexd.log.1`、`personal-indexd.stderr.log`、`queryd.log`、`personal-queryd.stderr.log`）中 `ps_index_timing` / `heavy.photo` / `heavy.video` 行数均为 **0**。探针代码存在（`indexer.rs:6195-6210`），启用后每任务落一行 tracing（含 object_id / root_id / 微秒耗时），可直接聚合出直方图。
+2. 本节分类型速率是**间接测量**（caption 侧车代理 video；混合减 video 得 photo），不是逐任务直方图。
+3. `ps index-status` 只暴露聚合 `heavy_done`；单对象可用 `ps object <root> <object_id>` 查 `done_photo/done_video`，但 object_id 是哈希 ID（文件名 hex 解码），不是顺序整数。
+4. `heavy` backlog 是**移动分母**（新发现文件与完成同时发生），UI 若用 `heavy_done/heavy` 显示百分比会漂移；已登记 KI-2026-11-26-03。
+
+### 37.7 观测缺口（已登记 KNOWN_ISSUES）
+
+- **KI-2026-11-26-02**：heavy 无 per-kind 完成计数与耗时直方图，分类型速度只能间接测量（P2）。
+- **KI-2026-11-26-03**：heavy backlog 为移动分母，设置页进度口径需区分"已发现总数"与"当前排队深度"（P2，与 KI-2026-11-01-01/02 同源）。
+- caption 侧车只在 video 路径写入，可作 video 完成代理指标——这是**诊断知识**，不是 bug，已记录于本节 37.3。

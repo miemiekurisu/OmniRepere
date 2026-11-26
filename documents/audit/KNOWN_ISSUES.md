@@ -6025,3 +6025,35 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 **代码参考**：`crates/ps-model/src/clip.rs:212`、`:262`、`crates/ps-model/src/catalog.rs:327`/`:342`；UAT 报告 `documents/UAT/2026-11-26/UAT_LIVE_MONITOR_2026-11-26.md` §33。
 
 ---
+
+## KI-2026-11-26-02 heavy 缺少分类型完成计数与耗时直方图（P2）
+
+**发现**：2026-11-26 21:41 CST，staging 压测实例（HEAD `cc84a4a`）。
+
+**现象**：`ps index-status` 只暴露聚合 `heavy_done`（`HEAVY_DONE_KIND_PHOTO` + `HEAVY_DONE_KIND_VIDEO` 之和），没有任何 per-kind 完成数、排队深度、单任务耗时的可观测指标；日志中 `PS_INDEX_TIMING` 未启用（0 行），因此 photo/video 的平均速度只能靠 caption 侧车 mtime 间接推导（见 UAT §37.3）。
+
+**影响**：无法直接回答"每类任务速度多少"，也无法在索引过程中定位是 photo 还是 video 拖慢进度；性能回归缺少分类型基线。
+
+**修复方向**：
+
+1. 在 index-status 增加 `heavy_done_photo` / `heavy_done_video`、`heavy_pending_photo` / `heavy_pending_video`（来自已有 state 键，`state.rs:702-703`）。
+2. 默认开启轻量直方图：每类任务耗时分桶计数（如 0.5s/1s/2s/5s/10s/30s/60s+），bounded 固定数组，无需日志。
+3. 可选 `PS_INDEX_TIMING=1` 时落 `target=ps_index_timing` tracing 行（探针已存在，`indexer.rs:6195-6210`）。
+
+**验收**：新增字段有单测（0/最大桶/溢出钳制）；索引跑 100 个任务后两类计数与直方图单调一致；`index-status` 输出向后兼容。
+
+---
+
+## KI-2026-11-26-03 heavy backlog 是移动分母，进度口径会漂移（P2）
+
+**发现**：2026-11-26 21:41 CST，staging 压测实例。
+
+**现象**：`heavy` 值随新文件发现与完成同时变化（07:42 为 34,295，21:41 为 19,645），但 census 总量约 36,572（image 28,319 + video 8,253）。若设置页以 `heavy_done / heavy` 显示百分比，分母变化会导致"进度倒退"或"提前 100%"。
+
+**影响**：与 KI-2026-11-01-01（进度混用普查分母与 heavy 深度）、KI-2026-11-01-02（深度截断）同源；用户已多次反馈进度显示不可信，本次明确记录 heavy 侧的移动分母属性。
+
+**修复方向**：进度模型改为"已发现总量（census settled 后固定）+ 已完成 + 当前排队 + in-flight"，并明确标注 heavy 百分比只在该 census 版本内有效；或在 UI 中展示"已完成 16,426 / 已发现媒体 36,572（44.9%）"而非 backlog 百分比。
+
+**验收**：UI 数字与 `index-status` 一致；新增目录或 census 重算后分母变化有提示；不出现 100% 后继续增长。
+
+---
