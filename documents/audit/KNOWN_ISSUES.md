@@ -6114,3 +6114,23 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 **验收**：空闲 60 min 后 Private 稳定或回落；24 h 长跑斜率 < 5 MB/h；无 OOM、无强制 GC 抖动。
 
 ---
+## KI-2026-11-27-01 heavy 流水线单线程串行，VLM 仅 56% 忙，索引吞吐被锁在约 11 张/min（P2，待决策）
+
+**首次观测**：2026-11-27 00:11 CST，staging 压测实例（PID 21916 / llama-server 4004）。
+
+**证据**：
+
+- `crates/ps-engine/src/lib.rs:4410` 只 spawn 一个 `ps-heavy-worker` 线程；`crates/ps-engine/src/heavy.rs:526-536` 在批次内 `for job in jobs.jobs() { sink.apply(job, plane) }` 顺序执行，`HEAVY_BATCH = 16` 仅摊薄会话打开成本，不提供并发。
+- 120 s /slots 轮询：完成 31 个 VLM 请求（15.5/min），占用区间 median 2.2 s、p90 2.5 s、max 3.5 s，slot 忙碌比 56%。
+- 同期总 CPU 2.91 核 / 16 逻辑核（llama 235.6%、indexd 55.2%），算力余量充足。
+- photo 墙钟 5.4-6.1 s ≈ VLM 等待 2.2 s + OCR/PicoDet/CLIP/解码/提交约 2.5-3 s + SMB 读等待；单线程吞吐 60/5.5 ≈ 10.9/min，与实测 9.9-11.4/min 一致。
+
+**影响**：剩余 17.5k heavy 需 24-29 h；即便模型与算力空转，吞吐也无法提升。这不是故障，而是当前"低资源常驻"取向下的设计结果。
+
+**可选方案（均未实施，等用户决策）**：
+
+1. 流水化：单个 worker 内让 VLM 等待与下一张的解码/OCR/CLIP 重叠，预计 1.5-1.7x，内存不增。
+2. 双 slot（`-np 2`）+ ≥2 个 heavy worker，需 OCR/CLIP 会话各自独立避免 mutex 串行，预计 2-3x，内存 +0.3-0.6 GiB、CPU 上升。
+3. 保持现状，仅补充分类型耗时直方图（与 KI-2026-11-26-02 合并）。
+
+**验收**：任一方案实施后，需给出 photo/video 单任务墙钟、VLM busy ratio、CPU 核数、Private 增量四项前后对照，且不破坏 bounded 资源约束。

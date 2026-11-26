@@ -1409,4 +1409,42 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 ### 53.6 ETA
 
 - 剩余 17,681；按当前 video 占比约 25% 估算，photo 约 13,300、video 约 4,400。
-- photo 侧约 20 h，video 侧约 27 h，混合后预计 24-29 h 完成。
+- photo 侧约 20 h，video 侧约 27 h，混合后预计 24-29 h 完成。## 54. 00:11 检查点：caption 计量口径更正 + heavy 瓶颈根因定位（单 worker 串行）
+
+### 54.1 对 §53.2 caption 速率的更正
+
+- §53.2 的 "caption 速率 2.7-3.9/min" 实际统计的是 caption sidecar 分片文件数，不是 caption 条数，且该 sidecar 只由 VideoAnalyze 写入：照片 caption 走内容索引 segment（index-only body），不落 sidecar。
+- 正确口径（00:12 解析全部 .bin，按 captions.rs 编解码格式）：4,169 个块（=4,169 个视频）、9,306 条 caption、平均 2.23 条/视频、坏块 0。
+- 行数分布：1 条 965、2 条 2,041、3 条 874、4 条 135、5 条 44、8 条 106、其余（6/7/9）4 个。
+- 结论：keyframe 采样上限 8 帧，pHASH 门限 8 把静止镜头折叠掉，平均只保留 2.23 个可描述场景，符合 KeyframeCaptionGate 设计，不是丢帧故障。
+- 视频 caption 写入速率与视频完成速率一致（近 10 min：32 块 / 81 条，视频 3.00/min），说明每个完成的视频都正常落了 caption。
+
+### 54.2 VLM slot 实测（120 s，0.2 s 轮询 /slots）
+
+- 完成 31 个请求 / 120 s = 15.5 请求/min；占用区间 median 2.2 s、p90 2.5 s、max 3.5 s。
+- slot 忙碌比 56%，空闲 44%。
+- 推论：VLM 不是当前吞吐瓶颈；单次调用远低于此前按 photo 总时延估算的 5.3 s。
+
+### 54.3 吞吐瓶颈根因：heavy 执行器只有 1 个线程
+
+- crates/ps-engine/src/lib.rs:4410 只 spawn 一个 `ps-heavy-worker`；heavy.rs:526-536 在批次内 `for job in jobs.jobs() { sink.apply(job, plane) }` 顺序执行。
+- `HEAVY_BATCH = 16` 只摊薄会话打开成本，不提供并发；in_flight=16 表示"已交给该线程的 16 个任务"，不是 16 路并行。
+- 实测算术自洽：photo 墙钟 5.4-6.1 s ≈ VLM 等待 2.2 s + OCR/PicoDet/CLIP/解码/提交约 2.5-3 s + SMB 读等待；单线程吞吐 60/5.5 ≈ 10.9/min，与观测 9.9-11.4/min 一致。
+- 资源侧证据：总 CPU 2.91 核/16 逻辑核，indexd 仅 0.55 核，VLM 0.56×4 线程；算力与模型都还有大量余量，限制完全来自单线程串行 + 线程在 VLM 等待期间的阻塞。
+- 可行但需批准的优化路径（未实施）：
+  1. 流水化：在同一 worker 内让 OCR/CLIP/PicoDet 与 VLM 重叠（VLM 调用期间线程做下一张的解码与特征），理论约 1.5-1.7x。
+  2. `-np 2` 双 slot + ≥2 个 heavy worker（需 OCR/CLIP 会话各自独立，避免 mutex 串行），理论 2-3x，但内存与 CPU 会抬升，必须回到资源预算评估。
+  3. 保持现状：符合"低资源个人搜索引擎"定位，代价是剩余 17.5k 需 24-29 h。
+
+### 54.4 队列与速率（00:11）
+
+- heavy=17,552，heavy_done=18,519，完成率 51.3%，剩余 17,552；in_flight=16，pending=0。
+- content_docs=153,519（00:01 为 152,892，10 min +627）；object_docs=38,486 不变。
+- 分类型：10 min 12.88/min（video 3.00/min 20.0 s、photo 9.88/min 6.1 s）；60 min 13.67/min（video 2.76/min 21.7 s、photo 10.91/min 5.5 s）；120 min 13.87/min。
+- 近 10 min photo 单张 6.1 s 略高于 60 min 均值 5.5 s，属批次噪声，无退化趋势。
+
+### 54.5 资源与健康（00:11）
+
+- indexd WS 853 / Private 1,268 MiB（KI-05 斜率维持约 10 MB/h）；queryd Private 468 MiB；searchd 2 MiB。
+- D 盘剩余 66.01 GiB；parse_failures=0；extract_errors_session=0；heavy_dropped_oldest=0；saturated=false。
+- 日志：本窗口无新增 WARN/ERROR；queryd panic 累计 118 无新增；无重启、无崩溃。
