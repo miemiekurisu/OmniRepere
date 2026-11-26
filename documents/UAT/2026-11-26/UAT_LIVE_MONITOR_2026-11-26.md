@@ -786,3 +786,62 @@ CPU 与内存均处于设计预算内（3.1–3.2 核、3.1 GB 私有内存）�
 - **KI-2026-11-26-02**：heavy 无 per-kind 完成计数与耗时直方图，分类型速度只能间接测量（P2）。
 - **KI-2026-11-26-03**：heavy backlog 为移动分母，设置页进度口径需区分"已发现总数"与"当前排队深度"（P2，与 KI-2026-11-01-01/02 同源）。
 - caption 侧车只在 video 路径写入，可作 video 完成代理指标——这是**诊断知识**，不是 bug，已记录于本节 37.3。
+
+
+---
+
+## 38. 21:50 检查点（14 h 44 min：瞬时 3.07 核、45.1%、错误零新增）
+
+### 38.1 索引状态（21:46:04 采样）
+
+```
+index paused=false object_docs=38486 content_docs=140415 pending=0
+heavy=19571 heavy_in_flight=16 heavy_saturated=false heavy_done=16500
+heavy_enabled=true census_settled=true parse_failures=0
+extract_errors_session=0 heavy_dropped_oldest=0
+sample_backfill=done heavy_backfill=done
+```
+
+- heavy 已完成 16,500 / 媒体总量 36,572 = **45.1%**；剩余 ≈ 19,571，按 15.4/min ≈ **21.1 h**。
+- 近 5 min（21:41→21:46）完成 74 个 = **14.8/min**；30 min 14.9/min；60 min 15.5/min，速率稳定。
+- generations：object 16,577、content 16,483，持续递增但无异常跳变。
+
+### 38.2 瞬时 CPU（20.6 s 增量实测，非累计均值）
+
+| 进程 | 核占用 | 占 16 逻辑核 |
+|---|---|---|
+| llama-server | 2.60 | 16.3% |
+| personal-indexd | 0.47 | 2.9% |
+| OmniRepere（GUI） | 0.00 | 0% |
+| personal-queryd | 0.00 | 0% |
+| **合计** | **3.07** | **19.2%** |
+
+- 近 60 min 均值：llama-server 252.4%（2.52 核）、indexd 54.2%（0.54 核）、GUI 0.3%、queryd 0.1%。
+- 结构解释：indexd 只做解码/提交（0.47 核），CPU 主体是 llama-server 的关键帧 VLM 推理（2.60 核），与 §36 的 81% VLM 占比一致。
+
+### 38.3 内存与磁盘
+
+| 进程 | Working Set | Private |
+|---|---|---|
+| llama-server | 871 MB | 1,304 MB |
+| personal-indexd | 784 MB | 1,244 MB |
+| personal-queryd | 167 MB | 468 MB |
+| OmniRepere（GUI） | 194 MB | 182 MB |
+| personal-searchd | 6 MB | 2 MB |
+| **合计** | **≈ 2.02 GB** | **≈ 3.20 GB** |
+
+- `data\` 合计 **769.4 MB**：previews 256.0、content-index 213.1、object-index 117.5、engine-state 40.0、textstore 32.4、logs 28.9、covers 22.7、segments 5.1、dup-plane 2.0 MB。
+- D 盘剩余 **66.16 GiB**（71.03 GB 十进制），与 §36 的 66.43 GiB 相比仅 -0.27 GiB/45 min，符合预览/索引增量写入速率。
+
+### 38.4 错误与健康
+
+- indexd：ERROR **0**、panic **0**；WARN 累计 **17**（全部在已轮转 `indexd.log.1`，无新增）；`parse_failures=0`、`extract_errors_session=0`、`heavy_dropped_oldest=0`。
+- queryd：`text_embeds` panic 累计 **118 次**（KI-2026-11-26-01，P0），stderr 最后写入在 21:15 前后，**近 35 min 无新增**（用户已停止查询）；CPU 0%、无监听端口（IPC 走命名管道）。
+- llama-server：`GET http://127.0.0.1:54572/health` → `{"status":"ok"}`；端口为每次 heavy 任务动态分配（当前 54572），不是固定端口。
+- 进程重启/崩溃：**0**（4 个 PID 自 07:06 启动后未变）。
+
+### 38.5 结论
+
+- 当前负载 3.07 核（19.2%）、私有内存 3.20 GB、data 769 MB，全部处于设计预算内；14 h 44 min 无崩溃、无索引错误。
+- 重索引仍在健康推进（15/min 量级），按当前速率预计仍需约 21 h；期间 GUI/queryd 空闲时几乎不占 CPU，符合"后台可被前台抢占"的设计目标。
+- 唯一未闭环问题是 KI-2026-11-26-01（查询侧 CLIP 文本塔），仅影响查询语义召回，与索引无关。
