@@ -1167,3 +1167,29 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 - 内存：llama-server WS 908 MB / Private 1,361 MB；indexd WS 878 MB / Private 1,322 MB；queryd Private 490 MB。
 - D 盘剩余 66.06 GiB；llama `/health` = ok。
 - indexd 最近 15 min 新增 WARN/ERROR 均为 0；queryd panic 累计 118 无新增。
+---
+
+## 48. 23:11 检查点：速率稳定 13.5/min，CPU 回落至 2.70 核
+
+### 48.1 索引推进
+
+| 时间 | heavy backlog | heavy_done | content_docs |
+|---|---|---|---|
+| 23:01:14 | 18,511 | 17,561 | 147,688 |
+| 23:06:15 | 18,442 | 17,630 | 148,133（约） |
+| 23:11:16 | 18,374 | 17,697 | 148,560 |
+
+- 23:01 到 23:11 完成 136 / 10 min = 13.55/min；20 min 13.47、30 min 13.47、60 min 14.07 /min。
+- backlog 18,374；完成率 17,697 / 36,071 = 49.1%；按 13.5/min 约 22.7 h 剩余。
+
+### 48.2 分类型（caption 侧车代理）
+
+- 最近 10 min：video 2.69/min（约 22.3 s/个），photo 10.86/min（约 5.5 s/张）。
+- caption 累计 4,012；60 min 口径 video 2.64/min、photo 11.42/min，与近期检查点一致。
+
+### 48.3 资源与健康
+
+- CPU 最近 10 min：合计 270.4%（2.70 核），llama-server 221.2%（峰值 250.5%）、indexd 49.2%（峰值 62.5%）。
+- 内存：llama-server WS 911 MB / Private 1,364 MB；indexd WS 892 MB / Private 1,334 MB；queryd Private 490 MB。
+- D 盘剩余 66.06 GiB；最近 15 min save metas 692 次（46.1/min）、merge 152 次（10.1/min），提交放大问题（KI-04）持续。
+- indexd 最近 15 min 新增 WARN/ERROR = 0；heavy 队列 16 并发保持满载，deferred/abandoned/failed = 0。
