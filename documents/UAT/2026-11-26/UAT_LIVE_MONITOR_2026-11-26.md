@@ -1098,3 +1098,40 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 - 内存：llama 870 / 1,302 MB，indexd 804 / 1,248 MB，均平稳。
 - 日志：indexd WARN 17（旧会话）、ERROR 0、panic 0；queryd panic 118 无新增；heavy deferred/abandoned/failed = 0。
 - D 盘剩余 66.12 GiB。完成率 17,217 / 36,572 = 47.1%，剩余约 21.8 h。
+---
+
+## 46. 22:51 检查点：重任务分类型速率确认，photo 约 5.6 s/张、video 约 22 s/个
+
+### 46.1 索引推进
+
+| 时间 | heavy backlog | heavy_done | content_docs |
+|---|---|---|---|
+| 22:41:12 | 18,779 | 17,292 | 145,748 |
+| 22:46:12 | 18,716 | 17,355 | 146,166 |
+| 22:51:13 | 18,644 | 17,427 | 146,689 |
+
+- 22:41 到 22:51 完成 135 / 10 min = 13.48/min；20 min 14.26、30 min 14.30、60 min 14.24 /min。
+- backlog 18,644；完成率 17,427 / 36,071 = 48.3%；按 14.3/min 约 21.7 h 剩余。
+- 会话总平均（07:42 起 15.14 h）：17.22/min，前期普查/预热段拉高均值，不代表当前稳态。
+
+### 46.2 重任务类型与分类型速率（caption 侧车代理，误差上限 1 批 16 个）
+
+| HeavyKind | 对象 | 执行内容 | 最近 10 min | 最近 60 min | 单对象均时 |
+|---|---|---|---|---|---|
+| PhotoAnalyze | 图片 | force_rescan：解码→OCR→PicoDet→CLIP→VLM caption | 10.78/min | 11.46/min | 约 5.2-5.6 s |
+| VideoAnalyze | 视频 | ffmpeg 抽帧 ≤8 → pHash 折叠（门限 8）→ 每帧 PicoDet+VLM | 2.70/min | 2.78/min | 约 22 s |
+| 合计 | | | 13.48/min | 14.24/min | |
+
+- caption 侧车文件累计 3,965，本次会话新增 3,340；video 完成量约占 heavy 完成量的 21.4%。
+- OCR、PicoDet、CLIP、VLM 是上述两类任务内部的流水阶段，不是独立 heavy kind；ASR 属 light pass，video heavy 不重跑 ASR。
+
+### 46.3 资源
+
+- CPU 最近 10 min：合计 289.8%（2.90 核），其中 llama-server 236.1%、personal-indexd 53.6%。
+- 内存（22:51 快照）：llama-server WS 912 MB / Private 1,364 MB；personal-indexd WS 881 MB / Private 1,327 MB；queryd Private 490 MB；GUI Private 191 MB。
+- D 盘剩余 66.07 GiB，10 min 内基本持平（索引写入与压缩回收抵消）。
+
+### 46.4 错误与健康
+
+- indexd：ERROR 0、WARN 17（均为 11-24/11-25 旧会话）、panic 0；heavy deferred/abandoned/failed = 0。
+- llama-server /health = ok；queryd panic 累计 118，21:15:57 后无新增。
