@@ -949,3 +949,52 @@ D 盘剩余 66.15 GiB，无变化。无新增 ERROR / panic；heavy_dropped_olde
 backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21.6 h；video 约 4,400 / 3.3 ≈ 22.2 h；共用 16 并发池串行消费，整体 **≈ 19,285 / 14.4 ≈ 22.3 h**。
 
 口径缺口不变：heavy_done 无 per-kind 计数（KI-2026-11-26-02），分母随重扫滚动（KI-2026-11-26-03），PS_INDEX_TIMING 未启用，分类型速率为代理测量。
+
+---
+
+## 41. 22:11 健康巡检与 CPU 时序全量分析（运行 15 h 05 min）
+
+### 41.1 进程与吞吐
+
+| 项 | 值 |
+|---|---|
+| PID | indexd 21916 / llama 4004 / GUI 14428 / queryd 25632 / searchd 4312 |
+| 存活 | 全部存活，无重启、无崩溃 |
+| `heavy_done` | 16,786（22:06）→ 45.9% |
+| `pending` / `in_flight` | 0 / 16（恒定） |
+| indexd 累计 CPU | 32,400 s（15 h 内均值 ≈0.60 核） |
+| llama 累计 CPU | 140,580 s（15 h 内均值 ≈2.59 核） |
+
+### 41.2 日志增量（22:11:04）
+
+| 日志 | 行数 | WARN | ERROR | panic | 变化 |
+|---|---|---|---|---|---|
+| indexd.log（14:41 轮转后新文件） | 66,814 | 0 | 0 | 0 | 无新增 |
+| personal-indexd.stderr.log | 146,658 | 17 | 0 | 0 | 无新增（17 条为 11-24/11-25 旧会话） |
+| personal-queryd.stderr.log | 578 | 143 | 0 | 118 | 无新增，最后写入 21:15:57（55 min 静默） |
+
+- 本轮 `deferred` / `abandoned` / `failed` / `oom` 关键词计数均为 0。
+- 唯一含 "error" 的行是 INFO：`photo decode declined by policy ... 10,378,760 pixels above policy`（08:45:33），属像素上限策略的正常拒绝，不是故障。
+- `heavy_dropped_oldest=0`、`parse_failures=0`、`extract_errors_session=0`。
+
+### 41.3 861 个 60 s 样本的 CPU 时序分析（07:42:55–22:11:08）
+
+| 指标 | 值 |
+|---|---|
+| 全进程合计均值 | 319.2%（≈3.19 核 / 16 逻辑核） |
+| llama-server 均值 | 258.6%（≈2.59 核，占 81%） |
+| 最大值 | 361.1%（≈3.61 核） |
+| 合计 <20% 的样本 | 1 个（13:50:10） |
+| llama <1% 的样本 | 2 个（07:42:55 首样本基线、13:50:10） |
+
+13:50:10 单点判定为采样伪影，不是停顿：该样本五个进程 CPU 全部为 0，但 WS 未变（llama 1054 MB、indexd 1199 MB），且 `heavy_done` 在 13:50→13:55 由 8,310 → 8,397（87 个/5 min）正常推进；13:51:10 立即恢复 255.3% + 61.3%。结论：14.5 h 内无真实空闲间隙、无阶段空白、无队列饥饿。
+
+### 41.4 磁盘与数据体积（22:11）
+
+- D 盘剩余 66.14 GiB（15 h 内 -18 MB 量级波动）。
+- `data\` 合计 778.5 MB：previews 256.0、content-index 218.2、object-index 118.8、engine-state 40.0、textstore 32.4、logs 29.3、covers 23.1、image-vectors.bin 25.4、vectors.bin 24.8、segments 5.2、dup-plane 2.0、concepts.sqlite 1.1、captions 1.0、timeline 0.2 MB。
+
+### 41.5 结论
+
+- 索引长跑健康：CPU 恒定约 3.2 核、无 ERROR/panic/队列丢弃、内存平稳、磁盘无异常增长。
+- 唯一异常是 queryd 的 118 次历史 panic（KI-2026-11-26-01），已 55 min 无新增，且不影响索引路径。
