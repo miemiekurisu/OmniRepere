@@ -6133,4 +6133,39 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 2. 双 slot（`-np 2`）+ ≥2 个 heavy worker，需 OCR/CLIP 会话各自独立避免 mutex 串行，预计 2-3x，内存 +0.3-0.6 GiB、CPU 上升。
 3. 保持现状，仅补充分类型耗时直方图（与 KI-2026-11-26-02 合并）。
 
-**验收**：任一方案实施后，需给出 photo/video 单任务墙钟、VLM busy ratio、CPU 核数、Private 增量四项前后对照，且不破坏 bounded 资源约束。
+**验收**：任一方案实施后，需给出 photo/video 单任务墙钟、VLM busy ratio、CPU 核数、Private 增量四项前后对照，且不破坏 bounded 资源约束。---
+## KI-2026-11-27-02 similar 组无树状展开、无右键多文件操作（P2，本轮修复）
+
+**发现**：2026-11-27 01:40 CST，staging 验收实例。
+
+**现象**：结果行存在两种组徽标：
+
+- duplicate（同内容重复）：带 chevron，可 hover 展开 / 点击 pin，子行可打开、预览、右键「删除当前文件」，父行右键有「多文件操作 → 删除其他重复 / 删除全部」。
+- similar（相似）：`另有 N 个相似版本` 为纯 TextBlock，无箭头、不可点击、无子行、无菜单项；`SearchHit.similar` 只有 u16 计数，`similarGroupToken/sample` 不存在。
+
+**影响**：用户能看到"有相似版本"却无法查看、无法对相似集合做操作，功能不闭环；与 duplicate 的交互模型不一致。
+
+**根因**：
+
+1. GUI 侧 `CopyGroup`/`RowSlot`/badge 渲染只覆盖 duplicate；`ApplyExpansionState` 只消费 `expansionCache`（duplicate token）。
+2. IPC 侧 `SearchHit.similar` 只有计数；`Request::SimilarTo{root_id,object_id,top_k}` 已存在，但 GUI 未调用 `SearchClient::FindSimilar`。
+3. `ps-engine::similar_to()` 在 `root_id==0` 时不做 root 解析（直接 `identity_get(state, 0, object_id)`），因此"跨 root 按 object 查相似"会返回空——GUI 无法用文档化的 root=0 形式。
+
+**语义约束（设计）**：duplicate 子行是同一 objectId 的不同路径；similar 子行是不同 objectId 的独立文件。
+
+**修复**：
+
+1. 引擎：`similar_to` 对 `root_id==0` 走 `live_root_ids()` 有界解析（照 `duplicates_of`），命中即停；无 simhash / 未命中返回 `(0, [])`。
+2. GUI：引入 `GroupKind{None,Duplicate,Similar}`，贯穿 `CopyGroup`/`RowSlot`/hover-pin/菜单；新增 `SimilarExpansionCache`（键 objectId+generation，4 组 × 128 成员上限）与 `RequestSimilarExpansion` worker（`FindSimilar(0, objectId, min(similar,128))`，generation=0 或空答案视为失败且不缓存）。
+3. 相似子行复用 `FindSimilar` 的 hit，但清空其 duplicates/similar/samples/token，避免递归徽标；父行定位统一改走 `rowSlots` + `OwningParentRowForSlot`（对 duplicate 亦更稳）。
+4. 菜单：父行「删除其他相似版本」/「删除全部（包括当前文件）」，子行「删除当前文件」；确认框标题「移到回收站（相似版本）」，正文逐条路径且明写「相似（非同一文件）」，仍走 4000 字符上限。
+5. 溢出行「另有 N 个相似版本」可点击，pin 并请求更大 top_k（上限 128，超出提示上限）。
+
+**不改承诺**：不改 index 结构，不需重索引；重启仅损失 session 计数与 ≤16 个 in-flight heavy 项的重跑（幂等）。
+
+**验收**：
+
+- 相似徽标可展开、pin、点击子行打开/预览/右键；父行多文件操作菜单结构与 duplicate 同构。
+- 相似批量删除逐条列路径并写「相似（非同一文件）」；回收站操作后可搜索验删。
+- root=0 的 FindSimilar 命中/未命中/无 simhash/top_k 边界单测通过。
+- 同一 objectId 不会同时出现 duplicate 与 similar 两套子行重复渲染。

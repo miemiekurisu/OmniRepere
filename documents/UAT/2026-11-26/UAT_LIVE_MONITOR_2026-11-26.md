@@ -1448,3 +1448,24 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 - indexd WS 853 / Private 1,268 MiB（KI-05 斜率维持约 10 MB/h）；queryd Private 468 MiB；searchd 2 MiB。
 - D 盘剩余 66.01 GiB；parse_failures=0；extract_errors_session=0；heavy_dropped_oldest=0；saturated=false。
 - 日志：本窗口无新增 WARN/ERROR；queryd panic 累计 118 无新增；无重启、无崩溃。
+## 55. 01:36 检查点：索引持续进行 + 相似组缺失定性
+
+### 55.1 索引（01:36:35，`_tmp/monitor/index.csv`）
+
+- object_docs=38,445（稳定）；content_docs=160,533（01:26 为 159,614，10 min +919）。
+- pending=0；heavy=16,404、heavy_in_flight=16、heavy_done=19,655；heavy_enabled=true；census_settled=true。
+- parse_failures=0、extract_errors_session=0、heavy_dropped_oldest=0、sample/heavy_backfill=done。
+- 两个 root：`W:\downloads\complete\other` 2,208 文件；`Z:\Library\电影\Other` 36,234 文件；skipped_total=240（roots may nest）。
+- 速率维持约 13-14/min，剩余 16.4k 对应约 19-20 h；无退化趋势。
+
+### 55.2 资源取向确认
+
+- 用户 01:40 明确："这不是瓶颈，这是特性"——桌面搜索引擎不应在 CPU/RAM 上给用户造成任何索引负担。
+- 因此 KI-2026-11-27-01（heavy 单线程串行、VLM 忙 56%）保留为**by design**记录，不实施双 slot / 双 worker 的激进方案；后续只做不增资源的分类型耗时直方图（KI-2026-11-26-02）。
+
+### 55.3 新问题：相似版本组没有树状展开（本轮待修复）
+
+- 现象：结果行只有 duplicate（同内容重复）徽标可展开；similar（相似）徽标 `另有 N 个相似版本` 为纯展示，无箭头、不可点击、无子行、无右键动作，与同内容重复组的行为不一致。
+- 结构原因：`SearchHit.similar` 只有 u16 计数，无 token/sample；`Request::SimilarTo` 存在但 GUI 未接入；`CopyGroup` 只承载 duplicate 的"同 objectId 多路径"子行。
+- 语义差异（必须区分）：duplicate 子行 = 同一 objectId 的不同路径；similar 子行 = `FindSimilar` 返回的**不同 objectId 的独立文件**。批量删除相似版本是破坏性操作，确认框必须逐条列路径并明写"相似（非同一文件）"。
+- 已记录为 KI-2026-11-27-02，本轮实现。

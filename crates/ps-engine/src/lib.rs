@@ -11393,14 +11393,33 @@ impl Engine {
         top_k: usize,
     ) -> Result<(u64, Vec<SearchHit>), String> {
         let top_k = top_k.clamp(1, 10_000);
-        let mine = identity::identity_get(self.state.as_ref(), root_id, object_id)
-            .map_err(|e| e.to_string())?;
-        let Some(mine_hash) = mine.and_then(|rec| rec.sim_hash) else {
+        // Object-only form (ADR-IPC-WIRE-003 / PR-2 family): the search wire
+        // carries no root id, so a caller that only saw a hit row knows just
+        // the object. `ObjectId` is derived from the physical path, so exactly
+        // one live root owns the row; the lookup below is bounded by the
+        // registered root count and ordered by root id. A root that does not
+        // own the object answers from an immediate key lookup, so only the
+        // owning root scans.
+        let roots = if root_id == 0 {
+            self.live_root_ids()
+        } else {
+            vec![root_id]
+        };
+        let mut resolved: Option<(u64, u64)> = None;
+        for root in roots {
+            let mine = identity::identity_get(self.state.as_ref(), root, object_id)
+                .map_err(|e| e.to_string())?;
+            if let Some(hash) = mine.and_then(|rec| rec.sim_hash) {
+                resolved = Some((root, hash));
+                break;
+            }
+        }
+        let Some((scan_root, mine_hash)) = resolved else {
             return Ok((0, Vec::new()));
         };
         let mut found: Vec<(u32, identity::IdentityRecord)> = Vec::new();
         let mut scan =
-            identity::IdentityScan::new(self.state.as_ref(), root_id, indexer::DIFF_CHUNK_ROWS);
+            identity::IdentityScan::new(self.state.as_ref(), scan_root, indexer::DIFF_CHUNK_ROWS);
         while found.len() < top_k {
             let Some((candidate, rec)) = scan.next_row().map_err(|e| e.to_string())? else {
                 break;
@@ -26063,6 +26082,52 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert!(empty.is_empty());
+    }
+
+    /// PR-2 family: `root_id == 0` means "the caller only knows the object".
+    /// The similar lookup must resolve the owning live root, keep scanning
+    /// bounded by the registered root count, and answer empty for an object
+    /// no live root owns instead of erroring.
+    #[test]
+    fn similar_endpoint_resolves_owning_root_from_object_only_form() {
+        const H: u64 = 0x0F0F_0F0F_F0F0_F0F0;
+        let engine = make_engine("similar-root-zero");
+        let first = register_source_root(&engine, "D:\\sim-first", "sim-first");
+        let second = register_source_root(&engine, "D:\\sim-second", "sim-second");
+        assert!(first != second);
+        // The row lives in the second root only: resolution must walk the
+        // ordered root list instead of stopping at the first miss.
+        put_simhash_row(&engine.state, second, 40, b"probe.txt", Some(H));
+        put_simhash_row(&engine.state, second, 41, b"twin.txt", Some(H));
+        put_simhash_row(&engine.state, second, 42, b"near.txt", Some(H ^ 0b1));
+
+        let (generation, hits) = engine
+            .similar_to(0, 40, 10)
+            .expect("object-only form resolves the owning root");
+        assert!(generation > 0, "a resolved scan must report a generation");
+        let mut names: Vec<String> = hits.iter().map(|hit| hit.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["near.txt".to_owned(), "twin.txt".to_owned()]);
+
+        // Explicit root still works and stays scoped to that root.
+        let (_, scoped) = engine
+            .similar_to(first, 40, 10)
+            .expect("an object the named root does not own answers empty");
+        assert!(scoped.is_empty());
+
+        // Unknown object: empty answer, not an error.
+        let (_, none) = engine
+            .similar_to(0, 9_999, 10)
+            .expect("unknown object answers empty");
+        assert!(none.is_empty());
+
+        // No registered root at all degrades to empty.
+        let bare = make_engine("similar-root-zero-no-roots");
+        put_simhash_row(&bare.state, 1, 1, b"probe.txt", Some(H));
+        let (_, none) = bare
+            .similar_to(0, 1, 10)
+            .expect("no live root answers empty");
+        assert!(none.is_empty());
     }
 
     #[test]
