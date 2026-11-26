@@ -1323,8 +1323,43 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 ### 51.5 资源与健康（23:41 采样）
 
 - CPU 最近 10 min：合计 289.6%（2.90 核）；llama-server 241.1%（峰值 273.6%）；indexd 48.5%（峰值 56.6%）。
-- 内存：llama-server WS 912 MB / Private 1,364 MB；indexd WS 886 MB / Private 1,324 MB；queryd Private 490 MB；GUI WS 203 MB。
+- 内存（MiB，与 watch.csv 同口径）：llama-server WS 870 / Private 1,302；indexd WS 845 / Private 1,262；queryd Private 468；GUI WS 194。
 - D 盘剩余 66.05 GiB；本窗口新增 WARN/ERROR 0；indexd ERROR 0、panic 0、WARN 累计 17（均为 11-24/11-25 旧会话）。
 - heavy deferred / abandoned / failed 均为 0；heavy_dropped_oldest = 0；extract_errors_session = 0。
 - queryd panic 累计 118（KI-2026-11-26-01），stderr 自 21:15:57 起无新增。
 - 运行时长 16 h 35 min，无重启、无崩溃。
+
+## 52. 23:56 检查点：速率回升至 14.45/min，KI-04 提交粒度问题持续
+
+### 52.1 队列
+
+- heavy=17,754，heavy_done=18,317，in_flight=16，pending=0，saturated=false。
+- 完成率 18,317 / 36,071 = 50.8%，剩余 17,754。
+- content_docs=152,427（23:56），object_docs=38,486 不变；scan skipped_total=239。
+
+### 52.2 分类型速度
+
+| 窗口 | 总速率 | video | video 单任务 | photo | photo 单任务 |
+|---|---|---|---|---|---|
+| 10 min | 14.45/min | 2.89/min | 20.8 s | 11.56/min | 5.2 s |
+| 20 min | 14.06/min | 2.79/min | 21.5 s | 11.27/min | 5.3 s |
+| 30 min | 13.84/min | 2.59/min | 23.1 s | 11.24/min | 5.3 s |
+| 60 min | 13.69/min | 2.68/min | 22.4 s | 11.01/min | 5.5 s |
+| 120 min | 13.93/min | 2.74/min | 21.9 s | 11.19/min | 5.4 s |
+
+- 23:41 的 12.76/min 已回升到 14.45/min，说明前一段下滑是视频批次占比波动，不是引擎退化。
+- 稳定区间仍为 photo 约 11/min（5.2-5.5 s/张）、video 约 2.7/min（约 22 s/个）。
+
+### 52.3 提交粒度（KI-2026-11-26-04 持续）
+
+- 最近 15 min：save metas 741 次（49.4/min）、GC 741、merge 162（10.8/min）、lexical segment governance 76。
+- 同期 heavy 完成约 217 个，提交次数约为任务数的 3.4 倍，与分段落盘结构一致。
+- 段文件：object-index 61 个 / 105.0 MB（<1 MB 53 个，中位 2.6 KB，最大 28.1 MB）；content-index 210 个 / 241.4 MB（<1 MB 172 个，中位 23.7 KB，最大 33.1 MB）。
+- object-index 文件数由 79 降到 61，说明 merge 在持续推进；中位段仍只有 2.6 KB，确认小段合并压力持续存在。
+
+### 52.4 资源与健康
+
+- CPU 最近 10 min：合计 292.4%（2.92 核）；llama-server 233.7%（峰值 246.1%）；indexd 58.6%（峰值 65.8%）。
+- 内存（MiB）：llama-server WS 870 / Private 1,302；indexd WS 849 / Private 1,266；queryd Private 468。
+- D 盘剩余 66.03 GiB；本窗口新增 WARN/ERROR 0；heavy deferred/abandoned/failed 仍为 0。
+- indexd Private 小时均值：21 时 1,252、22 时 1,261、23 时 1,271（KI-05 增速维持约 9-10 MB/h）。
