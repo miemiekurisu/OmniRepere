@@ -887,3 +887,65 @@ sample_backfill=done heavy_backfill=done
 
 - 索引在稳定吞吐（14.5–15.5/min）下继续推进，CPU 恒定约 2.9–3.1 核、内存无增长，属于健康长跑状态。
 - 速率小幅下探与 VLM 每帧耗时波动、`Z:` 盘 I/O 有关，未发现队列饥饿、饱和或错误重试。
+
+
+---
+
+## 40. 22:10 重任务分类型刷新（运行 15 h 04 min）
+
+**触发**：用户再次询问「重任务现在有哪些、每种速度多少」。本节用最新采样复核 §37，口径相同。
+
+### 40.1 类型清单（不变，仍是两类）
+
+| HeavyKind | 对象 | 主要内容 | 单任务组成 |
+|---|---|---|---|
+| PhotoAnalyze（photo） | 图片 | orce_rescan() 全流水线重跑 | 解码 → OCR → PicoDet → CLIP → VLM caption |
+| VideoAnalyze（video） | 视频 | ideo_heavy_rescan() 关键帧更新 | 容器解析 → ffmpeg 抽帧（≤8 帧）→ pHash 折叠 → 每帧 PicoDet+VLM |
+
+OCR / PicoDet / CLIP / VLM / ASR 都不是独立 heavy kind；ASR 属于 light pass，video heavy 不重跑 ASR。
+
+### 40.2 最新采样（22:06:07）
+
+heavy=19285 heavy_in_flight=16 heavy_done=16786，content_docs=142231，pending=0，heavy_dropped_oldest=0，parse_failures=0。完成率 16,786 / 36,572 = **45.9%**。
+
+### 40.3 混合吞吐（heavy_done 差分）
+
+| 窗口 | 完成数 | 速率 |
+|---|---|---|
+| 30 min | 432 | 14.37/min |
+| 60 min | 890 | 14.80/min |
+| 90 min | 1,368 | 15.17/min |
+| 180 min | 2,829 | 15.68/min |
+| 360 min | 6,106 | 16.93/min |
+
+### 40.4 分类型速率（caption 侧车代理，22:10 盘点）
+
+caption 侧车递归盘点 **3,842 个文件**（256 个哈希分片目录），最近 600 个全部可解析、无空块。
+
+| 窗口 | video 新增 caption | video 速率 | 推导 photo 速率 | photo 单任务 | video 单任务 |
+|---|---|---|---|---|---|
+| 30 min | 100 | 3.33/min | 11.04/min | 5.4 s | 18.0 s |
+| 60 min | 189 | 3.15/min | 11.65/min | 5.2 s | 19.0 s |
+| 90 min | 295 | 3.28/min | 11.89/min | 5.0 s | 18.3 s |
+| 180 min | 596 | 3.31/min | 12.37/min | 4.8 s | 18.1 s |
+| 360 min | 1,290 | 3.58/min | 13.35/min | 4.5 s | 16.8 s |
+
+结论：**video ≈ 3.2–3.4/min（约 18–19 s/个）**，**photo ≈ 11–12.5/min（约 4.8–5.4 s/张）**，photo 随缓存/短图占比上升略快。
+
+### 40.5 资源（22:07–22:08 瞬时，60 s 采样）
+
+| 进程 | CPU（核） | WS MB | Private MB |
+|---|---|---|---|
+| llama-server | 2.38–2.58 | 868–870 | 1,301–1,302 |
+| personal-indexd | 0.42–0.58 | 788–792 | 1,243–1,246 |
+| OmniRepere | 0.00 | 194 | 182 |
+| personal-queryd | 0.00 | 167 | 468 |
+| **合计** | **约 2.8–3.1** | **约 2.02 GB** | **约 3.20 GB** |
+
+D 盘剩余 66.15 GiB，无变化。无新增 ERROR / panic；heavy_dropped_oldest=0。
+
+### 40.6 剩余量估算
+
+backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21.6 h；video 约 4,400 / 3.3 ≈ 22.2 h；共用 16 并发池串行消费，整体 **≈ 19,285 / 14.4 ≈ 22.3 h**。
+
+口径缺口不变：heavy_done 无 per-kind 计数（KI-2026-11-26-02），分母随重扫滚动（KI-2026-11-26-03），PS_INDEX_TIMING 未启用，分类型速率为代理测量。
