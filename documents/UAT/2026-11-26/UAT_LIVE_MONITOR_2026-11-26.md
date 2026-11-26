@@ -1135,3 +1135,35 @@ backlog 19,285（photo ≈77%、video ≈23%）：photo 约 14,900 / 11.5 ≈ 21
 
 - indexd：ERROR 0、WARN 17（均为 11-24/11-25 旧会话）、panic 0；heavy deferred/abandoned/failed = 0。
 - llama-server /health = ok；queryd panic 累计 118，21:15:57 后无新增。
+---
+
+## 47. 23:01 检查点：吞吐 13.4/min，提交频率仍为任务数 3.6 倍（KI-2026-11-26-04）
+
+### 47.1 索引推进
+
+| 时间 | heavy backlog | heavy_done | content_docs |
+|---|---|---|---|
+| 22:51:13 | 18,644 | 17,427 | 146,689 |
+| 22:56:14 | 18,578 | 17,494 | 147,137 |
+| 23:01:14 | 18,511 | 17,561 | 147,688 |
+
+- 22:51 到 23:01 完成 134 / 10 min = 13.38/min；20 min 13.43、30 min 13.97、60 min 14.05 /min。
+- backlog 18,511；完成率 17,561 / 36,072 = 48.7%；按 13.4/min 约 23.0 h 剩余。
+
+### 47.2 分类型（caption 侧车代理）
+
+- 最近 10 min：video 2.90/min（约 20.7 s/个），photo 推导 10.48/min（约 5.7 s/张）。
+- 最近 60 min：video 2.66/min、photo 11.39/min；分类型速率与 §46 一致，无退化。
+- caption 文件累计 3,986，最近 10 min 新增 29。
+
+### 47.3 提交/合并频率（KI-2026-11-26-04 持续）
+
+- 最近 15 min（14:44-14:59 UTC）：save metas 726 次（48.4/min）、GC 726 次、Starting merge 159 次（10.6/min）、lexical segment governance 81 次（5.4/min）。
+- 同期 heavy 完成约 200，提交次数约为任务的 3.6 倍，小段反复合并仍未收敛，已登记待修。
+
+### 47.4 资源与健康
+
+- CPU 最近 10 min：合计 286.8%（2.87 核），llama-server 234.1%、indexd 52.7%（瞬时峰值 85.5%）。
+- 内存：llama-server WS 908 MB / Private 1,361 MB；indexd WS 878 MB / Private 1,322 MB；queryd Private 490 MB。
+- D 盘剩余 66.06 GiB；llama `/health` = ok。
+- indexd 最近 15 min 新增 WARN/ERROR 均为 0；queryd panic 累计 118 无新增。
