@@ -6057,3 +6057,23 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 **验收**：UI 数字与 `index-status` 一致；新增目录或 census 重算后分母变化有提示；不出现 100% 后继续增长。
 
 ---
+
+---
+
+## KI-2026-11-26-04 heavy 流水线提交粒度过细，写入放大明显（P2）
+
+**发现**：2026-11-26 22:25 CST，staging 压测实例（索引进行中，未重启）。
+
+**现象**：indexd.log 近 30 min 统计 `save metas` = 1,478 次、`Running garbage collection` = 1,478 次、`Starting merge` = 319 次（约 49 次提交/min、10.6 次合并/min），而 heavy 完成只有 13.6 个/min。即平均每个 heavy 任务触发约 3.6 次提交，且每次提交都伴随一次 metas 写入与垃圾回收；merge 的目标段 `max_doc` 多为 6-8，属典型"小段反复合并"。
+
+**影响**：object-index 105 个文件/119.4 MB、content-index 198 个文件/222.1 MB，磁盘写入量远高于有效新增数据；indexd 常驻约 0.5-0.6 核中有相当比例花在 commit/merge/GC 上，而非解码或特征计算。长跑时也会加剧磁盘磨损与 I/O 争抢（Z: 盘本身已慢）。
+
+**修复方向**：
+
+1. 将 heavy 的多个 segment 写入（OCR、CLIP、caption、video block）合并为同一提交，或按"每 N 个任务/每 2-5 s"做提交合并。
+2. 评估 tantivy writer 的 `commit` 频率与 merge 策略，避免每次提交触发 GC；可设最小段大小阈值。
+3. 保持崩溃可恢复性：合并提交需配合已存在的 WAL/engine-state 幂等语义，确保重复回放不产生重复段。
+
+**验收**：同等任务量下提交次数降低 3-10 倍；indexd CPU 与磁盘写放大下降；索引结果、可恢复性与现有 contract test 全部保持通过；重索引对比基线（本次 staging 索引）速度不下降。
+
+---
