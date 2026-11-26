@@ -277,3 +277,421 @@
 - **CPU 均值（全生命周期）**：llama-server 106,430 s / 11.3 h = **2.62 核**；indexd 24,651 s / 11.3 h = **0.61 核**；合计 3.23 核 / 16 ≈ 20%，与 §22 系统级 24–28% 一致。
 - **日志**：stderr 40 min 内 111,221 → 113,614 行（约 60 行/min，对应 **0.85 MB/h**），今日 WARN 17 / ERROR 0 / panic 0 未变；`indexd.log` 轮转正常。
 - **磁盘**：D: free **66.41 GB**（23 min −0.02 GB），按此速率全天约 −0.6 GB，符合索引增长。
+
+## 24. 18:25-18:47 检查点（小时聚合交叉核对 + stderr 阈值跟踪）
+
+- **吞吐**：18:20:40 13,132 → 18:30:41 **13,315（+183/10 min，18.3/min）** → 18:35:42 **13,403（+88，17.5/min）** → 18:40:42 **13,494（+91，18.2/min）** → 18:45:43 **13,582（+88，17.5/min）**；进度 **13,582/36,081 = 37.7%**，content_docs 121,132，in_flight=16，pending=0，parse_failures=0，extract_errors_session=0，dropped_oldest=0。ETA 剩余 22,499 @17.9/min ≈ **20.9 h** → 11-27 约 15:35 CST。
+- **hourly-rollup（18:18，60 min 窗口）交叉核对**：+1,009 = **18.3/min**；indexd cpu_avg 63.3%，priv_min **1,216** / max 1,302；llama cpu_avg **261.2%**，priv 1,295–1,303；GUI 0% / 123 MB；queryd 0% / 446 MB；**d_warn=0 d_err=0**。与逐分钟采样完全一致，说明 1-min 与 60-min 两个口径无系统性偏差。
+- **stderr 阈值跟踪**：11.34 MiB（18:18）→ **11.62 MiB（18:36）**，约 **0.93 MB/h**；行数 113,614（18:16）→ 118,294（18:46，indexd.log）。今日 WARN 17 / ERROR 0 / panic 0 未变。**升级阈值**：超 20 MiB 或出现任何 ERROR 即上报。
+- **产出**：covers = captions = **3,157**（17:43 的 2,893 → +264/58 min ≈ 4.6/min，占同期 heavy 完成量约 **27%**）；previews 24,129 文件 / 256.0 MB（LRU 稳态，条目数在 24.1–24.4k 间随淘汰波动）。
+- **资源**：18:46 单点 indexd 1,236/1,234 MB（带内）、llama 1,054/1,300 MB（零漂移）；全生命周期均值 llama **2.61 核** / indexd **0.61 核**（uptime 11.67 h）；D: free 66.40 GB。
+
+
+## 25. 18:47-18:51 检查点（速率回升 + 内存带上沿 + 监控进程健康）
+
+- **吞吐**：18:45:43 13,582 -> 18:50:29 **13,672（+90/4.8 min，18.9/min）**；进度 **13,672/36,081 = 37.9%**，content_docs 121,611（+479/4.8 min ≈ 100/min），heavy_in_flight=16，pending=0，parse_failures=0，extract_errors_session=0，dropped_oldest=0，heavy_saturated=false。ETA 剩余 22,409 @18.5/min ≈ **20.2 h** -> 11-27 约 15:00 CST。
+- **CPU 实时**：67 s 窗口内 llama-server +169 s = **2.52 核**，indexd +43 s = **0.64 核**，与全生命周期均值（2.61 / 0.61）一致；系统总 CPU 两采样 **33.4% / 28.5%**，剩余余量充足。
+- **内存**：indexd 单点 1,259/1,257 MB（处于 10-min 提交周期带的**上沿**，floor 未变），llama 1,056/1,303 MB（零漂移）。hourly-rollup 18:48 60-min 窗口：indexd cpu_avg 64.9%、priv_min **1,216** / avg 1,230 / max 1,272；llama cpu_avg 259.9%、priv 1,295-1,303。
+- **错误面**：今日增量 WARN 0 / ERROR 0 / panic 0（累积 WARN 17 为 11-25 历史）；queryd stderr 84 行 4 warn 恒定；daemon.log 44 行、queryd.log 80 行无错。
+- **stderr 跟踪**：18:48 **11.80 MiB**（11.62 @18:36 -> 0.93 MB/h 稳定），仍无 `.1` 轮转备份；未达 20 MiB 升级阈值。
+- **磁盘**：D: free **66.41 GB**（18:50），较 18:47 的 66.40 GB 无变化。
+- **监控进程**：watch(3460) / logstats3(42396) / hourly-rollup(30900) 全部存活，产出新鲜（watch.csv 至 18:48:43，hourly.md 至 18:48:29）。
+
+
+## 26. 18:51-19:05 检查点（吞吐 18.8/min + 产物幂等验证 + 段数振荡修正）
+
+- **吞吐**：18:50:29 13,672 -> 18:58:20 **13,819（+147/7.85 min，18.7/min）** -> 19:04:39 **13,939（+120/6.32 min，19.0/min）**；两点合计 **+267/14.2 min = 18.8/min**。进度 **13,939/36,081 = 38.6%**，content_docs 123,685（14.2 min +2,074 ≈ 146/min），heavy_in_flight=16，pending=0，parse_failures=0，extract_errors_session=0，dropped_oldest=0。ETA 剩余 22,142 @18.8/min ≈ **19.6 h** -> 11-27 约 14:40 CST。
+- **CPU**：19:04:39 窗口内 llama +984 s / 379 s = **2.60 核**，indexd +248 s = **0.65 核**；watch 单点 19:03:45 llama 266.6% / indexd 57.8%，19:04:45 264.8% / 62.0%。系统总 CPU 两采样 **28.9% / 45.5%**（后者落在 merge 提交相位）。全生命周期均值（2.61 / 0.61）继续成立。
+- **内存**：indexd 19:04:39 **1,226/1,224 MB**（带内），19:04:45 watch 采样 **1,247/1,245 MB** 为提交尖峰；floor 保持 1,216-1,220 MB 未抬升。llama **1,052/1,299 MB**，零漂移（近 3 h range 5 MB）。
+- **产物幂等验证**：`data/covers` 与 `data/captions` 各 **3,200 文件，数量完全相等**（covers 19.28 MB / captions 0.86 MB）-> 每个被 L2 分析的图片/视频恰好一份封面与一份 caption，未出现重复写入。captions/covers 覆盖率 = 3,200 / 13,939 heavy 完成 = **23.0%**，与"仅图片+视频进入 L2、文档类不走 caption"的预期一致。
+- **数据目录（19:04）**：content-index **174.4 MB**、object-index 118.0 MB、engine-state 40.0 MB、textstore 31.7 MB、segments 11,241 文件 / 4.29 MB、previews 24,116 文件 / 256.0 MB（LRU 字节上限顶满）。数据目录合计约 669 MB。
+- **段数口径修正**：indexd.log 尾 1,500 行中 `lexical segment governance` 出现 8 次，object_segments 在 **8-15**、content_segments 在 **17-21** 间振荡，同时出现 126 次 `End merge`。结论修正：段数**随 merge 周期振荡属正常**，此前"段数稳定在低位"的表述不准确；衡量指标应看 merge 后收敛值与磁盘回收，而非单点段数。
+- **日志与错误面**：尾 1,500 行**无 ERROR/WARN/panic**；INFO 流以 tantivy 提交为主（598 次 `save metas`、599 次 GC、126 次 `End merge`），对应约 150 次提交周期，符合 KI-26-04 记录的 66/min 频率。今日增量 WARN 0 / ERROR 0。
+- **stderr 跟踪**：12,655,308 B = **12.07 MiB**（11.87 MiB @18:51 -> +108 KB/6.4 min ≈ **1.01 MB/h**），仍无 `.1` 备份；远低于 20 MiB 升级阈值。
+- **磁盘**：D: free **66.41 GB**（18:50 -> 19:05 无变化）。
+- **观测缺口（记录，不改代码）**：`engine-state` 为 redb 单文件，为免写入者争锁未做并发只读探测；INFO 日志不含 heavy 路由字段，因此**heavy 剩余任务的类型构成（图片/视频/文档）当前不可实时读取**。需在索引结束后做离线统计，或将路由计数加到 status 输出。
+
+
+## 27. 19:05-19:14 检查点（吞吐 17.8/min + llama 15 tok/s + health 探活）
+
+- **吞吐**：19:04:39 13,939 -> 19:14:16 **14,110（+171/9.62 min，17.8/min）**；自 18:50 起累计 **+438/23.8 min = 18.4/min**。进度 **14,110/36,081 = 39.1%**，content_docs 124,897（+1,212/9.6 min ≈ 126/min），heavy_in_flight=16，pending=0，parse_failures=0，extract_errors_session=0，dropped_oldest=0，heavy_saturated=false。ETA 剩余 21,971 @18.4/min ≈ **19.9 h** -> 11-27 约 14:55-15:20 CST。
+- **CPU**：llama +1,495 s / 577 s = **2.59 核**，indexd +365 s = **0.63 核**；watch 单点 19:13:46 255.7% / 64.5%，19:14:46 259.5% / 62.1%。三者（实时窗口、watch 单点、全生命周期均值 2.61/0.61）互相吻合。
+- **内存**：indexd **1,231/1,228 MB**（19:14，带内）；watch 19:13:46 1,229/1,227、19:14:46 1,230/1,227，floor 未抬升。llama **1,055/1,301 MB**，13 h 累计无漂移。
+- **llama 探活**：`/health` = **ok**；`/slots` 30 s 窗口 id_task 671,943 -> 672,394 = **15.0 tok/s**，与 heavy 18/min × 48 token ≈ 14.4 tok/s 相符 -> **单图 caption wall 仍约 3.2 s**，解码速率 13 h 未退化。当前请求 `n_prompt_tokens=240`（略高于早前 181-228，提示词模板已含更完整指令，属设置可配项）。
+- **stderr 跟踪**：12,806,048 B = **12.21 MiB**（12.07 MiB @19:05 -> +151 KB/10.5 min ≈ **0.86 MB/h**）。无 `.1` 备份，未达 20 MiB 阈值。
+- **磁盘**：D: free **66.40 GB**（19:05 -> 19:14 -0.01 GB）。
+- **错误面**：今日增量 WARN 0 / ERROR 0 / panic 0 不变；实例 uptime 12.1 h，无重启、无崩溃。
+
+
+## 28. 19:14-19:25 检查点（吞吐回落 16.5/min + 内存 floor 斜率三段减速）
+
+- **吞吐**：19:14:16 14,110 -> 19:25:18 **14,292（+182/11.0 min，16.5/min）**，为本时段最低窗。进度 **14,292/36,081 = 39.6%**，content_docs 126,004（+1,107/11 min ≈ 100/min），heavy_in_flight=16，pending=0，parse_failures=0，extract_errors_session=0，dropped_oldest=0。**全生命周期均值**（07:06:36 启动，12.32 h）= 14,292/739 min = **19.3/min**；近期窗口 16.5-19.0/min。ETA 按 18.9/min ≈ **19.2 h** -> 11-27 约 14:40 CST；按当前 16.5/min 则约 **22.0 h** -> 11-27 约 17:30 CST。给出区间 14:40-17:30。
+- **CPU**：llama +1,632 s / 662 s = **2.47 核**，indexd +394 s = **0.60 核**；与吞吐回落一致（caption 数与解码量同步下降），非异常。系统余量仍充足。
+- **内存 floor 分箱（10-min bins, 17:15-19:25）**：min 序列 1,217 (17:20) -> 1,217 (18:00) -> 1,219 (18:20) -> 1,222 (18:50) -> 1,224 (19:10) -> 1,224 (19:20)。**17:20-19:10 共 +7 MB / 1.83 h = +3.8 MB/h**。三段斜率：14:00-15:20 **10.5 MB/h** -> 15:20-17:20 **6.0 MB/h** -> 17:20-19:10 **3.8 MB/h**，**单调减速**，但尚未完全平台化。avg 稳定在 1,224-1,238，max 峰值 1,296（18:50 bin）仍属提交尖峰。按 3.8 MB/h 估算剩余 20 h 仅 +76 MB，结论从"需警惕"下调为"低风险，待 compaction 复核"。
+- **stderr 跟踪**：12,978,623 B = **12.38 MiB**（12.21 MiB @19:14 -> +173 KB/11.4 min ≈ **0.89 MB/h**），速率平稳。
+- **进程健康**：indexd 1,232/1,230 MB（带内），llama 1,053/1,300 MB（零漂移），GUI **148/123 MB**，queryd **467/446 MB**（均与 07:06 启动值一致，13 h 无增长）。
+- **磁盘**：D: free **66.39 GB**（19:14 -> 19:25 -0.01 GB）。
+- **错误面**：今日增量 WARN 0 / ERROR 0 / panic 0 不变；无 restart、无 crash。
+
+
+## 29. 19:25-19:36 检查点（进度突破 40% + 60-min 窗口交叉核对）
+
+- **吞吐**：19:25:18 14,292 -> 19:36:25 **14,466（+174/11.1 min，15.7/min）**。进度 **14,466/36,081 = 40.1%**，content_docs 127,247（+1,243/11.1 min ≈ 112/min），heavy_in_flight=16，pending=0，parse_failures=0，extract_errors_session=0，dropped_oldest=0，census_settled=true，sample/heavy backfill 均 done。offset 口径一致（14,466 + 21,615 = 36,081）。
+- **速率趋势**：近 3 窗 16.5 / 15.7 / 18.9-19.0/min，60-min 聚合 61.2% CPU 对应 **18.0/min**，说明分钟级波动存在但小时级稳定；全生命周期均值 **19.3/min**（12.5 h）。ETA 区间：按均值 ≈ **18.7 h** -> 11-27 约 14:20 CST；按当前 15.7/min ≈ 22.9 h -> 约 18:30 CST。
+- **CPU**：llama +1,702 s / 667 s = **2.55 核**，indexd +363 s = **0.54 核**；hourly-rollup（19:33，60 min）llama cpu_avg **257.2%**、indexd **61.2%**，两者一致。
+- **内存**：hourly 窗口 indexd priv_min **1,218** / avg 1,233 / max **1,327**（刷新观测峰值，仍属提交尖峰）；单点 19:36 indexd **1,248/1,246 MB**（带上沿）、llama 1,054/1,301 MB。floor 结论（+3.8 MB/h，减速）不变。
+- **stderr 跟踪**：13,137,371 B = **12.53 MiB**（12.38 MiB @19:25 -> +159 KB/11.5 min ≈ **0.83 MB/h**）。
+- **磁盘**：D: free **66.38 GB**（19:25 -> 19:36 -0.01 GB），全天累计 -0.60 GB。
+- **错误面**：hourly-rollup 19:33 窗口 `d_warn=0 d_err=0`；累积 WARN 17 / ERROR 0 / panic 0（全为 11-25 历史）。GUI 148/123 MB、queryd 467/446 MB 13 h 无增长。
+
+
+## 30. 19:36-19:47 检查点（速率回归 17.0/min，40.6%）
+
+- **吞吐**：19:36:25 14,466 -> 19:47:31 **14,655（+189/11.1 min，17.0/min）**。进度 **14,655/36,081 = 40.6%**，content_docs 128,417（+1,170/11.1 min ≈ 105/min），heavy_in_flight=16，pending=0，parse_failures=0，extract_errors_session=0，dropped_oldest=0。
+- **速率稳定性**：近 4 窗 15.7 / 17.0 / 18.0（60-min） / 19.0，标准差约 ±1.6/min；全生命周期 19.3/min。结论：**波动来自 caption 批次与 merge 相位，不构成趋势性下降**。ETA 按 18.9/min ≈ **18.9 h** -> 11-27 约 14:40 CST。
+- **CPU**：llama +1,713 s / 666 s = **2.57 核**，indexd +414 s = **0.62 核**（回到均值附近，与吞吐回升一致）。
+- **内存**：indexd **1,231/1,229 MB**（带内中位），llama **1,054/1,300 MB**（零漂移）。floor 趋势仍是 +3.8 MB/h 减速。
+- **stderr 跟踪**：13,311,188 B = **12.69 MiB**（12.53 MiB @19:36 -> +174 KB/11.5 min ≈ **0.88 MB/h**）。
+- **日志/错误**：logstats3 最新窗口 daemon.log 44 行 / queryd.log 80 行，`d_warn=0 d_err=0`；累积 WARN 17 / ERROR 0 / panic 0 未变。
+- **磁盘**：D: free **66.37 GB**（19:36 -> 19:47 -0.01 GB）。
+
+
+## 31. 全周期资源占用汇总（07:42–20:07，738 样本/进程，12.4 h）
+
+采样来源 `_tmp\monitor\watch.csv`（60 s 周期，列 ts,proc,cpu_pct,ws_mb,priv_mb,free_d_gb），5 个进程各 738 样本。
+
+### 31.1 进程级 CPU / 内存（全周期）
+
+| 进程 | CPU avg | CPU p50 | CPU max | WS avg | WS min–max | Priv avg | Priv min–max |
+|---|---|---|---|---|---|---|---|
+| personal-indexd | 61.3% | 60.2% | 119.1% | 1,192.8 MB | 1,063–1,348 MB | 1,193.6 MB | 1,068–1,348 MB |
+| llama-server | 260.0% | 261.0% | 324.5% | 1,053.1 MB | 1,048–1,057 MB | 1,299.7 MB | 1,295–1,304 MB |
+| OmniRepere (GUI) | 0.1% | 0.0% | 10.0% | 146.8 MB | 93–169 MB | 122.2 MB | 85–140 MB |
+| personal-queryd | 0.0% | 0.0% | 4.0% | 455.4 MB | 404–637 MB | 437.4 MB | 395–611 MB |
+| personal-searchd | 0.0% | 0.0% | 0.1% | 7.0 MB | 7.0–7.0 MB | 2.0 MB | 2.0–2.0 MB |
+
+### 31.2 系统级推算
+
+- 逻辑核数 16；indexd 0.61 核 + llama 2.60 核 = **3.21 核 / 16 = 20.1%**，其余进程可忽略。
+- 最近读数（20:07 实测）：indexd 1,247.7/1,243.6 MB，llama 1,051.6/1,298.6 MB，GUI 169.4/146.5 MB，queryd 467.3/446.1 MB。
+- 物理内存 **63.58 GB，可用 33.27 GB**；D: free **66.31 GB**（较 19:50 的 66.36 回升，merge 临时文件已自回收）。
+- 启动 07:06:33–07:06:37，至今 **13.0 h 无重启、无崩溃**。
+
+### 31.3 按小时分箱（indexd priv floor 与平均 CPU）
+
+```
+hour  n   idx_min     idx_avg   idx_max   idx_cpu | llama_priv_min  llama_cpu
+07   18   1,068      1,075.8    1,093     42.4%   | 1,296           256.9%
+08   59   1,083      1,130.9    1,209     62.3%   | 1,295           256.4%
+09   60   1,139      1,156.5    1,273     62.3%   | 1,295           262.5%
+10   60   1,151      1,169.2    1,233     63.2%   | 1,296           260.2%
+11   60   1,163      1,175.5    1,266     60.8%   | 1,295           260.9%
+12   60   1,170      1,182.7    1,276     61.0%   | 1,297           263.2%
+13   53   1,179      1,199.5    1,276     61.4%   | 1,296           253.7%
+14   60   1,190      1,204.9    1,276     61.8%   | 1,297           265.4%
+15   60   1,201      1,215.5    1,264     61.3%   | 1,298           257.7%
+16   60   1,208      1,219.7    1,271     60.0%   | 1,295           265.7%
+17   60   1,215      1,227.5    1,304     63.2%   | 1,295           259.9%
+18   60   1,217      1,232.4    1,296     64.6%   | 1,295           259.9%
+19   60   1,222      1,236.9    1,348     60.2%   | 1,295           256.2%
+20    8   1,233      1,248.4    1,287     56.8%   | 1,297           247.1%   ← 不完整小时(20:00–20:07)
+```
+
+### 31.4 结论（三条）
+
+1. **llama-server 零漂移**：13 h 内 WS 仅在 1,048–1,057 MB（±4.5 MB）、Priv 1,295–1,304 MB（±5 MB）波动，CPU 稳定 2.6 核。权重常驻、无泄漏，符合 Q4_K_M + mmproj Q8 配置。
+2. **indexd 内存缓慢上行但持续减速**：floor 每小时 +11 → +7 → +7 → +2 → +5 MB；10-min 分箱斜率 10.5 → 6.0 → 3.8 MB/h，近 2 h 约 5.5 MB/h，最近 40 min 持平（1,226/1,226/1,233/1,233）。avg 稳定 1,232–1,248，max 1,348 为每 9–10 min 一次提交尖峰。判定低风险，待索引结束 compaction 后复核。
+3. **前台与常驻进程资源极小**：GUI 平均 0.1% CPU / 122 MB Priv（峰值单点 10%/146 MB 属用户交互瞬峰），queryd 0% / 437 MB，searchd 2 MB。整机占用约 20%，仍有 33 GB 可用 RAM。
+
+### 31.5 当前索引进度与 ETA
+
+- 20:07 状态：heavy_done **14,997 / 21,084**，合计 **14,997/36,081 = 41.6%**；content_docs 130,552；pending 0，heavy_in_flight 16，parse_failures 0，extract_errors_session 0，dropped_oldest 0。
+- 近 30 min 窗口速率 17.0–17.5/min，全生命周期均值 19.3/min。
+- ETA（21,084 剩余 @18/min）≈ **19.5 h → 11-27 约 15:30 CST**；按 17.0/min 则约 20.7 h → 16:30 CST。
+
+### 31.6 本轮新增问题（已记入问题清单）
+
+- 新增 A：indexd priv floor 单调上行，三段斜率 10.5/6.0/3.8 MB/h，尚未完全平台化（待 compaction 验证）。
+- 新增 B：`personal-indexd.stderr.log` 已达 13.00 MiB，越过 8 MiB 阈值仍未轮转（根因 `apps/ps-daemon/src/main.rs:33 CHILD_STDERR_MAX_BYTES` 仅在启动时截断）。
+- 新增 C：打包冗余，`models\vlm\bin` 内整套 llama.cpp 工具（59.3 MB）与 `runtime\llama`（43.2 MB）重复，发布前可裁剪。
+- 观测缺口：heavy defer 无计数器；INFO 日志不含 heavy 路由字段，剩余 heavy 的类型构成不可实时读取。
+
+
+## 32. 20:07-20:22 检查点（吞吐 15.6/min，用户开始交互 GUI）
+
+- **吞吐**：20:07:52 heavy_done 14,997 -> 20:22:40 **15,228（+231/14.8 min，15.6/min）**。进度 **15,228/36,071 = 42.2%**，content_docs 131,952（+1,400/14.8 min ≈ 95/min），pending 0，heavy_in_flight 16，parse_failures 0，extract_errors_session 0，dropped_oldest 0。
+- **队列口径变化**：heavy 总量 21,084 -> **20,843（-241）**，而 heavy_done 仅 +231，差 **10 条**从 heavy 队列移除但未计入 done。推断为离线/删除/重复合并导致的条目剔除，需后续窗口观察是否持续；若持续需查 heavy 剔除路径是否应计入统计。
+- **CPU**：llama 累计 +1,774 s / 888 s = **2.00 核**（低于全周期 2.67 核），indexd +443 s = **0.50 核**。同期 watch.csv 16 个 60 s 瞬时采样平均 llama 259.5% / indexd 60.2%，高于累计差分 -> **瞬时采样落在 caption 活跃相位，会高估窗口均值；累计 CPU 差分是权威口径**。全周期累计：llama 124,475 s / 46,600 s = 2.67 核，indexd 28,950 s = 0.62 核。
+- **内存**：indexd 1,258.4/1,254.4 MB（窗口 avg 1,253.6，max 1,340 提交尖峰）；10-min floor 1,233 (19:50/20:00) -> 1,237 (20:10) -> **1,240 (20:20)**，近 1 h 约 +7 MB/h，仍在减速带内但未平台化。llama 1,050.8/1,297.7 MB（窗口 priv max 1,304，零漂移）。
+- **用户交互信号（新增观测）**：本窗口 GUI CPU 7.0%（全周期 avg 0.1%）、WS 194.4 MB、Priv 163.2 MB（max **176**，刷新全周期峰值 140）；queryd CPU 2.7%、WS 493.6 MB、Priv 458.6 MB（max 467）。说明用户已开始操作前端，但 **indexd 吞吐与 llama CPU 未受挤压**（15.6/min 仍在波动带内），前台优先级设计初步有效。
+- **stderr**：13.198 MiB（13.04 @20:11 -> +0.158 MB/11 min ≈ **0.86 MB/h**）。
+- **磁盘**：D: free **66.46 GB**（20:11 66.47 -> 持平回升，merge 临时文件已回收）。
+- **错误面**：parse_failures 0、extract_errors_session 0、dropped_oldest 0；logstats3 最新窗口（20:07）daemon/queryd 均 `d_warn=0 d_err=0`；无重启、无 panic。
+- **健康**：进程均存活（indexd/llama/GUI/queryd），监控脚本 3460/42396/30900 存活。
+
+
+## 33. P0 发现：查询侧 CLIP 文本塔 100% panic（KI-26-05 / KI-2026-11-26-01）
+
+**现象**：用户开始前端查询后，`personal-queryd.stderr.log` 中出现成对重复的错误块，截至 20:25 已累计 **109 块**：
+
+```
+thread 'ps-exec-model-0' (12644) panicked at ...ort-2.0.0-rc.13\src\session\output.rs:192:41:
+no output named `text_embeds`
+warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadline
+```
+
+首次出现位置紧跟 11-25T23:06:37Z（= 11-26 07:06:37 CST 启动）之后的第一次查询，说明**本会话全部文本查询都走入了该 panic 路径**。
+
+**证据链**：
+
+1. 用 onnxruntime 直接检查 staging 模型：`models\clip\text_tower.onnx` 实际 **OUTPUTS = `last_hidden_state` [batch, seq, 768]**，INPUTS 为 `input_ids`/`attention_mask`（与代码一致）。
+2. 同一目录 `vision_tower.onnx` OUTPUTS = `image_embeds` [batch, 512]，索引侧正常；`data\image-vectors.bin` 正在增长（24,077,832 B，20:25:15 更新），证明摄入面图像向量无问题。
+3. `models\clip\text_dense.safetensors` 仅含 `linear.weight` [512, 768]，即 768→512 投影层在模型文件外，**未烘焙进 ONNX**。
+4. `crates/ps-model/src/clip.rs:212` 直接 `outputs["text_embeds"]`（Index 访问，缺失即 panic），代码注释 `:6`/`:122` 假定 "Pooling + the 768→512 Dense are baked into the graph"。
+5. `text_dense` 在代码中**只有** `crates/ps-model/src/catalog.rs:342` 的下载声明，没有任何加载/应用实现（全仓 grep `text_dense` 仅 2 处命中，均在 catalog）。
+
+**根因**：预发布"多语言 Embedding 切换"把 CLIP 文本塔换成上游 M-CLIP ONNX，该导出只输出 `last_hidden_state`，Dense 投影外置；而 Rust 侧契约仍要求烘焙后的 `text_embeds`。契约断裂 + 输出索引 panic（而非返回 Err）共同造成每次查询必然失败。
+
+**影响**：
+
+- 查询侧图文语义平面在本会话 **100% 不可用**（与 KI-26-01 的"图像向量库启动未加载"叠加，构成双重失效）。
+- 每次查询额外触发 `image vector plane deadline: timeout: lexical query exceeded 2000ms deadline`，即前台查询被迫等满 2 s 截止时间 → 用户感到"查询慢/卡"。
+- 索引侧不受影响：vision 塔、OCR、BGE、caption 均正常。
+
+**修复方向**（两选一，推荐 A）：
+
+- A（推荐，制品已含模型，不需重新导出）：`clip.rs` 支持 `last_hidden_state` 契约 —— 取 CLS 位置 `[batch, 0, :]`（M-CLIP 官方实现为 `last_hidden_state[:, 0, :]`），乘以 `text_dense.safetensors` 的 `linear.weight`（512×768），再做 L2 归一化；同时把 `outputs[...]` 改为 `outputs.get(...).ok_or(ClipError::...)`，缺失输出名返回 Err 不得 panic。
+- B：重新导出把 pooling + Dense 烘焙进图的 `text_tower.onnx`，恢复原契约；Rust 不改。
+
+**验收要点**：
+
+- 单测：两种输出名契约各一例；缺失输出名返回 `ClipError` 且不 panic。
+- 实机：查询"高跟鞋"等中文词，图像语义召回生效；`personal-queryd.stderr.log` 增量 panic = 0。
+- 性能：语义平面不再固定撞 2 s deadline，查询 p95 恢复到基线。
+- 回归：`text_dense` 权重维度/数值校验（512×768），L2 范数=1。
+
+**当前处置**：仅记录，未修改 production code；不中断正在运行的压测实例。修复需重新编译 + 重启 queryd，待用户批准。
+
+
+---
+
+## 34. 资源占用汇总快照（截至 2026-11-26 20:35 CST，运行 13 h 28 min）
+
+本节为"到目前索引为止"的资源占用汇总，数据取 `_tmp/monitor/watch.csv`（765 样本/进程）、`index.csv`（154 样本）、`hourly.md`、`ps index-status` 与 5 s 级 Win32_PerfRawData 差分采样。
+
+### 34.1 索引进度
+
+| 项 | 值 |
+|---|---|
+| heavy_done | 15,402 / 36,071 = **42.7%** |
+| heavy 剩余 | 20,653（in_flight 16，saturated=false） |
+| content_docs | 133,305 |
+| object_docs | 38,486 |
+| pending / parse_failures / extract_errors_session / dropped_oldest | 0 / 0 / 0 / 0 |
+| 扫描 #1 `W:\downloads\complete\other` | files=2242 / expected 2261（skipped 12） |
+| 扫描 #2 `Z:\Library\电影\Other` | files=36241 / expected 36471（skipped 227） |
+
+速率：近 60 min +900 条 = **15.0/min**；近 5 min 12.6/min（用户交互期）；全周期 768 min 均值 **17.7/min**。
+按 15/min 计，剩余 20,653 条 ≈ 22.9 h → **11-27 约 19:00–20:00 CST**；按全周期均值 ≈ 19.4 h → 约 16:00 CST。
+
+### 34.2 CPU（差分口径，权威）
+
+自 07:06:33 起累计 CPU 时间（`Get-Process.CPU`）：
+
+| 进程 | 累计 CPU | 折合核数 | 说明 |
+|---|---|---|---|
+| llama-server (PID 4004) | 126,225.5 s | **2.60 核** | VLM 推理主力，占全应用 81% |
+| personal-indexd (PID 21916) | 29,361.9 s | **0.61 核** | 扫描/解析/OCR/向量/提交 |
+| OmniRepere (PID 14428) | 105.1 s | 0.002 核 | GUI 空闲 |
+| personal-queryd (PID 25632) | 40.3 s | 0.001 核 | 查询服务空闲 |
+
+- 应用合计 **3.21 核 / 16 逻辑核 = 20.1%**。
+- 近 60 min 瞬时均值：llama 255.8%、indexd **59.6%**、GUI 2.3%、queryd 0.7%。
+- 系统瞬时 `\Processor(_Total)` = 32.9%（含其他软件），未出现满载抢占。
+- 单位成本：每完成 1 个 heavy 对象约消耗 **10.1 核秒**（(126,226+29,362)/15,402）。
+
+### 34.3 内存
+
+| 进程 | WS 均值（min–max） | Priv 均值（min–max） | 当前 Priv |
+|---|---|---|---|
+| llama-server | 1,053 MB（1,048–1,057） | 1,300 MB（1,295–1,304） | 1,365 MB |
+| personal-indexd | 1,195 MB（1,063–1,348） | 1,196 MB（1,068–1,348） | 1,301 MB |
+| personal-queryd | 457 MB（404–637） | 438 MB（395–611） | 490 MB |
+| OmniRepere | 149 MB（93–212） | 124 MB（85–176） | 184 MB |
+| personal-searchd | 7 MB | 2 MB | —（已退出/极小） |
+
+- 应用私有内存合计约 **3.34 GB**（WS 合计约 3.16 GB），占机器 63.6 GB 的 **5.2%**；系统可用 RAM 32.2 GB。
+- llama-server 13 h 内 WS 波动 ≤9 MB，权重常驻无泄漏；当前 WS 1,106 MB / Priv 1,365 MB 为 caption 活跃相位。
+- indexd Priv floor：19:00 1,225 → 20:30 1,237 MB，约 **+8 MB/h**，最近 20 min 持平；max 1,348 MB 为每 9–10 min 的提交尖峰。尚未完全平台化，待 compaction 后复核。
+
+### 34.4 I/O 与磁盘
+
+- 5 s 差分：personal-indexd read **3.29 MB/s**、write **0.12 MB/s**（读取媒体为主，索引写入很低）。
+- D: 剩余 **66.45 GB**，13 h 内波动 66.14–66.98 GB，merge 临时文件回弹，无单向消耗。
+- `personal-indexd.stderr.log` 13.33 MiB，+0.86 MB/h，越过 8 MiB 仍无轮转（问题 B 未修）。
+- `indexd.log` 5.58 MiB + `indexd.log.1` 8.39 MiB（已有一次轮转）。
+
+### 34.5 报错
+
+- indexd：panics **0**、ERROR **0**、累计 WARN **17**（其中 single-pass video fan-out degraded 6 例、photo decode policy 拒绝 2 例，均为可预期降级，非缺陷）。
+- queryd：**109 次 `no output named text_embeds` panic**（KI-2026-11-26-01，P0），每次附带 2 s deadline 超时；索引侧不受影响。
+- 崩溃/重启：0 次（13 h 28 min 连续运行）。
+
+### 34.6 结论
+
+- CPU 侧资源符合设计：总量稳定在 ~3.2 核，llama 80% 以上、indexd 60% 单核；无抢占式爆发。
+- 内存侧恒定 ~3.3 GB，llama 零漂移；唯一待观察项是 indexd Priv floor 的 +8 MB/h 缓慢上行。
+- 报错侧唯一实质缺陷仍是查询侧 CLIP 文本塔契约断裂（P0），索引流水线本身无错误。
+
+
+## 35. 资源占用汇总（截至 2026-11-26 20:56 CST，运行第 13 h 50 min）
+
+### 35.1 进度基线
+
+| 指标 | 数值 |
+|---|---|
+| heavy_done / heavy_total | 15,614 / 36,071 = **43.3%** |
+| heavy 剩余 | 20,457（in_flight 16，saturated=false） |
+| content_docs | 134,884 |
+| object_docs | 38,486 |
+| pending / parse_failures / extract_errors / dropped_oldest | 0 / 0 / 0 / 0 |
+| generations（object / content） | 15,691 / 15,597 |
+| 普查 | census_settled=true，expected 38,729，skipped 239 |
+
+速率：全周期 heavy 17.6/min、content 109.2/min；近 60 min heavy 14.2/min；近 15 min 9.8/min（含用户交互期）。
+ETA：20,457 个对象 @14.2–17.6/min ≈ **19.4–24.0 h**，即 11-27 16:00–21:00 CST。
+
+### 35.2 CPU（累计口径，`Get-Process` CPU 总秒）
+
+| 进程 | 累计 CPU | 折算核数 | 说明 |
+|---|---|---|---|
+| llama-server (4004) | 128,303 s | 2.60 核 | VLM caption 主消耗 |
+| personal-indexd (21916) | 29,827 s | 0.60 核 | OCR / 解析 / 提取 / 提交 |
+| OmniRepere (14428) | 105 s | 0.002 核 | GUI 空闲 |
+| personal-queryd (25632) | 40 s | 0.001 核 | 查询服务空闲 |
+
+- 应用合计 **3.21 核 / 16 逻辑核 = 20.1%**；llama-server 是 indexd 的子进程（ParentProcessId=21916），符合"按需分层启动"设计。
+- 近 60 min 均值：llama 251.3%、indexd 56.8%、GUI 2.3%、queryd 0.7% → **3.11 核 = 19.4%**。
+- 系统 `\Processor(_Total)` 三次 1 s 采样 21.6 / 34.1 / 40.1%，无满载抢占。
+- 单位成本：累计 (128,303 + 29,827) 核秒 / 15,614 heavy 对象 ≈ **10.1 核秒/对象**（含前期轻索引，为上限口径）。
+
+### 35.3 内存
+
+| 进程 | 当前 WS | 当前 Priv | 全周期 Priv 均值（min–max） |
+|---|---|---|---|
+| llama-server | 867 MB | 1,303 MB | 1,300（1,295–1,304） |
+| personal-indexd | 756 MB | 1,243 MB | 1,197（1,068–1,348） |
+| OmniRepere | 188 MB | 176 MB | 125（85–176） |
+| personal-queryd | 160 MB | 467 MB | 439（395–611） |
+
+- 应用私有内存合计 **3,189 MB ≈ 3.12 GB**；WS 合计 1,971 MB（Windows 后台修剪了 indexd WS，Priv 未降）。
+- 系统可用 RAM 39.4 GB / 63.6 GB。
+- indexd Priv floor（10 min 分箱）：07:40 1,073 → 14:50 1,199 → 19:40 1,226 → 20:40 1,239 → 20:50 1,239 MB。
+  平均 **+7.6 MB/h**，但 20:10→20:50 仅 +3 MB，出现平台化迹象，仍待 compaction 后复核。
+
+### 35.4 I/O 与磁盘
+
+- 5 s 差分（Win32_PerfRawData）：personal-indexd read **3.28 MB/s**、write **0.07 MB/s**；llama-server 磁盘 I/O 0（模型常驻内存）。
+- `data\` 总占用 **749.7 MB**：content-index 202.3、previews 256.0、object-index 114.5、engine-state 40.0、logs 27.1、vectors.bin 23.0、image-vectors.bin 23.6。
+- D: 剩余 **66.44 GB**；Z: 1,992 GB；W: 252 GB。
+- `personal-indexd.stderr.log` 13.56 MiB（+0.6–0.9 MB/h，超 8 MiB 无轮转，问题 B 未修）。
+- `indexd.log` 5.78 MiB + `indexd.log.1` 8.39 MiB（已轮转一次）。
+
+### 35.5 报错
+
+- indexd：panic **0**、tracing ERROR **0**、累计 WARN **17**（6 例 single-pass video fan-out degraded、2 例 photo decode policy 拒绝、其余为可预期降级）。
+- 备注：日志中出现 2 处 ` Error while decoding stream` 文本，系被引用的 ffmpeg stderr，不是 tracing ERROR 行，已用 `Z  ERROR` 模式复核为 0。
+- queryd：**109 次 `no output named text_embeds` panic**（KI-2026-11-26-01，P0），每次附带 2 s deadline；索引侧不受影响。
+- 崩溃/重启：0 次。
+
+### 35.6 结论
+
+CPU 与内存均处于设计预算内（3.1–3.2 核、3.1 GB 私有内存），13 h 50 min 无泄漏、无崩溃、无实质错误。唯一需要跟踪的是 indexd Priv floor 的缓慢上行（已趋平）与 queryd 的 CLIP 文本塔契约断裂（P0，修复方案待批准）。
+
+## 36. 资源占用汇总（截至 2026-11-26 21:05 CST，运行 13 h 58 min）
+
+本次汇总以 `ps.exe index-status`、`Get-Process` 累计 CPU、`_tmp/monitor/watch.csv`（793 个 1 分钟样本，07:42:55–21:02:59）为准，均未中断索引进程。
+
+### 36.1 索引进度
+
+| 指标 | 数值 |
+| --- | --- |
+| heavy.pending / heavy.done | **20,224 / 15,847**（合计 36,071） |
+| heavy.in_flight / saturated | 16 / false |
+| object_docs / content_docs | 38,486 / 136,254 |
+| pending / parse_failures / extract_errors | 0 / 0 / 0 |
+| heavy_dropped_oldest | 0 |
+| census_settled / backfill | true / sample+heavy done |
+
+- 吞吐：近 60 min **15.3 heavy/min**，全周期 **17.6/min**；content_docs 平均 **108.8/min**。
+- ETA：按近 60 min 速率约 **22.0 h**（11-27 约 19:00 CST）；按全周期速率约 **19.2 h**（11-27 约 16:20 CST）。
+- 备注：heavy 总数是"移动分母"（删除对象会同步收缩 heavy/heavy_done），本时段 object_docs 稳定在 38,486，未见删除扰动。
+
+### 36.2 CPU（累计实测）
+
+| 进程 | CPU 秒 | 折合核·时 | 平均核 | 占比 |
+| --- | --- | --- | --- | --- |
+| llama-server (VLM) | 130,543.5 | 36.26 | 2.60 | **81.2%** |
+| personal-indexd | 30,302.3 | 8.42 | 0.60 | 18.8% |
+| personal-queryd | 40.3 | 0.011 | ~0.001 | <0.1% |
+| OmniRepere (GUI) | 105.4 | 0.029 | ~0.002 | <0.1% |
+| **合计** | **160,845.8** | **44.68** | **3.20** | 100% |
+
+- 平均占用 **3.20 核 / 16 逻辑核 ≈ 20%**；瞬时（21:02:59）llama 258.8% + indexd 59.3% ≈ **3.18 核**。
+- 曲线（1 min 采样）：llama 均值 259.4%、p95 289.2%、峰值 324.5%；indexd 均值 61.0%、p95 84.5%、峰值 119.1%。
+- 结论：算力主体是 VLM（约 4.3 : 1），符合 heavy 深度分析设计；前台搜索仍有约 12.8 核空闲余量。
+
+### 36.3 单位成本
+
+| 口径 | CPU 核秒 | 说明 |
+| --- | --- | --- |
+| 每个 heavy job | **10.15** | llama 8.24 + indexd 1.91 |
+| 每个 object_doc | 4.18 | 含未完成 heavy 的摊薄 |
+| 每个 content_doc | 1.18 | 轻任务侧 |
+
+- 若把 VLM 换成 Q4/336px 方案，按审计估算可将单图核秒压到当前约 40%–50%，剩余 20,224 个 heavy 的耗时可从约 19–22 h 缩短到约 8–11 h（待实测定案）。
+
+### 36.4 内存
+
+| 进程 | Working Set (MB) | Private (MB) |
+| --- | --- | --- |
+| llama-server | 869 | 1,302 |
+| personal-indexd | 821 | 1,307 |
+| personal-queryd | 160 | 467 |
+| OmniRepere (GUI) | 188 | 176 |
+| personal-searchd | 6 | 2 |
+| **合计** | **2,044** | **3,254** |
+
+- 系统可用 **39.6 / 63.6 GB**。
+- 对比 20:56 快照（3.12 GB private）本次为 3.18 GB，+60 MB，全部来自 indexd（1,246 → 1,307）；llama/queryd/GUI 持平。
+- indexd 该增幅出现在 heavy 批量提交窗口，仍属短时波动；是否回落需在 compaction 后复核（沿用既有观察项）。
+
+### 36.5 磁盘与 I/O
+
+| 项 | 体积 |
+| --- | --- |
+| `data\previews` | 256.0 MB |
+| `data\content-index`（186 文件） | 207.2 MB |
+| `data\object-index` | 115.6 MB |
+| `data\engine-state\engine.redb` | 40.0 MB |
+| `data\textstore` | 32.2 MB |
+| `data\logs` | 27.7 MB |
+| `data\covers` | 21.9 MB |
+| `vectors.bin` / `image-vectors.bin` | 23.4 / 24.0 MB |
+| **`data\` 合计** | **791.9 MB** |
+
+- D 盘剩余 66.43 GB；13.3 h 内从 66.98 GB 降至 66.43 GB（**-0.55 GB**）。
+- indexd I/O 均值约 read 3.3 MB/s、write 0.07 MB/s（批量提交，非持续写）。
+- 日志：`indexd.log` 5.77 MiB + `indexd.log.1` 8.00 MiB（轮转已生效）+ `personal-indexd.stderr.log` 13.73 MiB（**无轮转，仍为 KI 观察项**）。
+
+### 36.6 错误
+
+- indexd：panic **0**、tracing ERROR **0**、WARN **17**（全部在已轮转的 `indexd.log.1`，为 single-pass video fan-out degraded 等可预期降级）。
+- queryd：**109 次 `no output named text_embeds` panic**（KI-2026-11-26-01，P0），21:00 后无新增；仅影响查询侧语义召回，索引不受影响。
+- 进程重启/崩溃：**0**。
+
+### 36.7 结论
+
+- 整体资源处于设计预算内：**3.2 核（20%）、3.25 GB private、792 MB data**，13 h 58 min 无崩溃。
+- VLM 占 81% CPU，是 heavy 剩余 20,224 个任务的主要耗时；这为 Q4/336px 轻量化实验提供了直接基线（10.15 核秒/任务）。
+- 待跟踪项：indexd private 在批量提交窗口 +60 MB 是否回落；stderr 日志无轮转；queryd CLIP 文本塔 P0（方案待批准）。

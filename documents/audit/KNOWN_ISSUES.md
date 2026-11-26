@@ -113,6 +113,7 @@
 | KI-2026-11-25-15 | 解码策略拒绝的诊断把 axis / 零尺寸 / 面积三种原因统一打印成 "N pixels above policy"，取证时看似自相矛盾 | P4 | 已记录（未修改 production code） |
 | KI-2026-11-25-16 | 状态行 hashes=Xc/0r 只统计全文件 BLAKE3，超过 64 MiB 走采样车道的文件（本次 5,516 个 / 14.3%）在状态行完全无归属，「按设计采样」与「哈希静默失败」不可区分 | P4 | 已记录（未修改 production code） |
 | KI-2026-11-25-17 | 视频封面被预览缓存逐出后**永久空白**：查询侧只读、`ensure` 对非图片扩展名返回 `Unsupported`、GUI 对视频扩展名显式跳过兜底解码 —— 图片自愈而视频不自愈（修正 KI-13 的「每次都会现场重建」结论） | P2 | 已修复（双域缓存；历史已驱逐封面待有界回填通道，见下文「修复（2026-11-26）」） |
+| KI-2026-11-26-01 | 查询侧 CLIP 文本塔契约断裂：staging `text_tower.onnx` 输出 `last_hidden_state`，代码读取 `text_embeds` → 每次查询 panic 且固定撞 2 s deadline | P0 | 已记录（未修改 production code；修复需改 `clip.rs` 支持外置 `text_dense` 或重导出烘焙图） |
 
 ---
 
@@ -5980,3 +5981,47 @@ KI-13「影响」一节写的「更早的文件每次都要**现场重新生成*
 
 ---
 
+## KI-2026-11-26-01 查询侧 CLIP 文本塔契约断裂（P0）
+
+**发现**：2026-11-26 20:25 CST，staging 压测实例（启动 07:06:37，HEAD `9db2a3c`）。
+
+**现象**：用户首次查询后，`data\logs\personal-queryd.stderr.log` 反复出现：
+
+```
+thread 'ps-exec-model-0' (12644) panicked at ...ort-2.0.0-rc.13\src\session\output.rs:192:41:
+no output named `text_embeds`
+warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadline
+```
+
+截至 20:25 累计 109 块，与查询次数一一对应；首次出现紧跟 11-25T23:06:37Z（07:06:37 CST）启动后的第一次查询。
+
+**证据**：
+
+- `models/clip/text_tower.onnx`（135,336,307 B）用 onnxruntime 检查：INPUTS `input_ids`/`attention_mask`，OUTPUTS 仅 **`last_hidden_state` [batch, seq, 768]**。
+- 同目录 `vision_tower.onnx` OUTPUTS `image_embeds` [batch, 512]；`data/image-vectors.bin` 24,077,832 B 且 20:25:15 仍在增长 → 摄入面正常。
+- `models/clip/text_dense.safetensors` 仅含 `linear.weight` [512, 768]（1,572,984 B），Dense 未烘焙进图。
+- `crates/ps-model/src/clip.rs:212` 用 `outputs["text_embeds"]`（Index 访问，缺失即 panic）；`:6`、`:122` 注释假定 pooling+Dense 已烘焙。
+- `text_dense` 全仓仅 `crates/ps-model/src/catalog.rs:342`（下载声明）与 `:345`（dest_rel）两处，**无加载/应用实现**。
+
+**根因**：预发布多语言 Embedding 切换采用上游 M-CLIP ONNX 导出（仅 `last_hidden_state` + 外置 Dense），而 Rust 契约仍要求烘焙后的 `text_embeds`；输出名缺失走 Index 访问 panic，而不是返回可判定错误。
+
+**影响**：
+
+- 查询侧图文语义平面本会话 100% 不可用（与 KI-26-01 session 内「image-vectors.bin 启动未加载」叠加）。
+- 每次查询固定撞 `lexical query exceeded 2000ms deadline`，前台查询延迟被拉满 2 s。
+- 索引侧不受影响（vision 塔/OCR/BGE/caption 正常）。
+
+**修复方向**：
+
+1. （推荐）`clip.rs` 支持 `last_hidden_state`：CLS pooling `[batch, 0, :]` × `linear.weight` [512,768] → L2 归一化；加载 safetensors；`outputs.get(name).ok_or(ClipError::MissingOutput)` 替代 Index。
+2. 或重新导出烘焙 pooling+Dense 的 `text_tower.onnx`，恢复 `text_embeds` 契约。
+
+**验收要点**：
+
+- 单测覆盖两种输出名契约；缺失输出名返回 `ClipError`，不 panic。
+- 实机中文查询（"高跟鞋"等）图像语义召回生效，queryd stderr 增量 panic = 0。
+- 语义平面不再固定撞 2 s deadline，查询 p95 恢复基线；向量 L2 范数=1、维度 512。
+
+**代码参考**：`crates/ps-model/src/clip.rs:212`、`:262`、`crates/ps-model/src/catalog.rs:327`/`:342`；UAT 报告 `documents/UAT/2026-11-26/UAT_LIVE_MONITOR_2026-11-26.md` §33。
+
+---
