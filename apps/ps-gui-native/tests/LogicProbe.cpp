@@ -7,6 +7,7 @@
 #include "insights/DuplicateFileActions.h"
 #include "insights/DuplicateExpansionCensus.h"
 #include "insights/DuplicateExpansionCache.h"
+#include "insights/SimilarGroupCache.h"
 #include "insights/DuplicatePresentation.h"
 #include "insights/PendingBatchPolicy.h"
 #include "insights/FileOperations.h"
@@ -910,13 +911,13 @@ namespace
         Check(dup::SummarizeHiddenLocations(3, 3).empty(), L"duplicate/a_full_expansion_says_nothing");
         Check(dup::SummarizeHiddenLocations(3, 4).empty(),
             L"duplicate/more_listed_than_present_says_nothing");
-        Check(dup::SummarizeHiddenLocations(1, 0) == L"另有 1 个文件",
+        Check(dup::SummarizeHiddenLocations(1, 0) == L"点击展开更多（另有 1 个文件）",
             L"duplicate/a_hidden_location_is_named");
-        Check(dup::SummarizeHiddenLocations(7, 4) == L"另有 3 个文件",
+        Check(dup::SummarizeHiddenLocations(7, 4) == L"点击展开更多（另有 3 个文件）",
             L"duplicate/the_trailing_row_counts_the_remainder");
-        Check(dup::SummarizeHiddenLocations(64, 1) == L"另有 63 个文件",
+        Check(dup::SummarizeHiddenLocations(64, 1) == L"点击展开更多（另有 63 个文件）",
             L"duplicate/one_below_the_ceiling_stays_exact");
-        Check(dup::SummarizeHiddenLocations(65, 1) == L"至少另有 64 个文件",
+        Check(dup::SummarizeHiddenLocations(65, 1) == L"点击展开更多（至少另有 64 个文件）",
             L"duplicate/the_floor_hedges_the_remainder_too");
         const std::wstring hiddenAtTheCeiling = dup::SummarizeHiddenLocations(
             (std::numeric_limits<std::uint32_t>::max)(), 1);
@@ -12873,6 +12874,44 @@ namespace omni::diagnostics
                 }
             }
         }
+        // A similar group shares every safety rule with a duplicate group; only the census route
+        // and the wording differ.  `similar_to` is a neighbour query with no engine token, so a
+        // snapshot that is not yet complete is never "recoverable by expansion" through the
+        // duplicate path: the window must finish its own enumeration before re-entering.
+        {
+            dup::DuplicateActionInput input = group(2);
+            input.kind = dup::DuplicateGroupKind::Similar;
+            input.expansionComplete = false;
+            input.declaredTotal = 3;
+            input.action = dup::DuplicateAction::DeleteAllCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed && !plan.needsCensus,
+                L"dupactions/similar_group_is_not_retried_through_the_dup_path");
+            Check(plan.kind == dup::DuplicateGroupKind::Similar,
+                L"dupactions/similar_plan_echoes_the_kind");
+            Check(plan.refusal.find(L"相似") != std::wstring::npos,
+                L"dupactions/similar_refusal_uses_similar_wording");
+        }
+        {
+            dup::DuplicateActionInput input = group(2);
+            input.kind = dup::DuplicateGroupKind::Similar;
+            input.action = dup::DuplicateAction::DeleteOtherCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(plan.allowed && plan.knownComplete, L"dupactions/similar_census_allows_batch");
+            CheckCount(plan.targets.size(), 1u,
+                L"dupactions/similar_other_copies_excludes_current");
+        }
+        // The single-file verb keeps its exact wording for a similar group, and a group with one
+        // member names nothing else to remove.
+        {
+            dup::DuplicateActionInput input = group(1);
+            input.kind = dup::DuplicateGroupKind::Similar;
+            input.action = dup::DuplicateAction::DeleteOtherCopies;
+            const dup::DuplicateActionPlan plan = dup::PlanDuplicateAction(input);
+            Check(!plan.allowed, L"dupactions/similar_single_has_no_other_version");
+            Check(plan.refusal == L"没有其他相似版本可删除",
+                L"dupactions/similar_single_uses_similar_wording");
+        }
     }
 
     // KI-2026-11-14-04: the expanded answer is cached per token and generation.  Half of the
@@ -13014,6 +13053,123 @@ namespace omni::diagnostics
             }
             Check(eraseCache.Size() == dup::kMaxCachedGroups,
                 L"expcache/erase_keeps_group_bound");
+        }
+    }
+
+    // A similar group is named by the object id of the row that owns it, not by a content token,
+    // because `similar_to` is a neighbour query.  The policy is otherwise identical to the
+    // expansion cache: bounded groups, bounded members, generation-exact identity, and an empty
+    // answer is a real answer that must be cached rather than re-asked on every render pass.
+    void RunSimilarGroupCache()
+    {
+        namespace dup = omni::insights::duplicates;
+
+        const auto members = [](std::size_t count)
+        {
+            std::vector<dup::CopySample> list;
+            list.reserve(count);
+            for (std::size_t index = 0; index < count; ++index) {
+                dup::CopySample sample;
+                sample.objectId = index + 1u;
+                sample.path = L"c:/s/" + std::to_wstring(index) + L".png";
+                sample.key = sample.path;
+                list.push_back(std::move(sample));
+            }
+            return list;
+        };
+
+        dup::SimilarCache cache;
+        Check(cache.Size() == 0u, L"simcache/empty_size_is_zero");
+        Check(cache.Find(1, 7) == nullptr, L"simcache/empty_find_is_null");
+
+        cache.Store(1, 7, members(1));
+        Check(cache.Size() == 1u, L"simcache/one_group_stored");
+        {
+            std::vector<dup::CopySample> const* found = cache.Find(1, 7);
+            Check(found != nullptr && found->size() == 1u, L"simcache/one_member_found");
+        }
+        // The object id alone names the row; the generation decides whether the answer still
+        // describes the rows on screen.
+        Check(cache.Find(1, 8) == nullptr, L"simcache/stale_generation_is_a_miss");
+        Check(cache.Find(2, 7) == nullptr, L"simcache/unknown_object_is_a_miss");
+
+        cache.Store(2, 7, members(0));
+        {
+            std::vector<dup::CopySample> const* found = cache.Find(2, 7);
+            Check(found != nullptr && found->empty(), L"simcache/empty_answer_is_cached");
+        }
+
+        // Re-storing one object replaces its old generation instead of accumulating generations.
+        cache.Store(1, 8, members(2));
+        Check(cache.Size() == 2u, L"simcache/replace_does_not_grow");
+        Check(cache.Find(1, 7) == nullptr, L"simcache/replace_drops_old_generation");
+        {
+            std::vector<dup::CopySample> const* found = cache.Find(1, 8);
+            Check(found != nullptr && found->size() == 2u, L"simcache/replace_uses_new_answer");
+        }
+
+        cache.Store(3, 8, members(1));
+        cache.Store(4, 8, members(1));
+        Check(cache.Size() == dup::kMaxCachedGroups, L"simcache/four_groups_fit");
+        cache.Store(5, 8, members(1));
+        Check(cache.Size() == dup::kMaxCachedGroups, L"simcache/five_groups_are_trimmed");
+        Check(cache.Find(5, 8) != nullptr, L"simcache/newest_group_survives");
+        Check(cache.Find(2, 7) == nullptr, L"simcache/oldest_group_is_evicted");
+
+        cache.Store(9, 8, members(63));
+        Check(cache.Find(9, 8)->size() == 63u, L"simcache/below_ceiling_is_kept");
+        cache.Store(9, 8, members(64));
+        Check(cache.Find(9, 8)->size() == dup::kMaxCachedGroupMembers,
+            L"simcache/at_ceiling_is_kept");
+        cache.Store(9, 8, members(65));
+        Check(cache.Find(9, 8)->size() == dup::kMaxCachedGroupMembers,
+            L"simcache/above_ceiling_is_cut");
+
+        // Deterministic sweep: however many answers arrive, the bounds hold and a miss is always a
+        // null rather than a dangling or stale pointer.
+        {
+            std::uint32_t state = 0x7F4A7C15u;
+            for (int iteration = 0; iteration < 500; ++iteration) {
+                state = state * 1664525u + 1013904223u;
+                const std::uint64_t objectId = state % 9u;
+                state = state * 1664525u + 1013904223u;
+                const std::size_t count = state % 71u;
+                state = state * 1664525u + 1013904223u;
+                const std::uint64_t generation = state % 4u;
+                cache.Store(objectId, generation, members(count));
+                Check(cache.Size() <= dup::kMaxCachedGroups,
+                    L"simcache/property_groups_stay_bounded",
+                    L"iteration=" + std::to_wstring(iteration));
+                if (std::vector<dup::CopySample> const* found = cache.Find(objectId, generation)) {
+                    Check(found->size() <= dup::kMaxCachedGroupMembers,
+                        L"simcache/property_members_stay_bounded",
+                        L"iteration=" + std::to_wstring(iteration));
+                }
+            }
+        }
+
+        cache.Clear();
+        Check(cache.Size() == 0u, L"simcache/clear_empties");
+        Check(cache.Find(9, 8) == nullptr, L"simcache/clear_drops_answers");
+
+        // Erase names one object id and drops the whole answer; a miss is a no-op that cannot
+        // disturb another group.
+        {
+            dup::SimilarCache eraseCache;
+            eraseCache.Store(6, 5, members(2));
+            Check(eraseCache.Size() == 1u, L"simcache/erase_setup_stored");
+            eraseCache.Erase(7);
+            Check(eraseCache.Size() == 1u, L"simcache/erase_unknown_object_is_noop");
+            {
+                std::vector<dup::CopySample> const* stillThere = eraseCache.Find(6, 5);
+                Check(stillThere != nullptr && stillThere->size() == 2u,
+                    L"simcache/erase_miss_keeps_the_answer");
+            }
+            eraseCache.Erase(6);
+            Check(eraseCache.Size() == 0u, L"simcache/erase_drops_the_group");
+            Check(eraseCache.Find(6, 5) == nullptr, L"simcache/erase_drops_the_answer");
+            eraseCache.Erase(6);
+            Check(eraseCache.Size() == 0u, L"simcache/erase_twice_is_noop");
         }
     }
 
@@ -14443,6 +14599,7 @@ namespace omni::diagnostics
         matched = run(L"duplicate", TestDuplicatePresentationLogic) || matched;
         matched = run(L"duplicateactions", RunDuplicateFileActions) || matched;
         matched = run(L"expcache", RunDuplicateExpansionCache) || matched;
+        matched = run(L"simcache", RunSimilarGroupCache) || matched;
         matched = run(L"dupcensus", RunDuplicateCensus) || matched;
         matched = run(L"batchpending", RunPendingBatchPolicy) || matched;
         matched = run(L"dpi", TestMonitorDpiLogic) || matched;
@@ -14505,6 +14662,7 @@ namespace omni::diagnostics
             TestDuplicatePresentationLogic();
             RunDuplicateFileActions();
             RunDuplicateExpansionCache();
+            RunSimilarGroupCache();
             RunDuplicateCensus();
             RunPendingBatchPolicy();
             TestMonitorDpiLogic();
