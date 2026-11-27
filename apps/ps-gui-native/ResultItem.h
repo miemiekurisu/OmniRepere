@@ -42,6 +42,10 @@ namespace winrt::OmniRepere::implementation
         void Expanded(bool value);
         bool PinnedExpanded() const noexcept { return pinnedExpanded; }
         void PinnedExpanded(bool value);
+        // Exact and near-duplicate members share one group, so one chevron owns it regardless of
+        // which kinds it holds.  The badge visibilities still describe only their own text.
+        Microsoft::UI::Xaml::Visibility GroupVisibility() const noexcept { return groupVisibility; }
+        void GroupVisibility(Microsoft::UI::Xaml::Visibility value);
         Microsoft::UI::Xaml::Visibility EvidenceVisibility() const noexcept { return evidenceVisibility; }
         void EvidenceVisibility(Microsoft::UI::Xaml::Visibility value);
         Microsoft::UI::Xaml::Visibility MetadataVisibility() const noexcept { return metadataVisibility; }
@@ -173,6 +177,7 @@ namespace winrt::OmniRepere::implementation
         std::uint32_t duplicateCount{};
         bool expanded = false;
         bool pinnedExpanded = false;
+        Microsoft::UI::Xaml::Visibility groupVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         // §9.3: the evidence slot stays Visible-but-empty so a late snippet never
         // changes an already rendered row height. Microsoft.UI.Xaml.Visibility has no
         // Hidden member, so the layout box comes from Visible + empty text plus the

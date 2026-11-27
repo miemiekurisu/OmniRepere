@@ -75,8 +75,11 @@ namespace omni::insights::duplicates
         // Same floor test as SummarizeLocations: a group at the storage ceiling is a count the
         // engine stopped at, not a census, so the hidden remainder inherits that hedge.
         const bool floor = locations - 1u >= kSaturatedAdditionalLocations;
-        return std::wstring{ floor ? L"至少另有 " : L"另有 " }
-            + std::to_wstring(hidden) + L" 个文件";
+        // The row is a control, not a footnote: the sentence says what a click does so a member
+        // that never expands on hover or scroll is still discoverable.  The count rides inside the
+        // parentheses so the action and the remainder read as one line.
+        return std::wstring{ floor ? L"点击展开更多（至少另有 " : L"点击展开更多（另有 " }
+            + std::to_wstring(hidden) + L" 个文件）";
     }
 
     // One physical location the wire named.  `key` is the caller's normalized path key, so this

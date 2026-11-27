@@ -699,12 +699,12 @@
                                     x:Name="ChevronButton"
                                     AutomationProperties.AutomationId="ChevronButton"
                                     Margin="4,0,0,0"
-                                    Visibility="{Binding DuplicateVisibility}"
+                                    Visibility="{Binding GroupVisibility}"
                                     Width="32"
                                     Height="32"
                                     Background="Transparent"
                                     VerticalAlignment="Center"
-                                    ToolTipService.ToolTip="展开副本位置">
+                                    ToolTipService.ToolTip="展开重复/相似版本">
                                     <FontIcon
                                         Glyph="{Binding ChevronGlyph}"
                                         FontSize="11"

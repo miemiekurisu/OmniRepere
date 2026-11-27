@@ -1495,6 +1495,11 @@ namespace winrt::OmniRepere::implementation
             std::size_t firstHit{};
             // One row per entry of copyHits, index-parallel with it.
             std::vector<winrt::OmniRepere::ResultItem> items;
+            // Index-parallel with `items`: true when that row is a *similar* version rather than
+            // the same content at another path.  The two kinds share one list and one set of
+            // verbs (guide 7.2), but the row still has to say which it is, and a delete has to
+            // keep the group open whichever kind it removed.
+            std::vector<bool> childSimilar;
             // The line that counts the locations the wire never named, or null when the expansion
             // names them all.  Kept apart from items because it is the one row of a group that
             // names no file: it has no copyHits entry, so RowSlot has nothing to point at and the
@@ -1547,6 +1552,10 @@ namespace winrt::OmniRepere::implementation
             item.DuplicateBadge(winrt::hstring{});
             item.DuplicateCount(0);
             item.DuplicateVisibility(Visibility::Collapsed);
+            item.SimilarBadge(winrt::hstring{});
+            item.SimilarVisibility(Visibility::Collapsed);
+            // A count line owns no group of its own; the chevron lives on the parent above it.
+            item.GroupVisibility(Visibility::Collapsed);
             item.MediaHint(winrt::hstring{});
             item.MediaHintVisibility(Visibility::Collapsed);
             item.OfflineBadge(winrt::hstring{});
@@ -1586,6 +1595,9 @@ namespace winrt::OmniRepere::implementation
             item.DuplicateBadge(winrt::hstring{});
             item.DuplicateCount(0);
             item.DuplicateVisibility(Visibility::Collapsed);
+            item.SimilarBadge(winrt::hstring{});
+            item.SimilarVisibility(Visibility::Collapsed);
+            item.GroupVisibility(Visibility::Collapsed);
             item.MediaHint(winrt::hstring{});
             item.MediaHintVisibility(Visibility::Collapsed);
             item.OfflineBadge(winrt::hstring{});
@@ -1869,6 +1881,10 @@ namespace winrt::OmniRepere::implementation
         // "另有 N 个文件" lists every location instead of bouncing back to the main list with the
         // same three samples.  UI-thread-only; bounded by kMaxCachedGroups x kMaxCachedGroupMembers.
         omni::insights::duplicates::ExpansionCache expansionCache;
+        // The members of an opened similarity group, keyed by the object id of the row that owns
+        // it.  Bounded by kMaxCachedGroups x kMaxCachedGroupMembers, generation-scoped, and filled
+        // only from PostToUi, so it needs no lock of its own.
+        omni::insights::duplicates::SimilarCache similarCache;
         // UI-thread-only: the verb the person chose while the census was still on the wire.  One
         // slot is the whole bound; a second click replaces the first before either can delete.
         std::optional<PendingBatchDuplicate> pendingBatchDuplicate;
@@ -1884,6 +1900,15 @@ namespace winrt::OmniRepere::implementation
         };
         std::deque<GroupExpansionRequest> groupExpansionRequests; // guarded by mutex
         std::optional<std::thread> groupExpansionWorker;          // guarded by mutex
+        // The same one-answer-in-flight shape for similarity groups, whose identity is the owning
+        // row's object id because there is no stored token to name them.
+        struct SimilarExpansionRequest
+        {
+            std::int64_t objectId{ 0 };
+            std::uint64_t generation{ 0 };
+        };
+        std::deque<SimilarExpansionRequest> similarExpansionRequests; // guarded by mutex
+        std::optional<std::thread> similarExpansionWorker;            // guarded by mutex
         // KI-2026-11-14-02/03: one Recycle call at a time, four clicks deep at most.  The shell
         // call runs off the UI thread and never under `mutex`; the queue is only ever touched
         // under it.  A destructive job carries the generation whose rows asked for it so a reply
@@ -1892,12 +1917,20 @@ namespace winrt::OmniRepere::implementation
         {
             std::vector<std::wstring> targets;
             std::uint64_t generation{ 0 };
+            // The parent row whose group must stay open after a successful delete, or 0.  A
+            // delete on one member is an operation on the group; folding the group shut on the
+            // refresh that follows would look like the click had closed it instead.
+            std::int64_t keepExpandedObjectId{ 0 };
         };
         std::deque<DuplicateDeleteJob> duplicateDeleteRequests; // guarded by mutex
         std::optional<std::thread> duplicateDeleteWorker;      // guarded by mutex
         std::vector<std::wstring> offlineRootPrefixes;
         std::int64_t hoverObjectId{};
         std::int64_t pinnedObjectId{};
+        // Set by the delete worker on the UI thread when a batch that removed one member of a group
+        // lands.  RenderResults consumes it after the answer is refreshed and re-opens the group,
+        // so deleting one copy does not fold the group the person was working in.  UI-thread-only.
+        std::int64_t pendingKeepExpandedObjectId{};
         std::int64_t hoverCandidateId{};
         std::int64_t pendingChevronId{};
         std::uint64_t hoverGeneration{};
@@ -2433,6 +2466,7 @@ namespace winrt::OmniRepere::implementation
                 }
                 pdfPageRequests.clear();
                 duplicateDeleteRequests.clear();
+                similarExpansionRequests.clear();
             }
             signal.notify_all();
             if (worker) {
@@ -2452,6 +2486,9 @@ namespace winrt::OmniRepere::implementation
             }
             if (groupExpansionWorker) {
                 groupExpansionWorker->join();
+            }
+            if (similarExpansionWorker) {
+                similarExpansionWorker->join();
             }
             if (duplicateDeleteWorker) {
                 duplicateDeleteWorker->join();
@@ -4033,14 +4070,13 @@ namespace winrt::OmniRepere::implementation
                         implementation->rowSlots[static_cast<std::size_t>(slot)];
                     if (insights::IsNoFileRowSlot(entry.listed, entry.copy)) {
                         // The count line belongs to the open group, so holding the pointer there
-                        // must not start the leave timer -- and it pins the group, because a press
-                        // on the line is an operation on the copy list it counts, not a request to
-                        // close it.  Blank padding belongs to nothing and still closes a
-                        // hover-opened group.
+                        // must not start the leave timer.  It no longer expands anything: guide
+                        // 7.2 makes expansion a click, so a pointer that merely passes over the
+                        // line leaves the group exactly as the person left it.  Blank padding
+                        // belongs to nothing and still closes a hover-opened group.
                         const bool overflow = entry.overflow;
                         AbortDuplicateHover();
                         if (overflow) {
-                            PinOverflowGroup(slot);
                             if (implementation->collapseTimer) {
                                 implementation->collapseTimer.Stop();
                             }
@@ -4063,7 +4099,6 @@ namespace winrt::OmniRepere::implementation
                         implementation->rowSlots[static_cast<std::size_t>(slot)].copy)
                     && implementation->rowSlots[static_cast<std::size_t>(slot)].listed < 0
                     && implementation->rowSlots[static_cast<std::size_t>(slot)].copy >= 0;
-                const std::int64_t objectId = RowIdFromSource(element);
                 // Guide 12: this is the pointer taking over the Active Result, and it is the one
                 // selection change the preview hover delay governs.  SelectionChanged is raised by the
                 // setter on this same call, so the origin is read before the setter returns; the clear
@@ -4075,15 +4110,10 @@ namespace winrt::OmniRepere::implementation
                     AbortDuplicateHover();
                     return;
                 }
-                const auto item = FindRenderedItem(objectId);
-                if (item != nullptr && item.DuplicateVisibility() == Visibility::Visible) {
-                    // 13.2: hovering a row that owns duplicates arms the delay timer.
-                    BeginDuplicateHover(objectId);
-                }
-                else {
-                    AbortDuplicateHover();
-                    ScheduleHoverCollapse();
-                }
+                // Guide 7.2 (revision): a group opens on a click and only on a click.  Hovering a
+                // row that owns copies used to arm a delay timer, which made the list feel like it
+                // moved under the pointer; the hover path now only makes the row active.
+                AbortDuplicateHover();
                 return;
             }
             auto parent = Media::VisualTreeHelper::GetParent(element);
@@ -5665,6 +5695,38 @@ namespace winrt::OmniRepere::implementation
             && FindRenderedItem(implementation->pendingChevronId) == nullptr) {
             implementation->pendingChevronId = 0;
         }
+        // A batch that removed one member of an open group asked for that group to stay open.
+        // Re-pin it before the expansion pass so the surviving members are rebuilt in place
+        // instead of folding the group back to the main list.  The row may legitimately be gone
+        // (the whole group was asked for), and then there is nothing to keep open.
+        if (implementation->pendingKeepExpandedObjectId != 0) {
+            const std::int64_t keepId = implementation->pendingKeepExpandedObjectId;
+            implementation->pendingKeepExpandedObjectId = 0;
+            if (FindRenderedItem(keepId) != nullptr) {
+                std::optional<insights::duplicates::GroupToken> token;
+                std::uint16_t similar = 0;
+                {
+                    std::lock_guard lock{ implementation->mutex };
+                    for (SearchResult const& listed : implementation->listedHits) {
+                        if (static_cast<std::int64_t>(listed.objectId) == keepId) {
+                            token = listed.groupToken;
+                            similar = listed.similar;
+                            break;
+                        }
+                    }
+                }
+                if (token || similar != 0) {
+                    implementation->pinnedObjectId = keepId;
+                    implementation->hoverObjectId = 0;
+                    if (token) {
+                        RequestGroupExpansion(*token, generation);
+                    }
+                    if (similar != 0) {
+                        RequestSimilarExpansion(keepId, generation);
+                    }
+                }
+            }
+        }
         ApplyExpansionState();
         phase("render.expand", implementation->copyGroups.size());
         // Turning the parents plus whatever the expansion produced into the rows the list actually
@@ -6026,7 +6088,12 @@ namespace winrt::OmniRepere::implementation
         else {
             item.OfflineVisibility(Visibility::Collapsed);
         }
-        // ApplyExpansionState re-applies the real chevron state right after this.
+        // Guide 7.2: one group is one row.  A row that owns either kind of member -- copies of
+        // the same content or similar versions -- gets the one chevron and one expanded list,
+        // never two.  ApplyExpansionState re-applies the real chevron state right after this.
+        item.GroupVisibility(
+            (hit.duplicates != 0 || hit.similar != 0) ? Visibility::Visible
+                                                      : Visibility::Collapsed);
         item.ChevronGlyph(L"\xE70D");
         item.Expanded(false);
         item.PinnedExpanded(false);
@@ -7132,7 +7199,7 @@ namespace winrt::OmniRepere::implementation
     bool MainWindow::ToggleSelectedDuplicate(bool expand)
     {
         const auto item = SelectedItem();
-        if (item == nullptr || item.DuplicateVisibility() == Visibility::Collapsed) {
+        if (item == nullptr || item.GroupVisibility() == Visibility::Collapsed) {
             return false;
         }
         // 13.3: the keyboard path pins the group, so scrolling away keeps it open.
@@ -7153,7 +7220,8 @@ namespace winrt::OmniRepere::implementation
         for (std::size_t index = 0; index < implementation->rendered.size(); ++index) {
             const winrt::OmniRepere::ResultItem parent = implementation->rendered[index];
             const std::int64_t objectId = parent.ObjectId();
-            const bool expand = parent.DuplicateVisibility() == Visibility::Visible
+            // Guide 7.2: the one chevron belongs to the group, whatever kind of member it holds.
+            const bool expand = parent.GroupVisibility() == Visibility::Visible
                 && (objectId == implementation->pinnedObjectId
                     || objectId == implementation->hoverObjectId);
             if (parent.Expanded() != expand) {
@@ -7208,13 +7276,61 @@ namespace winrt::OmniRepere::implementation
                 NormalizePathKey(TrimTrailingSeparators(hit.path));
             const std::vector<insights::duplicates::CopySample> children =
                 insights::duplicates::ChildLocations(hit.objectId, parentKey, samples);
+            // The same row may own both kinds of member: exact copies of its content plus the
+            // near-duplicates the similarity plane named.  Guide 7.2 makes that one list behind
+            // one arrow, so the neighbour answer joins the copies here instead of opening a second
+            // group.  A location the two answers both name is exact by definition -- the same
+            // bytes beat a similarity score -- so it enters once, unmarked.
+            std::vector<insights::duplicates::CopySample> similarChildren;
+            if (hit.similar != 0) {
+                std::vector<insights::duplicates::CopySample> const* similarCached =
+                    implementation->similarCache.Find(
+                        static_cast<std::uint64_t>(hit.objectId),
+                        implementation->candidateGeneration);
+                if (similarCached != nullptr) {
+                    similarChildren = insights::duplicates::ChildLocations(
+                        hit.objectId, parentKey, *similarCached);
+                }
+            }
+            auto identityOf = [](insights::duplicates::CopySample const& sample)
+            {
+                return sample.key.empty()
+                    ? NormalizePathKey(TrimTrailingSeparators(sample.path))
+                    : sample.key;
+            };
             std::vector<SearchResult> copies;
-            copies.reserve(children.size());
+            std::vector<bool> copyIsSimilar;
+            std::vector<std::wstring> copyKeys;
+            copies.reserve(children.size() + similarChildren.size());
+            copyIsSimilar.reserve(copies.capacity());
+            copyKeys.reserve(copies.capacity());
             for (insights::duplicates::CopySample const& child : children) {
                 SearchResult copy = CopyRowHit(hit, child.path);
                 if (!child.name.empty()) {
                     copy.name = child.name;
                 }
+                copyKeys.push_back(identityOf(child));
+                copyIsSimilar.push_back(false);
+                copies.push_back(std::move(copy));
+            }
+            for (insights::duplicates::CopySample const& child : similarChildren) {
+                const std::wstring key = identityOf(child);
+                bool listed = false;
+                for (std::wstring const& kept : copyKeys) {
+                    if (kept == key) {
+                        listed = true;
+                        break;
+                    }
+                }
+                if (listed) {
+                    continue;
+                }
+                SearchResult copy = CopyRowHit(hit, child.path);
+                if (!child.name.empty()) {
+                    copy.name = child.name;
+                }
+                copyKeys.push_back(key);
+                copyIsSimilar.push_back(true);
                 copies.push_back(std::move(copy));
             }
 
@@ -7231,27 +7347,45 @@ namespace winrt::OmniRepere::implementation
                 group = &implementation->copyGroups.emplace(objectId, std::move(fresh)).first->second;
             }
             for (std::size_t copy = 0; copy < copies.size(); ++copy) {
-                if (copy < group->items.size()) {
-                    // Same slot as the previous pass, so the row keeps its container: a streamed
-                    // batch that leaves the group open must not flicker the copies.
-                    RenderItem(group->items[copy], copies[copy]);
+                // Same slot as the previous pass, so the row keeps its container: a streamed
+                // batch that leaves the group open must not flicker the copies.
+                winrt::OmniRepere::ResultItem& row = copy < group->items.size()
+                    ? group->items[copy]
+                    : group->items.emplace_back(make<implementation::ResultItem>());
+                RenderItem(row, copies[copy]);
+                // The badge says which kind of member this row is.  An exact copy needs no mark
+                // (the parent already says how many locations there are); a similar version gets
+                // the same word the family menu uses so the two kinds stay distinguishable.
+                if (copyIsSimilar[copy]) {
+                    row.DuplicateBadge(winrt::hstring{});
+                    row.DuplicateCount(0);
+                    row.DuplicateVisibility(Visibility::Collapsed);
+                    row.SimilarBadge(L"相似");
+                    row.SimilarVisibility(Visibility::Visible);
                 }
                 else {
-                    winrt::OmniRepere::ResultItem row = make<implementation::ResultItem>();
-                    RenderItem(row, copies[copy]);
-                    group->items.push_back(std::move(row));
+                    row.SimilarBadge(winrt::hstring{});
+                    row.SimilarVisibility(Visibility::Collapsed);
                 }
+                row.GroupVisibility(Visibility::Collapsed);
                 implementation->copyHits.push_back(copies[copy]);
             }
-            while (group->items.size() > copies.size()) {
-                group->items.pop_back();
-            }
+            // ResultItem is a WinRT projected type with no default constructor, so a growing
+            // resize would instantiate an impossible value-construct path.  The loop above only
+            // ever appends or reuses slots, so trimming the tail here is all that remains.
+            group->items.erase(
+                group->items.begin() + static_cast<std::ptrdiff_t>(copies.size()),
+                group->items.end());
+            group->childSimilar = copyIsSimilar;
             // The parent row is itself one of the counted locations, so the rows below plus that
             // one are what the group has actually named.  Counting only the rows below would
             // claim one extra unnamed location for every open group.
             const std::uint32_t namedLocations = static_cast<std::uint32_t>(copies.size()) + 1u;
+            const std::uint32_t totalLocations =
+                static_cast<std::uint32_t>(hit.duplicates)
+                + static_cast<std::uint32_t>(hit.similar) + 1u;
             const std::wstring hidden = insights::duplicates::SummarizeHiddenLocations(
-                parent.DuplicateCount(), namedLocations);
+                totalLocations, namedLocations);
             if (hidden.empty()) {
                 group->overflow = nullptr;
             }
@@ -7301,7 +7435,7 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::HandleChevronToggle(winrt::OmniRepere::ResultItem const& item)
     {
-        if (!implementation || item == nullptr || item.DuplicateVisibility() == Visibility::Collapsed) {
+        if (!implementation || item == nullptr || item.GroupVisibility() == Visibility::Collapsed) {
             return;
         }
         // 13.3: the arrow is an explicit pin; clicking a pinned arrow releases it.
@@ -7332,17 +7466,19 @@ namespace winrt::OmniRepere::implementation
             return false;
         }
         const winrt::OmniRepere::ResultItem parent = FindRenderedItem(objectId);
-        if (parent == nullptr || parent.DuplicateVisibility() == Visibility::Collapsed) {
+        if (parent == nullptr || parent.GroupVisibility() == Visibility::Collapsed) {
             return false;
         }
         // Capture the group identity before SetRowExpanded rebuilds rowSlots: the owner slot names
         // the batch row this overflow line belongs to, and that row carries the token the engine
         // expands.
         std::optional<insights::duplicates::GroupToken> token;
+        std::uint16_t similar = 0;
         const std::size_t ownerListed = static_cast<std::size_t>(
             implementation->rowSlots[static_cast<std::size_t>(owner)].listed);
         if (ownerListed < implementation->listedHits.size()) {
             token = implementation->listedHits[ownerListed].groupToken;
+            similar = implementation->listedHits[ownerListed].similar;
         }
         const std::uint64_t generation = implementation->candidateGeneration;
         if (objectId == implementation->pinnedObjectId) {
@@ -7354,6 +7490,9 @@ namespace winrt::OmniRepere::implementation
             if (token) {
                 RequestGroupExpansion(*token, generation);
             }
+            if (similar != 0) {
+                RequestSimilarExpansion(objectId, generation);
+            }
             return true;
         }
         // The count line is the label of the group above it, so pressing it keeps that group open
@@ -7361,6 +7500,9 @@ namespace winrt::OmniRepere::implementation
         SetRowExpanded(parent, true, true);
         if (token) {
             RequestGroupExpansion(*token, generation);
+        }
+        if (similar != 0) {
+            RequestSimilarExpansion(objectId, generation);
         }
         return true;
     }
@@ -7544,6 +7686,182 @@ namespace winrt::OmniRepere::implementation
     catch (...)
     {
         omni::diag::RecordBoundaryThrow("worker.groupExpansion", std::current_exception());
+    }
+
+    bool MainWindow::RequestSimilarExpansion(std::int64_t objectId, std::uint64_t generation)
+    {
+        if (!implementation || objectId <= 0) {
+            return false;
+        }
+        {
+            std::lock_guard lock{ implementation->mutex };
+            if (implementation->exitRequested
+                || generation != implementation->candidateGeneration) {
+                return false;
+            }
+            if (implementation->similarCache.Find(static_cast<std::uint64_t>(objectId),
+                generation) != nullptr) {
+                return true;
+            }
+            // Same identity rule as the token queue: the object id is only unique inside the
+            // generation that produced the rows, so a request left over from a retired answer is
+            // dropped instead of blocking the fresh click behind an answer that can never match.
+            for (auto queued = implementation->similarExpansionRequests.begin();
+                queued != implementation->similarExpansionRequests.end();) {
+                if (queued->objectId == objectId) {
+                    if (queued->generation == generation) {
+                        return true;
+                    }
+                    queued = implementation->similarExpansionRequests.erase(queued);
+                }
+                else {
+                    ++queued;
+                }
+            }
+            while (implementation->similarExpansionRequests.size()
+                >= insights::duplicates::kMaxCachedGroups) {
+                implementation->similarExpansionRequests.pop_front();
+            }
+            implementation->similarExpansionRequests.push_back(
+                Implementation::SimilarExpansionRequest{ objectId, generation });
+            if (!implementation->similarExpansionWorker) {
+                try {
+                    implementation->similarExpansionWorker =
+                        std::thread{ [this] { SimilarExpansionWorker(); } };
+                }
+                catch (...) {
+                    implementation->similarExpansionRequests.clear();
+                    omni::diag::RecordBoundaryThrow("request.similarExpansion.spawn",
+                        std::current_exception());
+                    return false;
+                }
+            }
+        }
+        implementation->signal.notify_all();
+        return true;
+    }
+
+    void MainWindow::SimilarExpansionWorker()
+    // Thread entry point: an escaping exception is std::terminate.  The answer is lost instead and
+    // the log names the boundary, exactly as the token worker does.
+    try
+    {
+        SearchClient client;
+        std::wstring error;
+        while (true) {
+            Implementation::SimilarExpansionRequest request;
+            {
+                std::unique_lock lock{ implementation->mutex };
+                implementation->signal.wait(lock, [this]
+                {
+                    return implementation->exitRequested
+                        || !implementation->similarExpansionRequests.empty();
+                });
+                if (implementation->exitRequested) {
+                    return;
+                }
+                request = implementation->similarExpansionRequests.front();
+                implementation->similarExpansionRequests.pop_front();
+            }
+            error.clear();
+            // Root 0 lets the daemon resolve the owning live root itself (HEAD c5076c3); a row
+            // that names a similarity count always belongs to a scanned root.
+            std::vector<SearchResult> hits = client.FindSimilar(0,
+                static_cast<std::uint64_t>(request.objectId),
+                insights::duplicates::kMaxCachedGroupMembers, error);
+            // An empty answer is not a census.  The row claims neighbours, so zero rows means the
+            // neighbour plane could not answer (or the row was retired); caching that would make
+            // the group permanently unexpandable for this generation.
+            if (hits.empty()) {
+                omni::diag::RecordBoundaryFailure("worker.similarExpansion.empty", 0,
+                    error.empty() ? L"similar group answer was empty" : error.c_str());
+                PostToUi([this, objectId = request.objectId, generation = request.generation]
+                {
+                    if (!implementation || generation != implementation->candidateGeneration) {
+                        return;
+                    }
+                    if (implementation->pendingBatchDuplicate
+                        && !implementation->pendingBatchDuplicate->state.hasToken
+                        && implementation->pendingBatchDuplicate->state.input.kind
+                            == insights::duplicates::DuplicateGroupKind::Similar
+                        && implementation->pendingBatchDuplicate->state.objectId == objectId
+                        && implementation->pendingBatchDuplicate->state.generation == generation) {
+                        // The verb cannot run without the enumeration it was waiting for.
+                        CancelPendingBatchDuplicate(
+                            L"无法展开相似组，删除操作已取消；请稍后重试", true);
+                        return;
+                    }
+                    ShowStatus(L"无法展开相似组，请稍后重试");
+                });
+                continue;
+            }
+            std::vector<insights::duplicates::CopySample> samples;
+            samples.reserve(hits.size());
+            for (SearchResult const& hit : hits) {
+                insights::duplicates::CopySample sample;
+                sample.objectId = hit.objectId;
+                sample.path = hit.path;
+                sample.name = hit.name;
+                sample.key = NormalizePathKey(TrimTrailingSeparators(hit.path));
+                samples.push_back(std::move(sample));
+            }
+            PostToUi([this, objectId = request.objectId, generation = request.generation,
+                samples = std::move(samples)]() mutable
+            {
+                if (!implementation) {
+                    return;
+                }
+                if (generation != implementation->candidateGeneration) {
+                    if (implementation->pendingBatchDuplicate
+                        && !implementation->pendingBatchDuplicate->state.hasToken
+                        && implementation->pendingBatchDuplicate->state.input.kind
+                            == insights::duplicates::DuplicateGroupKind::Similar
+                        && implementation->pendingBatchDuplicate->state.objectId == objectId
+                        && implementation->pendingBatchDuplicate->state.generation == generation) {
+                        CancelPendingBatchDuplicate(
+                            L"搜索结果已更新，删除操作已取消；请重新选择", true);
+                    }
+                    return;
+                }
+                implementation->similarCache.Store(static_cast<std::uint64_t>(objectId),
+                    generation, std::move(samples));
+                ApplyExpansionState();
+                SyncRowSlots();
+                UpdateResultGeometry(true);
+                // A batch verb clicked before this answer landed now has its enumeration.  The
+                // snapshot is rebuilt from the row's own wire count plus the cache, never from the
+                // rows on screen, and then continues into the ordinary confirmation path.
+                if (implementation->pendingBatchDuplicate
+                    && !implementation->pendingBatchDuplicate->state.hasToken
+                    && implementation->pendingBatchDuplicate->state.input.kind
+                        == insights::duplicates::DuplicateGroupKind::Similar
+                    && implementation->pendingBatchDuplicate->state.objectId == objectId
+                    && implementation->pendingBatchDuplicate->state.generation == generation) {
+                    insights::MenuAnchor anchor;
+                    anchor.valid = true;
+                    anchor.copyRow = false;
+                    anchor.path = implementation->pendingBatchDuplicate->state.input.currentPath;
+                    anchor.objectId = objectId;
+                    anchor.kind = insights::duplicates::DuplicateGroupKind::Similar;
+                    const std::optional<DuplicateMenuState> completed =
+                        CaptureDuplicateMenuState(anchor);
+                    if (!completed.has_value()) {
+                        CancelPendingBatchDuplicate(
+                            L"无法应用相似组展开结果，删除操作已取消", true);
+                        return;
+                    }
+                    std::optional<PendingBatchDuplicate> pending = TakePendingBatchDuplicate();
+                    if (!pending) {
+                        return;
+                    }
+                    ExecuteDuplicateAction(pending->action, *completed);
+                }
+            });
+        }
+    }
+    catch (...)
+    {
+        omni::diag::RecordBoundaryThrow("worker.similarExpansion", std::current_exception());
     }
 
     bool MainWindow::CollapseActiveRow()
@@ -9509,7 +9827,7 @@ namespace winrt::OmniRepere::implementation
             }
         }
         const auto item = FindRenderedItem(candidate);
-        if (item == nullptr || item.DuplicateVisibility() == Visibility::Collapsed) {
+        if (item == nullptr || item.GroupVisibility() == Visibility::Collapsed) {
             return;
         }
         // The delay is only honoured while the pointer is still on the row that armed it.  Compared
@@ -10811,6 +11129,8 @@ namespace winrt::OmniRepere::implementation
         std::wstring path;
         std::int64_t objectId = 0;
         bool copyRow = false;
+        omni::insights::duplicates::DuplicateGroupKind kind =
+            omni::insights::duplicates::DuplicateGroupKind::Duplicate;
         {
             std::lock_guard lock{ implementation->mutex };
             if (static_cast<std::size_t>(slot) >= implementation->rowSlots.size()) {
@@ -10822,6 +11142,41 @@ namespace winrt::OmniRepere::implementation
             }
             const RowSlot& entry = implementation->rowSlots[static_cast<std::size_t>(slot)];
             copyRow = omni::insights::IsCopyRowSlot(entry.listed, entry.copy);
+            if (copyRow) {
+                // A child row's kind is the group's per-child flag: exact copies share the
+                // parent's content, similar children are different files.  The owning parent
+                // row is the only link from a child slot back to its CopyGroup.
+                const int owner = omni::insights::OwningParentRowForSlot(
+                    implementation->rowSlots, implementation->rowSlots.size(), slot);
+                if (owner >= 0) {
+                    const RowSlot& ownerEntry =
+                        implementation->rowSlots[static_cast<std::size_t>(owner)];
+                    if (ownerEntry.listed >= 0
+                        && static_cast<std::size_t>(ownerEntry.listed)
+                            < implementation->listedHits.size()) {
+                        const SearchResult& ownerHit =
+                            implementation->listedHits[static_cast<std::size_t>(ownerEntry.listed)];
+                        const auto group = implementation->copyGroups.find(
+                            static_cast<std::int64_t>(ownerHit.objectId));
+                        if (group != implementation->copyGroups.end()
+                            && entry.copy >= 0
+                            && static_cast<std::size_t>(entry.copy) < group->second.childSimilar.size()
+                            && group->second.childSimilar[static_cast<std::size_t>(entry.copy)]) {
+                            kind = omni::insights::duplicates::DuplicateGroupKind::Similar;
+                        }
+                    }
+                }
+            }
+            else if (entry.listed >= 0
+                && static_cast<std::size_t>(entry.listed) < implementation->listedHits.size()) {
+                // A merged group (identical plus similar) counts as the duplicate kind: it holds
+                // at least one exact copy, and the exact wording is the more specific promise.
+                const SearchResult& parentHit =
+                    implementation->listedHits[static_cast<std::size_t>(entry.listed)];
+                if (parentHit.duplicates == 0 && parentHit.similar != 0) {
+                    kind = omni::insights::duplicates::DuplicateGroupKind::Similar;
+                }
+            }
             path = hit->path;
             objectId = static_cast<std::int64_t>(hit->objectId);
         }
@@ -10899,6 +11254,8 @@ namespace winrt::OmniRepere::implementation
         anchor.copyRow = copyRow;
         anchor.path = std::move(path);
         anchor.objectId = objectId;
+        anchor.slot = slot;
+        anchor.kind = kind;
         anchor.anchorXPx = anchorXPx + origin.x;
         anchor.anchorYPx = anchorYPx + origin.y;
         if (!omni::insights::ValidateMenuAnchor(anchor)) {
@@ -10933,7 +11290,7 @@ namespace winrt::OmniRepere::implementation
             return true;
         }
         const winrt::OmniRepere::ResultItem parent = FindRenderedItem(anchor.objectId);
-        if (parent == nullptr || parent.DuplicateVisibility() == Visibility::Collapsed) {
+        if (parent == nullptr || parent.GroupVisibility() == Visibility::Collapsed) {
             return false;
         }
         if (parent.ObjectId() == implementation->pinnedObjectId) {
@@ -11002,6 +11359,7 @@ namespace winrt::OmniRepere::implementation
         // A copy row shares its parent's object id, so the id names the parent hit for both kinds
         // of row; the path is what separates the physical locations inside the group.
         std::uint16_t duplicates = 0;
+        std::uint16_t similar = 0;
         std::wstring parentPath;
         std::optional<insights::duplicates::GroupToken> token;
         std::vector<GroupSample> samples;
@@ -11016,6 +11374,7 @@ namespace winrt::OmniRepere::implementation
                     continue;
                 }
                 duplicates = listed.duplicates;
+                similar = listed.similar;
                 parentPath = listed.path;
                 token = listed.groupToken;
                 samples = listed.duplicateSamples;
@@ -11025,7 +11384,7 @@ namespace winrt::OmniRepere::implementation
         }
         // A row without a wire count names no group, and a row without its own path cannot be one
         // location of anything.  Both are "no menu", never a guess at a neighbouring row.
-        if (!found || parentPath.empty() || duplicates == 0) {
+        if (!found || parentPath.empty() || (duplicates == 0 && similar == 0)) {
             return std::nullopt;
         }
 
@@ -11040,6 +11399,11 @@ namespace winrt::OmniRepere::implementation
         // The wire count is the number of *additional* copies, so the group has one more location:
         // the row itself.  At the engine's storage ceiling the count is a floor, and the batch
         // verbs must not claim to have enumerated a group the engine stopped recording.
+        input.kind = anchor.kind;
+        // The duplicate census is merged first against the duplicate-only total; the similar
+        // members are appended afterwards and the final total is recomputed below.  Merging a
+        // partial snapshot against the combined total would make MergeCachedCensus reject a
+        // complete duplicate answer merely because the similarity rows were not in yet.
         input.declaredTotal = static_cast<std::size_t>(duplicates) + 1u;
         input.groupSaturated =
             duplicates >= insights::duplicates::kSaturatedAdditionalLocations;
@@ -11067,15 +11431,40 @@ namespace winrt::OmniRepere::implementation
         };
 
         addLocation(parentPath);
+        addLocation(anchor.path);
         // KI-2026-11-14-04 answered this token for this generation, so the cached list is a
         // census of the group the engine stores and both batch verbs may name it.  Without an
         // answer the list is only the handful of samples the search reply carried.
-        if (!MergeExpansionCensus(state)) {
-            for (GroupSample const& sample : samples) {
-                addLocation(sample.path);
+        bool duplicateComplete = false;
+        if (duplicates != 0) {
+            duplicateComplete = MergeExpansionCensus(state);
+            if (!duplicateComplete) {
+                for (GroupSample const& sample : samples) {
+                    addLocation(sample.path);
+                }
             }
         }
-        addLocation(anchor.path);
+        // A similar group has no engine token; its census is the bounded neighbour answer the
+        // window asked `similar_to` for and cached for this generation.  Absent that answer the
+        // list is only what the search reply said the count was, and both batch verbs must refuse.
+        bool similarComplete = similar == 0;
+        if (similar != 0) {
+            if (std::vector<insights::duplicates::CopySample> const* cached =
+                    implementation->similarCache.Find(static_cast<std::uint64_t>(anchor.objectId),
+                        generation)) {
+                for (insights::duplicates::CopySample const& member : *cached) {
+                    addLocation(member.path);
+                }
+                similarComplete = true;
+            }
+        }
+        input.declaredTotal = static_cast<std::size_t>(duplicates)
+            + static_cast<std::size_t>(similar) + 1u;
+        // Both halves of a merged group have to be enumerated before the snapshot is a census.
+        input.expansionComplete = duplicateComplete && similarComplete;
+        input.groupSaturated =
+            duplicates >= insights::duplicates::kSaturatedAdditionalLocations
+            || similar >= insights::duplicates::kSaturatedAdditionalLocations;
         return state;
     }
 
@@ -11270,7 +11659,7 @@ namespace winrt::OmniRepere::implementation
                     && implementation->pinnedObjectId != state.objectId) {
                     const winrt::OmniRepere::ResultItem parent = FindRenderedItem(state.objectId);
                     if (parent != nullptr
-                        && parent.DuplicateVisibility() != Visibility::Collapsed) {
+                        && parent.GroupVisibility() != Visibility::Collapsed) {
                         SetRowExpanded(parent, true, true);
                         pinnedHere = true;
                     }
@@ -11292,6 +11681,61 @@ namespace winrt::OmniRepere::implementation
                     implementation->batchExpansionDeadlineTimer.Start();
                 }
                 ShowStatus(L"正在展开重复组，随后会请求确认");
+                return;
+            }
+            if (input.kind == insights::duplicates::DuplicateGroupKind::Similar) {
+                // A similarity group has no engine token, so its census is the bounded neighbour
+                // answer the window asked `similar_to` for.  A cached answer that still cannot
+                // complete the snapshot must not be re-requested: the same rows would decode again
+                // and the click would sit out the whole deadline.  Drop it and say why instead.
+                const std::uint64_t objectId = static_cast<std::uint64_t>(state.objectId);
+                if (implementation->similarCache.Find(objectId, state.generation) != nullptr) {
+                    implementation->similarCache.Erase(objectId);
+                    ShowStatus(L"相似组信息与搜索结果不一致，删除操作已取消；请重新搜索后再试");
+                    return;
+                }
+                // Remember the verb exactly as the duplicate path does, pin the group open so the
+                // rows land in place, and run it when the enumeration arrives.
+                bool inheritedPin = false;
+                if (implementation->pendingBatchDuplicate) {
+                    const std::int64_t previousId =
+                        implementation->pendingBatchDuplicate->state.objectId;
+                    inheritedPin = implementation->pendingBatchDuplicate->pinnedByPending
+                        && previousId == state.objectId;
+                    CancelPendingBatchDuplicate(winrt::hstring{}, false);
+                }
+                PendingBatchDuplicate pending{};
+                pending.state = state;
+                pending.action = action;
+                pending.deadline = insights::duplicates::ArmPendingBatchDeadline(
+                    std::chrono::steady_clock::now());
+                pending.pinnedByPending = inheritedPin;
+                implementation->pendingBatchDuplicate = std::move(pending);
+                bool pinnedHere = false;
+                if (!inheritedPin && state.objectId != 0
+                    && implementation->pinnedObjectId != state.objectId) {
+                    const winrt::OmniRepere::ResultItem parent = FindRenderedItem(state.objectId);
+                    if (parent != nullptr
+                        && parent.GroupVisibility() != Visibility::Collapsed) {
+                        SetRowExpanded(parent, true, true);
+                        pinnedHere = true;
+                    }
+                }
+                implementation->pendingBatchDuplicate->pinnedByPending =
+                    inheritedPin || pinnedHere;
+                if (!RequestSimilarExpansion(state.objectId, state.generation)) {
+                    CancelPendingBatchDuplicate(
+                        L"搜索结果已更新，删除操作已取消；请重新选择", true);
+                    return;
+                }
+                if (implementation->batchExpansionDeadlineTimer) {
+                    implementation->batchExpansionDeadlineTimer.Interval(
+                        insights::duplicates::PendingBatchRemaining(
+                            std::chrono::steady_clock::now(),
+                            implementation->pendingBatchDuplicate->deadline));
+                    implementation->batchExpansionDeadlineTimer.Start();
+                }
+                ShowStatus(L"正在展开相似组，随后会请求确认");
                 return;
             }
             ShowStatus(hstring{ plan.refusal });
@@ -11367,7 +11811,7 @@ namespace winrt::OmniRepere::implementation
                 targets.push_back(target.path);
             }
             ShowDuplicateConfirmDialog(std::move(targets), filePlan.title, std::move(text),
-                state.generation);
+                state.generation, state.objectId);
             return;
         }
 
@@ -11376,11 +11820,11 @@ namespace winrt::OmniRepere::implementation
         for (insights::duplicates::DuplicateLocation const& target : plan.targets) {
             targets.push_back(target.path);
         }
-        QueueDuplicateTargets(std::move(targets), state.generation);
+        QueueDuplicateTargets(std::move(targets), state.generation, state.objectId);
     }
 
     void MainWindow::QueueDuplicateTargets(std::vector<std::wstring> targets,
-        std::uint64_t generation)
+        std::uint64_t generation, std::int64_t keepExpandedObjectId)
     {
         if (implementation && implementation->duplicateSelfTestStopAtConfirm) {
             // The confirm walk proves the dialog and its decision wiring, never the Recycle: it
@@ -11390,7 +11834,8 @@ namespace winrt::OmniRepere::implementation
                 static_cast<std::uint64_t>(targets.size()));
             return;
         }
-        const bool queued = QueueDuplicateDelete(std::move(targets), generation);
+        const bool queued = QueueDuplicateDelete(std::move(targets), generation,
+            keepExpandedObjectId);
         omni::diag::LatencyLog::Instance().Phase("dupself.queue",
             std::chrono::microseconds{ 0 }, queued ? 1ull : 0ull);
         if (!queued) {
@@ -11403,7 +11848,8 @@ namespace winrt::OmniRepere::implementation
     // The body is already bounded by PlanFileOperation (twelve lines, 260 chars each); the scroll
     // surface bounds the layout, not the data, and the primary button is never the default key.
     void MainWindow::ShowDuplicateConfirmDialog(std::vector<std::wstring> targets,
-        std::wstring title, std::wstring text, std::uint64_t generation)
+        std::wstring title, std::wstring text, std::uint64_t generation,
+        std::int64_t keepExpandedObjectId)
     {
         if (!implementation || targets.empty()) {
             return;
@@ -11447,7 +11893,7 @@ namespace winrt::OmniRepere::implementation
             // The completion can arrive off the UI thread, and the flag, the dialog reference and
             // the status bar all belong to the UI thread.  The decision is posted so every XAML
             // touch stays on the dispatcher; a launcher that died in between drops both.
-            operation.Completed([weak = get_weak(), targets, generation](
+            operation.Completed([weak = get_weak(), targets, generation, keepExpandedObjectId](
                 auto const& sender,
                 winrt::Windows::Foundation::AsyncStatus status)
             {
@@ -11456,7 +11902,7 @@ namespace winrt::OmniRepere::implementation
                     result = sender.GetResults();
                 }
                 if (const auto self = weak.get()) {
-                    self->PostToUi([weak, targets, generation,
+                    self->PostToUi([weak, targets, generation, keepExpandedObjectId,
                         confirmed = result == ContentDialogResult::Primary]
                     {
                         if (const auto inner = weak.get()) {
@@ -11472,7 +11918,8 @@ namespace winrt::OmniRepere::implementation
                                     std::chrono::microseconds{ 0 }, confirmed ? 1ull : 0ull);
                             }
                             if (confirmed) {
-                                inner->QueueDuplicateTargets(targets, generation);
+                                inner->QueueDuplicateTargets(targets, generation,
+                                    keepExpandedObjectId);
                             }
                         }
                     });
@@ -11507,7 +11954,7 @@ namespace winrt::OmniRepere::implementation
     }
 
     bool MainWindow::QueueDuplicateDelete(std::vector<std::wstring> targets,
-        std::uint64_t generation)
+        std::uint64_t generation, std::int64_t keepExpandedObjectId)
     {
         if (!implementation || targets.empty()) {
             return false;
@@ -11527,6 +11974,7 @@ namespace winrt::OmniRepere::implementation
             Implementation::DuplicateDeleteJob job;
             job.targets = std::move(targets);
             job.generation = generation;
+            job.keepExpandedObjectId = keepExpandedObjectId;
             implementation->duplicateDeleteRequests.push_back(std::move(job));
             if (!implementation->duplicateDeleteWorker) {
                 try {
@@ -11594,7 +12042,8 @@ namespace winrt::OmniRepere::implementation
                 const omni::platform::ShellOutcome outcome =
                     omni::platform::ShellService::Current().RunFileOperation(shell, nullptr);
                 if (outcome.Succeeded()) {
-                    PostToUi([this, generation = job.generation]
+                    PostToUi([this, generation = job.generation,
+                        keepExpandedObjectId = job.keepExpandedObjectId]
                     {
                         if (!implementation) {
                             return;
@@ -11606,10 +12055,17 @@ namespace winrt::OmniRepere::implementation
                             // The token describes a group whose members just changed, so a cached
                             // census is stale even when the token matches.
                             implementation->expansionCache.Clear();
+                            if (keepExpandedObjectId > 0) {
+                                implementation->similarCache.Erase(
+                                    static_cast<std::uint64_t>(keepExpandedObjectId));
+                            }
                             {
                                 std::lock_guard lock{ implementation->mutex };
                                 implementation->groupExpansionRequests.clear();
                             }
+                            // Deleting one member is an operation on the group, so the refreshed
+                            // answer must not fold the group the person was working in.
+                            implementation->pendingKeepExpandedObjectId = keepExpandedObjectId;
                             SubmitPendingSearch();
                         }
                     });
@@ -11666,7 +12122,11 @@ namespace winrt::OmniRepere::implementation
         // when the snapshot can actually reach a census.  A copy row keeps its single-file verb:
         // that one names the location the person pointed at and needs no census.
         input.hasDuplicateGroup = duplicateState.has_value()
-            && (anchor.copyRow || duplicateState->hasToken);
+            && (anchor.copyRow || duplicateState->hasToken
+                || duplicateState->input.kind == insights::duplicates::DuplicateGroupKind::Similar);
+        // The kind only changes wording; both kinds share the same verbs and the same refusal
+        // rules, so the popup must be told which group the snapshot describes.
+        input.kind = anchor.kind;
         input.copyRow = anchor.copyRow;
         input.systemContextMenu = capabilities.systemContextMenu;
         input.openTerminalHere = capabilities.openTerminalHere;
@@ -12601,7 +13061,7 @@ namespace winrt::OmniRepere::implementation
                         if (implementation->pinnedObjectId == groupId) {
                             checks |= 1 << 3;
                         }
-                        if (parent.DuplicateVisibility() == Visibility::Visible) {
+                        if (parent.GroupVisibility() == Visibility::Visible) {
                             checks |= 1 << 4;
                         }
                         if ((checks & 0x1E) != 0x1E) {

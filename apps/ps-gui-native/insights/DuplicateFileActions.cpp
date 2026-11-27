@@ -12,19 +12,23 @@ namespace omni::insights::duplicates
     {
         DuplicateActionPlan plan;
         plan.action = input.action;
+        plan.kind = input.kind;
+        const bool similar = input.kind == DuplicateGroupKind::Similar;
 
         // Nothing names a file, so nothing may be deleted.  This is a refusal rather than a
         // trivially-allowed empty batch: an empty Recycle call is indistinguishable to the user
         // from a group that silently lost its members.
         if (input.locations.empty()) {
-            plan.refusal = L"重复组中没有可操作的物理文件";
+            plan.refusal = similar ? L"相似组中没有可操作的物理文件"
+                                   : L"重复组中没有可操作的物理文件";
             return plan;
         }
         // The window may hand in the parent row plus every expanded child, and a corrupt frame may
         // claim more rows than the engine can produce.  The bound is checked before any per-row
         // work so the dedupe below stays O(kMaxDuplicateActionInputs^2).
         if (input.locations.size() > kMaxDuplicateActionInputs) {
-            plan.refusal = L"重复组位置数量超出可处理上限";
+            plan.refusal = similar ? L"相似组位置数量超出可处理上限"
+                                   : L"重复组位置数量超出可处理上限";
             return plan;
         }
         if (input.currentKey.empty()) {
@@ -66,7 +70,8 @@ namespace omni::insights::duplicates
         plan.knownLocations = known.size();
         plan.truncated = truncated;
         if (known.empty()) {
-            plan.refusal = L"重复组中没有可操作的物理文件";
+            plan.refusal = similar ? L"相似组中没有可操作的物理文件"
+                                   : L"重复组中没有可操作的物理文件";
             return plan;
         }
 
@@ -81,7 +86,8 @@ namespace omni::insights::duplicates
             }
         }
         if (current == known.size()) {
-            plan.refusal = L"当前文件不在该重复组中";
+            plan.refusal = similar ? L"当前文件不在该相似组中"
+                                   : L"当前文件不在该重复组中";
             return plan;
         }
 
@@ -90,11 +96,12 @@ namespace omni::insights::duplicates
         // the search reply only carried samples, the engine stopped storing members at its ceiling,
         // or the list was cut at kMaxDuplicateActionLocations.  Equality is required rather than
         // "at least" because a longer list than the engine's own count means rows from a different
-        // group leaked in, and deleting those would be worse than refusing.
+        // group leaked in, and deleting those would be worse than refusing.  A one-member census is
+        // still a census: the batch verb below then refuses because there is nothing else to
+        // remove, which is the honest answer instead of "the list is not fully expanded yet".
         plan.knownComplete = input.expansionComplete
             && !input.groupSaturated
             && !truncated
-            && input.declaredTotal >= 2
             && input.declaredTotal <= kMaxDuplicateActionLocations
             && known.size() == input.declaredTotal;
 
@@ -103,12 +110,21 @@ namespace omni::insights::duplicates
             // At the engine's ceiling the count is "at least", so no batch verb can honestly name
             // every member; the single-file command remains as the honest option.
             const bool saturated = input.groupSaturated;
-            plan.refusal = saturated
-                ? L"重复组超出可枚举上限，批量删除会漏删未列出的位置；请逐项删除"
-                : L"重复组位置尚未全部列出，无法批量删除；请先展开全部重复";
+            if (similar) {
+                plan.refusal = saturated
+                    ? L"相似组超出可枚举上限，批量删除会漏删未列出的位置；请逐项删除"
+                    : L"相似组位置尚未全部列出，无法批量删除；请先展开全部相似版本";
+            }
+            else {
+                plan.refusal = saturated
+                    ? L"重复组超出可枚举上限，批量删除会漏删未列出的位置；请逐项删除"
+                    : L"重复组位置尚未全部列出，无法批量删除；请先展开全部重复";
+            }
             // Only the sample-only case is recoverable by asking the engine.  A saturated group or
             // a list that disagrees with the census stays refused even after an expansion answer.
-            plan.needsCensus = !saturated && !input.expansionComplete;
+            // Similar groups have no engine token census, so the caller must finish its own
+            // enumeration before re-entering; it never retries through the duplicate path.
+            plan.needsCensus = !similar && !saturated && !input.expansionComplete;
             return plan;
         }
 
@@ -124,7 +140,8 @@ namespace omni::insights::duplicates
         }
 
         if (plan.targets.empty()) {
-            plan.refusal = L"没有其他重复文件可删除";
+            plan.refusal = similar ? L"没有其他相似版本可删除"
+                                   : L"没有其他重复文件可删除";
             return plan;
         }
         plan.allowed = true;

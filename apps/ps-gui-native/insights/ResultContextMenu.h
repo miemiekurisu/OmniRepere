@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "DuplicateFileActions.h"
+
 namespace omni::insights::resultmenu
 {
     // Command ids are exactly the values TrackPopupMenuEx hands back, so they are the contract
@@ -55,6 +57,9 @@ namespace omni::insights::resultmenu
         bool hasDuplicateGroup = false;
         // The row is one location inside an open group rather than the group's parent row.
         bool copyRow = false;
+        // Duplicate and similar groups share the same menu shape; the kind only changes the verb
+        // wording so the user is never told two different files are "the same file".
+        duplicates::DuplicateGroupKind kind = duplicates::DuplicateGroupKind::Duplicate;
         bool systemContextMenu = false;
         bool openTerminalHere = false;
     };
@@ -79,6 +84,7 @@ namespace omni::insights::resultmenu
             if (appended) {
                 plan.push_back({ EntryKind::Separator, Command::None, nullptr, 0 });
             }
+            const bool similar = input.kind == duplicates::DuplicateGroupKind::Similar;
             if (input.copyRow) {
                 // One location of an open group: the honest verb names exactly this physical file.
                 plan.push_back({ EntryKind::Item, Command::DeleteCurrent, L"删除当前文件", 0 });
@@ -86,9 +92,10 @@ namespace omni::insights::resultmenu
             else {
                 // The parent row: the group verbs live in a submenu so the primary menu keeps the
                 // fixed Open / Reveal / shell / terminal shape.
-                plan.push_back({ EntryKind::Submenu, Command::None, L"多文件操作", 0 });
+                plan.push_back({ EntryKind::Submenu, Command::None,
+                    similar ? L"多相似版本操作" : L"多文件操作", 0 });
                 plan.push_back({ EntryKind::Item, Command::DeleteOtherCopies,
-                    L"删除其他重复", 1 });
+                    similar ? L"删除其他相似版本" : L"删除其他重复", 1 });
                 plan.push_back({ EntryKind::Item, Command::DeleteAllCopies,
                     L"删除全部（包括当前文件）", 1 });
                 plan.push_back({ EntryKind::SubmenuClose, Command::None, nullptr, 1 });

@@ -346,6 +346,14 @@ namespace winrt::OmniRepere::implementation
         Raise(L"AutomationName");
     }
 
+    void ResultItem::GroupVisibility(Microsoft::UI::Xaml::Visibility value)
+    {
+        if (!Assign(groupVisibility, value)) {
+            return;
+        }
+        Raise(L"GroupVisibility");
+    }
+
     void ResultItem::DuplicateVisibility(Microsoft::UI::Xaml::Visibility value)
     {
         if (!Assign(duplicateVisibility, value)) {

@@ -48,6 +48,11 @@ namespace OmniRepere
         UInt32 DuplicateCount;
         Boolean Expanded;
         Boolean PinnedExpanded;
+        // v41 (merged groups): exact and near-duplicate files collapse into one expandable group,
+        // so one chevron owns the group whether it holds duplicates, similar files or both.
+        // GroupVisibility drives that chevron; DuplicateVisibility/SimilarVisibility only paint
+        // their own badge text.
+        Microsoft.UI.Xaml.Visibility GroupVisibility;
         Microsoft.UI.Xaml.Visibility EvidenceVisibility;
         Microsoft.UI.Xaml.Visibility MetadataVisibility;
         Microsoft.UI.Xaml.Visibility DuplicateVisibility;

@@ -44,6 +44,17 @@ namespace omni::insights::duplicates
         DeleteCurrent,
     };
 
+    // A content group and a similarity group are presented and operated identically, but they are
+    // not the same thing: duplicate members are one file content at several paths, while similar
+    // members are distinct files.  The kind only selects wording and the census path -- every
+    // safety rule below applies to both.
+    enum class DuplicateGroupKind : std::uint8_t
+    {
+        None,
+        Duplicate,
+        Similar,
+    };
+
     // One physical location.  `key` is the caller's normalized path identity; this header stays
     // free of platform path rules so Windows and POSIX callers can share it.
     struct DuplicateLocation
@@ -55,6 +66,8 @@ namespace omni::insights::duplicates
     struct DuplicateActionInput
     {
         DuplicateAction action{ DuplicateAction::DeleteCurrent };
+        // Which kind of group the menu was opened on.  Selects wording and the census route only.
+        DuplicateGroupKind kind{ DuplicateGroupKind::None };
         // The physical path the menu was opened on.  For the group verbs this is the row that
         // opened the menu, which is one of `locations`.
         std::wstring currentPath;
@@ -80,6 +93,8 @@ namespace omni::insights::duplicates
         // The command may be executed after confirmation.
         bool allowed{ false };
         DuplicateAction action{ DuplicateAction::DeleteCurrent };
+        // Echoed from the input so the confirmation dialog can name the right kind.
+        DuplicateGroupKind kind{ DuplicateGroupKind::None };
         // Deduplicated, original-cased paths in caller order.  Empty exactly when !allowed.
         std::vector<DuplicateLocation> targets;
         // Bounded operator text; empty exactly when allowed.
@@ -91,6 +106,8 @@ namespace omni::insights::duplicates
         // The verb is refused only because the group census has not arrived yet.  The caller may
         // ask the engine for it and run the same verb against the completed snapshot; any other
         // refusal (foreign group, saturated group, corrupt input) must not be retried this way.
+        // Only Duplicate groups have an engine-side token census; similar groups are enumerated by
+        // the query service and never set this.
         bool needsCensus{ false };
         // The known list provably covers the whole group, so a batch verb may name every member.
         // False for a sample-only list, a saturated group, or a list that disagrees with the

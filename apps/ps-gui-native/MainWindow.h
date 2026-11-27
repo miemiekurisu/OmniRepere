@@ -5,6 +5,7 @@
 #include "insights/PreviewDecode.h"
 #include "insights/PdfPageRender.h"
 #include "insights/DuplicateExpansionCache.h"
+#include "insights/SimilarGroupCache.h"
 #include "insights/DuplicateFileActions.h"
 #include "insights/PendingBatchPolicy.h"
 #include "insights/FileOperations.h"
@@ -230,16 +231,21 @@ namespace winrt::OmniRepere::implementation
         // Deadline handler: cancels with the timeout sentence when the census never arrived.
         void ExpirePendingBatchDuplicate();
         // A destructive request is never dropped to make room: a full queue refuses the click.
-        bool QueueDuplicateDelete(std::vector<std::wstring> targets, std::uint64_t generation);
+        // `keepExpandedObjectId` is the parent row whose group must stay open after the delete.
+        // Deleting one member of a group is an operation on the group, so the group must not fold
+        // back just because the answer underneath it was refreshed; 0 means "nothing to keep".
+        bool QueueDuplicateDelete(std::vector<std::wstring> targets, std::uint64_t generation,
+            std::int64_t keepExpandedObjectId = 0);
         void DuplicateDeleteWorker();
         // KI-2026-11-21-01: the destructive confirmation is the platform's own ContentDialog
         // instead of a MessageBox, so the batch the plan produced is handed here and the queue
         // step runs from the dialog's completion.  Showing a ContentDialog never blocks the UI
         // thread on a nested modal loop, and the bodies are already bounded by the planner.
         void ShowDuplicateConfirmDialog(std::vector<std::wstring> targets, std::wstring title,
-            std::wstring text, std::uint64_t generation);
+            std::wstring text, std::uint64_t generation, std::int64_t keepExpandedObjectId = 0);
         // The single queue step both the confirmed and the confirmation-free path reach.
-        void QueueDuplicateTargets(std::vector<std::wstring> targets, std::uint64_t generation);
+        void QueueDuplicateTargets(std::vector<std::wstring> targets, std::uint64_t generation,
+            std::int64_t keepExpandedObjectId = 0);
         // The row the pointer named, with the click point it saw, or the Active Result centre
         // for the keyboard.  Resolved before the popup so the menu cannot drift to another row.
         std::optional<omni::insights::MenuAnchor> MenuAnchorForSlot(int slot,
@@ -523,6 +529,11 @@ namespace winrt::OmniRepere::implementation
         bool RequestGroupExpansion(omni::insights::duplicates::GroupToken const& token,
             std::uint64_t generation);
         void GroupExpansionWorker();
+        // A similarity group is a neighbour query, not a stored group, so it has no token to ask
+        // the engine about: the members come from FindSimilar and are cached by object id under
+        // the generation that asked.  Bounded and deduped exactly like RequestGroupExpansion.
+        bool RequestSimilarExpansion(std::int64_t objectId, std::uint64_t generation);
+        void SimilarExpansionWorker();
         bool CollapseActiveRow();
         std::int64_t RowIdFromSource(winrt::Windows::Foundation::IInspectable const& source);
         // The list position a pointer event came from, or -1.  A position in the list is no longer a

@@ -5,6 +5,8 @@
 #include <limits>
 #include <string>
 
+#include "DuplicateFileActions.h"
+
 namespace omni::insights
 {
     // Everything a context menu needs to act on the row the user actually pointed at, captured
@@ -24,6 +26,12 @@ namespace omni::insights
         // rather than sampling the cursor a second time after the user has moved on.
         long long anchorXPx = 0;
         long long anchorYPx = 0;
+        // The rendered row this anchor came from.  A child row cannot locate its parent by object
+        // id -- similar children are different files and duplicate children all share the parent's
+        // id -- so the slot's owner is the only reliable link back to the group.  Appended last so
+        // existing aggregate initialisation (if any reappears) keeps its meaning.
+        int slot = -1;
+        duplicates::DuplicateGroupKind kind = duplicates::DuplicateGroupKind::Duplicate;
     };
 
     // A RowSlot with listed == -1 and copy >= 0 is a synthesised child of an open duplicate group;
