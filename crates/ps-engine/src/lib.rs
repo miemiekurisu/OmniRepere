@@ -650,6 +650,9 @@ const L2_CLIP_DIR_ENV: &str = "PS_CLIP_MODEL_DIR";
 const L2_CLIP_TEXT_FILE: &str = "text_tower.onnx";
 const L2_CLIP_VISION_FILE: &str = "vision_tower.onnx";
 const L2_CLIP_TOKENIZER_FILE: &str = "tokenizer.json";
+/// Optional external Dense for `last_hidden_state` exports; absent for the
+/// baked `text_embeds` contract.
+const L2_CLIP_DENSE_FILE: &str = "text_dense.safetensors";
 /// ModelPool-serialized single-thread sessions (same budget as BGE/L1);
 /// the 540MB text tower pays its load on the first real CLIP query and is
 /// released again after the idle TTL (or immediately when the lane closes).
@@ -675,6 +678,9 @@ pub struct ClipPlane {
     text: Mutex<Option<ps_model::clip::ClipTextTower>>,
     text_model: PathBuf,
     text_tokenizer: PathBuf,
+    /// External Dense weights for `last_hidden_state` exports; `None` for
+    /// the baked `text_embeds` contract.
+    text_dense: Option<PathBuf>,
     text_threads: usize,
     /// Monotonic milliseconds since `started` at the last text-tower use.
     text_last_used_ms: AtomicU64,
@@ -694,6 +700,7 @@ impl ClipPlane {
     pub fn new(
         text_model: PathBuf,
         text_tokenizer: PathBuf,
+        text_dense: Option<PathBuf>,
         text_threads: usize,
         image: Option<std::sync::Mutex<ps_model::clip::ClipImageTower>>,
         image_vectors: Arc<ps_vectors::FlatStore>,
@@ -702,6 +709,7 @@ impl ClipPlane {
             text: Mutex::new(None),
             text_model,
             text_tokenizer,
+            text_dense,
             text_threads,
             text_last_used_ms: AtomicU64::new(0),
             text_open_failed: AtomicBool::new(false),
@@ -742,9 +750,10 @@ impl ClipPlane {
             return Err("clip text tower unavailable (previous open failed)".to_owned());
         }
         if slot.is_none() {
-            let tower = match ps_model::clip::ClipTextTower::open(
+            let tower = match ps_model::clip::ClipTextTower::open_with_dense(
                 &self.text_model,
                 &self.text_tokenizer,
+                self.text_dense.as_deref(),
                 self.text_threads,
             ) {
                 Ok(tower) => tower,
@@ -762,9 +771,20 @@ impl ClipPlane {
         let tower = slot
             .as_mut()
             .ok_or_else(|| "clip text tower unavailable".to_owned())?;
-        let rows = tower
-            .embed(std::slice::from_ref(&text))
-            .map_err(|e| format!("clip text embed: {e}"))?;
+        let rows = match tower.embed(std::slice::from_ref(&text)) {
+            Ok(rows) => rows,
+            Err(e) => {
+                // A contract mismatch (`last_hidden_state` without the
+                // adjacent dense file) is deterministic, so retrying the
+                // 135MB session on every keystroke would only re-fail:
+                // mark the lane terminal exactly like a failed open.
+                if matches!(e, ps_model::clip::ClipError::MissingOutput(_)) {
+                    self.text_open_failed.store(true, Ordering::Relaxed);
+                    eprintln!("warn: clip text tower contract mismatch: {e}");
+                }
+                return Err(format!("clip text embed: {e}"));
+            }
+        };
         let row = rows
             .into_iter()
             .next()
@@ -5277,6 +5297,10 @@ impl Engine {
         let text_onnx = dir.join(L2_CLIP_TEXT_FILE);
         let vision_onnx = dir.join(L2_CLIP_VISION_FILE);
         let tokenizer = dir.join(L2_CLIP_TOKENIZER_FILE);
+        // Optional: only the split `last_hidden_state` export needs it; the
+        // baked contract ignores it and stays valid when the file is absent.
+        let dense_path = dir.join(L2_CLIP_DENSE_FILE);
+        let dense_weights = dense_path.exists().then_some(dense_path);
         // Both planes need the TEXT side (query embeds; ingest keeps the plane
         // alive so the shared store and the lane gate have an owner). The
         // VISION tower is ingest-only, so a query mirror must not lose CLIP
@@ -5318,6 +5342,7 @@ impl Engine {
             Ok(image_vectors) => Some(ClipPlane::new(
                 text_onnx,
                 tokenizer,
+                dense_weights,
                 L2_CLIP_THREADS_DEFAULT,
                 image,
                 Arc::new(image_vectors),
@@ -16516,6 +16541,7 @@ mod tests {
         ClipPlane::new(
             text_model,
             tokenizer,
+            None,
             1,
             None,
             Arc::new(
@@ -16557,6 +16583,68 @@ mod tests {
             .expect_err("a failed open latches for this process");
         assert!(second.contains("previous open failed"), "{second}");
         assert!(!clip.text_loaded(), "latched plane never retries the open");
+    }
+
+    /// Staging ships the SPLIT contract (`last_hidden_state` + external
+    /// dense). Resolves it only when all three files exist; CI stays clean.
+    fn staging_split_clip_trio() -> Option<(PathBuf, PathBuf, PathBuf)> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/staging/OmniRepere/Release/models/clip");
+        let trio = (
+            dir.join(L2_CLIP_TEXT_FILE),
+            dir.join(L2_CLIP_TOKENIZER_FILE),
+            dir.join(L2_CLIP_DENSE_FILE),
+        );
+        (trio.0.exists() && trio.1.exists() && trio.2.exists()).then_some(trio)
+    }
+
+    #[test]
+    fn clip_plane_split_export_with_dense_embeds_a_unit_vector() {
+        let Some((text, tokenizer, dense)) = staging_split_clip_trio() else {
+            eprintln!("skip: staging split CLIP artifacts absent");
+            return;
+        };
+        let dir = tmp_dir("ps-engine", "clip-split-with-dense");
+        let clip = ClipPlane::new(
+            text,
+            tokenizer,
+            Some(dense),
+            1,
+            None,
+            Arc::new(
+                ps_vectors::FlatStore::open(
+                    &dir.join("image-vectors.bin"),
+                    ps_model::clip::CLIP_EMBED_DIM,
+                )
+                .expect("image vector store"),
+            ),
+        );
+        let vector = clip.embed_text("一辆白色汽车").expect("split embed");
+        assert_eq!(vector.len(), ps_model::clip::CLIP_EMBED_DIM);
+        let norm: f32 = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-3, "norm {norm}");
+        assert!(clip.text_loaded(), "first embed keeps the session resident");
+    }
+
+    #[test]
+    fn clip_plane_split_export_without_dense_fails_closed_once() {
+        let Some((text, tokenizer, _dense)) = staging_split_clip_trio() else {
+            eprintln!("skip: staging split CLIP artifacts absent");
+            return;
+        };
+        let dir = tmp_dir("ps-engine", "clip-split-no-dense");
+        let clip = lazy_clip_plane(&dir, text, tokenizer);
+        let first = clip
+            .embed_text("a white car")
+            .expect_err("split export without dense must fail closed");
+        assert!(first.contains("text_dense.safetensors"), "unexpected error: {first}");
+        let second = clip
+            .embed_text("a white car")
+            .expect_err("a terminal contract mismatch must short-circuit");
+        assert!(
+            second.contains("previous open failed"),
+            "second call must not re-run inference: {second}"
+        );
     }
 
     #[test]

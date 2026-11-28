@@ -10034,6 +10034,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     fn clip_artifact_dir() -> Option<PathBuf> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         [
+            root.join("_tmp/staging/OmniRepere/Release/models/clip"),
             root.join("_tmp/models/clip"),
             root.join("_tmp/downloads/emb-bench/mclip"),
         ]
@@ -10061,9 +10062,11 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             ps_model::clip::CLIP_EMBED_DIM,
         )
         .expect("image vectors store");
+        let dense = art.join("text_dense.safetensors");
         Some(std::sync::Arc::new(crate::ClipPlane::new(
             text_onnx,
             tokenizer,
+            dense.exists().then_some(dense),
             1,
             Some(std::sync::Mutex::new(image)),
             std::sync::Arc::new(image_vectors),

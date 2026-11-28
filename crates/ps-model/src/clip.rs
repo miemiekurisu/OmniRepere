@@ -1,12 +1,19 @@
 //! ps-model::clip — L2 multilingual dense-vision emb (ADR-MODEL-005 §1a,
 //! elected EMB-B: M-CLIP text tower + openai CLIP ViT-B/32 image tower).
 //!
-//! Contract facts (verified against the exported ONNX graphs):
-//! - `text_tower.onnx`: `input_ids`/`attention_mask` (i64, [batch, seq])
-//!   → `text_embeds` ([batch, 512]). Pooling + the 768→512 Dense are
-//!   already baked; NO L2 normalization — callers normalize here.
+//! Contract facts (verified against both exported ONNX variants):
+//! - `text_tower.onnx` A (`text_embeds` contract): `input_ids`/
+//!   `attention_mask` (i64, [batch, seq]) → `text_embeds` ([batch, 512]).
+//!   Pooling + the 768→512 Dense are baked into the graph.
+//! - `text_tower.onnx` B (`last_hidden_state` contract, upstream M-CLIP
+//!   export): same inputs → `last_hidden_state` ([batch, seq, 768]); CLS
+//!   pooling and the Dense projection ship out-of-graph as
+//!   `text_dense.safetensors` (`linear.weight`, [512, 768]).
+//!   [`ClipTextTower::open_with_dense`] consumes that artifact; without it
+//!   the tower fails closed instead of panicking on a missing output name.
 //! - `vision_tower.onnx`: `pixel_values` (f32, [1, 3, 224, 224]) →
 //!   `image_embeds` ([1, 512]). Projection baked; NO L2 normalization.
+//!   Callers L2-normalize in this module.
 //!
 //! Preprocess = the official OpenAI CLIP transform: shortest-side resize
 //! to 224 (bicubic), center crop, scale 1/255, then
@@ -31,6 +38,11 @@ const CLIP_STD: [f32; 3] = [0.268_629_6, 0.261_302_6, 0.275_777_1];
 /// Bounded batch for the text tower (query is 1; index side stays 1 too).
 pub const MAX_CLIP_TEXT_BATCH: usize = 16;
 
+/// Hidden width of the M-CLIP XLM-R text encoder before the Dense layer.
+pub const CLIP_TEXT_HIDDEN_DIM: usize = 768;
+/// Hard cap on the external Dense artifact (the shipped file is ~1.5 MiB).
+const CLIP_DENSE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum ClipError {
     #[error("clip model file not found: {0}")]
@@ -43,6 +55,8 @@ pub enum ClipError {
     Runtime(String),
     #[error("clip resource limit: {0}")]
     ResourceLimit(String),
+    #[error("clip graph output missing: {0}")]
+    MissingOutput(String),
 }
 
 /// L2-normalize in place; a zero vector stays zero (no NaN).
@@ -53,6 +67,243 @@ pub(crate) fn l2_normalize(vec: &mut [f32]) {
             *v /= norm;
         }
     }
+}
+
+/// External 768→512 text projection for exports whose Dense layer is NOT
+/// baked into the ONNX graph. The artifact is a single-tensor safetensors
+/// file (`linear.weight` [512, 768], PyTorch linear layout, y = W·x).
+pub struct ClipTextDense {
+    /// Row-major [CLIP_EMBED_DIM, CLIP_TEXT_HIDDEN_DIM].
+    weight: Vec<f32>,
+}
+
+impl ClipTextDense {
+    /// Loads the artifact, bounded to `CLIP_DENSE_MAX_BYTES`.
+    pub fn load(path: &Path) -> Result<Self, ClipError> {
+        Self::load_with_cap(path, CLIP_DENSE_MAX_BYTES)
+    }
+
+    fn load_with_cap(path: &Path, cap: u64) -> Result<Self, ClipError> {
+        let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ClipError::NotFound(path.display().to_string()),
+            _ => ClipError::Corrupt(format!("{}: {e}", path.display())),
+        })?;
+        if meta.len() > cap {
+            return Err(ClipError::ResourceLimit(format!(
+                "text_dense {} B exceeds cap {cap}",
+                meta.len()
+            )));
+        }
+        // Bounded by `cap` above; the shipped artifact is ~1.5 MiB and the
+        // read never scales with user input.
+        let bytes = std::fs::read(path)
+            .map_err(|e| ClipError::Corrupt(format!("{}: {e}", path.display())))?;
+        Self::from_safetensors(&bytes)
+    }
+
+    /// Strict single-tensor safetensors parse. Fail-closed on every layout
+    /// surprise (extra tensors, wrong dtype/shape, torn or trailing data):
+    /// a silently mis-projected vector would corrupt recall invisibly.
+    fn from_safetensors(bytes: &[u8]) -> Result<Self, ClipError> {
+        if bytes.len() < 8 {
+            return Err(ClipError::Corrupt(
+                "text_dense shorter than header".to_owned(),
+            ));
+        }
+        let mut len_bytes = [0u8; 8];
+        len_bytes.copy_from_slice(&bytes[..8]);
+        let header_len_raw = u64::from_le_bytes(len_bytes);
+        let room = bytes.len() - 8;
+        if header_len_raw < 2 || header_len_raw > room as u64 {
+            return Err(ClipError::Corrupt(format!(
+                "text_dense header length {header_len_raw} outside 2..={room}"
+            )));
+        }
+        // `header_len_raw <= room` proves the cast is lossless.
+        let header_len = header_len_raw as usize;
+        let data_start = 8 + header_len;
+        let header = &bytes[8..data_start];
+        let header: serde_json::Value = serde_json::from_slice(header)
+            .map_err(|e| ClipError::Corrupt(format!("text_dense header json: {e}")))?;
+        let tensors = header
+            .as_object()
+            .ok_or_else(|| ClipError::Corrupt("text_dense header not an object".to_owned()))?;
+        // `__metadata__` is safetensors' reserved string map (the shipped
+        // export carries `{"format":"pt"}`); it is not a tensor.
+        if let Some(meta) = tensors.get("__metadata__")
+            && !meta.is_object()
+        {
+            return Err(ClipError::Corrupt(
+                "text_dense __metadata__ not an object".to_owned(),
+            ));
+        }
+        let tensor_count = tensors
+            .keys()
+            .filter(|k| k.as_str() != "__metadata__")
+            .count();
+        if tensor_count != 1 {
+            return Err(ClipError::Corrupt(format!(
+                "text_dense expects exactly `linear.weight`, found {tensor_count} tensors"
+            )));
+        }
+        let meta = tensors
+            .get("linear.weight")
+            .ok_or_else(|| ClipError::Corrupt("text_dense lacks `linear.weight`".to_owned()))?;
+        if meta.get("dtype").and_then(|v| v.as_str()) != Some("F32") {
+            return Err(ClipError::Corrupt(
+                "text_dense dtype must be F32".to_owned(),
+            ));
+        }
+        let shape = meta
+            .get("shape")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ClipError::Corrupt("text_dense shape missing".to_owned()))?;
+        let mut dims = Vec::with_capacity(shape.len());
+        for value in shape {
+            let dim = value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| ClipError::Corrupt("text_dense shape invalid".to_owned()))?;
+            dims.push(dim);
+        }
+        if dims.as_slice() != [CLIP_EMBED_DIM, CLIP_TEXT_HIDDEN_DIM] {
+            return Err(ClipError::Corrupt(format!(
+                "text_dense shape {dims:?} != [{CLIP_EMBED_DIM}, {CLIP_TEXT_HIDDEN_DIM}]"
+            )));
+        }
+        let expected = CLIP_EMBED_DIM
+            .checked_mul(CLIP_TEXT_HIDDEN_DIM)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| ClipError::ResourceLimit("text_dense size overflow".to_owned()))?;
+        let offsets = meta
+            .get("data_offsets")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| ClipError::Corrupt("text_dense offsets missing".to_owned()))?;
+        let mut bounds = Vec::with_capacity(offsets.len());
+        for value in offsets {
+            let bound = value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| ClipError::Corrupt("text_dense offsets invalid".to_owned()))?;
+            bounds.push(bound);
+        }
+        if bounds.as_slice() != [0, expected] {
+            return Err(ClipError::Corrupt(format!(
+                "text_dense offsets {bounds:?} != [0, {expected}]"
+            )));
+        }
+        let data_end = data_start
+            .checked_add(expected)
+            .ok_or_else(|| ClipError::ResourceLimit("text_dense end overflow".to_owned()))?;
+        if data_end != bytes.len() {
+            return Err(ClipError::Corrupt(format!(
+                "text_dense payload {} B != expected {expected} B",
+                bytes.len().saturating_sub(data_start)
+            )));
+        }
+        let mut weight = Vec::with_capacity(CLIP_EMBED_DIM * CLIP_TEXT_HIDDEN_DIM);
+        for chunk in bytes[data_start..data_end].as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*chunk);
+            if !value.is_finite() {
+                return Err(ClipError::Corrupt(
+                    "text_dense weight non-finite".to_owned(),
+                ));
+            }
+            weight.push(value);
+        }
+        Ok(Self { weight })
+    }
+
+    /// `out[j] = Σ_i weight[j, i] * x[i]`; the caller L2-normalizes.
+    fn project_into(&self, x: &[f32], out: &mut [f32]) -> Result<(), ClipError> {
+        project_row(&self.weight, CLIP_EMBED_DIM, CLIP_TEXT_HIDDEN_DIM, x, out)
+    }
+
+    /// Weight length in f32s (diagnostics/tests).
+    #[must_use]
+    pub fn weight_len(&self) -> usize {
+        self.weight.len()
+    }
+}
+
+/// Shared projection core, shape- and overflow-checked so tests can cover
+/// it independently of the 1.5 MiB artifact.
+fn project_row(
+    weight: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), ClipError> {
+    if x.len() != in_dim || out.len() != out_dim {
+        return Err(ClipError::Corrupt(format!(
+            "projection shape mismatch: x {} / out {} vs {in_dim} / {out_dim}",
+            x.len(),
+            out.len()
+        )));
+    }
+    let need = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| ClipError::ResourceLimit("projection size overflow".to_owned()))?;
+    if weight.len() != need {
+        return Err(ClipError::Corrupt(format!(
+            "projection weight {} != {need}",
+            weight.len()
+        )));
+    }
+    for (row, slot) in out.iter_mut().enumerate() {
+        let base = row * in_dim; // row < out_dim and need == out_dim * in_dim
+        let mut acc = 0f32;
+        for (wi, xi) in weight[base..base + in_dim].iter().zip(x) {
+            acc += wi * xi;
+        }
+        *slot = acc;
+    }
+    Ok(())
+}
+
+/// Validates the `last_hidden_state` [rows, seq, hidden] contract.
+fn hidden_shape(shape: &[i64]) -> Result<(usize, usize, usize), ClipError> {
+    if shape.len() != 3 {
+        return Err(ClipError::Unsupported(format!(
+            "last_hidden_state rank {} != 3",
+            shape.len()
+        )));
+    }
+    let mut dims = [0usize; 3];
+    for (slot, &raw) in dims.iter_mut().zip(shape) {
+        *slot = usize::try_from(raw)
+            .map_err(|_| ClipError::Corrupt(format!("last_hidden_state dim {raw} is negative")))?;
+    }
+    let (rows, seq, hidden) = (dims[0], dims[1], dims[2]);
+    if rows == 0 || seq == 0 {
+        return Err(ClipError::Unsupported("last_hidden_state empty".to_owned()));
+    }
+    if hidden != CLIP_TEXT_HIDDEN_DIM {
+        return Err(ClipError::Unsupported(format!(
+            "expected last_hidden_state dim {CLIP_TEXT_HIDDEN_DIM}, got {hidden}"
+        )));
+    }
+    Ok((rows, seq, hidden))
+}
+
+/// CLS pooling: row `r` starts at flat index r*seq*hidden (M-CLIP uses
+/// `last_hidden_state[:, 0, :]`). Bounds-checked: a short payload is a
+/// `Corrupt` error, never a slice panic.
+fn cls_slice(data: &[f32], row: usize, seq: usize, hidden: usize) -> Result<&[f32], ClipError> {
+    let base = row
+        .checked_mul(seq)
+        .and_then(|v| v.checked_mul(hidden))
+        .ok_or_else(|| ClipError::ResourceLimit("last_hidden_state offset overflow".to_owned()))?;
+    let end = base
+        .checked_add(hidden)
+        .ok_or_else(|| ClipError::ResourceLimit("last_hidden_state end overflow".to_owned()))?;
+    data.get(base..end).ok_or_else(|| {
+        ClipError::Corrupt(format!(
+            "last_hidden_state payload {} f32 < CLS row end {end}",
+            data.len()
+        ))
+    })
 }
 
 /// Official CLIP image preprocess for one RGB frame:
@@ -123,6 +374,8 @@ pub(crate) fn clip_pixel_values(
 pub struct ClipTextTower {
     tokenizer: tokenizers::Tokenizer,
     session: ort::session::Session,
+    /// Present only for `last_hidden_state` exports (external Dense).
+    dense: Option<ClipTextDense>,
 }
 
 impl ClipTextTower {
@@ -130,6 +383,20 @@ impl ClipTextTower {
     pub fn open(
         model_path: &Path,
         tokenizer_json: &Path,
+        threads: usize,
+    ) -> Result<Self, ClipError> {
+        Self::open_with_dense(model_path, tokenizer_json, None, threads)
+    }
+
+    /// Opens the tower. `dense` must point at `text_dense.safetensors` when
+    /// the graph exports `last_hidden_state` instead of baked `text_embeds`;
+    /// the baked contract ignores it. Passing `None` against a
+    /// `last_hidden_state` graph fails closed at embed time with
+    /// [`ClipError::MissingOutput`].
+    pub fn open_with_dense(
+        model_path: &Path,
+        tokenizer_json: &Path,
+        dense: Option<&Path>,
         threads: usize,
     ) -> Result<Self, ClipError> {
         if !tokenizer_json.exists() {
@@ -143,7 +410,15 @@ impl ClipTextTower {
             .map_err(|e| ClipError::Runtime(e.to_string()))?
             .commit_from_file(model_path)
             .map_err(|e| ClipError::Runtime(e.to_string()))?;
-        Ok(Self { tokenizer, session })
+        let dense = match dense {
+            Some(path) => Some(ClipTextDense::load(path)?),
+            None => None,
+        };
+        Ok(Self {
+            tokenizer,
+            session,
+            dense,
+        })
     }
 
     fn encode_one(&self, text: &str) -> Result<(Vec<i64>, Vec<i64>), ClipError> {
@@ -209,22 +484,62 @@ impl ClipTextTower {
                     .map_err(|e| ClipError::Runtime(e.to_string()))?,
             ])
             .map_err(|e| ClipError::Runtime(e.to_string()))?;
-        let (shape, data) = outputs["text_embeds"]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| ClipError::Runtime(e.to_string()))?;
-        let dim = *shape.iter().last().unwrap_or(&0) as usize;
-        if dim != CLIP_EMBED_DIM {
-            return Err(ClipError::Unsupported(format!(
-                "expected text embed dim {CLIP_EMBED_DIM}, got {dim}"
-            )));
-        }
-        let rows = shape.first().copied().unwrap_or(0) as usize;
-        let mut vectors = Vec::with_capacity(bs);
-        for row in 0..bs.min(rows) {
-            let mut vec = data[row * CLIP_EMBED_DIM..(row + 1) * CLIP_EMBED_DIM].to_vec();
-            l2_normalize(&mut vec);
-            vectors.push(vec);
-        }
+        let vectors = if let Some(out) = outputs.get("text_embeds") {
+            let (shape, data) = out
+                .try_extract_tensor::<f32>()
+                .map_err(|e| ClipError::Runtime(e.to_string()))?;
+            let dim = *shape.iter().last().unwrap_or(&0) as usize;
+            if dim != CLIP_EMBED_DIM {
+                return Err(ClipError::Unsupported(format!(
+                    "expected text embed dim {CLIP_EMBED_DIM}, got {dim}"
+                )));
+            }
+            let rows = shape.first().copied().unwrap_or(0) as usize;
+            let need = bs
+                .checked_mul(CLIP_EMBED_DIM)
+                .ok_or_else(|| ClipError::ResourceLimit("text embed size overflow".to_owned()))?;
+            if rows < bs || data.len() < need {
+                return Err(ClipError::Corrupt(format!(
+                    "text embed payload {rows}x{CLIP_EMBED_DIM} over {} f32",
+                    data.len()
+                )));
+            }
+            let mut vectors = Vec::with_capacity(bs);
+            for row in 0..bs {
+                let mut vec = data[row * CLIP_EMBED_DIM..(row + 1) * CLIP_EMBED_DIM].to_vec();
+                l2_normalize(&mut vec);
+                vectors.push(vec);
+            }
+            vectors
+        } else if let Some(out) = outputs.get("last_hidden_state") {
+            let (shape, data) = out
+                .try_extract_tensor::<f32>()
+                .map_err(|e| ClipError::Runtime(e.to_string()))?;
+            let (rows, seq, hidden) = hidden_shape(shape)?;
+            if rows < bs {
+                return Err(ClipError::Corrupt(format!(
+                    "last_hidden_state rows {rows} < batch {bs}"
+                )));
+            }
+            let dense = self.dense.as_ref().ok_or_else(|| {
+                ClipError::MissingOutput(
+                    "last_hidden_state export needs text_dense.safetensors".to_owned(),
+                )
+            })?;
+            let mut vectors = Vec::with_capacity(bs);
+            for row in 0..bs {
+                let cls = cls_slice(data, row, seq, hidden)?;
+                let mut vec = vec![0f32; CLIP_EMBED_DIM];
+                dense.project_into(cls, &mut vec)?;
+                l2_normalize(&mut vec);
+                vectors.push(vec);
+            }
+            vectors
+        } else {
+            return Err(ClipError::MissingOutput(
+                "text tower exposes neither `text_embeds` nor `last_hidden_state`".to_owned(),
+            ));
+        };
         Ok(vectors)
     }
 }
@@ -259,13 +574,22 @@ impl ClipImageTower {
                 .map_err(|e| ClipError::Runtime(e.to_string()))?,
             ])
             .map_err(|e| ClipError::Runtime(e.to_string()))?;
-        let (shape, data) = outputs["image_embeds"]
+        let out = outputs.get("image_embeds").ok_or_else(|| {
+            ClipError::MissingOutput("image tower has no `image_embeds`".to_owned())
+        })?;
+        let (shape, data) = out
             .try_extract_tensor::<f32>()
             .map_err(|e| ClipError::Runtime(e.to_string()))?;
         let dim = *shape.iter().last().unwrap_or(&0) as usize;
         if dim != CLIP_EMBED_DIM {
             return Err(ClipError::Unsupported(format!(
                 "expected image embed dim {CLIP_EMBED_DIM}, got {dim}"
+            )));
+        }
+        if data.len() < CLIP_EMBED_DIM {
+            return Err(ClipError::Corrupt(format!(
+                "image embed payload {} f32 < {CLIP_EMBED_DIM}",
+                data.len()
             )));
         }
         let mut vec = data[..CLIP_EMBED_DIM].to_vec();
@@ -424,6 +748,211 @@ pub(crate) mod tests {
         assert!(
             s_room > s_dogs,
             "living-room frame must beat many-dogs: room {s_room:.4} vs dogs {s_dogs:.4}"
+        );
+    }
+
+    fn dense_bytes(header: &str, data: &[u8]) -> Vec<u8> {
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    fn dense_header(shape: &str, offsets: &str) -> String {
+        format!(
+            "{{\"linear.weight\":{{\"dtype\":\"F32\",\"shape\":{shape},\"data_offsets\":{offsets}}}}}"
+        )
+    }
+
+    #[test]
+    fn text_dense_accepts_reserved_metadata_and_rejects_bad_metadata_type() {
+        let data = weight_bytes(&identity_dense_weight());
+        let header = format!(
+            "{{\"__metadata__\":{{\"format\":\"pt\"}},\"linear.weight\":{{\"dtype\":\"F32\",\"shape\":[512,768],\"data_offsets\":[0,{}]}}}}",
+            data.len()
+        );
+        ClipTextDense::from_safetensors(&dense_bytes(&header, &data)).expect("metadata ok");
+        let bad = format!(
+            "{{\"__metadata__\":1,\"linear.weight\":{{\"dtype\":\"F32\",\"shape\":[512,768],\"data_offsets\":[0,{}]}}}}",
+            data.len()
+        );
+        assert!(ClipTextDense::from_safetensors(&dense_bytes(&bad, &data)).is_err());
+    }
+
+    fn identity_dense_weight() -> Vec<f32> {
+        let mut weight = vec![0f32; CLIP_EMBED_DIM * CLIP_TEXT_HIDDEN_DIM];
+        for row in 0..CLIP_EMBED_DIM {
+            weight[row * CLIP_TEXT_HIDDEN_DIM + (row % CLIP_TEXT_HIDDEN_DIM)] = 1.0;
+        }
+        weight
+    }
+
+    fn weight_bytes(weight: &[f32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(weight.len() * 4);
+        for value in weight {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn dense_dir() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/tests/ps-model/clip-dense")
+    }
+
+    #[test]
+    fn text_dense_parses_and_projects_the_cls_row() {
+        let weight = identity_dense_weight();
+        let data = weight_bytes(&weight);
+        let header = dense_header("[512, 768]", &format!("[0, {}]", data.len()));
+        let dense = ClipTextDense::from_safetensors(&dense_bytes(&header, &data)).expect("parse");
+        assert_eq!(dense.weight_len(), CLIP_EMBED_DIM * CLIP_TEXT_HIDDEN_DIM);
+        let mut x = vec![0f32; CLIP_TEXT_HIDDEN_DIM];
+        x[3] = 2.0;
+        let mut out = vec![0f32; CLIP_EMBED_DIM];
+        dense.project_into(&x, &mut out).expect("project");
+        assert_eq!(out[3], 2.0);
+        assert_eq!(out[4], 0.0);
+    }
+
+    #[test]
+    fn text_dense_rejects_every_layout_surprise() {
+        let data = weight_bytes(&identity_dense_weight());
+        let good = dense_header("[512, 768]", &format!("[0, {}]", data.len()));
+        assert!(ClipTextDense::from_safetensors(&dense_bytes(&good, &data)).is_ok());
+
+        let mut non_finite = data.clone();
+        non_finite[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let cases = vec![
+            b"short".to_vec(),
+            (1u64).to_le_bytes().to_vec(),
+            {
+                let mut bytes = (100u64).to_le_bytes().to_vec();
+                bytes.extend_from_slice(b"{}");
+                bytes
+            },
+            dense_bytes("not json", &[]),
+            dense_bytes("[]", &[]),
+            dense_bytes("{}", &[]),
+            dense_bytes("{\"a\":1,\"b\":2}", &[]),
+            dense_bytes("{\"other\":{\"dtype\":\"F32\"}}", &[]),
+            dense_bytes(&good.replace("\"F32\"", "\"F16\""), &data),
+            dense_bytes(
+                &dense_header("[768, 512]", &format!("[0, {}]", data.len())),
+                &data,
+            ),
+            dense_bytes(
+                &dense_header("[512, -1]", &format!("[0, {}]", data.len())),
+                &data,
+            ),
+            dense_bytes(
+                "{\"linear.weight\":{\"dtype\":\"F32\",\"shape\":[512,768]}}",
+                &[],
+            ),
+            dense_bytes(
+                "{\"linear.weight\":{\"dtype\":\"F32\",\"shape\":[512,768],\"data_offsets\":[0,-1]}}",
+                &[],
+            ),
+            dense_bytes(&dense_header("[512, 768]", "[0, 1]"), &data),
+            dense_bytes(&good, &data[..data.len() - 4]),
+            dense_bytes(&good, &[data.clone(), vec![0u8; 4]].concat()),
+            dense_bytes(&good, &non_finite),
+        ];
+        for (index, bytes) in cases.iter().enumerate() {
+            assert!(
+                ClipTextDense::from_safetensors(bytes).is_err(),
+                "case {index} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn text_dense_load_caps_and_maps_io_errors() {
+        let dir = dense_dir();
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+
+        let missing = dir.join("missing.safetensors");
+        let _ = std::fs::remove_file(&missing);
+        assert!(matches!(
+            ClipTextDense::load(&missing),
+            Err(ClipError::NotFound(_))
+        ));
+
+        let sub = dir.join("a-directory");
+        std::fs::create_dir_all(&sub).expect("sub dir");
+        assert!(matches!(
+            ClipTextDense::load(&sub),
+            Err(ClipError::Corrupt(_))
+        ));
+
+        let data = weight_bytes(&identity_dense_weight());
+        let header = dense_header("[512, 768]", &format!("[0, {}]", data.len()));
+        let file = dir.join("dense.safetensors");
+        std::fs::write(&file, dense_bytes(&header, &data)).expect("write");
+        assert!(matches!(
+            ClipTextDense::load_with_cap(&file, 1024),
+            Err(ClipError::ResourceLimit(_))
+        ));
+        let dense = ClipTextDense::load(&file).expect("load");
+        assert_eq!(dense.weight_len(), CLIP_EMBED_DIM * CLIP_TEXT_HIDDEN_DIM);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn project_row_covers_shape_and_weight_errors() {
+        let weight = vec![1.0f32; 6];
+        let mut out = vec![0f32; 2];
+        project_row(&weight, 2, 3, &[1.0, 2.0, 3.0], &mut out).expect("project");
+        assert_eq!(out, vec![6.0, 6.0]);
+        assert!(project_row(&weight, 2, 3, &[1.0, 2.0], &mut out).is_err());
+        let mut short = vec![0f32; 1];
+        assert!(project_row(&weight, 2, 3, &[1.0, 2.0, 3.0], &mut short).is_err());
+        assert!(project_row(&[1.0f32; 5], 2, 3, &[1.0, 2.0, 3.0], &mut out).is_err());
+    }
+
+    #[test]
+    fn hidden_shape_and_cls_slice_are_bounds_checked() {
+        assert_eq!(hidden_shape(&[1, 7, 768]).expect("ok"), (1, 7, 768));
+        assert!(hidden_shape(&[1, 768]).is_err());
+        assert!(hidden_shape(&[1, -1, 768]).is_err());
+        assert!(hidden_shape(&[0, 7, 768]).is_err());
+        assert!(hidden_shape(&[1, 0, 768]).is_err());
+        assert!(hidden_shape(&[1, 7, 512]).is_err());
+
+        let data = vec![0.5f32; 2 * 3 * 768];
+        let row = cls_slice(&data, 1, 3, 768).expect("cls");
+        assert_eq!(row.len(), 768);
+        assert!(cls_slice(&data, 2, 3, 768).is_err());
+        assert!(cls_slice(&data, usize::MAX, 2, 768).is_err());
+        assert!(cls_slice(&data[..10], usize::MAX, 1, 768).is_err());
+    }
+
+    #[test]
+    fn staging_last_hidden_state_artifact_smoke() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../_tmp/staging/OmniRepere/Release/models/clip");
+        let text_onnx = dir.join("text_tower.onnx");
+        let tokenizer = dir.join("tokenizer.json");
+        let dense = dir.join("text_dense.safetensors");
+        if !(text_onnx.exists() && tokenizer.exists() && dense.exists()) {
+            eprintln!("skip: staging last_hidden_state artifacts absent");
+            return;
+        }
+        let mut tower =
+            ClipTextTower::open_with_dense(&text_onnx, &tokenizer, Some(&dense), 1).expect("open");
+        let vectors = tower
+            .embed(&["一辆白色汽车", "a white car", "一只黑猫"])
+            .expect("embed");
+        assert_eq!(vectors.len(), 3);
+        for vector in &vectors {
+            assert_eq!(vector.len(), CLIP_EMBED_DIM);
+            let norm: f32 = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-3, "norm {norm}");
+        }
+        let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+        assert!(
+            dot(&vectors[0], &vectors[1]) > dot(&vectors[0], &vectors[2]) + 0.01,
+            "zh/en car pair must outrun zh-car/zh-cat"
         );
     }
 }
