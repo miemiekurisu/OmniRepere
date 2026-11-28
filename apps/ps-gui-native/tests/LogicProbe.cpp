@@ -927,6 +927,11 @@ namespace
             Check(dup::SummarizeHiddenLocations(locations, locations).empty(),
                 L"duplicate/a_complete_expansion_never_adds_a_row");
         }
+        // Exact copies and similar versions share one expanded list and one set of verbs; the
+        // member badge is the only thing that tells the two kinds apart on screen, so its wording
+        // is pinned here rather than left to a literal in the window.
+        Check(dup::SimilarMemberBadge() == L"相似文件",
+            L"duppresentation.similar_member_badge_is_spelled_out");
 
         // The rows an opened group adds below its parent.  The parent already names its own
         // location, so feeding that path back as a child was the bug that made one file look like
@@ -14528,6 +14533,26 @@ namespace omni::diagnostics
                 L"resultmenu.copy_full.delete_current");
             Check(plan[2].kind == EntryKind::Separator && plan[4].kind == EntryKind::Separator,
                 L"resultmenu.copy_full.separators");
+        }
+        {
+            // A similar group is the same group with a different census route.  The verbs, their
+            // order and their wording must be identical to the exact-copy group: a person who
+            // learned the menu on one kind must not meet a second vocabulary on the other.
+            resultmenu::Input input;
+            input.openPath = true;
+            input.revealAndSelect = true;
+            input.hasDuplicateGroup = true;
+            input.systemContextMenu = true;
+            input.openTerminalHere = true;
+            input.kind = insights::duplicates::DuplicateGroupKind::Similar;
+            const std::vector<resultmenu::Entry> plan = resultmenu::BuildResultContextMenu(input);
+            CheckCount(plan.size(), 10u, L"resultmenu.similar_parent.size");
+            Check(labelIs(plan, 3, L"多文件操作"),
+                L"resultmenu.similar_parent.group_submenu");
+            Check(labelIs(plan, 4, L"删除其他重复"),
+                L"resultmenu.similar_parent.delete_other_copies");
+            Check(labelIs(plan, 5, L"删除全部（包括当前文件）"),
+                L"resultmenu.similar_parent.delete_all_copies");
         }
         {
             const std::vector<resultmenu::Entry> plan = build(false, false, true, false, false, false);

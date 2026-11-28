@@ -84,7 +84,6 @@ namespace omni::insights::resultmenu
             if (appended) {
                 plan.push_back({ EntryKind::Separator, Command::None, nullptr, 0 });
             }
-            const bool similar = input.kind == duplicates::DuplicateGroupKind::Similar;
             if (input.copyRow) {
                 // One location of an open group: the honest verb names exactly this physical file.
                 plan.push_back({ EntryKind::Item, Command::DeleteCurrent, L"删除当前文件", 0 });
@@ -92,10 +91,13 @@ namespace omni::insights::resultmenu
             else {
                 // The parent row: the group verbs live in a submenu so the primary menu keeps the
                 // fixed Open / Reveal / shell / terminal shape.
-                plan.push_back({ EntryKind::Submenu, Command::None,
-                    similar ? L"多相似版本操作" : L"多文件操作", 0 });
+                // An exact-copy group and a similar group are one list behind one arrow, so
+                // they are one menu: the verbs say what happens to the files, and the member
+                // badge says which kind a row is.  Two vocabularies for one action made the
+                // same operation read as two different features.
+                plan.push_back({ EntryKind::Submenu, Command::None, L"多文件操作", 0 });
                 plan.push_back({ EntryKind::Item, Command::DeleteOtherCopies,
-                    similar ? L"删除其他相似版本" : L"删除其他重复", 1 });
+                    L"删除其他重复", 1 });
                 plan.push_back({ EntryKind::Item, Command::DeleteAllCopies,
                     L"删除全部（包括当前文件）", 1 });
                 plan.push_back({ EntryKind::SubmenuClose, Command::None, nullptr, 1 });

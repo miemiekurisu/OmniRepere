@@ -668,6 +668,7 @@
                                       owns its own visibility; a collapsed child contributes no
                                       width, which keeps the Auto column at zero for a plain row. -->
                                 <Border
+                                    AutomationProperties.AutomationId="DuplicateToggleButton"
                                     Margin="8,0,0,0"
                                     Visibility="{Binding DuplicateVisibility}"
                                     Background="{ThemeResource LauncherRowSelectedBrush}"
@@ -682,6 +683,7 @@
                                         Foreground="{ThemeResource LauncherAccentTextBrush}" />
                                 </Border>
                                 <Border
+                                    AutomationProperties.AutomationId="SimilarToggleButton"
                                     Margin="8,0,0,0"
                                     Visibility="{Binding SimilarVisibility}"
                                     Background="{ThemeResource LauncherRowSelectedBrush}"

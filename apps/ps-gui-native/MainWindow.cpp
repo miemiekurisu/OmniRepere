@@ -4186,7 +4186,12 @@ namespace winrt::OmniRepere::implementation
             // Template-scoped names are not guaranteed to survive on the runtime element,
             // so the automation id is the stable identity for the row arrow.
             const hstring automationId = Automation::AutomationProperties::GetAutomationId(element);
-            if (element.Name() == L"ChevronButton" || automationId == L"ChevronButton") {
+            // Guide 7.2: the count capsule belongs to the group affordance.  A person who clicks
+            // "另有 N 个相似版本" expects the group to open exactly like a click on the arrow;
+            // a capsule that ignores the click reads as a broken control, not as a label.
+            if (element.Name() == L"ChevronButton" || automationId == L"ChevronButton"
+                || automationId == L"DuplicateToggleButton"
+                || automationId == L"SimilarToggleButton") {
                 // 13.3: the row arrow pins the duplicate group open until it is
                 // clicked again or Escape collapses it.
                 implementation->pendingChevronId = RowIdFromSource(element);
@@ -7360,7 +7365,7 @@ namespace winrt::OmniRepere::implementation
                     row.DuplicateBadge(winrt::hstring{});
                     row.DuplicateCount(0);
                     row.DuplicateVisibility(Visibility::Collapsed);
-                    row.SimilarBadge(L"相似");
+                    row.SimilarBadge(insights::duplicates::SimilarMemberBadge());
                     row.SimilarVisibility(Visibility::Visible);
                 }
                 else {
@@ -7406,6 +7411,20 @@ namespace winrt::OmniRepere::implementation
         const std::int64_t objectId = item.ObjectId();
         if (objectId == 0) {
             return;
+        }
+        // Guide 7.2: an exact-copy group carries its sample rows on the wire, so opening it shows
+        // members immediately.  A similar group carries none -- the neighbour plane only answers
+        // when asked -- so an explicit click has to ask here.  Without this the expanded group is
+        // an empty shell until the count line is pressed a second time, which is what made a
+        // "另有 1 个相似版本" row look unexpandable.
+        if (expand && pinned && item.GroupVisibility() != Visibility::Collapsed
+            && item.SimilarVisibility() == Visibility::Visible) {
+            std::uint64_t generation = 0;
+            {
+                std::lock_guard lock{ implementation->mutex };
+                generation = implementation->candidateGeneration;
+            }
+            RequestSimilarExpansion(objectId, generation);
         }
         if (expand) {
             if (pinned) {

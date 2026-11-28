@@ -1055,6 +1055,24 @@ namespace
                 std::wstring{});
         }
 
+        resultmenu::Input similar = parent;
+        similar.kind = omni::insights::duplicates::DuplicateGroupKind::Similar;
+        menu = omni::platform::BuildNativeResultMenu(
+            resultmenu::BuildResultContextMenu(similar));
+        Check(menu != nullptr && GetMenuItemCount(menu) == 7,
+            L"resultmenu_native.similar_parent_count", std::to_wstring(menu == nullptr
+                ? -1 : GetMenuItemCount(menu)));
+        if (menu != nullptr) {
+            Check(MenuItemText(menu, 3) == L"多文件操作",
+                L"resultmenu_native.similar_parent_group_label", MenuItemText(menu, 3));
+            HMENU submenu = GetSubMenu(menu, 3);
+            Check(submenu != nullptr && MenuItemText(submenu, 0) == L"删除其他重复",
+                L"resultmenu_native.similar_parent_delete_other_label",
+                submenu == nullptr ? std::wstring{} : MenuItemText(submenu, 0));
+            Check(DestroyMenu(menu) != FALSE, L"resultmenu_native.similar_parent_destroys",
+                std::wstring{});
+        }
+
         resultmenu::Input groupOnly;
         groupOnly.hasDuplicateGroup = true;
         menu = omni::platform::BuildNativeResultMenu(

@@ -82,6 +82,15 @@ namespace omni::insights::duplicates
             + std::to_wstring(hidden) + L" 个文件）";
     }
 
+    // The badge on a member of an open group that the neighbour plane named rather than the
+    // content hash.  Exact copies and similar versions share one list and one set of verbs, so
+    // this word is the only thing on screen that separates the two kinds.
+    inline std::wstring const& SimilarMemberBadge()
+    {
+        static const std::wstring badge{ L"相似文件" };
+        return badge;
+    }
+
     // One physical location the wire named.  `key` is the caller's normalized path key, so this
     // header stays free of platform path rules; `objectId` is the engine's file identity.
     struct CopySample
