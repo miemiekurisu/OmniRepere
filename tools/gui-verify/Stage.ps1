@@ -265,6 +265,38 @@ else {
     New-Item -ItemType Junction -Path $runtimeLink -Target $runtimeSource | Out-Null
 }
 
+# CLIP ships as a split export: text_tower.onnx emits last_hidden_state and
+# the 512x768 Dense head lives in text_dense.safetensors.  A retired baked
+# export kept the same filename but a single `text_embeds` output, so a
+# stale store silently degrades query embedding.  Verify the staged store
+# against MODEL_BOM.json before anything is launched from it.
+$bomPath = Join-Path $repo 'MODEL_BOM.json'
+$clipStaged = Join-Path $modelsLink 'clip'
+if ((Test-Path -LiteralPath $clipStaged -PathType Container) -and
+    (Test-Path -LiteralPath $bomPath -PathType Leaf)) {
+    $bom = Get-Content -LiteralPath $bomPath -Raw | ConvertFrom-Json
+    $expected = [ordered]@{}
+    foreach ($entry in $bom.entries) {
+        $shaProp = $entry.PSObject.Properties['sha256']
+        if (-not $shaProp) { continue }
+        foreach ($file in @('text_tower.onnx', 'text_dense.safetensors', 'vision_tower.onnx')) {
+            $fileProp = $shaProp.Value.PSObject.Properties[$file]
+            if ($fileProp) { $expected[$file] = [string]$fileProp.Value }
+        }
+    }
+    foreach ($file in $expected.Keys) {
+        $artifact = Join-Path $clipStaged $file
+        if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+            throw ("CLIP store is missing $file under $clipStaged; delete that directory and download the clip artifacts again from the model panel")
+        }
+        $actual = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected[$file]) {
+            throw ("CLIP store has a stale $file (sha256 $actual); delete $clipStaged and download the clip artifacts again from the model panel")
+        }
+    }
+    Write-Host '[staging] CLIP split artifacts match MODEL_BOM.json'
+}
+
 # Debug and Release binaries must never share one index/data store: a schema
 # change between builds would make the other staging tree unreadable and would
 # mix benchmark numbers.  Each staged configuration owns `data` inside its own
