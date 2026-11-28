@@ -174,20 +174,23 @@
       "license": "Apache-2.0 (sentence-transformers export; ADR-MODEL-005 section 2)",
       "files": [
         "text_tower.onnx",
+        "text_dense.safetensors",
         "tokenizer.json"
       ],
       "sha256": {
-        "text_tower.onnx": "538f3ba81bd04e3d204edfa16900e5a04e48a38b12a857c223512b07a982019f",
+        "text_tower.onnx": "3bed77e83926519660b5c0833cb3321cfde952331edec4f7d501c7d384b8a8a7",
+        "text_dense.safetensors": "d12568dc7300970a4d3dbb49068ad16cd89b99840b74b026f8e48071e9414f74",
         "tokenizer.json": "5b4e1a8171c81dfd666ae40265b9530c6e0b3d53923fe8ac493dcc84229adf81"
       },
       "source": "sentence-transformers/clip-ViT-B-32-multilingual-v1 official onnx export",
-      "constraint": "export lacks Pooling+Dense; Rust runtime applies mean-pool(mask) + Dense 768-512 (2_Dense linear.weight, no bias)",
-      "dtype": "int8 (dynamic quantisation of the fp32 export)",
+      "constraint": "official INT8 ONNX export emits last_hidden_state [batch, seq, 768]; runtime takes the CLS row (last_hidden_state[:, 0, :]) and applies 2_Dense linear.weight 512x768 (no bias, no activation) from text_dense.safetensors, then L2-normalizes; a missing text_dense fails closed",
+      "dtype": "int8 (official dynamic-quantised export, AVX512-VNNI kernel)",
       "quant": "int8",
-      "constraint_note": "Was the biggest unquantised artifact at 515.6 MiB fp32; now shipped as INT8 (131.0 MiB, -74.6%). Live A/B 2026-10-27 (114 neutral queries over a 687-object index): R@20 68 -> 67 hits (-0.88pp), MRR 0.2295 -> 0.2299, top-1 agreement 91.53%, mean top-k overlap 94.66%, paired 2W/3L/109T -> PASS. Query-side only: image vectors come from the vision tower and do NOT need a rebuild. Evidence _tmp/bench-results/clip-text-ab/20261027-160947/.",
-      "measured": "daemon p50 42.65 -> 43.52 ms, p95 58.97 -> 60.73 ms (+2% wall, within run noise); weights -74.6%",
+      "constraint_note": "HISTORICAL (baked INT8 export, superseded by the 2026-11-23 multilingual switch): 515.6 MiB fp32 -> 131.0 MiB baked INT8 (-74.6%); live A/B 2026-10-27 over a 687-object index: R@20 68 -> 67 hits (-0.88pp), MRR 0.2295 -> 0.2299, top-1 agreement 91.53%, mean top-k overlap 94.66%, paired 2W/3L/109T. The shipped split artifact (129.06 MiB text_tower + text_dense) must be re-validated before quoting those recall numbers; evidence _tmp/bench-results/clip-text-ab/20261027-160947/. Query-side only: image vectors come from the vision tower and do not need a rebuild.",
+      "measured": "HISTORICAL (baked export): daemon p50 42.65 -> 43.52 ms, p95 58.97 -> 60.73 ms (+2% wall, within run noise); re-measure on the shipped split artifact.",
       "size_mb": {
-        "text_tower.onnx": 131.03,
+        "text_tower.onnx": 129.06,
+        "text_dense.safetensors": 1.5,
         "tokenizer.json": 1.87
       }
     },
@@ -199,7 +202,7 @@
         "vision_tower.onnx"
       ],
       "sha256": {
-        "vision_tower.onnx": "7345cf1d4580df93d06db6900e7ac4770f71bf9e4661fbb5b896505358428ffb"
+        "vision_tower.onnx": "fd6e1402a588279d1723c7534d4bcba5bc0b14b47dfab0e46f8c47b8270d7d40"
       },
       "source": "Xenova/clip-vit-base-patch32 vision ONNX export",
       "constraint": "preprocess = shortest-224 resize + center crop + /255 + CLIP mean/std; fp32 (unquantized) - quantizing re-anchors image-vectors.bin",
@@ -207,7 +210,7 @@
       "quant": "none (deliberate)",
       "constraint_note": "quantising re-anchors image-vectors.bin (re-caption/re-embed the whole photo library)",
       "size_mb": {
-        "vision_tower.onnx": 335.24
+        "vision_tower.onnx": 335.39
       }
     },
     {
