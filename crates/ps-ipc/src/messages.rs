@@ -2317,7 +2317,9 @@ impl Request {
             // Object-only form (ADR-IPC-WIRE-003 / PR-2): the search wire
             // carries no root id, so a preview fallback may only know the
             // object. The engine resolves the owning live root; a zero object
-            // id is still a caller bug. Every root-plane family below keeps
+            // id is still a caller bug. `Duplicates` and `SimilarTo` both
+            // resolve the owner in the engine, so they accept root 0; the
+            // remaining root-plane siblings scan one root's plane and keep
             // requiring a real root id.
             Request::Duplicates {
                 object_id, top_k, ..
@@ -2330,8 +2332,13 @@ impl Request {
                 }
                 Ok(())
             }
-            Request::SimilarTo { root_id, top_k, .. }
-            | Request::PhotoSimilar { root_id, top_k, .. }
+            Request::SimilarTo { top_k, .. } => {
+                if *top_k == 0 || *top_k > MAX_TOP_K {
+                    return Err(TopKTooLarge(*top_k));
+                }
+                Ok(())
+            }
+            Request::PhotoSimilar { root_id, top_k, .. }
             | Request::PhotoDupes { root_id, top_k }
             | Request::VideoSimilar { root_id, top_k, .. } => {
                 if *root_id == 0 {
@@ -3777,9 +3784,10 @@ mod tests {
     }
 
     /// ADR-IPC-WIRE-003 / PR-2 family: the search wire carries no root id, so
-    /// `Duplicates` must accept an object-only request, while a zero object id
-    /// is still a caller bug. The four root-plane siblings keep requiring a
-    /// real root id, and every `top_k` edge stays bounded.
+    /// `Duplicates` and `SimilarTo` must accept an object-only request, while
+    /// a zero object id is still a caller bug for `Duplicates`. The
+    /// plane-scoped siblings keep requiring a real root id, and every `top_k`
+    /// edge stays bounded.
     #[test]
     fn duplicates_validates_object_only_form_and_bounds_top_k() {
         let req = Request::Duplicates {
@@ -3841,16 +3849,56 @@ mod tests {
             .is_ok()
         );
 
-        // The root-plane siblings still refuse the object-only form.
-        for bad in [
+        // `SimilarTo` joined the object-only family: its engine path resolves
+        // the owning live root, so the wire accepts root 0 and bounds only
+        // top_k. Regression: the GUI similar-group worker sends root 0.
+        assert!(
             Request::SimilarTo {
                 root_id: 0,
                 object_id: 42,
                 top_k: 10,
-            },
+            }
+            .validate()
+            .is_ok(),
+            "object-only similar lookups resolve the owning live root"
+        );
+        for top_k in [1, MAX_TOP_K] {
+            assert!(
+                Request::SimilarTo {
+                    root_id: 0,
+                    object_id: 42,
+                    top_k,
+                }
+                .validate()
+                .is_ok(),
+                "top_k {top_k} is inside the bound"
+            );
+        }
+        for top_k in [0, MAX_TOP_K + 1] {
+            assert!(matches!(
+                Request::SimilarTo {
+                    root_id: 0,
+                    object_id: 42,
+                    top_k,
+                }
+                .validate(),
+                Err(RequestValidationError::TopKTooLarge(_))
+            ));
+        }
+        // The plane-scoped siblings still refuse the object-only form.
+        for bad in [
             Request::PhotoSimilar {
                 root_id: 0,
                 object_id: 42,
+                top_k: 10,
+            },
+            Request::VideoSimilar {
+                root_id: 0,
+                object_id: 42,
+                top_k: 10,
+            },
+            Request::PhotoDupes {
+                root_id: 0,
                 top_k: 10,
             },
         ] {
