@@ -175,7 +175,7 @@ namespace winrt::OmniRepere::implementation
         void SubmitToggleRoot(std::int64_t rootId, bool enabled);
         void SubmitExcludeRules(std::vector<std::wstring> const& directories);
         void SubmitSaveHotkey(std::wstring const& hotkey);
-        void SubmitSavePreferences(std::wstring const& terminal, bool duplicateHoverExpand, int hoverDelayIndex,
+        void SubmitSavePreferences(std::wstring const& terminal,
             bool reducedMotion, bool fuzzy, bool semantic, bool previewDefault, bool previewRemember,
             int previewHoverDelayIndex, bool blurHide, bool invokeSelectAll);
         void SubmitSetIndexMode(int modeIndex);

@@ -164,6 +164,58 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <!-- Guide 7.2 / Microsoft Tree view: the row arrow and the two count capsules are the
+             one affordance that opens a group, so they are real Buttons rather than painted
+             Borders.  A Border has no automation peer: UIA, a screen reader and a UIA Invoke all
+             saw nothing there, and the drawn capsule was unreachable by the keyboard.  The stock
+             Button chrome is replaced by a bare Border so the 8 dp capsule radius and the exact
+             padding survive; MinWidth/MinHeight are cleared because the stock Button minimum would
+             widen a "×2" capsule into a 120 dp block. -->
+        <Style x:Key="RowAffordanceButtonStyle" TargetType="Button">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="IsTabStop" Value="False" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border
+                            x:Name="AffordanceSurface"
+                            Background="{TemplateBinding Background}"
+                            CornerRadius="{TemplateBinding CornerRadius}"
+                            Padding="{TemplateBinding Padding}">
+                            <VisualStateManager.VisualStateGroups>
+                                <VisualStateGroup x:Name="CommonStates">
+                                    <VisualState x:Name="Normal" />
+                                    <VisualState x:Name="PointerOver">
+                                        <VisualState.Setters>
+                                            <Setter Target="AffordanceSurface.Opacity" Value="0.78" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Pressed">
+                                        <VisualState.Setters>
+                                            <Setter Target="AffordanceSurface.Opacity" Value="0.6" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Disabled">
+                                        <VisualState.Setters>
+                                            <Setter Target="AffordanceSurface.Opacity" Value="0.4" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                </VisualStateGroup>
+                            </VisualStateManager.VisualStateGroups>
+                            <ContentPresenter
+                                HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <!-- mock1 (蓝色流韵中的极简搜索栏.png) draws the pill as a plain white stadium with
              no focus decoration, so the stock TextBox template is replaced wholesale: it is the
              template, not a property, that paints the 2dp accent underline and the clear button.
@@ -411,8 +463,6 @@
                 RightTapped="OnResultRightTapped"
                 ContainerContentChanging="OnResultContainerChanging"
                 PointerMoved="OnResultPointerMoved"
-                PointerPressed="OnResultPointerPressed"
-                PointerReleased="OnResultPointerReleased"
                 PointerExited="OnResultPointerExited"
                 VerticalAlignment="Top">
                 <!-- A streamed batch moves the tail of the list, and every InsertAt used to run the
@@ -667,52 +717,82 @@
                                       or neither, so the container stays present and each capsule
                                       owns its own visibility; a collapsed child contributes no
                                       width, which keeps the Auto column at zero for a plain row. -->
-                                <Border
+                                <Button
                                     AutomationProperties.AutomationId="DuplicateToggleButton"
+                                    AutomationProperties.Name="展开重复文件列表"
+                                    Style="{StaticResource RowAffordanceButtonStyle}"
                                     Margin="8,0,0,0"
                                     Visibility="{Binding DuplicateVisibility}"
                                     Background="{ThemeResource LauncherRowSelectedBrush}"
                                     CornerRadius="8"
                                     Padding="6,1,6,2"
-                                    VerticalAlignment="Center">
+                                    VerticalAlignment="Center"
+                                    Click="OnGroupAffordanceClick"
+                                    ToolTipService.ToolTip="展开重复文件列表">
                                     <TextBlock
                                         AutomationProperties.AutomationId="DuplicateBadge"
                                         Text="{Binding DuplicateBadge}"
                                         FontSize="11"
                                         FontWeight="SemiBold"
                                         Foreground="{ThemeResource LauncherAccentTextBrush}" />
-                                </Border>
-                                <Border
+                                </Button>
+                                <Button
                                     AutomationProperties.AutomationId="SimilarToggleButton"
+                                    AutomationProperties.Name="展开相似版本列表"
+                                    Style="{StaticResource RowAffordanceButtonStyle}"
                                     Margin="8,0,0,0"
                                     Visibility="{Binding SimilarVisibility}"
                                     Background="{ThemeResource LauncherRowSelectedBrush}"
                                     CornerRadius="8"
                                     Padding="6,1,6,2"
-                                    VerticalAlignment="Center">
+                                    VerticalAlignment="Center"
+                                    Click="OnGroupAffordanceClick"
+                                    ToolTipService.ToolTip="展开相似版本列表">
                                     <TextBlock
                                         AutomationProperties.AutomationId="SimilarBadge"
                                         Text="{Binding SimilarBadge}"
                                         FontSize="11"
                                         FontWeight="SemiBold"
                                         Foreground="{ThemeResource LauncherMetaBrush}" />
-                                </Border>
-                                <Border
+                                </Button>
+                                <Button
                                     x:Name="ChevronButton"
                                     AutomationProperties.AutomationId="ChevronButton"
+                                    AutomationProperties.Name="展开或收起重复与相似版本"
+                                    Style="{StaticResource RowAffordanceButtonStyle}"
                                     Margin="4,0,0,0"
                                     Visibility="{Binding GroupVisibility}"
                                     Width="32"
                                     Height="32"
                                     Background="Transparent"
                                     VerticalAlignment="Center"
-                                    ToolTipService.ToolTip="展开重复/相似版本">
+                                    Click="OnGroupAffordanceClick"
+                                    ToolTipService.ToolTip="展开或收起重复与相似版本">
                                     <FontIcon
                                         Glyph="{Binding ChevronGlyph}"
                                         FontSize="11"
                                         HorizontalAlignment="Center"
                                         VerticalAlignment="Center" />
-                                </Border>
+                                </Button>
+                                <Button
+                                    x:Name="OverflowExpandButton"
+                                    AutomationProperties.AutomationId="OverflowExpandButton"
+                                    AutomationProperties.Name="展开全部重复与相似版本"
+                                    Style="{StaticResource RowAffordanceButtonStyle}"
+                                    Margin="4,0,0,0"
+                                    Visibility="{Binding OverflowActionVisibility}"
+                                    Width="32"
+                                    Height="32"
+                                    Background="Transparent"
+                                    VerticalAlignment="Center"
+                                    Click="OnGroupAffordanceClick"
+                                    ToolTipService.ToolTip="展开全部重复与相似版本">
+                                    <FontIcon
+                                        Glyph="&#xE96E;"
+                                        FontSize="11"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" />
+                                </Button>
                             </StackPanel>
                         </Grid>
                     </DataTemplate>

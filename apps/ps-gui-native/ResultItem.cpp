@@ -370,6 +370,14 @@ namespace winrt::OmniRepere::implementation
         Raise(L"SimilarVisibility");
     }
 
+    void ResultItem::OverflowActionVisibility(Microsoft::UI::Xaml::Visibility value)
+    {
+        if (!Assign(overflowActionVisibility, value)) {
+            return;
+        }
+        Raise(L"OverflowActionVisibility");
+    }
+
     void ResultItem::MediaHintVisibility(Microsoft::UI::Xaml::Visibility value)
     {
         if (!Assign(mediaHintVisibility, value)) {

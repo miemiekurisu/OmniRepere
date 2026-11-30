@@ -932,6 +932,57 @@ namespace
         // is pinned here rather than left to a literal in the window.
         Check(dup::SimilarMemberBadge() == L"相似文件",
             L"duppresentation.similar_member_badge_is_spelled_out");
+        Check(dup::ExactMemberBadge() == L"相同文件",
+            L"duppresentation.exact_member_badge_is_spelled_out");
+
+        // A group opens with a bounded first page; only the overflow request lifts the bound, so
+        // the list keeps its shape until the person asks for the rest.
+        Check(dup::VisibleMemberCount(0, false) == 0u,
+            L"duppresentation.empty_group_shows_no_member_rows");
+        Check(dup::VisibleMemberCount(0, true) == 0u,
+            L"duppresentation.empty_group_stays_empty_when_fully_expanded");
+        Check(dup::VisibleMemberCount(1, false) == 1u,
+            L"duppresentation.a_short_group_shows_all_of_it");
+        Check(dup::VisibleMemberCount(dup::kInitialExpandedMembers - 1u, false)
+                == dup::kInitialExpandedMembers - 1u,
+            L"duppresentation.just_below_the_page_shows_all");
+        Check(dup::VisibleMemberCount(dup::kInitialExpandedMembers, false)
+                == dup::kInitialExpandedMembers,
+            L"duppresentation.the_page_exactly_fills");
+        Check(dup::VisibleMemberCount(dup::kInitialExpandedMembers + 1u, false)
+                == dup::kInitialExpandedMembers,
+            L"duppresentation.one_past_the_page_is_capped");
+        Check(dup::VisibleMemberCount((std::numeric_limits<std::uint32_t>::max)(), false)
+                == dup::kInitialExpandedMembers,
+            L"duppresentation.a_huge_group_is_still_capped");
+        Check(dup::VisibleMemberCount(dup::kInitialExpandedMembers + 1u, true)
+                == dup::kInitialExpandedMembers + 1u,
+            L"duppresentation.fully_expanded_shows_every_member");
+        Check(dup::VisibleMemberCount((std::numeric_limits<std::uint32_t>::max)(), true)
+                == (std::numeric_limits<std::uint32_t>::max)(),
+            L"duppresentation.fully_expanded_does_not_clamp");
+
+        // The trailing line: the count it names includes the similar members, and the similar
+        // total only rides along when it is a real subset of that count.
+        Check(dup::SummarizeHiddenMembers(0, 0).empty(),
+            L"duppresentation.nothing_hidden_says_nothing");
+        Check(dup::SummarizeHiddenMembers(0, 2).empty(),
+            L"duppresentation.no_hidden_member_hides_no_similar_count_either");
+        Check(dup::SummarizeHiddenMembers(1, 0) == L"点击展开更多，还有 1 个",
+            L"duppresentation.one_hidden_member_is_named");
+        Check(dup::SummarizeHiddenMembers(5, 0) == L"点击展开更多，还有 5 个",
+            L"duppresentation.exact_only_remainder_has_no_similar_clause");
+        Check(dup::SummarizeHiddenMembers(5, 2)
+                == L"点击展开更多，还有 5 个（含 2 个相似文件）",
+            L"duppresentation.similar_remainder_is_named_inside_the_total");
+        Check(dup::SummarizeHiddenMembers(5, 5)
+                == L"点击展开更多，还有 5 个（含 5 个相似文件）",
+            L"duppresentation.all_similar_is_a_legal_subset");
+        Check(dup::SummarizeHiddenMembers(5, 6) == L"点击展开更多，还有 5 个",
+            L"duppresentation.a_similar_count_above_the_total_is_dropped_not_subtracted");
+        Check(dup::SummarizeHiddenMembers((std::numeric_limits<std::uint32_t>::max)(), 1)
+                == L"点击展开更多，还有 4294967295 个（含 1 个相似文件）",
+            L"duppresentation.the_hidden_count_does_not_wrap");
 
         // The rows an opened group adds below its parent.  The parent already names its own
         // location, so feeding that path back as a child was the bug that made one file look like
@@ -12122,6 +12173,214 @@ namespace omni::diagnostics
             std::vector<ResultRowSlot> const emptyRows;
             Check(insights::OwningParentRowForSlot(emptyRows, 0, 0) == -1,
                 L"rownavigation.owner_scan_over_an_empty_list_returns_nothing");
+        }
+        {
+            // The hit targets are matched by automation id: the template-scoped x:Name does not
+            // survive on the runtime element, and a badge's text child stands between the pointer
+            // and its capsule.  An unknown non-empty id names no affordance so it cannot be
+            // mistaken for a row body, while an empty id is the plain body.
+            Check(insights::ResolveHitAffordance(L"ChevronButton")
+                    == insights::ResultHitAffordance::Chevron,
+                L"rownavigation.arrow_id_resolves_to_the_chevron");
+            Check(insights::ResolveHitAffordance(L"DuplicateToggleButton")
+                    == insights::ResultHitAffordance::Capsule,
+                L"rownavigation.duplicate_capsule_id_resolves_to_the_capsule");
+            Check(insights::ResolveHitAffordance(L"SimilarToggleButton")
+                    == insights::ResultHitAffordance::Capsule,
+                L"rownavigation.similar_capsule_id_resolves_to_the_capsule");
+            Check(insights::ResolveHitAffordance(insights::kOverflowAutomationId)
+                    == insights::ResultHitAffordance::Overflow,
+                L"rownavigation.overflow_id_resolves_to_the_overflow_line");
+            Check(insights::ResolveHitAffordance(L"")
+                    == insights::ResultHitAffordance::Body,
+                L"rownavigation.empty_id_resolves_to_the_body");
+            // Body keeps its pointer meaning but is never a Click-wired group control: the
+            // connector early-return once used "!= None" here, which swallowed every page-scope
+            // element and crashed the first geometry pass on a null StatusPanel.
+            Check(!insights::IsGroupAffordance(insights::ResultHitAffordance::Body),
+                L"rownavigation.body_is_not_a_group_affordance");
+            Check(!insights::IsGroupAffordance(insights::ResultHitAffordance::None),
+                L"rownavigation.none_is_not_a_group_affordance");
+            Check(insights::ResolveHitAffordance(L"DuplicateBadge")
+                    == insights::ResultHitAffordance::None,
+                L"rownavigation.badge_text_resolves_to_nothing");
+            Check(insights::ResolveHitAffordance(L"ResultList")
+                    == insights::ResultHitAffordance::None,
+                L"rownavigation.list_id_resolves_to_nothing");
+            Check(insights::ResolveHitAffordance(L"chevronbutton")
+                    == insights::ResultHitAffordance::None,
+                L"rownavigation.ids_are_case_sensitive");
+            Check(insights::kOverflowAutomationId == L"OverflowExpandButton",
+                L"rownavigation.overflow_id_matches_the_template");
+            constexpr std::size_t groupIds = sizeof(insights::kGroupAffordanceIds)
+                / sizeof(insights::kGroupAffordanceIds[0]);
+            Check(groupIds == 4u, L"rownavigation.four_group_affordance_ids");
+            for (std::size_t i = 0; i < groupIds; ++i) {
+                Check(insights::ResolveHitAffordance(insights::kGroupAffordanceIds[i])
+                        != insights::ResultHitAffordance::None,
+                    L"rownavigation.every_wired_id_resolves_to_an_affordance");
+                Check(insights::IsGroupAffordance(
+                        insights::ResolveHitAffordance(insights::kGroupAffordanceIds[i])),
+                    L"rownavigation.every_wired_id_is_a_group_affordance");
+                for (std::size_t j = i + 1; j < groupIds; ++j) {
+                    Check(insights::kGroupAffordanceIds[i] != insights::kGroupAffordanceIds[j],
+                        L"rownavigation.group_affordance_ids_are_distinct");
+                }
+            }
+        }
+        {
+            // Guide 7.2: collapsed points right, expanded points down.  One helper so the
+            // template default, the render pass and the expansion pass cannot disagree.
+            Check(std::wstring_view(insights::ExpansionChevronGlyph(true)) == L"\uE96E",
+                L"rownavigation.expanded_glyph_points_down");
+            Check(std::wstring_view(insights::ExpansionChevronGlyph(false)) == L"\uE970",
+                L"rownavigation.collapsed_glyph_points_right");
+            Check(std::wstring_view(insights::ExpansionChevronGlyph(true))
+                    != std::wstring_view(insights::ExpansionChevronGlyph(false)),
+                L"rownavigation.the_two_glyphs_differ");
+        }
+        {
+            struct TapSlot
+            {
+                int listed = -1;
+                int copy = -1;
+                bool overflow = false;
+            };
+            std::vector<TapSlot> const tap = {
+                { 0, -1, false },   // parent that owns a group
+                { -1, 0, false },   // copy child of row 0
+                { -1, -1, true },   // overflow line for row 0's group
+                { 1, -1, false },   // parent with no group
+                { -1, -1, false },  // blank padding
+            };
+            const std::size_t tapFull = tap.size();
+
+            auto const expect = [](insights::ResultTapDecision const& d,
+                                   insights::ResultTapAction action, int row)
+            {
+                return d.action == action && d.row == row;
+            };
+
+            using insights::ResultHitAffordance;
+            using insights::ResultTapAction;
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 0, tap, tapFull),
+                         ResultTapAction::ToggleGroup, 0),
+                L"rownavigation.tap_on_the_arrow_toggles_its_own_group");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Capsule, 0, tap, tapFull),
+                         ResultTapAction::ExpandGroup, 0),
+                L"rownavigation.tap_on_a_capsule_opens_and_never_folds");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 0, tap, tapFull),
+                         ResultTapAction::ExpandGroup, 0),
+                L"rownavigation.parent_body_click_expands_its_group");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 1, tap, tapFull),
+                         ResultTapAction::ToggleGroup, 0),
+                L"rownavigation.copy_arrow_folds_the_owning_group");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Capsule, 1, tap, tapFull),
+                         ResultTapAction::ExpandGroup, 0),
+                L"rownavigation.copy_capsule_opens_the_owning_group");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 1, tap, tapFull),
+                         ResultTapAction::ExpandGroup, 0),
+                L"rownavigation.copy_row_body_click_expands_the_owning_group");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 2, tap, tapFull),
+                         ResultTapAction::ExpandOverflow, 2),
+                L"rownavigation.overflow_line_expands_on_any_known_affordance");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Capsule, 2, tap, tapFull),
+                         ResultTapAction::ExpandOverflow, 2),
+                L"rownavigation.overflow_line_expands_on_a_capsule_hit");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Overflow, 2, tap, tapFull),
+                         ResultTapAction::ExpandOverflow, 2),
+                L"rownavigation.overflow_line_expands_on_its_own_button");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 2, tap, tapFull),
+                         ResultTapAction::ExpandOverflow, 2),
+                L"rownavigation.overflow_line_expands_on_a_body_click");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 3, tap, tapFull),
+                         ResultTapAction::ToggleGroup, 3),
+                L"rownavigation.a_plain_parent_still_toggles");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Capsule, 3, tap, tapFull),
+                         ResultTapAction::ExpandGroup, 3),
+                L"rownavigation.plain_parent_capsule_opens_only");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 3, tap, tapFull),
+                         ResultTapAction::ExpandGroup, 3),
+                L"rownavigation.plain_parent_body_click_keeps_the_row_owner");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::None, 0, tap, tapFull),
+                         ResultTapAction::None, -1),
+                L"rownavigation.unresolved_hit_does_nothing");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 4, tap, tapFull),
+                         ResultTapAction::None, -1),
+                L"rownavigation.blank_padding_does_nothing");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 4, tap, tapFull),
+                         ResultTapAction::None, -1),
+                L"rownavigation.blank_padding_ignores_a_plain_click");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Overflow, 4, tap, tapFull),
+                         ResultTapAction::None, -1),
+                L"rownavigation.blank_padding_ignores_the_overflow_button");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, -1, tap, tapFull),
+                         ResultTapAction::None, -1),
+                L"rownavigation.no_slot_does_nothing");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 5, tap, tapFull),
+                         ResultTapAction::None, -1),
+                L"rownavigation.out_of_range_slot_does_nothing");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Overflow, 2, tap, 2),
+                         ResultTapAction::None, -1),
+                L"rownavigation.limit_excludes_the_overflow_line");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 0, tap, 0),
+                         ResultTapAction::None, -1),
+                L"rownavigation.zero_limit_does_nothing");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 100, tap, 100),
+                         ResultTapAction::None, -1),
+                L"rownavigation.oversized_limit_clamps_to_the_rows");
+
+            // A copy row whose parent is not above it names no group, and an owner is only
+            // accepted when it sits strictly before the clicked position.
+            std::vector<TapSlot> const orphan = { { -1, 3, false } };
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 0,
+                             orphan, orphan.size()),
+                         ResultTapAction::None, -1),
+                L"rownavigation.copy_without_a_parent_toggles_nothing");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Capsule, 0,
+                             orphan, orphan.size()),
+                         ResultTapAction::None, -1),
+                L"rownavigation.orphan_copy_capsule_expands_nothing");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 0,
+                             orphan, orphan.size()),
+                         ResultTapAction::None, -1),
+                L"rownavigation.orphan_copy_body_click_expands_nothing");
+            std::vector<TapSlot> const reversed = { { -1, 0, false }, { 0, -1, false } };
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 0,
+                             reversed, reversed.size()),
+                         ResultTapAction::None, -1),
+                L"rownavigation.copy_above_its_parent_toggles_nothing");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 0,
+                             reversed, reversed.size()),
+                         ResultTapAction::None, -1),
+                L"rownavigation.copy_above_its_parent_body_click_expands_nothing");
+
+            // A row that carries both indices is a parent, not a copy.
+            std::vector<TapSlot> const both = { { 0, 0, false } };
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Chevron, 0,
+                             both, both.size()),
+                         ResultTapAction::ToggleGroup, 0),
+                L"rownavigation.row_with_both_indices_toggles_as_a_parent");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Capsule, 0,
+                             both, both.size()),
+                         ResultTapAction::ExpandGroup, 0),
+                L"rownavigation.row_with_both_indices_capsule_opens_only");
+
+            // The overflow line is a sentence, so every known hit on it expands the group; the
+            // caller re-checks that a group actually owns the row before pinning it.
+            std::vector<TapSlot> const leadingOverflow = { { -1, -1, true }, { 4, -1, false } };
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Overflow, 0,
+                             leadingOverflow, 2),
+                         ResultTapAction::ExpandOverflow, 0),
+                L"rownavigation.leading_overflow_line_is_still_the_expand_affordance");
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 0,
+                             leadingOverflow, 2),
+                         ResultTapAction::ExpandOverflow, 0),
+                L"rownavigation.leading_overflow_line_expands_on_a_body_click");
+            std::vector<TapSlot> const emptyTap;
+            Check(expect(insights::ResolveResultTap(ResultHitAffordance::Body, 0, emptyTap, 0),
+                         ResultTapAction::None, -1),
+                L"rownavigation.empty_rows_do_nothing");
         }
         {
             std::vector<ResultRowSlot> const noFiles = { { -1, -1 }, { -1, -1 } };

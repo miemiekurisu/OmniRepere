@@ -125,8 +125,6 @@ namespace winrt::OmniRepere::implementation
             std::vector<std::wstring> excludeRules;
             std::wstring hotkey;
             std::wstring terminal;
-            bool duplicateHoverExpand = false;
-            int hoverDelayIndex = 1;
             bool reducedMotion = false;
             int modeIndex = 0;
             bool fuzzySearch = true;
@@ -858,10 +856,10 @@ namespace winrt::OmniRepere::implementation
                 L"RootList", L"ToggleRootButton", L"RemoveRootButton", L"ReconcileRootButton",
                 L"RescanRootButton", L"ExcludeBox", L"SaveExcludesButton", L"BrowseExcludeButton",
                 L"HotkeyBox", L"SaveHotkeyButton", L"ResetHotkeyButton", L"TerminalCombo",
-                L"DuplicateHoverExpand", L"FuzzySearchToggle", L"SemanticSearchToggle",
+                L"FuzzySearchToggle", L"SemanticSearchToggle",
                 L"IndexModeCombo", L"IncludeHiddenToggle", L"BrowseRootButton",
                 L"ThemeCombo", L"DensityCombo",
-                L"GlobalIndexButton", L"SavePreferencesButton", L"HoverDelayCombo", L"ReducedMotionToggle",
+                L"GlobalIndexButton", L"SavePreferencesButton", L"ReducedMotionToggle",
                 L"HistoryToggle", L"HistoryRetentionCombo", L"ClearHistoryButton",
                 L"ClearPreviewCacheButton", L"DiagnosticsButton", L"DiagnosticsExpander",
                 L"DiagnosticsBox",
@@ -991,8 +989,6 @@ namespace winrt::OmniRepere::implementation
                 std::optional<std::vector<std::wstring>> excludes;
                 std::optional<std::wstring> hotkey;
                 std::optional<std::wstring> terminal;
-                std::optional<bool> duplicateHoverExpand;
-                std::optional<std::uint32_t> hoverDelayMs;
                 std::optional<bool> reducedMotion;
                 std::optional<bool> fuzzySearch;
                 std::optional<bool> semanticSearch;
@@ -1071,12 +1067,6 @@ namespace winrt::OmniRepere::implementation
                                 storedTerminal = L"wt";
                             }
                             terminal = std::move(storedTerminal);
-                        }
-                        {
-                            const std::wstring expandValue = client.GetSetting(L"gui.duplicate_hover_expand");
-                        hoverDelayMs = insights::HoverDelayFromSetting(
-                            client.GetSetting(L"gui.duplicate_hover_delay"), expandValue);
-                            duplicateHoverExpand = hoverDelayMs.value_or(0u) != 0u;
                         }
                         reducedMotion = insights::ReducedMotionFromPreference(
                             client.GetSetting(L"gui.reduced_motion"));
@@ -1226,26 +1216,13 @@ namespace winrt::OmniRepere::implementation
                             }
                             terminal = std::move(storedTerminal);
                         }
-                        {
-                            const std::wstring expandValue = client.GetSetting(L"gui.duplicate_hover_expand");
-                        hoverDelayMs = insights::HoverDelayFromSetting(
-                            client.GetSetting(L"gui.duplicate_hover_delay"), expandValue);
-                            duplicateHoverExpand = hoverDelayMs.value_or(0u) != 0u;
-                        }
                         reducedMotion = insights::ReducedMotionFromPreference(
                             client.GetSetting(L"gui.reduced_motion"));
                         break;
                     }
                     case ActionKind::SavePreferences:
                     {
-                        const std::uint32_t hoverDelay =
-                            action.duplicateHoverExpand
-                                ? insights::HoverDelayOptionValue(
-                                    static_cast<std::uint32_t>(action.hoverDelayIndex))
-                                : 0u;
                         client.PutSetting(L"gui.terminal", action.terminal);
-                        client.PutSetting(L"gui.duplicate_hover_expand", action.duplicateHoverExpand ? L"1" : L"0");
-                        client.PutSetting(L"gui.duplicate_hover_delay", std::to_wstring(hoverDelay));
                         client.PutSetting(L"gui.reduced_motion",
                             insights::ToggleSettingValue(action.reducedMotion));
                         client.PutSetting(L"gui.search_fuzzy",
@@ -1276,11 +1253,6 @@ namespace winrt::OmniRepere::implementation
                         if (terminal->empty()) {
                             terminal = L"wt";
                         }
-                        const std::wstring storedExpand = client.GetSetting(
-                            L"gui.duplicate_hover_expand");
-                        hoverDelayMs = insights::HoverDelayFromSetting(
-                            client.GetSetting(L"gui.duplicate_hover_delay"), storedExpand);
-                        duplicateHoverExpand = *hoverDelayMs != 0u;
                         reducedMotion = insights::ReducedMotionFromPreference(
                             client.GetSetting(L"gui.reduced_motion"));
                         fuzzySearch = insights::SearchFuzzyFromPreference(
@@ -1300,7 +1272,6 @@ namespace winrt::OmniRepere::implementation
                         // A stored delay of 800 ms reads back as 800 while the picker said 1000, so
                         // the delay is compared against what the picker asked for, not the raw echo.
                         const bool preferencesMatch = *terminal == action.terminal
-                            && *duplicateHoverExpand == action.duplicateHoverExpand
                             && *reducedMotion == action.reducedMotion
                             && *fuzzySearch == action.fuzzySearch
                             && *semanticSearch == action.semanticSearch
@@ -1946,7 +1917,7 @@ namespace winrt::OmniRepere::implementation
                     [weak,
                     roots = std::move(roots), excludes = std::move(excludes),
                     hotkey = std::move(hotkey), terminal = std::move(terminal),
-                    duplicateHoverExpand, hoverDelayMs, reducedMotion,
+                    reducedMotion,
                     fuzzySearch, semanticSearch, modeIndex, includeHidden, paused,
                     themeIndex, densityIndex, historyEnabled, historyRetentionDays,
                     previewDefault, previewRemember, previewHoverDelayMs, blurHide, invokeSelectAll,
@@ -1990,13 +1961,6 @@ namespace winrt::OmniRepere::implementation
                         else {
                             window->TerminalCombo().SelectedIndex(0);
                         }
-                    }
-                    if (duplicateHoverExpand.has_value()) {
-                        window->DuplicateHoverExpand().IsOn(*duplicateHoverExpand);
-                    }
-                    if (hoverDelayMs.has_value()) {
-                        window->HoverDelayCombo().SelectedIndex(
-                            static_cast<int>(insights::HoverDelayOptionIndex(*hoverDelayMs)));
                     }
                     if (reducedMotion.has_value()) {
                         window->ReducedMotionToggle().IsOn(*reducedMotion);
@@ -2870,8 +2834,7 @@ namespace winrt::OmniRepere::implementation
         else if (terminalIndex == 2) {
             terminal = L"cmd";
         }
-        SubmitSavePreferences(terminal, DuplicateHoverExpand().IsOn(), HoverDelayCombo().SelectedIndex(),
-            ReducedMotionToggle().IsOn(), FuzzySearchToggle().IsOn(), SemanticSearchToggle().IsOn(),
+        SubmitSavePreferences(terminal, ReducedMotionToggle().IsOn(), FuzzySearchToggle().IsOn(), SemanticSearchToggle().IsOn(),
             PreviewDefaultToggle().IsOn(), PreviewRememberToggle().IsOn(),
             PreviewHoverDelayCombo().SelectedIndex(), BlurHideToggle().IsOn(),
             InvokeSelectAllToggle().IsOn());
@@ -2944,16 +2907,14 @@ namespace winrt::OmniRepere::implementation
         SettingsSubmitHelper::Submit(*this, std::move(action), L"正在保存全局热键…");
     }
 
-    void SettingsWindow::SubmitSavePreferences(std::wstring const& terminal, bool duplicateHoverExpand,
-        int hoverDelayIndex, bool reducedMotion, bool fuzzySearch, bool semanticSearch,
+    void SettingsWindow::SubmitSavePreferences(std::wstring const& terminal,
+        bool reducedMotion, bool fuzzySearch, bool semanticSearch,
         bool previewDefault, bool previewRemember, int previewHoverDelayIndex, bool blurHide,
         bool invokeSelectAll)
     {
         PendingAction action;
         action.kind = ActionKind::SavePreferences;
         action.terminal = terminal;
-        action.duplicateHoverExpand = duplicateHoverExpand;
-        action.hoverDelayIndex = hoverDelayIndex;
         action.reducedMotion = reducedMotion;
         action.fuzzySearch = fuzzySearch;
         action.semanticSearch = semanticSearch;
@@ -3975,12 +3936,6 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"TerminalCombo") {
             TerminalCombo(target.as<Microsoft::UI::Xaml::Controls::ComboBox>());
-        }
-        else if (name == L"DuplicateHoverExpand") {
-            DuplicateHoverExpand(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
-        }
-        else if (name == L"HoverDelayCombo") {
-            HoverDelayCombo(target.as<Microsoft::UI::Xaml::Controls::ComboBox>());
         }
         else if (name == L"ReducedMotionToggle") {
             ReducedMotionToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());

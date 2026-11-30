@@ -62,6 +62,8 @@
 #include <limits>
 #include <functional>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -79,6 +81,44 @@ namespace winrt::OmniRepere::implementation
 {
     namespace insights = omni::insights;
     namespace platform = omni::platform;
+
+    namespace
+    {
+        // Temporary diagnostic switch for the group-affordance investigation.  The environment is
+        // read once, so a normal run pays one guarded check and never creates a file: the previous
+        // version opened gui-affordance-trace.log unconditionally and wrote into the working
+        // directory of every launch, which is not acceptable in a shipped launcher.
+        bool AffordanceTraceEnabled() noexcept
+        {
+            static bool const enabled = []
+            {
+                // _dupenv_s instead of std::getenv: the project builds with deprecation warnings
+                // as errors, and the CRT flags getenv as unsafe.  The allocation is freed here.
+                char* value = nullptr;
+                std::size_t length = 0;
+                if (_dupenv_s(&value, &length, "OMNI_GUI_TRACE") != 0) {
+                    return false;
+                }
+                const bool present = value != nullptr;
+                std::free(value);
+                return present;
+            }();
+            return enabled;
+        }
+
+        void TraceAffordance(char const* const what) noexcept
+        {
+            if (!AffordanceTraceEnabled()) {
+                return;
+            }
+            try {
+                std::ofstream out{"gui-affordance-trace.log", std::ios::app};
+                out << what << '\n';
+            }
+            catch (...) {
+            }
+        }
+    }
 
     namespace
     {
@@ -1172,6 +1212,33 @@ namespace winrt::OmniRepere::implementation
         // Finds one of a realized row's two text bands by its XAML automation id.  The template
         // owns those ids, so this is the same template walk FindRowMarquee does; it returns the
         // TextBlock the highlighters are written on rather than the viewer that scrolls it.
+        // The same template walk as FindRowTextBlock, for the three affordance Buttons.  A
+        // DataTemplate element never reaches the page's connector, so this is where its Click is
+        // attached: once per realized container, after layout has built the row.
+        Button FindRowButton(DependencyObject const& root, std::wstring_view automationId,
+            std::uint32_t depth)
+        {
+            constexpr std::uint32_t MaxButtonWalkDepth = 24;
+            if (root == nullptr || automationId.empty() || depth > MaxButtonWalkDepth) {
+                return nullptr;
+            }
+            if (auto const button = root.try_as<Button>()) {
+                const winrt::hstring actual =
+                    Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(root);
+                if (std::wstring_view{ actual.c_str(), actual.size() } == automationId) {
+                    return button;
+                }
+            }
+            const std::int32_t count = Media::VisualTreeHelper::GetChildrenCount(root);
+            for (std::int32_t index = 0; index < count; ++index) {
+                if (auto const found = FindRowButton(
+                        Media::VisualTreeHelper::GetChild(root, index), automationId, depth + 1)) {
+                    return found;
+                }
+            }
+            return nullptr;
+        }
+
         TextBlock FindRowTextBlock(DependencyObject const& root, wchar_t const* automationId,
             std::uint32_t depth)
         {
@@ -1560,9 +1627,12 @@ namespace winrt::OmniRepere::implementation
             item.MediaHintVisibility(Visibility::Collapsed);
             item.OfflineBadge(winrt::hstring{});
             item.OfflineVisibility(Visibility::Collapsed);
-            item.ChevronGlyph(L"\xE70D");
+            item.ChevronGlyph(insights::ExpansionChevronGlyph(false));
             item.Expanded(false);
             item.PinnedExpanded(false);
+            // The count line is itself a button (guide 7.2): the whole sentence expands the group,
+            // and the template button that carries the hit target is only shown on this row.
+            item.OverflowActionVisibility(Visibility::Visible);
         }
 
         // Paint one of the positions that hold a page open past the end of the answer.  Like the
@@ -1598,6 +1668,7 @@ namespace winrt::OmniRepere::implementation
             item.SimilarBadge(winrt::hstring{});
             item.SimilarVisibility(Visibility::Collapsed);
             item.GroupVisibility(Visibility::Collapsed);
+            item.OverflowActionVisibility(Visibility::Collapsed);
             item.MediaHint(winrt::hstring{});
             item.MediaHintVisibility(Visibility::Collapsed);
             item.OfflineBadge(winrt::hstring{});
@@ -1927,12 +1998,19 @@ namespace winrt::OmniRepere::implementation
         std::vector<std::wstring> offlineRootPrefixes;
         std::int64_t hoverObjectId{};
         std::int64_t pinnedObjectId{};
+        // The group the person asked to open in full (the overflow line).  While a group is open
+        // it draws a bounded first page of members; this id lifts that bound for exactly one group.
+        // UI-thread-only, cleared whenever the group closes or the answer changes.
+        std::int64_t fullyExpandedObjectId{};
         // Set by the delete worker on the UI thread when a batch that removed one member of a group
         // lands.  RenderResults consumes it after the answer is refreshed and re-opens the group,
         // so deleting one copy does not fold the group the person was working in.  UI-thread-only.
         std::int64_t pendingKeepExpandedObjectId{};
         std::int64_t hoverCandidateId{};
         std::int64_t pendingChevronId{};
+        // A body click arms the group it wants open; the release performs it, exactly as the
+        // chevron press/release pair does, so a drag that starts on a row never opens anything.
+        std::int64_t pendingExpandId{};
         std::uint64_t hoverGeneration{};
         bool pointerButtonDown{};
         bool listScrolling{};
@@ -2571,6 +2649,10 @@ namespace winrt::OmniRepere::implementation
             for (const auto* name : controlNames) {
                 if (auto element = content.FindName(name)) {
                     MainWindowT<MainWindow>::Connect(0, element);
+                } else {
+                    char trace[160];
+                    std::snprintf(trace, sizeof trace, "connect unresolved=%ls", name);
+                    TraceAffordance(trace);
                 }
             }
         }
@@ -3386,6 +3468,7 @@ namespace winrt::OmniRepere::implementation
 
     void MainWindow::OnSearchTextChanged(IInspectable const&, TextChangedEventArgs const&)
     {
+        TraceAffordance("text-changed");
         if (!implementation) {
             return;
         }
@@ -4139,9 +4222,12 @@ namespace winrt::OmniRepere::implementation
         // blank padding past the answer stops the hover timer instead of arming a chevron.
         const bool overflow = entry.overflow;
         implementation->pendingChevronId = 0;
+        implementation->pendingExpandId = 0;
         AbortDuplicateHover();
         if (overflow) {
-            PinOverflowGroup(slot);
+            if (!PinOverflowGroup(slot)) {
+                ShowStatus(L"无法展开重复组，请稍后重试");
+            }
             if (implementation->collapseTimer) {
                 implementation->collapseTimer.Stop();
             }
@@ -4162,43 +4248,95 @@ namespace winrt::OmniRepere::implementation
         implementation->pointerButtonDown = true;
         AbortDuplicateHover();
         implementation->pendingChevronId = 0;
+        implementation->pendingExpandId = 0;
+        // One walk resolves exactly what the pointer landed on and which row it is inside.  The
+        // automation id is read before the list-item test: an affordance sits inside the row, so
+        // a walk that stopped at the first ListViewItem would never see it.  Capturing the *first*
+        // recognised affordance matters: the pointer path climbs from the innermost glyph outward,
+        // so the nearest ancestor wins over any outer badge or row container.
+        insights::ResultHitAffordance affordance = insights::ResultHitAffordance::Body;
+        bool affordanceRecognized = false;
+        // An affordance that is already a Button raises Click by itself.  Arming the press/release
+        // fallback as well would open the group on release and close it again on Click.
+        bool buttonClickWired = false;
+        FrameworkElement itemElement = nullptr;
         FrameworkElement element = arguments.OriginalSource().try_as<FrameworkElement>();
         while (element) {
-            if (element.try_as<ListViewItem>() != nullptr) {
-                const int slot = SlotIndexFromSource(element);
-                if (slot >= 0
-                    && static_cast<std::size_t>(slot) < implementation->rowSlots.size()) {
-                    const RowSlot& entry =
-                        implementation->rowSlots[static_cast<std::size_t>(slot)];
-                    if (insights::IsNoFileRowSlot(entry.listed, entry.copy)) {
-                        // A row that names no file is a label, not an answer.  Leaving the press
-                        // unhandled lets the native ListView hand the selection to that label,
-                        // which is what used to fold the copies back into the main answer.  The
-                        // press is consumed here, after the helper has pinned the group; the
-                        // diagnostic walk reaches the same helper, so the two cannot drift.
-                        HandleNoFileRowPress(slot);
-                        arguments.Handled(true);
-                        return;
-                    }
-                }
-                break;
+            insights::ResultHitAffordance hit = insights::ResolveHitAffordance(
+                Automation::AutomationProperties::GetAutomationId(element));
+            // A template-scoped name often does not survive on the runtime element, so the arrow
+            // is also recognised by its x:Name; any other empty-id element stays a Body so the
+            // innermost wrapper of a plain row still counts as a body click.
+            if (hit == insights::ResultHitAffordance::Body && element.Name() == L"ChevronButton") {
+                hit = insights::ResultHitAffordance::Chevron;
             }
-            // Template-scoped names are not guaranteed to survive on the runtime element,
-            // so the automation id is the stable identity for the row arrow.
-            const hstring automationId = Automation::AutomationProperties::GetAutomationId(element);
-            // Guide 7.2: the count capsule belongs to the group affordance.  A person who clicks
-            // "另有 N 个相似版本" expects the group to open exactly like a click on the arrow;
-            // a capsule that ignores the click reads as a broken control, not as a label.
-            if (element.Name() == L"ChevronButton" || automationId == L"ChevronButton"
-                || automationId == L"DuplicateToggleButton"
-                || automationId == L"SimilarToggleButton") {
-                // 13.3: the row arrow pins the duplicate group open until it is
-                // clicked again or Escape collapses it.
-                implementation->pendingChevronId = RowIdFromSource(element);
-                break;
+            if (!affordanceRecognized && hit != insights::ResultHitAffordance::Body
+                && hit != insights::ResultHitAffordance::None) {
+                affordance = hit;
+                affordanceRecognized = true;
+                if (element.try_as<Button>() != nullptr) {
+                    buttonClickWired = element.Tag() != nullptr;
+                }
+            }
+            if (itemElement == nullptr && element.try_as<ListViewItem>() != nullptr) {
+                itemElement = element;
             }
             auto parent = Media::VisualTreeHelper::GetParent(element);
             element = parent.try_as<FrameworkElement>();
+        }
+        if (itemElement == nullptr) {
+            return;
+        }
+        const int slot = SlotIndexFromSource(itemElement);
+        const insights::ResultTapDecision decision = insights::ResolveResultTap(
+            affordance, slot, implementation->rowSlots, implementation->rowSlots.size());
+        switch (decision.action) {
+        case insights::ResultTapAction::ToggleGroup:
+            // 13.3: the press arms the toggle and the release performs it, so a drag that
+            // starts on the arrow does not flip the group.  A copy row carries its parent's
+            // identity, and that identity is the group the arrow belongs to.  A Button hit is
+            // left to OnGroupAffordanceClick: only the non-button fallback arms here.
+            {
+                char trace[256];
+                std::snprintf(trace, sizeof trace, "press affordance=%d click=%d slot=%d",
+                    static_cast<int>(affordance), buttonClickWired ? 1 : 0, slot);
+                TraceAffordance(trace);
+            }
+            // The three affordances are Buttons in the template, but this page never receives a
+            // Click connection for a template element (the generated connector is not compiled),
+            // so the Button would swallow the gesture and nothing would toggle.  Arm the release
+            // path for a Button too; OnGroupAffordanceClick stays the owner if a future connector
+            // does wire Click, and the release path is then the only one that fires.
+            if (!buttonClickWired) {
+                implementation->pendingChevronId = RowIdFromSource(itemElement);
+            }
+            break;
+        case insights::ResultTapAction::ExpandGroup:
+            // A body click opens the group and never closes it.  The release performs the open,
+            // and a press that turns into a drag therefore changes nothing; the native list still
+            // receives the press unhandled so selection and the inspector keep working.
+            implementation->pendingExpandId = RowIdFromSource(itemElement);
+            break;
+        case insights::ResultTapAction::ExpandOverflow:
+            // A row that names no file is a label, not an answer.  Leaving the press unhandled
+            // lets the native ListView hand the selection to that label, which is what used to
+            // fold the copies back into the main answer.  The press is consumed here, after the
+            // helper has pinned the group; the diagnostic walk reaches the same helper, so the
+            // two cannot drift.
+            // HandleNoFileRowPress reports a failed pin itself, so one failure produces one status.
+            // When the hit landed on the overflow Button itself, its Click already owns the
+            // gesture: running the press fallback here would pin, rebuild the rows, and then let
+            // Click re-resolve a slot that now names a different row, which the helper rejects
+            // with a spurious failure bubble.  Leave that case to OnGroupAffordanceClick.
+            if (buttonClickWired) {
+                break;
+            }
+            HandleNoFileRowPress(slot);
+            arguments.Handled(true);
+            break;
+        case insights::ResultTapAction::None:
+        default:
+            break;
         }
     }
 
@@ -4208,9 +4346,20 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         implementation->pointerButtonDown = false;
+        const std::int64_t expandId = implementation->pendingExpandId;
+        implementation->pendingExpandId = 0;
         const std::int64_t pending = implementation->pendingChevronId;
         implementation->pendingChevronId = 0;
+        if (expandId != 0) {
+            const std::int64_t releasedRowId = RowIdFromSource(arguments.OriginalSource());
+            if (releasedRowId == 0 || releasedRowId == expandId) {
+                EnsureGroupExpanded(FindRenderedItem(expandId));
+            }
+        }
         if (pending != 0) {
+            char trace[256];
+            std::snprintf(trace, sizeof trace, "release pending=%lld", static_cast<long long>(pending));
+            TraceAffordance(trace);
             const std::int64_t releasedRowId = RowIdFromSource(arguments.OriginalSource());
             if (releasedRowId == 0 || releasedRowId == pending) {
                 HandleChevronToggle(FindRenderedItem(pending));
@@ -4218,6 +4367,67 @@ namespace winrt::OmniRepere::implementation
         }
         // 21.3: pointer interaction must not steal focus away from the text box.
         SearchBox().Focus(FocusState::Programmatic);
+    }
+
+    void MainWindow::OnGroupAffordanceClick(IInspectable const& sender, RoutedEventArgs const&)
+    {
+        if (!implementation || sender == nullptr) {
+            return;
+        }
+        // The affordance is read from the button that raised Click, so the same handler serves the
+        // arrow (fold), the count capsules (open only) and the overflow line (open the group in
+        // full).  The row is then found through the ListViewItem above it, exactly as the pointer
+        // walk does: the automation id lives on the template element, not on the row.
+        FrameworkElement source = sender.try_as<FrameworkElement>();
+        if (source == nullptr) {
+            return;
+        }
+        const insights::ResultHitAffordance affordance = insights::ResolveHitAffordance(
+            Automation::AutomationProperties::GetAutomationId(source));
+        if (affordance == insights::ResultHitAffordance::Body
+            || affordance == insights::ResultHitAffordance::None) {
+            return;
+        }
+        const int slot = SlotIndexFromSource(sender);
+        char trace[256];
+        std::snprintf(trace, sizeof trace, "click affordance=%d slot=%d slots=%zu rows=%zu",
+            static_cast<int>(affordance), slot, implementation->rowSlots.size(),
+            implementation->rows.size());
+        TraceAffordance(trace);
+        const insights::ResultTapDecision decision = insights::ResolveResultTap(
+            affordance, slot, implementation->rowSlots, implementation->rowSlots.size());
+        std::snprintf(trace, sizeof trace, "click action=%d row=%d",
+            static_cast<int>(decision.action), decision.row);
+        TraceAffordance(trace);
+        switch (decision.action) {
+        case insights::ResultTapAction::ExpandOverflow:
+            // The overflow line opens the whole group; a failure pins nothing and the helper
+            // reports it through the status bar, so one failed pin produces one message.
+            HandleNoFileRowPress(slot);
+            break;
+        case insights::ResultTapAction::ToggleGroup:
+        case insights::ResultTapAction::ExpandGroup:
+            if (decision.row < 0
+                || static_cast<std::size_t>(decision.row) >= implementation->rows.size()) {
+                return;
+            }
+            // A copy row names no group of its own; ResolveResultTap already returned the parent
+            // that owns it, so the group is read from that parent and never from the member.
+            {
+                const auto owner = FindRenderedItem(
+                    implementation->rows[static_cast<std::size_t>(decision.row)].ObjectId());
+                if (decision.action == insights::ResultTapAction::ToggleGroup) {
+                    HandleChevronToggle(owner);
+                }
+                else {
+                    EnsureGroupExpanded(owner);
+                }
+            }
+            break;
+        case insights::ResultTapAction::None:
+        default:
+            break;
+        }
     }
 
     void MainWindow::OnResultPointerWheelChanged(IInspectable const&, Input::PointerRoutedEventArgs const& arguments)
@@ -5688,6 +5898,7 @@ namespace winrt::OmniRepere::implementation
         if (implementation->pinnedObjectId != 0
             && FindRenderedItem(implementation->pinnedObjectId) == nullptr) {
             implementation->pinnedObjectId = 0;
+            implementation->fullyExpandedObjectId = 0;
         }
         if (implementation->hoverCandidateId != 0
             && FindRenderedItem(implementation->hoverCandidateId) == nullptr) {
@@ -5699,6 +5910,10 @@ namespace winrt::OmniRepere::implementation
         if (implementation->pendingChevronId != 0
             && FindRenderedItem(implementation->pendingChevronId) == nullptr) {
             implementation->pendingChevronId = 0;
+        }
+        if (implementation->pendingExpandId != 0
+            && FindRenderedItem(implementation->pendingExpandId) == nullptr) {
+            implementation->pendingExpandId = 0;
         }
         // A batch that removed one member of an open group asked for that group to stay open.
         // Re-pin it before the expansion pass so the surviving members are rebuilt in place
@@ -6099,9 +6314,10 @@ namespace winrt::OmniRepere::implementation
         item.GroupVisibility(
             (hit.duplicates != 0 || hit.similar != 0) ? Visibility::Visible
                                                       : Visibility::Collapsed);
-        item.ChevronGlyph(L"\xE70D");
+        item.ChevronGlyph(insights::ExpansionChevronGlyph(false));
         item.Expanded(false);
         item.PinnedExpanded(false);
+        item.OverflowActionVisibility(Visibility::Collapsed);
     }
 
     void MainWindow::RequestFileMeta(std::wstring const& path)
@@ -6668,6 +6884,27 @@ namespace winrt::OmniRepere::implementation
         // Result and the inspector on whatever real row held them.  The tail line of an open group
         // is the other row with no objectId and it does take clicks, which is why the test also
         // asks for no title.  Containers are recycled between items, so the flag goes both ways.
+        // A template Button has no page-level connector, so its Click is attached here, once per
+        // container.  The Tag marks the button as wired; the pointer path reads the same mark and
+        // stands down so one click cannot toggle twice (release fallback plus Click).
+        if (container.Tag() == nullptr) {
+            bool wired = false;
+            for (std::wstring_view id : insights::kGroupAffordanceIds) {
+                if (auto const button = FindRowButton(container, id, 0)) {
+                    // The Tag is the one mark both wiring passes honour.  Connect may already have
+                    // attached Click to this very Button, and a second handler would toggle the
+                    // group twice per click.
+                    if (button.Tag() == nullptr) {
+                        button.Tag(winrt::box_value(true));
+                        button.Click({ this, &MainWindow::OnGroupAffordanceClick });
+                    }
+                    wired = true;
+                }
+            }
+            if (wired) {
+                container.Tag(winrt::box_value(true));
+            }
+        }
         const bool blank = item.ObjectId() == 0 && item.Title().empty();
         if (container.IsHitTestVisible() == blank) {
             container.IsHitTestVisible(!blank);
@@ -7226,9 +7463,9 @@ namespace winrt::OmniRepere::implementation
             const winrt::OmniRepere::ResultItem parent = implementation->rendered[index];
             const std::int64_t objectId = parent.ObjectId();
             // Guide 7.2: the one chevron belongs to the group, whatever kind of member it holds.
+            // Only an explicit click pins a group; nothing expands from hover.
             const bool expand = parent.GroupVisibility() == Visibility::Visible
-                && (objectId == implementation->pinnedObjectId
-                    || objectId == implementation->hoverObjectId);
+                && objectId != 0 && objectId == implementation->pinnedObjectId;
             if (parent.Expanded() != expand) {
                 parent.Expanded(expand);
             }
@@ -7236,7 +7473,7 @@ namespace winrt::OmniRepere::implementation
             if (parent.PinnedExpanded() != pinned) {
                 parent.PinnedExpanded(pinned);
             }
-            wchar_t const* const glyph = expand ? L"\xE70E" : L"\xE70D";
+            wchar_t const* const glyph = insights::ExpansionChevronGlyph(expand);
             if (wcscmp(parent.ChevronGlyph().c_str(), glyph) != 0) {
                 parent.ChevronGlyph(glyph);
             }
@@ -7351,16 +7588,25 @@ namespace winrt::OmniRepere::implementation
                 // stays valid for the rest of this pass even though later rows insert more groups.
                 group = &implementation->copyGroups.emplace(objectId, std::move(fresh)).first->second;
             }
-            for (std::size_t copy = 0; copy < copies.size(); ++copy) {
+            // The group opens with a bounded first page: three member rows and the "expand more"
+            // line.  Only an explicit press on that line lifts the bound for this one group, which
+            // keeps the list short while still telling the person how much it holds.
+            const bool fully = objectId == implementation->fullyExpandedObjectId;
+            const std::size_t shown = std::min<std::size_t>(
+                insights::duplicates::VisibleMemberCount(
+                    static_cast<std::uint32_t>(copies.size()), fully),
+                copies.size());
+            for (std::size_t copy = 0; copy < shown; ++copy) {
                 // Same slot as the previous pass, so the row keeps its container: a streamed
                 // batch that leaves the group open must not flicker the copies.
                 winrt::OmniRepere::ResultItem& row = copy < group->items.size()
                     ? group->items[copy]
                     : group->items.emplace_back(make<implementation::ResultItem>());
                 RenderItem(row, copies[copy]);
-                // The badge says which kind of member this row is.  An exact copy needs no mark
-                // (the parent already says how many locations there are); a similar version gets
-                // the same word the family menu uses so the two kinds stay distinguishable.
+                // The badge says which kind of member this row is.  The parent names the copy the
+                // person asked about, so only the members below it are marked: exact copies say
+                // 相同文件 and near-duplicates say 相似文件.  Both keep the one list and the one
+                // set of verbs (guide 7.2).
                 if (copyIsSimilar[copy]) {
                     row.DuplicateBadge(winrt::hstring{});
                     row.DuplicateCount(0);
@@ -7369,28 +7615,46 @@ namespace winrt::OmniRepere::implementation
                     row.SimilarVisibility(Visibility::Visible);
                 }
                 else {
+                    row.DuplicateBadge(insights::duplicates::ExactMemberBadge());
+                    row.DuplicateCount(0);
+                    row.DuplicateVisibility(Visibility::Visible);
                     row.SimilarBadge(winrt::hstring{});
                     row.SimilarVisibility(Visibility::Collapsed);
                 }
                 row.GroupVisibility(Visibility::Collapsed);
+                row.OverflowActionVisibility(Visibility::Collapsed);
                 implementation->copyHits.push_back(copies[copy]);
             }
             // ResultItem is a WinRT projected type with no default constructor, so a growing
             // resize would instantiate an impossible value-construct path.  The loop above only
             // ever appends or reuses slots, so trimming the tail here is all that remains.
             group->items.erase(
-                group->items.begin() + static_cast<std::ptrdiff_t>(copies.size()),
+                group->items.begin() + static_cast<std::ptrdiff_t>(shown),
                 group->items.end());
-            group->childSimilar = copyIsSimilar;
-            // The parent row is itself one of the counted locations, so the rows below plus that
-            // one are what the group has actually named.  Counting only the rows below would
-            // claim one extra unnamed location for every open group.
-            const std::uint32_t namedLocations = static_cast<std::uint32_t>(copies.size()) + 1u;
-            const std::uint32_t totalLocations =
+            group->childSimilar.assign(copyIsSimilar.begin(),
+                copyIsSimilar.begin() + static_cast<std::ptrdiff_t>(shown));
+            // The parent row is itself one of the counted locations, so the wire counts below it
+            // are what the list still has to name.  A page that stops at three members leaves the
+            // rest behind the "expand more" line, and that line says both totals so the one list
+            // never hides that it holds exact copies and near-duplicates.
+            const std::uint32_t totalMembers =
                 static_cast<std::uint32_t>(hit.duplicates)
-                + static_cast<std::uint32_t>(hit.similar) + 1u;
-            const std::wstring hidden = insights::duplicates::SummarizeHiddenLocations(
-                totalLocations, namedLocations);
+                + static_cast<std::uint32_t>(hit.similar);
+            const std::uint32_t shownCount = static_cast<std::uint32_t>(shown);
+            const std::uint32_t hiddenCount =
+                totalMembers > shownCount ? totalMembers - shownCount : 0u;
+            std::uint32_t shownSimilar = 0;
+            for (std::size_t copy = 0; copy < shown; ++copy) {
+                if (copyIsSimilar[copy]) {
+                    ++shownSimilar;
+                }
+            }
+            const std::uint32_t hiddenSimilar =
+                static_cast<std::uint32_t>(hit.similar) > shownSimilar
+                ? static_cast<std::uint32_t>(hit.similar) - shownSimilar
+                : 0u;
+            const std::wstring hidden =
+                insights::duplicates::SummarizeHiddenMembers(hiddenCount, hiddenSimilar);
             if (hidden.empty()) {
                 group->overflow = nullptr;
             }
@@ -7438,6 +7702,9 @@ namespace winrt::OmniRepere::implementation
         else if (pinned) {
             if (implementation->pinnedObjectId == objectId) {
                 implementation->pinnedObjectId = 0;
+                // Folding the group drops the "show every member" grant: the next open starts
+                // again at the first page, which is the shape the guide gives a fresh group.
+                implementation->fullyExpandedObjectId = 0;
             }
         }
         else if (implementation->hoverObjectId == objectId) {
@@ -7449,7 +7716,9 @@ namespace winrt::OmniRepere::implementation
         }
         ApplyExpansionState();
         SyncRowSlots();
-        UpdateResultGeometry(true);
+        // An explicit open is a settled shape change, not a reveal: the card must take its new
+        // height in one window call so the rows below do not animate under the pointer.
+        UpdateResultGeometry(false);
     }
 
     void MainWindow::HandleChevronToggle(winrt::OmniRepere::ResultItem const& item)
@@ -7459,6 +7728,56 @@ namespace winrt::OmniRepere::implementation
         }
         // 13.3: the arrow is an explicit pin; clicking a pinned arrow releases it.
         SetRowExpanded(item, implementation->pinnedObjectId != item.ObjectId(), true);
+    }
+
+    bool MainWindow::EnsureGroupExpanded(winrt::OmniRepere::ResultItem const& item)
+    {
+        if (!implementation || item == nullptr || item.ObjectId() == 0) {
+            return false;
+        }
+        // A row with no group carries a collapsed visibility, which is also the only state in
+        // which a body click should stay silent: there is nothing to open and the list keeps the
+        // click for selection.
+        if (item.GroupVisibility() == Visibility::Collapsed) {
+            return false;
+        }
+        const std::int64_t objectId = item.ObjectId();
+        // A similar group carries no members on the wire, so a row that reads as open can still
+        // be an empty shell.  Ask the engine here even when the row is already pinned or a hover
+        // opened it: the early returns below skip SetRowExpanded, and SetRowExpanded is the only
+        // other place that issues this request.  Without it a second body click on an already
+        // open group does nothing and the members never arrive.
+        if (item.SimilarVisibility() == Visibility::Visible) {
+            std::uint64_t generation = 0;
+            bool cached = false;
+            {
+                std::lock_guard lock{ implementation->mutex };
+                generation = implementation->candidateGeneration;
+                cached = implementation->similarCache.Find(
+                    static_cast<std::uint64_t>(objectId), generation) != nullptr;
+            }
+            if (!cached) {
+                RequestSimilarExpansion(objectId, generation);
+            }
+        }
+        // Already pinned: the rows are on screen and rebuilding them under the pointer is the
+        // flicker an open-on-click is supposed to avoid.  A hover-opened group is promoted in
+        // place instead of being rebuilt.
+        if (implementation->pinnedObjectId == objectId) {
+            return true;
+        }
+        if (implementation->hoverObjectId == objectId
+            && item.Expanded()) {
+            implementation->pinnedObjectId = objectId;
+            implementation->hoverObjectId = 0;
+            implementation->hoverCandidateId = 0;
+            if (implementation->hoverTimer) {
+                implementation->hoverTimer.Stop();
+            }
+            return true;
+        }
+        SetRowExpanded(item, true, true);
+        return true;
     }
 
     bool MainWindow::PinOverflowGroup(int slot)
@@ -7499,13 +7818,20 @@ namespace winrt::OmniRepere::implementation
             token = implementation->listedHits[ownerListed].groupToken;
             similar = implementation->listedHits[ownerListed].similar;
         }
+        // The count line has nothing to name when neither a group token nor a similar count came
+        // with the row.  Fail loudly before touching the rows: the caller turns false into a
+        // status bubble, and the user is told why the line did not expand instead of watching a
+        // group silently fold back to the main list.
+        if (!token && similar == 0) {
+            return false;
+        }
         const std::uint64_t generation = implementation->candidateGeneration;
-        if (objectId == implementation->pinnedObjectId) {
-            // Already pinned: rebuilding every row under a stationary pointer would flicker, but
-            // the count line is still the click that asks for the full group.  A group that was
-            // pinned before its census request (or whose request was lost with an earlier
-            // generation) would otherwise sit at the sample ceiling forever, because the row
-            // already reads as "expanded" and nothing else ever re-asks the engine.
+        // Only a group that is already showing every member can swallow the press: rebuilding rows
+        // that are already on screen would flicker for nothing.  A census request that was lost
+        // with an earlier generation still has to be re-asked, because the row reads as "expanded"
+        // and nothing else ever re-asks the engine.
+        if (objectId == implementation->pinnedObjectId
+            && implementation->fullyExpandedObjectId == objectId) {
             if (token) {
                 RequestGroupExpansion(*token, generation);
             }
@@ -7515,7 +7841,11 @@ namespace winrt::OmniRepere::implementation
             return true;
         }
         // The count line is the label of the group above it, so pressing it keeps that group open
-        // rather than letting the hover that opened it expire back to the main list.
+        // rather than letting a leave timer fold the list the person is reading.  It is also the
+        // one press that lifts the bounded first page: the grant is recorded before the rows are
+        // rebuilt so ApplyExpansionState lists every member the group has, and the census request
+        // below fills in the members the batch did not carry.
+        implementation->fullyExpandedObjectId = objectId;
         SetRowExpanded(parent, true, true);
         if (token) {
             RequestGroupExpansion(*token, generation);
@@ -7673,7 +8003,7 @@ namespace winrt::OmniRepere::implementation
                 implementation->expansionCache.Store(token, generation, std::move(samples));
                 ApplyExpansionState();
                 SyncRowSlots();
-                UpdateResultGeometry(true);
+                UpdateResultGeometry(false);
                 // A batch verb clicked before this answer landed now has its census.  Rebuild the
                 // snapshot from the cache, never from the rows, and continue into the ordinary
                 // confirmation path so every physical location is named before anything is
@@ -7846,7 +8176,7 @@ namespace winrt::OmniRepere::implementation
                     generation, std::move(samples));
                 ApplyExpansionState();
                 SyncRowSlots();
-                UpdateResultGeometry(true);
+                UpdateResultGeometry(false);
                 // A batch verb clicked before this answer landed now has its enumeration.  The
                 // snapshot is rebuilt from the row's own wire count plus the cache, never from the
                 // rows on screen, and then continues into the ordinary confirmation path.
@@ -7893,6 +8223,7 @@ namespace winrt::OmniRepere::implementation
         }
         // 21.1: the first Escape collapses the expanded group, the second hides.
         implementation->pinnedObjectId = 0;
+        implementation->fullyExpandedObjectId = 0;
         implementation->hoverObjectId = 0;
         implementation->hoverCandidateId = 0;
         if (implementation->collapseTimer) {
@@ -9825,37 +10156,17 @@ namespace winrt::OmniRepere::implementation
         }
     }
 
+    // Guide 7.2 (revision): a group opens on a click and only on a click.  The hover path is gone
+    // -- nothing arms it, and a pointer resting on a row must never move the list under the hand
+    // that is reading it.  The timer and this callback stay because the dispatcher timer they feed
+    // is also the one AbortDuplicateHover and ScheduleHoverCollapse stop; keeping the sink inert
+    // means no future change can resurrect hover expansion by starting that timer again.
     void MainWindow::CompleteDuplicateHover()
     {
         if (!implementation) {
             return;
         }
-        const std::int64_t candidate = implementation->hoverCandidateId;
         implementation->hoverCandidateId = 0;
-        if (candidate == 0 || candidate == implementation->hoverObjectId) {
-            return;
-        }
-        if (!implementation->windowFocused || implementation->listScrolling
-            || implementation->pointerButtonDown) {
-            return;
-        }
-        {
-            std::lock_guard lock{ implementation->mutex };
-            if (implementation->hoverGeneration != implementation->searchGeneration) {
-                return;
-            }
-        }
-        const auto item = FindRenderedItem(candidate);
-        if (item == nullptr || item.GroupVisibility() == Visibility::Collapsed) {
-            return;
-        }
-        // The delay is only honoured while the pointer is still on the row that armed it.  Compared
-        // by row identity rather than by list position because a group that opened above this row in
-        // the meantime has moved every row below it, and the pointer never moved.
-        if (item != SelectedItem()) {
-            return;
-        }
-        SetRowExpanded(item, true, false);
     }
 
     void MainWindow::AbortDuplicateHover()
@@ -10227,8 +10538,10 @@ namespace winrt::OmniRepere::implementation
             implementation->trayVisible = false;
             implementation->hoverObjectId = 0;
             implementation->pinnedObjectId = 0;
+            implementation->fullyExpandedObjectId = 0;
             implementation->hoverCandidateId = 0;
             implementation->pendingChevronId = 0;
+            implementation->pendingExpandId = 0;
             AbortDuplicateHover();
             implementation->rowCollection.Clear();
             ResultList().SelectedIndex(-1);
@@ -13494,6 +13807,7 @@ namespace winrt::OmniRepere::implementation
         implementation->pendingRefitDp = 0;
         implementation->pointerButtonDown = false;
         implementation->pendingChevronId = 0;
+        implementation->pendingExpandId = 0;
         implementation->pendingAnnouncement.clear();
         AbortDuplicateHover();
         // 9: an in-flight query has to stop consuming daemon resources once hidden.
@@ -13697,6 +14011,35 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         auto self = static_cast<MainWindow*>(this);
+        // A template element has no page-level name: its x:Name lives in the template's own
+        // name scope and FindName cannot reach it.  The XAML runtime still calls this connector
+        // for every template instance that carries an event handler, so the automation id is the
+        // stable handle.  Wiring Click here keeps the Button the owner of its gesture; the
+        // pointer fallback in OnResultPointerPressed deliberately stands down for a Button.
+        const winrt::hstring automationId =
+            Microsoft::UI::Xaml::Automation::AutomationProperties::GetAutomationId(element);
+        // ResolveHitAffordance answers Body for an element with no automation id -- that is a
+        // hit-test result, not a group control.  Only the three real group ids own a Click here;
+        // every page-scope element (empty id) must fall through to the name wiring below, or
+        // StatusPanel/SearchBox and their neighbours stay {nullptr} and the first geometry pass
+        // dereferences nothing.
+        if (insights::IsGroupAffordance(insights::ResolveHitAffordance(
+                std::wstring_view{ automationId.c_str(), automationId.size() }))) {
+            char trace[256];
+            std::snprintf(trace, sizeof trace, "connect toggle=%ls", automationId.c_str());
+            TraceAffordance(trace);
+            if (auto button = target.try_as<Microsoft::UI::Xaml::Controls::Button>()) {
+                // A Button can be connected here and by WireItemContainer, and two Click handlers
+                // toggle twice: the group opens and closes in one click, which reads as nothing
+                // happening.  The Tag is the one mark both passes honour, so the handler is
+                // attached only when no earlier pass has claimed the button.
+                if (button.Tag() == nullptr) {
+                    button.Tag(winrt::box_value(true));
+                    button.Click({ self, &MainWindow::OnGroupAffordanceClick });
+                }
+            }
+            return;
+        }
         const winrt::hstring name = element.Name();
         if (std::find(self->connectedNames.begin(), self->connectedNames.end(), name.c_str())
             != self->connectedNames.end()) {
@@ -13736,8 +14079,20 @@ namespace winrt::OmniRepere::implementation
             ResultList().RightTapped({ self, &MainWindow::OnResultRightTapped });
             ResultList().ContainerContentChanging({ self, &MainWindow::OnResultContainerChanging });
             ResultList().PointerMoved({ self, &MainWindow::OnResultPointerMoved });
-            ResultList().PointerPressed({ self, &MainWindow::OnResultPointerPressed });
-            ResultList().PointerReleased({ self, &MainWindow::OnResultPointerReleased });
+            // handledEventsToo: ListViewItem marks a pointer press and release handled, so a
+            // plain PointerPressed subscription never fires and a click on the row arrow, the
+            // count capsule or the overflow line does nothing.  The same mechanism already
+            // serves the wheel handler just below.
+            ResultList().AddHandler(
+                winrt::Microsoft::UI::Xaml::UIElement::PointerPressedEvent(),
+                winrt::box_value(winrt::Microsoft::UI::Xaml::Input::PointerEventHandler{
+                    self, &MainWindow::OnResultPointerPressed }),
+                true);
+            ResultList().AddHandler(
+                winrt::Microsoft::UI::Xaml::UIElement::PointerReleasedEvent(),
+                winrt::box_value(winrt::Microsoft::UI::Xaml::Input::PointerEventHandler{
+                    self, &MainWindow::OnResultPointerReleased }),
+                true);
             // handledEventsToo: a ScrollViewer that actually scrolled marks the wheel handled, and
             // the freeze plus the preview-shape paging still have to see the gesture.
             ResultList().AddHandler(

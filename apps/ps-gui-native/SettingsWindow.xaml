@@ -259,23 +259,6 @@
                                 IsOn="True" />
                         </StackPanel>
                         <ToggleSwitch
-                            x:Name="DuplicateHoverExpand"
-                            AutomationProperties.AutomationId="DuplicateHoverExpand"
-                            Header="悬停展开副本"
-                            OnContent="开"
-                            OffContent="关"
-                            IsOn="False" />
-                        <StackPanel>
-                            <TextBlock Text="副本悬停展开延迟" FontWeight="SemiBold" />
-                            <ComboBox x:Name="HoverDelayCombo" AutomationProperties.AutomationId="HoverDelayCombo" MinWidth="220" Margin="0,8,0,0" SelectedIndex="1">
-                                <ComboBoxItem Content="0.5 秒" Tag="500" />
-                                <ComboBoxItem Content="1.0 秒" Tag="1000" />
-                                <ComboBoxItem Content="1.5 秒" Tag="1500" />
-                                <ComboBoxItem Content="2.0 秒" Tag="2000" />
-                                <ComboBoxItem Content="3.0 秒" Tag="3000" />
-                            </ComboBox>
-                        </StackPanel>
-                        <ToggleSwitch
                             x:Name="ReducedMotionToggle"
                             AutomationProperties.AutomationId="ReducedMotionToggle"
                             Header="减少动画效果"

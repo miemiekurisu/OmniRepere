@@ -37,6 +37,10 @@ namespace winrt::OmniRepere::implementation
         void OnResultPointerMoved(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnResultPointerPressed(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnResultPointerReleased(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
+        // Guide 7.2 / Microsoft Tree view: the arrow and the two count capsules are real Buttons,
+        // so their Click is the one affordance a pointer, the keyboard and a UIA Invoke all reach.
+        // A Border carries no automation peer, which is why the drawn capsule used to be inert.
+        void OnGroupAffordanceClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnResultPointerWheelChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnResultPointerExited(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         // The footer's own "load more": a list dragged to its bottom has no notch, and an automation
@@ -514,6 +518,10 @@ namespace winrt::OmniRepere::implementation
         void ApplyExpansionState();
         void SetRowExpanded(winrt::OmniRepere::ResultItem const& item, bool expand, bool pinned);
         void HandleChevronToggle(winrt::OmniRepere::ResultItem const& item);
+        // A body click opens the group a row belongs to and never closes it.  Answers false when
+        // the row owns no group or is no longer on screen, so the caller can leave the click to
+        // the list without inventing feedback for a plain file row.
+        bool EnsureGroupExpanded(winrt::OmniRepere::ResultItem const& item);
         // The duplicate count line names no file, but it belongs to the group above it.  Pressing
         // or holding the pointer on it pins that group so the count does not close the very list
         // it is counting.  Answers whether a group was found and is now pinned.

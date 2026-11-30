@@ -54,6 +54,12 @@ namespace winrt::OmniRepere::implementation
         void DuplicateVisibility(Microsoft::UI::Xaml::Visibility value);
         Microsoft::UI::Xaml::Visibility SimilarVisibility() const noexcept { return similarVisibility; }
         void SimilarVisibility(Microsoft::UI::Xaml::Visibility value);
+        // Only the overflow line turns this on; every other row keeps it collapsed.
+        Microsoft::UI::Xaml::Visibility OverflowActionVisibility() const noexcept
+        {
+            return overflowActionVisibility;
+        }
+        void OverflowActionVisibility(Microsoft::UI::Xaml::Visibility value);
         Microsoft::UI::Xaml::Visibility MediaHintVisibility() const noexcept { return mediaHintVisibility; }
         void MediaHintVisibility(Microsoft::UI::Xaml::Visibility value);
         Microsoft::UI::Xaml::Visibility OfflineVisibility() const noexcept { return offlineVisibility; }
@@ -172,7 +178,7 @@ namespace winrt::OmniRepere::implementation
         winrt::hstring path;
         winrt::hstring duplicateBadge;
         winrt::hstring similarBadge;
-        winrt::hstring chevronGlyph{ L"\uE70D" };
+        winrt::hstring chevronGlyph{ L"\uE970" };
         winrt::hstring mediaHint;
         std::uint32_t duplicateCount{};
         bool expanded = false;
@@ -186,6 +192,8 @@ namespace winrt::OmniRepere::implementation
         Microsoft::UI::Xaml::Visibility metadataVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Visibility duplicateVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Visibility similarVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
+        Microsoft::UI::Xaml::Visibility overflowActionVisibility =
+            Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Visibility mediaHintVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Visibility offlineVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         Microsoft::UI::Xaml::Media::SolidColorBrush tint{ nullptr };
@@ -237,7 +245,7 @@ namespace winrt::OmniRepere::implementation
         // row in the window is until a grouping mode is chosen.
         winrt::hstring groupLabel;
         winrt::hstring groupToken;
-        winrt::hstring groupChevronGlyph{ L"\uE70D" };
+        winrt::hstring groupChevronGlyph{ L"\uE970" };
         Microsoft::UI::Xaml::Visibility groupHeaderVisibility = Microsoft::UI::Xaml::Visibility::Collapsed;
         winrt::event<Microsoft::UI::Xaml::Data::PropertyChangedEventHandler> propertyChanged;
     };

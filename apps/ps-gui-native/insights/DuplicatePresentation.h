@@ -34,6 +34,11 @@ namespace omni::insights::duplicates
     // hostile or buggy frame could carry.
     inline constexpr std::size_t kMaxBadgeChars = 24;
 
+    // A group that is open but not fully expanded shows this many member rows before the
+    // "click to expand more" line.  Small enough that the list keeps its shape, large enough that
+    // the first few alternatives are visible without another click.
+    inline constexpr std::uint32_t kInitialExpandedMembers = 3;
+
     struct Presentation
     {
         // More than one physical location, which is what makes a row an aggregate.  The badge, the
@@ -89,6 +94,40 @@ namespace omni::insights::duplicates
     {
         static const std::wstring badge{ L"相似文件" };
         return badge;
+    }
+
+    // The counterpart of SimilarMemberBadge for a member that is the same bytes at another path.
+    inline std::wstring const& ExactMemberBadge()
+    {
+        static const std::wstring badge{ L"相同文件" };
+        return badge;
+    }
+
+    // How many member rows an open group draws right now.  A group opens with a bounded first page;
+    // asking for the whole group (the overflow line) lifts the bound.  The parent row is not a
+    // member and is not counted here.
+    inline std::uint32_t VisibleMemberCount(std::uint32_t members, bool fullyExpanded) noexcept
+    {
+        if (fullyExpanded) {
+            return members;
+        }
+        return members < kInitialExpandedMembers ? members : kInitialExpandedMembers;
+    }
+
+    // The trailing row of an open group whose members are not all on screen.  `hidden` counts every
+    // member the group still has below the visible ones; `hiddenSimilar` counts how many of those
+    // are near-duplicates rather than exact copies.  The sentence names both totals so the one list
+    // never hides that it holds two kinds of member.
+    inline std::wstring SummarizeHiddenMembers(std::uint32_t hidden, std::uint32_t hiddenSimilar)
+    {
+        if (hidden == 0) {
+            return std::wstring{};
+        }
+        std::wstring text = L"点击展开更多，还有 " + std::to_wstring(hidden) + L" 个";
+        if (hiddenSimilar != 0 && hiddenSimilar <= hidden) {
+            text += L"（含 " + std::to_wstring(hiddenSimilar) + L" 个相似文件）";
+        }
+        return text;
     }
 
     // One physical location the wire named.  `key` is the caller's normalized path key, so this

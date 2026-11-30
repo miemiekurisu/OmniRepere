@@ -57,6 +57,9 @@ namespace OmniRepere
         Microsoft.UI.Xaml.Visibility MetadataVisibility;
         Microsoft.UI.Xaml.Visibility DuplicateVisibility;
         Microsoft.UI.Xaml.Visibility SimilarVisibility;
+        // The overflow line is the "click to expand more" control.  Only that one synthesised row
+        // shows it, so an ordinary row and the blank padding past the answer keep it collapsed.
+        Microsoft.UI.Xaml.Visibility OverflowActionVisibility;
         Microsoft.UI.Xaml.Visibility MediaHintVisibility;
         Microsoft.UI.Xaml.Visibility OfflineVisibility;
         // The approved mockups paint the leading icon on a coloured rounded chip per file
