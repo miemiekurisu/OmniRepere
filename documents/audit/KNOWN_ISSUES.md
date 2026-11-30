@@ -114,6 +114,8 @@
 | KI-2026-11-25-16 | 状态行 hashes=Xc/0r 只统计全文件 BLAKE3，超过 64 MiB 走采样车道的文件（本次 5,516 个 / 14.3%）在状态行完全无归属，「按设计采样」与「哈希静默失败」不可区分 | P4 | 已记录（未修改 production code） |
 | KI-2026-11-25-17 | 视频封面被预览缓存逐出后**永久空白**：查询侧只读、`ensure` 对非图片扩展名返回 `Unsupported`、GUI 对视频扩展名显式跳过兜底解码 —— 图片自愈而视频不自愈（修正 KI-13 的「每次都会现场重建」结论） | P2 | 已修复（双域缓存；历史已驱逐封面待有界回填通道，见下文「修复（2026-11-26）」） |
 | KI-2026-11-26-01 | 查询侧 CLIP 文本塔契约断裂：staging `text_tower.onnx` 输出 `last_hidden_state`，代码读取 `text_embeds` → 每次查询 panic 且固定撞 2 s deadline | P0 | 已记录（未修改 production code；修复需改 `clip.rs` 支持外置 `text_dense` 或重导出烘焙图） |
+| KI-2026-11-30-01 | analysis-lane 持久化策略优先于 config seed：既有 data 目录上改 config 的 l2=false 不生效 | P2 | 已记录（待产品决策） |
+| KI-2026-11-30-02 | queryd 空闲常驻约 512–532 MiB：一次性装载后部分归还、无上行斜率（观察项） | P3 | 已记录（观察） |
 
 ---
 
@@ -6169,3 +6171,88 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 - 相似批量删除逐条列路径并写「相似（非同一文件）」；回收站操作后可搜索验删。
 - root=0 的 FindSimilar 命中/未命中/无 simhash/top_k 边界单测通过。
 - 同一 objectId 不会同时出现 duplicate 与 similar 两套子行重复渲染。
+---
+
+## KI-2026-11-30-01 analysis-lane 持久化策略优先于 config seed（P2，待产品决策）
+
+**发现**：2026-11-30 14:35 CST，staging 重启普查实例。
+
+**现象**：`config.toml` 明确写 `l2 = false`、`l2_clip = false`，但重启后 queryd 日志为：
+
+```text
+2026-11-30T06:35:54.101277Z  INFO personal_queryd: analysis lanes adopted from indexd l2=true l2_clip=true video_frames=true video_asr_seconds=600 concepts=true
+```
+
+即运行时实际启用了 L2（生成式图片分析）与 CLIP 分析车道。本次 `heavy_done=36,030`、`heavy=0`，重任务已在窗口前完成，无额外算力发生；但“改 config 不生效”本身违反用户直觉。
+
+**证据**：
+
+1. `_tmp\staging\OmniRepere\Release\config.toml` 第 10–11 行：`l2 = false` / `l2_clip = false`。
+2. queryd 启动日志（`data\logs\queryd.log`，14:35:54 CST）显示 `l2=true l2_clip=true`。
+3. 根因代码：`crates/ps-engine/src/lib.rs:3924 load_analysis_lanes` —— 已保存策略优先，config 仅作首次 seed。
+4. 既有单测 `saved_analysis_lanes_win_over_config_seed`（`crates/ps-engine/src/lib.rs:16476`）固化该行为。
+
+**根因**：analysis lane 策略持久化在 engine-state 中，加载顺序为“saved policy → config seed”，config 不构成显式覆盖。staging 复用旧 `data` 目录时，旧 engine-state 的 `l2=true` 持续生效。
+
+**影响**：
+
+- 在已有 data 目录上重建/升级 staging 时，用户改 `config.toml` 关闭 L2 不会生效；
+- 新用户首次安装（无 engine-state）默认 off 正常；
+- 升级用户可能持续承担 L2 的后台算力与内存占用，且难以从 config 判断；
+- 与“CPU/RAM 可控、用户可预期”的产品原则冲突。
+
+**修复方向（择一或组合）**：
+
+1. config 提供显式覆盖语义（如 `analysis_policy = "config" | "saved"`），默认 saved 以保持兼容；
+2. 设置页/CLI `lanes` 展示当前生效策略及来源（config / saved），并在 config 与 saved 冲突时给出告警；
+3. 卸载/升级流程在检测到 config 与 saved 冲突时提示，或提供“重置分析策略”按钮。
+
+**验收要点**：
+
+- `config l2=false` + 旧 engine-state `l2=true` → 二选一：实际关闭，或启动时明确告警并展示来源；
+- 无 config 字段 + 旧 state → 维持 saved（不回归）；
+- 全新 data（无 state）→ 使用 config seed；
+- 单测覆盖上述三态与冲突告警；
+- 不改变索引结构，不强制重索引。
+
+**代码参考**：`crates/ps-engine/src/lib.rs:3924`、`crates/ps-engine/src/lib.rs:16476`；staging `config.toml`。
+
+---
+
+## KI-2026-11-30-02 queryd 空闲常驻约 512–532 MiB（P3，观察）
+
+**发现**：2026-11-30 14:37–14:52 CST，staging 重启普查窗口（83 采样 × 10 s）。
+
+**现象与证据**：
+
+| 时间 | WS MiB | Priv MiB | 累计读 MB |
+|---|---|---|---|
+| 14:37:21–14:37:55 | 405.14 | 396.95 | 250.0 |
+| 14:38:06 | 685.21 | 670.62 | 503.65 |
+| 14:39:12 | 525.98 | 512.43 | 503.65 |
+| 14:40:52 | 526.02 | 512.49 | 503.65 |
+| 撰写时复采 | 532.4 | 520.0 | — |
+
+- 14:38:06 出现一次性 +273.7 MiB Priv 与 +253.6 MB 读；
+- 14:39:12 归还约 158.2 MiB；
+- 之后 800+ s 平稳，无上行斜率；撰写时复采仅 +7.6 MiB，属噪声量级。
+
+**根因**：尚未定位。疑似查询侧向量库/文本存储的一次性 mmap 或分配器保留；当前证据不支持内存泄漏判定。
+
+**影响**：空闲常驻约 0.5 GiB，叠加 indexd 约 0.58 GiB 后 baseline 约 1.2 GiB；对 8 GB 机器偏重，但不属于增长型缺陷。
+
+**修复方向**：
+
+1. 定位 14:38:06 的 253 MiB 装载对象（image/text vector store、mmap、arena）；
+2. 若为 mmap，评估按需映射或空闲区间释放策略；
+3. 若为分配器保留，评估 Windows 下安全的工作集修剪时机（避免高频 `EmptyWorkingSet`）；
+4. 与 KI-2026-11-21-03 的 queryd 常驻结论合并跟踪。
+
+**验收要点**：
+
+- 空闲 10 分钟内 Priv 无单调增长；
+- 查询后回落至 ≤ 约 520 MiB；
+- 8 GB 机器 baseline 实测（GUI + indexd + queryd + searchd）记录四项峰值与稳态；
+- 不引入查询 p95 回归（对比本次 42–114 ms 基线）。
+
+**代码参考**：`personal-queryd` 启动装载路径（向量库/文本存储 open），待定位到具体模块后补充行号。
