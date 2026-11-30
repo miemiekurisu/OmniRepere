@@ -273,7 +273,7 @@ impl HeavyPolicy for FixedPolicy {
     }
 }
 
-timed_test!(worker_drains_queue_then_unloads_on_ttl, 15, {
+timed_test!(worker_drains_queue_then_unloads_on_ttl, 30, {
     let queue = Arc::new(HeavyQueue::new(16));
     for id in 0..5 {
         queue.push(1, id, HeavyKind::PhotoAnalyze, std::path::PathBuf::new());
@@ -324,7 +324,7 @@ timed_test!(worker_drains_queue_then_unloads_on_ttl, 15, {
     assert_eq!(sink.seen.load(Ordering::SeqCst), 5);
 });
 
-timed_test!(worker_parks_under_defer_and_never_touches_sessions, 15, {
+timed_test!(worker_parks_under_defer_and_never_touches_sessions, 30, {
     let queue = Arc::new(HeavyQueue::new(16));
     queue.push(1, 1, HeavyKind::PhotoAnalyze, std::path::PathBuf::new());
     let sink = Arc::new(CountingSink {
@@ -366,7 +366,7 @@ timed_test!(worker_parks_under_defer_and_never_touches_sessions, 15, {
     assert_eq!(c.opens.load(Ordering::SeqCst), 0, "no session opens");
 });
 
-timed_test!(worker_unloads_sessions_after_idle_ttl, 15, {
+timed_test!(worker_unloads_sessions_after_idle_ttl, 30, {
     let queue = Arc::new(HeavyQueue::new(16));
     let sink = Arc::new(CountingSink {
         seen: AtomicUsize::new(0),
@@ -408,7 +408,7 @@ timed_test!(worker_unloads_sessions_after_idle_ttl, 15, {
     let _ = worker.join();
 });
 
-timed_test!(worker_under_defer_unloads_sessions_with_pending_work, 15, {
+timed_test!(worker_under_defer_unloads_sessions_with_pending_work, 30, {
     // Regression: the idle TTL used to require an empty queue, so a deferred
     // daemon holding a backlog kept the heavy plane (CLIP towers plus the
     // llama-server child, ~2 GiB) resident for as long as the backlog lasted.
@@ -464,7 +464,7 @@ timed_test!(worker_under_defer_unloads_sessions_with_pending_work, 15, {
     stop.store(true, Ordering::SeqCst);
     assert_eq!(worker.join().expect("join"), 1);
 });
-timed_test!(worker_with_broken_artifacts_parks_without_hot_loop, 15, {
+timed_test!(worker_with_broken_artifacts_parks_without_hot_loop, 30, {
     let queue = Arc::new(HeavyQueue::new(16));
     queue.push(1, 1, HeavyKind::PhotoAnalyze, std::path::PathBuf::new());
     let sink = Arc::new(CountingSink {

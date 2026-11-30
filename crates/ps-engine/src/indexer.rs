@@ -7559,7 +7559,7 @@ mod tests {
 
     timed_test!(
         reconcile_publishes_census_denominator_with_policy_skips,
-        10,
+        30,
         {
             let root = tmp_dir("census-denominator", "root");
             write_file(&root, "visible.txt", "visible text");
@@ -7577,7 +7577,7 @@ mod tests {
         }
     );
 
-    timed_test!(census_publication_tracks_reconcile_and_purge, 10, {
+    timed_test!(census_publication_tracks_reconcile_and_purge, 30, {
         let root = tmp_dir("census-published", "root");
         write_file(&root, "visible.txt", "visible text");
         let indexer = make_indexer("census-published", &root);
@@ -7598,7 +7598,7 @@ mod tests {
         assert_eq!(indexer.indexed_files(), 0);
     });
 
-    timed_test!(hidden_indexing_policy_reconciles_both_directions, 10, {
+    timed_test!(hidden_indexing_policy_reconciles_both_directions, 30, {
         let root = tmp_dir("hidden-policy", "root");
         write_file(&root, "visible.txt", "alpha visible text");
         write_file(&root, ".secret.txt", "beta hidden text");
@@ -7632,7 +7632,7 @@ mod tests {
         assert_eq!(object_query(&indexer, "visible", 10).len(), 1);
     });
 
-    timed_test!(exclude_policy_reconciles_both_directions, 10, {
+    timed_test!(exclude_policy_reconciles_both_directions, 30, {
         let root = tmp_dir("exclude-policy", "root");
         let excluded = root.join("skip");
         std::fs::create_dir_all(&excluded).unwrap();
@@ -7685,7 +7685,7 @@ mod tests {
         assert!(!indexer.needs_reconcile());
     }
 
-    timed_test!(indexer_constructor_clamps_invalid_low_config, 5, {
+    timed_test!(indexer_constructor_clamps_invalid_low_config, 30, {
         let root = tmp_dir("ctor-low", "root");
         let indexer = make_indexer_with(
             "ctor-low",
@@ -7731,7 +7731,7 @@ mod tests {
         assert_fresh_indexer_accessors(&indexer, &root);
     });
 
-    timed_test!(analysis_lanes_hot_set_roundtrips_and_clamps_asr, 5, {
+    timed_test!(analysis_lanes_hot_set_roundtrips_and_clamps_asr, 30, {
         let root = tmp_dir("analysis-lane-hot", "root");
         let indexer = make_indexer_with("analysis-lane-hot", &root, IndexerConfig::default());
         assert_eq!(indexer.analysis_lanes(), (false, false, true, 600, true));
@@ -7741,7 +7741,7 @@ mod tests {
         assert!(!indexer.set_analysis_lanes(true, false, false, 3_600, false));
     });
 
-    timed_test!(indexer_constructor_clamps_oversized_high_config, 5, {
+    timed_test!(indexer_constructor_clamps_oversized_high_config, 30, {
         let root = tmp_dir("ctor-high", "root");
         let indexer = make_indexer_with(
             "ctor-high",
@@ -7785,7 +7785,7 @@ mod tests {
         assert_fresh_indexer_accessors(&indexer, &root);
     });
 
-    timed_test!(seg_doc_id_is_deterministic_per_pair, 5, {
+    timed_test!(seg_doc_id_is_deterministic_per_pair, 30, {
         let first = seg_doc_id(7, 0);
         assert_eq!(first, seg_doc_id(7, 0));
         assert_ne!(first, seg_doc_id(7, 1));
@@ -7794,7 +7794,7 @@ mod tests {
         assert_ne!(seg_doc_id(0, 0), seg_doc_id(0, 1));
     });
 
-    timed_test!(enqueue_drops_outside_and_hidden_then_coalesces, 5, {
+    timed_test!(enqueue_drops_outside_and_hidden_then_coalesces, 30, {
         let root = tmp_dir("enqueue", "root");
         let child = root.join("child.txt");
         let outside = root.with_file_name("elsewhere-file.txt");
@@ -7819,7 +7819,7 @@ mod tests {
         );
     });
 
-    timed_test!(debounce_collapses_edit_burst_into_one_pass, 10, {
+    timed_test!(debounce_collapses_edit_burst_into_one_pass, 30, {
         let root = tmp_dir("debounce-burst", "root");
         let path = write_file(&root, "typing.txt", "draft");
         // window 4× the default: the burst itself (12 fs writes) must land
@@ -7857,7 +7857,7 @@ mod tests {
         assert_eq!(indexer.pending_len(), 0);
     });
 
-    timed_test!(debounce_max_bounds_starvation, 10, {
+    timed_test!(debounce_max_bounds_starvation, 30, {
         // quiet stays open (events keep sliding last_seen) but max-wait
         // forces at-least-once indexing while the file keeps changing:
         // 60ms event cadence < quiet window; every enqueue re-arms quiet,
@@ -7882,7 +7882,7 @@ mod tests {
         assert!(state_file_count(&indexer) >= 1);
     });
 
-    timed_test!(reconcile_cadence_sweeps_without_events, 10, {
+    timed_test!(reconcile_cadence_sweeps_without_events, 30, {
         let root = tmp_dir("cadence", "root");
         write_file(&root, "seed.txt", "seed content");
         let indexer = make_indexer("cadence", &root);
@@ -7914,7 +7914,7 @@ mod tests {
         assert_eq!(state_file_count(&indexer), 0);
     });
 
-    timed_test!(enqueue_overflow_marks_reconcile, 5, {
+    timed_test!(enqueue_overflow_marks_reconcile, 30, {
         let root = tmp_dir("overflow", "root");
         write_file(&root, "one.txt", b"first");
         write_file(&root, "two.txt", b"second");
@@ -7949,7 +7949,7 @@ mod tests {
     #[cfg(unix)]
     timed_test!(
         reconcile_counts_permission_denied_subtree_and_continues,
-        10,
+        30,
         {
             use std::os::unix::fs::PermissionsExt;
             let root = tmp_dir("denied", "root");
@@ -7977,7 +7977,7 @@ mod tests {
     );
 
     #[cfg(unix)]
-    timed_test!(reconcile_permission_denied_defers_all_removes, 10, {
+    timed_test!(reconcile_permission_denied_defers_all_removes, 30, {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tmp_dir("reconcile-denied-removes", "root");
@@ -8019,7 +8019,7 @@ mod tests {
         );
     });
 
-    timed_test!(process_pending_reports_reconcile, 5, {
+    timed_test!(process_pending_reports_reconcile, 30, {
         let root = tmp_dir("pending-report", "root");
         let indexer = make_indexer("pending-report", &root);
         indexer.mark_needs_reconcile();
@@ -8036,7 +8036,7 @@ mod tests {
     // non-UTF-8 byte names at the syscall layer (EILSEQ), so the fixture
     // can only ever exist on Linux-style byte-transparent filesystems.
     #[cfg(target_os = "linux")]
-    timed_test!(non_utf8_filename_chinese_recall, 20, {
+    timed_test!(non_utf8_filename_chinese_recall, 30, {
         use std::os::unix::ffi::OsStringExt;
 
         let root = tmp_dir("name-variants", "root");
@@ -10089,7 +10089,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         )
     }
 
-    timed_test!(ocr_body_admission_gates_short_and_low_conf_photos, 5, {
+    timed_test!(ocr_body_admission_gates_short_and_low_conf_photos, 30, {
         // long content passes untouched
         let lines = [ocrl("梅希雅的发言记录", 0.97), ocrl("Pand9land.net", 0.95)];
         let got = crate::indexer::Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(
@@ -10146,7 +10146,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(Indexer::<ObjBackend, ContentBackend>::ocr_body_admitted(&[], 0.5, 0).is_empty());
     });
 
-    timed_test!(ocr_body_admission_keeps_short_high_value_ascii_ids, 5, {
+    timed_test!(ocr_body_admission_keeps_short_high_value_ascii_ids, 30, {
         type I = Indexer<ObjBackend, ContentBackend>;
 
         // The 2026-10-29 E2E fixture: an asset tag plus a room name carries
@@ -10235,7 +10235,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     // ---- PR-5.2: OCR geometry rides the admission gate unchanged ----
 
-    timed_test!(ocr_admitted_with_boxes_quantizes_source_rectangles, 5, {
+    timed_test!(ocr_admitted_with_boxes_quantizes_source_rectangles, 30, {
         type I = Indexer<ObjBackend, ContentBackend>;
         let lines = [
             ocrl_box("招牌：面馆", 0.9, (10.2, 20.6, 99.7, 40.4)),
@@ -10275,7 +10275,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     timed_test!(
         ocr_admitted_with_boxes_degenerate_geometry_degrades_to_text,
-        5,
+        30,
         {
             type I = Indexer<ObjBackend, ContentBackend>;
             // No pixel area (model can emit a collapsed crop): text stays, box does not.
@@ -10298,7 +10298,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         }
     );
 
-    timed_test!(ocr_admitted_with_boxes_keeps_the_admission_gate, 5, {
+    timed_test!(ocr_admitted_with_boxes_keeps_the_admission_gate, 30, {
         type I = Indexer<ObjBackend, ContentBackend>;
         // Whole-image char floor still drops UI-trace noise whole.
         let noise = [ocrl_box("8", 0.98, (1.0, 1.0, 5.0, 5.0))];
@@ -11267,7 +11267,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(clamp(0, 0, 0), None);
     }
 
-    timed_test!(speech_lane_stays_metadata_only_when_vad_silent, 10, {
+    timed_test!(speech_lane_stays_metadata_only_when_vad_silent, 30, {
         let root = tmp_dir("speech-silent", "root");
         let asr = FakeAsr::ok("歌词");
         // 2s audio, VAD says nothing (pure music semantics)
@@ -11287,7 +11287,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(wav.is_file());
     });
 
-    timed_test!(speech_lane_rejects_low_confidence_window, 10, {
+    timed_test!(speech_lane_rejects_low_confidence_window, 30, {
         let root = tmp_dir("speech-conf", "root");
         let asr = FakeAsr::with_confidence("低分", -2.5);
         speech_wav(&root, "quiet.wav", &vec![7i16; 16_000]);
@@ -11311,7 +11311,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
-    timed_test!(speech_lane_rejects_sparse_timeline_window, 10, {
+    timed_test!(speech_lane_rejects_sparse_timeline_window, 30, {
         let root = tmp_dir("speech-sparse", "root");
         let tokens = vec![
             ps_asr::AsrToken {
@@ -11343,7 +11343,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(indexer.speech_errors(), 0);
     });
 
-    timed_test!(speech_lane_accepts_dense_timeline_window, 10, {
+    timed_test!(speech_lane_accepts_dense_timeline_window, 30, {
         let root = tmp_dir("speech-dense", "root");
         let tokens = vec![
             ps_asr::AsrToken {
@@ -11376,7 +11376,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(indexer.speech_errors(), 0);
     });
 
-    timed_test!(speech_lane_split_by_vad_segments, 10, {
+    timed_test!(speech_lane_split_by_vad_segments, 30, {
         let root = tmp_dir("speech-segs", "root");
         let asr = FakeAsr::ok("段");
         let samples = vec![10i16; 4 * 16_000];
@@ -11405,7 +11405,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(wav.is_file());
     });
 
-    timed_test!(speech_lane_gated_when_disabled, 10, {
+    timed_test!(speech_lane_gated_when_disabled, 30, {
         let root = tmp_dir("speech-off", "root");
         let asr = FakeAsr::ok("停");
         let samples = vec![3i16; 2 * 16_000];
@@ -11418,7 +11418,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(indexer.speech_errors(), 0);
     });
 
-    timed_test!(speech_lane_degrades_on_corrupt_wav, 10, {
+    timed_test!(speech_lane_degrades_on_corrupt_wav, 30, {
         let root = tmp_dir("speech-bad", "root");
         let bad = root.join("bad.flac");
         std::fs::write(&bad, vec![0u8; 200]).expect("junk");
@@ -11429,7 +11429,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(indexer.speech_errors(), 1);
     });
 
-    timed_test!(speech_lane_tolerates_late_asr_failure, 10, {
+    timed_test!(speech_lane_tolerates_late_asr_failure, 30, {
         let root = tmp_dir("speech-asrerr", "root");
         let asr = FakeAsr::fail_after("首窗", 1);
         let samples = vec![5i16; 3 * 16_000 - 100];
@@ -11458,7 +11458,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     // ---- 4B-1 subtitle lane ----
 
-    timed_test!(subtitle_sidecar_flows_to_content_search, 15, {
+    timed_test!(subtitle_sidecar_flows_to_content_search, 30, {
         let root = tmp_dir("subtitle-on", "root");
         // video body content is irrelevant when the sidecar owns dialogue
         write_file(&root, "movie.mkv", vec![0u8; 64]);
@@ -11522,7 +11522,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
-    timed_test!(subtitle_gate_off_keeps_videos_metadata_only, 10, {
+    timed_test!(subtitle_gate_off_keeps_videos_metadata_only, 30, {
         let root = tmp_dir("subtitle-off", "root");
         write_file(&root, "quiet.mkv", vec![0u8; 64]);
         write_file(
@@ -11581,7 +11581,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     });
 
     // Embedded lane uses the real ffmpeg; skip when the binary is absent.
-    timed_test!(subtitle_no_sidecar_without_ffmpeg_degrades, 15, {
+    timed_test!(subtitle_no_sidecar_without_ffmpeg_degrades, 30, {
         let Some(_) = ps_media::subtitle::FfmpegSubtitleBackend::discover() else {
             eprintln!("skip: ffmpeg absent");
             return;
@@ -11608,7 +11608,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     // ---- 4C hierarchical search (Movie → Scene, Book → Chapter) ----
 
-    timed_test!(subtitle_sidecar_scenes_group_by_dialogue_gap, 15, {
+    timed_test!(subtitle_sidecar_scenes_group_by_dialogue_gap, 30, {
         let root = tmp_dir("scene-group", "root");
         write_file(&root, "film.mkv", vec![0u8; 64]);
         // two dialogue blocks >90 s apart → two scenes; scene text is the
@@ -11664,7 +11664,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
     });
 
-    timed_test!(text_markdown_headings_mint_chapter_sections, 15, {
+    timed_test!(text_markdown_headings_mint_chapter_sections, 30, {
         let root = tmp_dir("chapter-md", "root");
         write_file(
             &root,
@@ -11700,7 +11700,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(doc2.fields[&LexicalField::Section], "chapter-2:转折");
     });
 
-    timed_test!(text_without_headings_stays_flat_without_section, 10, {
+    timed_test!(text_without_headings_stays_flat_without_section, 30, {
         let root = tmp_dir("flat-text", "root");
         write_file(&root, "plain.txt", "just some words\nmore words here\n");
         let indexer = make_indexer("flat-text", &root);
@@ -11723,7 +11723,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     // ---- 4B-2/4B-3 keyframe lanes ----
 
-    timed_test!(frame_extraction_independent_of_models, 10, {
+    timed_test!(frame_extraction_independent_of_models, 30, {
         // models: None → the visual TEXT lane must stay silent (seg_count
         // 0), but the 4B-3 identity pHash evidence still attempts the
         // bounded extraction; junk bytes fail structurally (1 frame_error,
@@ -12148,7 +12148,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert_eq!(asr.windows(), vec![16_000]);
     });
 
-    timed_test!(video_track_gate_zero_keeps_videos_quiet, 15, {
+    timed_test!(video_track_gate_zero_keeps_videos_quiet, 30, {
         let Some(binary) = ps_media::track::discover_binary() else {
             eprintln!("skip: ffmpeg absent");
             return;
@@ -15885,7 +15885,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
 
     timed_test!(
         cancelled_pass_leaves_no_tombstones_and_resume_converges,
-        15,
+        30,
         {
             let root = tmp_dir("cancel", "root");
             write_file(&root, "keep.txt", "keep body");

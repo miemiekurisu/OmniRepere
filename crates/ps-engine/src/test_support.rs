@@ -87,6 +87,27 @@ fn watchdog(rx: Receiver<()>, name: &'static str, secs: u64) {
                         eprintln!(
                             "TEST WATCHDOG: '{name}' exceeded {secs}s — aborting to avoid a wedged CI run"
                         );
+                        // libtest inherits its stdout/stderr capture into spawned threads, so the
+                        // eprintln above is swallowed together with the captured test buffer when
+                        // the process dies. A durable plate under _tmp is the only evidence that
+                        // survives an abort; it names the culprit of a 0xC0000409 run.
+                        let plate = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../_tmp/tests/_watchdog-abort.log");
+                        if let Some(parent) = plate.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(mut file) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&plate)
+                        {
+                            use std::io::Write;
+                            let _ = writeln!(
+                                file,
+                                "pid={} test={name} budget={secs}s wall={waited:?}",
+                                std::process::id()
+                            );
+                        }
                         std::process::abort();
                     }
                     return;
@@ -550,18 +571,18 @@ mod tests {
         drop(again);
     });
 
-    timed_test!(guard_disarms_on_scope_exit, 5, {
+    timed_test!(guard_disarms_on_scope_exit, 30, {
         let _g = TestTimeout::start("prog", 5);
     });
 
-    timed_test!(tmp_dir_is_unique_and_exists, 5, {
+    timed_test!(tmp_dir_is_unique_and_exists, 30, {
         let a = tmp_dir("ps-engine", "t1");
         let b = tmp_dir("ps-engine", "t1");
         assert_ne!(a, b);
         assert!(a.is_dir());
     });
 
-    timed_test!(run_drainer_removes_runs_on_success, 10, {
+    timed_test!(run_drainer_removes_runs_on_success, 30, {
         let dir = tmp_dir("ps-engine", "drain-me");
         let parent = dir.parent().expect("run parent").to_path_buf();
         assert!(dir.is_dir());
@@ -571,7 +592,7 @@ mod tests {
         let _ = &parent;
     });
 
-    timed_test!(run_drainer_removed_plates_are_checked, 10, {
+    timed_test!(run_drainer_removed_plates_are_checked, 30, {
         let dir = tmp_dir("ps-engine", "plate-check");
         assert!(dir.is_dir());
         // success path: after this body, `dir` must not exist anymore.

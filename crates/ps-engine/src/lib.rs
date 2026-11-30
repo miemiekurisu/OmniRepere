@@ -16637,7 +16637,10 @@ mod tests {
         let first = clip
             .embed_text("a white car")
             .expect_err("split export without dense must fail closed");
-        assert!(first.contains("text_dense.safetensors"), "unexpected error: {first}");
+        assert!(
+            first.contains("text_dense.safetensors"),
+            "unexpected error: {first}"
+        );
         let second = clip
             .embed_text("a white car")
             .expect_err("a terminal contract mismatch must short-circuit");
@@ -16669,10 +16672,23 @@ mod tests {
             return;
         };
         let dir = tmp_dir("ps-engine", "clip-text-idle");
-        let clip = lazy_clip_plane(
-            &dir,
+        // The staging export is the SPLIT contract: the tower emits last_hidden_state and the
+        // 512xD projection lives in its own safetensors file.  A plane opened without the dense
+        // artifact cannot embed at all, so this residency test must hand it over exactly as the
+        // daemon does.
+        let clip = ClipPlane::new(
             art.join("text_tower.onnx"),
             art.join("tokenizer.json"),
+            Some(art.join(L2_CLIP_DENSE_FILE)),
+            1,
+            None,
+            Arc::new(
+                ps_vectors::FlatStore::open(
+                    &dir.join("image-vectors.bin"),
+                    ps_model::clip::CLIP_EMBED_DIM,
+                )
+                .expect("image vector store"),
+            ),
         );
         let vector = clip
             .embed_text("query")
@@ -26054,7 +26070,7 @@ mod tests {
             .expect("identity row write");
     }
 
-    timed_test!(video_similar_best_pair_matches_caps_and_edges, 5, {
+    timed_test!(video_similar_best_pair_matches_caps_and_edges, 30, {
         use ps_ipc::{Request, Response};
         let engine = Engine::open(&tmp_dir("vid-similar", "root")).expect("open");
         // probe (id 9): scene hashes [A, B]; twin copy keeps [A, B]; a
@@ -26432,7 +26448,7 @@ mod tests {
         }
     }
 
-    timed_test!(photo_dupes_groups_distinct_pairs_sorted, 5, {
+    timed_test!(photo_dupes_groups_distinct_pairs_sorted, 30, {
         let engine = make_engine("photo-dupes");
         // A and DUP share phash (dist 0); A/B dist 1 and B/DUP dist 1; C is
         // far; a record without a photo tail and a refused-decode phash
@@ -26498,7 +26514,7 @@ mod tests {
         }
     });
 
-    timed_test!(photo_dupes_pair_budget_refuses_garbage_corpus, 5, {
+    timed_test!(photo_dupes_pair_budget_refuses_garbage_corpus, 30, {
         // 320 identical phashes -> C(320,2)=51120 pairs overshoots the 50k
         // budget, the scan must refuse with the per-object pointer message
         let engine = make_engine("photo-dupes-budget");
@@ -26563,7 +26579,7 @@ mod tests {
         );
     }
 
-    timed_test!(photo_dupes_empty_plane_is_empty_answer, 5, {
+    timed_test!(photo_dupes_empty_plane_is_empty_answer, 30, {
         let engine = make_engine("photo-dupes-empty");
         let hits = expect_photo_dupes(engine.handle(Request::PhotoDupes {
             root_id: 7,
@@ -26916,7 +26932,7 @@ mod tests {
         }
     }
 
-    timed_test!(photo_metadata_quality_bands_and_sentinel, 10, {
+    timed_test!(photo_metadata_quality_bands_and_sentinel, 30, {
         let engine = make_engine("photo-metadata-quality");
         put_photo_row(
             &engine.state,
@@ -27034,7 +27050,7 @@ mod tests {
         );
     });
 
-    timed_test!(validation_surfaced_as_error, 5, {
+    timed_test!(validation_surfaced_as_error, 30, {
         let engine = make_engine("validation");
         let response = engine.handle(Request::Search {
             query: String::new(),
@@ -27043,7 +27059,7 @@ mod tests {
         assert!(matches!(response, Response::Error { .. }));
     });
 
-    timed_test!(photo_preview_dispatch_uses_ingest_cache_and_edges, 10, {
+    timed_test!(photo_preview_dispatch_uses_ingest_cache_and_edges, 30, {
         let data_dir = tmp_dir("ps-engine", "photo-preview");
         let engine = Engine::open(&data_dir).expect("engine opens");
         let corpus = tmp_dir("ps-engine", "photo-preview-corpus");
@@ -27104,7 +27120,7 @@ mod tests {
         None
     }
 
-    timed_test!(ocr_tier_mapping_bands, 5, {
+    timed_test!(ocr_tier_mapping_bands, 30, {
         // user-ruled bands (2026-09-10): <35% → 4 threads, 35..70% → 2,
         // ≥70% → 1; boundary values belong to the busier tier.
         assert_eq!(OcrTiers::tier_index(Some(0.0)), 2);

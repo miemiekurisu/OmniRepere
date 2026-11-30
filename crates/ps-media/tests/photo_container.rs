@@ -1421,7 +1421,7 @@ fn datetime_is_cut_at_the_first_nul_and_trailing_text_is_ignored() {
     assert_eq!(capture_of("2005:01:02 03:04:05\0trailing"), Some(STAMP_MS));
     assert_eq!(capture_of("2005:01:02 03:04:05\0"), Some(STAMP_MS));
     assert_eq!(
-        capture_of("\02005:01:02 03:04:05"),
+        capture_of("\u{0}2005:01:02 03:04:05"),
         None,
         "the NUL ends the value"
     );
@@ -1764,7 +1764,7 @@ fn an_empty_reference_entry_falls_back_to_the_default_hemisphere() {
 
 #[test]
 fn one_unusable_reference_letter_drops_both_coordinates() {
-    for bad in [b'X', b'x', b'E', b'0', b'-'] {
+    for bad in *b"XxE0-" {
         assert_eq!(
             gps_both_orders(|le| gps_entries(
                 le,
@@ -1778,7 +1778,7 @@ fn one_unusable_reference_letter_drops_both_coordinates() {
             char::from(bad)
         );
     }
-    for bad in [b'Q', b'q', b'N', b' '] {
+    for bad in *b"QqN " {
         assert_eq!(
             gps_both_orders(|le| gps_entries(
                 le,

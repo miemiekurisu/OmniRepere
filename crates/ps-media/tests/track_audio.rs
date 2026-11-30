@@ -24,7 +24,7 @@ fn rms(samples: &[f32]) -> f32 {
         .iter()
         .map(|s| f64::from(*s) * f64::from(*s))
         .sum::<f64>();
-    (total / f64::from(crate_len_u32(samples)) as f64).sqrt() as f32
+    (total / f64::from(crate_len_u32(samples))).sqrt() as f32
 }
 
 fn crate_len_u32(samples: &[f32]) -> u32 {
@@ -58,7 +58,7 @@ fn track_bounds_are_the_documented_numbers() {
     assert_eq!(TRACK_SAMPLE_RATE, 16_000);
     assert_eq!(TRACK_MAX_SECONDS_DEFAULT, 600);
     assert_eq!(TRACK_MAX_SECONDS_CEILING, 3_600);
-    assert!(TRACK_MAX_SECONDS_DEFAULT <= TRACK_MAX_SECONDS_CEILING);
+    const _: () = assert!(TRACK_MAX_SECONDS_DEFAULT <= TRACK_MAX_SECONDS_CEILING);
     assert_eq!(TRACK_WALL, Duration::from_secs(30));
 }
 
