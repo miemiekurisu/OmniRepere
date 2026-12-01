@@ -7,6 +7,10 @@ param(
     # default emits an application archive plus a separate models pack, so a
     # 1.3 GB model payload is not re-shipped with every binary change.
     [switch]$WithModels,
+    # Package source tree.  Defaults to the staging tree; a caller that must not
+    # disturb a live staging index can point this at a snapshot holding the same
+    # layout (runtime/, models/, binaries) with fresh build outputs.
+    [string]$Source,
     # Legacy switch from the first beta packaging: emit only the application
     # archive.  That is the default now, so this switch changes nothing; it is
     # accepted so older scripts keep working.
@@ -35,8 +39,16 @@ if (-not $OutRoot.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar
     throw "package output escaped _tmp: $OutRoot"
 }
 
-$source = [System.IO.Path]::GetFullPath(
-    (Join-Path $tmpRoot ("staging\OmniRepere\" + $Configuration)))
+$source = if ($Source) {
+    [System.IO.Path]::GetFullPath($Source)
+} else {
+    [System.IO.Path]::GetFullPath(
+        (Join-Path $tmpRoot ("staging\OmniRepere\" + $Configuration)))
+}
+if (-not $source.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar,
+        [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "package source escaped _tmp: $source"
+}
 if (-not (Test-Path -LiteralPath $source -PathType Container)) {
     throw "staging tree missing: $source (run tools/gui-verify/Build-Staging.ps1 first)"
 }
@@ -54,7 +66,15 @@ if (-not (Test-Path -LiteralPath $modelsSource)) {
 # `data/` is the user's index and is created on first launch.  `staging.env`
 # pins absolute _tmp paths, so a packaged install must rely on the defaults:
 # GUI endpoint \\.\pipe\personal-searchd.sock, daemon + config beside the exe.
-$skipNames = @('data', 'staging.env', 'staging-env.ps1')
+#
+# `manifest.json` is the staging build manifest (absolute _tmp paths and the
+# commit that produced the tree); `OmniRepereNoHeap.*` are hard-link aliases
+# the staging launcher uses to exercise the no-heap path.  Neither is payload:
+# shipping them puts a stale build record and a duplicate GUI executable in
+# the release, and the stale record makes support diagnostics lie about which
+# commit the user is running.
+$skipNames = @('data', 'staging.env', 'staging-env.ps1', 'manifest.json',
+    'OmniRepereNoHeap.exe', 'OmniRepereNoHeap.pri')
 $skipPatterns = @('*.pdb', '*.ilk', '*.exp', '*.lib', '*.log', '*.dmp')
 
 # Size ceilings for the application archive.  The application tree is a fixed
@@ -138,8 +158,13 @@ endpoint_name = "personal-searchd.sock"
 data_dir = "data"
 
 [index]
+# VLM caption (l2) stays off by default: it is the heavy generative lane and a
+# fresh install must not spend CPU on background captions before the user asks.
+# CLIP image vectors (l2_clip) are on: they are what make "find the dog in my
+# photos" work at all, and they are a bounded per-image encode, not a generative
+# job.  Both remain user-switchable in Settings > Advanced analysis.
 l2 = false
-l2_clip = false
+l2_clip = true
 video_frames = true
 video_asr_seconds = 600
 concepts = true
@@ -368,7 +393,26 @@ exact model files and their hashes.
 function New-ModelsTree {
     param([Parameter(Mandatory)][string]$PackageRoot)
     Reset-PackageDir -Path $PackageRoot
-    Copy-Tree -From $modelsSource -To (Join-Path $PackageRoot 'models') -Skip @() -Patterns $skipPatterns
+    # Three things in the shared staging store are not retail payload:
+    # bge-small-zh-v1.5 is the retired ADR-MODEL-006 text embedder kept only
+    # for rollback (the shipped embedder is multilingual-e5-small at
+    # models/onnx_model_quantized.onnx); dolphin/test_wavs and ppocr/sample1.jpg
+    # are integration/bench fixtures.  None is a catalog entry, so model
+    # readiness never probes them and the product never opens them.  Shipping
+    # them pads the pack and invites confusion about which model is live.
+    $modelsSkip = @('bge-small-zh-v1.5', 'test_wavs', 'sample1.jpg')
+    Copy-Tree -From $modelsSource -To (Join-Path $PackageRoot 'models') -Skip $modelsSkip -Patterns $skipPatterns
+    # llama.cpp ships with the application archive under runtime/llama.  A
+    # staging tree may also carry a full upstream release under models/vlm/bin
+    # from earlier bench work: that is ~60 MB of CLI tools (llama-bench,
+    # llama-cli, llama-quantize, ...) plus a second copy of every runtime DLL.
+    # Shipping it would make the model pack a binary payload too, so drop it.
+    # ps-engine already probes models/vlm, then models/vlm/bin, then
+    # <exe_dir>/runtime/llama, so the bundled copy remains reachable.
+    $vlmBin = Join-Path $PackageRoot 'models\vlm\bin'
+    if (Test-Path -LiteralPath $vlmBin) {
+        Remove-Item -LiteralPath $vlmBin -Recurse -Force
+    }
     # MODEL_BOM.json ships once, in the application archive.  Repeating it
     # here makes `extract models pack into the install dir` fail on an
     # already-existing MODEL_BOM.json, which is exactly what a green-install
@@ -389,6 +433,10 @@ without this pack: lightweight index and search keep working, and heavy
 analysis lanes report a missing-model error until models/ is present.
 
 Model licenses and hashes: MODEL_BOM.json in the application archive.
+This pack is weights only.  The llama.cpp runtime that hosts the VLM lives in
+the application archive under runtime/llama, so there is exactly one copy of
+llama-server on disk.
+
 This pack deliberately does not repeat release documents, so it can be
 extracted over an existing install without overwriting them.
 "@

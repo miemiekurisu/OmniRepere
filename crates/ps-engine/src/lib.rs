@@ -374,10 +374,11 @@ fn executable_dir() -> Option<PathBuf> {
         .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
 }
 
-/// Artifact-root precedence: test override, `PS_MODEL_DIR`, `data_dir/model`
-/// (existing installs), then `<exe_dir>/models` (staged installs). Explicit
-/// variables stay authoritative even when the directory is missing, so a bad
-/// override reports a disabled lane instead of silently selecting another tree.
+/// Artifact-root precedence: test override, `PS_MODEL_DIR`, `<exe_dir>/models`
+/// when it already exists, `data_dir/model` (legacy installs), then
+/// `<exe_dir>/models` as the portable default destination. Explicit variables
+/// stay authoritative even when the directory is missing, so a bad override
+/// reports a disabled lane instead of silently selecting another tree.
 fn artifact_root(data_dir: &Path) -> PathBuf {
     if let Some(dir) = MODEL_DIR_OVERRIDE.get() {
         return dir.clone();
@@ -385,15 +386,26 @@ fn artifact_root(data_dir: &Path) -> PathBuf {
     if let Some(root) = std::env::var_os(MODEL_DIR_ENV) {
         return PathBuf::from(root);
     }
+    artifact_root_from(data_dir, executable_dir().as_deref())
+}
+
+/// Pure resolver behind [`artifact_root`].  The models pack extracts to
+/// `<exe_dir>/models`, so a fresh portable install must download into that
+/// same tree; a legacy install whose artifacts live under `data/model` keeps
+/// using them until a `models/` directory appears beside the executable.
+fn artifact_root_from(data_dir: &Path, exe_dir: Option<&Path>) -> PathBuf {
     let data_candidate = data_dir.join("model");
-    if data_candidate.is_dir() {
-        return data_candidate;
-    }
-    if let Some(dir) = executable_dir() {
+    if let Some(dir) = exe_dir {
         let staged = dir.join("models");
         if staged.is_dir() {
             return staged;
         }
+    }
+    if data_candidate.is_dir() {
+        return data_candidate;
+    }
+    if let Some(dir) = exe_dir {
+        return dir.join("models");
     }
     data_candidate
 }
@@ -30573,6 +30585,53 @@ mod tests {
             indexd_endpoint_with("personal-searchd.sock", None),
             INDEXD_ENDPOINT
         );
+    }
+
+    #[test]
+    fn artifact_root_prefers_models_beside_exe_over_legacy_data_model() {
+        let root = crate::test_support::tmp_dir("ps-engine-artifact-root", "both");
+        let data = root.join("data");
+        let install = root.join("install");
+        std::fs::create_dir_all(data.join("model")).unwrap();
+        std::fs::create_dir_all(install.join("models")).unwrap();
+        assert_eq!(
+            artifact_root_from(&data, Some(&install)),
+            install.join("models")
+        );
+    }
+
+    #[test]
+    fn artifact_root_keeps_legacy_data_model_without_a_models_dir() {
+        let root = crate::test_support::tmp_dir("ps-engine-artifact-root", "legacy");
+        let data = root.join("data");
+        let install = root.join("install");
+        std::fs::create_dir_all(data.join("model")).unwrap();
+        std::fs::create_dir_all(&install).unwrap();
+        assert_eq!(
+            artifact_root_from(&data, Some(&install)),
+            data.join("model")
+        );
+    }
+
+    #[test]
+    fn artifact_root_fresh_install_downloads_beside_exe() {
+        let root = crate::test_support::tmp_dir("ps-engine-artifact-root", "fresh");
+        let data = root.join("data");
+        let install = root.join("install");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&install).unwrap();
+        assert_eq!(
+            artifact_root_from(&data, Some(&install)),
+            install.join("models")
+        );
+    }
+
+    #[test]
+    fn artifact_root_without_executable_dir_uses_data_model() {
+        let root = crate::test_support::tmp_dir("ps-engine-artifact-root", "no-exe");
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(artifact_root_from(&data, None), data.join("model"));
     }
 
     #[test]

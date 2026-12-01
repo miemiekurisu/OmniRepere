@@ -116,32 +116,32 @@ namespace omni::diag
             CreateDirectoryW(path, nullptr);
         }
 
-        // Where reports go: OMNIREPERE_CRASH_DIR when it names a directory, otherwise the per-user
-        // local state directory.  Diagnostics are never written into the user's documents, and a
-        // measurement run can point them at _tmp by setting the variable.
-        bool CrashDirectory(wchar_t* target, std::size_t capacity)
+        // A portable install owns everything under the extracted folder, so the default
+        // report directory is <install>\data\crash beside the executable.  The daemon
+        // already keeps data/ there; putting crash logs elsewhere would leave files
+        // behind after a user deletes the extracted folder.
+        bool InstallCrashDirectory(wchar_t* target, std::size_t capacity)
         {
-            wchar_t configured[MAX_PATH]{};
-            const DWORD length = GetEnvironmentVariableW(CrashDirectoryVariable, configured,
-                static_cast<DWORD>(MAX_PATH));
-            if (length > 0 && length < MAX_PATH && AbsolutePath(configured)) {
-                CopyWide(target, capacity, configured);
+            wchar_t exe[MAX_PATH]{};
+            DWORD length = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(MAX_PATH));
+            if (length == 0 || length >= MAX_PATH) {
+                return false;
             }
-            else {
-                wchar_t base[MAX_PATH]{};
-                if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base))
-                    && base[0] != L'\0') {
-                    if (swprintf_s(target, capacity, L"%s\\OmniRepere\\crash", base) <= 0) {
-                        return false;
-                    }
-                }
-                else if (GetTempPathW(static_cast<DWORD>(capacity), target) == 0) {
-                    return false;
-                }
+            while (length > 0 && exe[length - 1] != L'\\' && exe[length - 1] != L'/') {
+                --length;
             }
+            if (length == 0) {
+                return false;
+            }
+            exe[length - 1] = L'\0';
+            return swprintf_s(target, capacity, L"%s\\data\\crash", exe) > 0;
+        }
+
+        bool EnsureCrashDirectory(wchar_t const* path, std::size_t capacity)
+        {
             // Existing is fine, and a failure to create usually means exactly that.
-            CreateDirectoryW(target, nullptr);
-            const DWORD attribute = GetFileAttributesW(target);
+            CreateDirectoryW(path, nullptr);
+            const DWORD attribute = GetFileAttributesW(path);
             if (attribute != INVALID_FILE_ATTRIBUTES
                 && (attribute & FILE_ATTRIBUTE_DIRECTORY) != 0) {
                 return true;
@@ -149,10 +149,42 @@ namespace omni::diag
             // The single create above fails whenever a parent is missing, which on a clean
             // machine is the normal case rather than the exception.  Only then is the walk
             // worth its extra syscalls; the common case still costs one create and one query.
-            EnsureDirectoryTree(target, capacity);
-            const DWORD retried = GetFileAttributesW(target);
+            EnsureDirectoryTree(path, capacity);
+            const DWORD retried = GetFileAttributesW(path);
             return retried != INVALID_FILE_ATTRIBUTES
                 && (retried & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        }
+
+        // Where reports go: OMNIREPERE_CRASH_DIR when it names a directory, otherwise
+        // <install>\data\crash.  The per-user directory and temp remain fallbacks for the
+        // one case a portable install cannot cover: a read-only extraction directory.
+        bool CrashDirectory(wchar_t* target, std::size_t capacity)
+        {
+            wchar_t configured[MAX_PATH]{};
+            const DWORD length = GetEnvironmentVariableW(CrashDirectoryVariable, configured,
+                static_cast<DWORD>(MAX_PATH));
+            if (length > 0 && length < MAX_PATH && AbsolutePath(configured)) {
+                CopyWide(target, capacity, configured);
+                return EnsureCrashDirectory(target, capacity);
+            }
+            if (InstallCrashDirectory(target, capacity)
+                && EnsureCrashDirectory(target, capacity)) {
+                return true;
+            }
+            wchar_t base[MAX_PATH]{};
+            if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, base))
+                && base[0] != L'\0') {
+                if (swprintf_s(target, capacity, L"%s\\OmniRepere\\crash", base) <= 0) {
+                    return false;
+                }
+                if (EnsureCrashDirectory(target, capacity)) {
+                    return true;
+                }
+            }
+            if (GetTempPathW(static_cast<DWORD>(capacity), target) == 0) {
+                return false;
+            }
+            return EnsureCrashDirectory(target, capacity);
         }
 
         // One append per report and no lock.  Append opens with FILE_APPEND_DATA, which the
