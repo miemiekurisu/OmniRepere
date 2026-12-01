@@ -38,21 +38,24 @@ personal-searchd.exe  兼容 launcher，仅监督 split 进程
 
 ## 安装（发布包）
 
-发布拆为两个 zip，均解压到同一目录即可，无需安装器：
+发布提供两种等价形态，均无需安装器：
 
-1. `OmniRepere-1.1.0-beta-win64.zip`（约 115 MiB / 121 MB）解压得到 `OmniRepere\`，其中包含
-   `OmniRepere.exe`、后端 `personal-*.exe`、`runtime/` 与 `config.toml`。
-2. 需要图片 / 音频 / 视频分析时，两种等价来源任选其一：
-   - 应用内下载：进入「设置 → 模型与推理」，选择 ModelScope 或 HuggingFace（可填自己的镜像站点地址），
-     点击按钮直接下载缺失模型；支持断点续传与 SHA-256 校验，进度显示在按钮与每个模型行上。
-   - 离线模型包：把 `OmniRepere-1.1.0-beta-models-win64.zip`（约 1.04 GiB / 1.11 GB）解压到同一 `OmniRepere\`
-     目录，得到 `OmniRepere\models\`。
+- 单 zip 整包（推荐新用户）：`OmniRepere-1.1.0-beta-full-win64.zip`（约 1165 MiB / 1.22 GB），
+  解压得到 `OmniRepere\`，应用、后端、`runtime/`、`config.toml` 与 `models/` 全部就位；
+  双击 `OmniRepere.exe` 即可使用，无需下载或额外配置。
+- 拆分包（体积小，便于升级）：先解压 `OmniRepere-1.1.0-beta-win64.zip`（约 115 MiB / 121 MB）
+  得到 `OmniRepere\`，其中包含 `OmniRepere.exe`、后端 `personal-*.exe`、`runtime/` 与
+  `config.toml`；再二选一补齐模型：
+  - 应用内下载：进入「设置 → 模型与推理」，选择 ModelScope 或 HuggingFace（可填自己的镜像站点地址），
+    点击按钮直接下载缺失模型；支持断点续传与 SHA-256 校验，进度显示在按钮与每个模型行上。
+  - 离线模型包：把 `OmniRepere-1.1.0-beta-models-win64.zip`（约 1.04 GiB / 1.11 GB）解压到同一
+    `OmniRepere\` 目录，得到 `OmniRepere\models\`。
 
 启动 `OmniRepere.exe` 即同时拉起索引与查询后端；`data/`（索引、状态、日志）在程序目录下
 首次启动时自动创建。仅解压应用包时，文件名 / 全文检索可用，分析车道显示「未就绪」，
 不会启动缺失的模型。
 
-应用包与模型包各自附带逐文件 SHA-256 manifest（`*-manifest.json`），
+整包、应用包与模型包各自附带逐文件 SHA-256 manifest（`*-manifest.json`），
 `MODEL_BOM.json` 记录模型文件与许可证。
 
 ## 构建

@@ -4,7 +4,7 @@
 
 ## [1.1.0-beta] - 2026-11-18
 
-首个公开 beta。Windows x64，交付拆为「应用包 + 模型包」：应用包约 115 MiB（121 MB），模型包约 1.04 GiB（1.11 GB）；`Package.ps1 -WithModels` 仍可生成单 zip 自包含整包。
+首个公开 beta。Windows x64，交付提供单 zip 整包与应用包 + 模型包两种形态：整包约 1165 MiB（1.22 GB），应用包约 115 MiB（121 MB），模型包约 1.04 GiB（1.11 GB）。
 
 ### 新增
 
