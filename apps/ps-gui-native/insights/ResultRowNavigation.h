@@ -54,9 +54,8 @@ namespace omni::insights
 
     inline constexpr std::wstring_view kOverflowAutomationId = L"OverflowExpandButton";
 
-    // Every template Button that opens or folds a group.  The window attaches Click to exactly
-    // these and resolves a hit by the same ids, so one list keeps the wiring and the hit test
-    // from drifting apart.
+    // Every template Button that opens or folds a group.  The window resolves a pointer press by
+    // exactly these ids; no Click handler is attached, so the hit test is the single authority.
     inline constexpr std::wstring_view kGroupAffordanceIds[] = {
         L"ChevronButton", L"DuplicateToggleButton", L"SimilarToggleButton",
         kOverflowAutomationId };
@@ -79,10 +78,10 @@ namespace omni::insights
     }
 
     // Body is a hit-test answer, not a group control: every element without an automation id
-    // resolves to it so a click on a plain row still counts as a body click.  Only the three
-    // template buttons own a Click handler, so callers that decide "is this a group affordance"
-    // must ask this predicate rather than compare against None -- an empty id is Body, not None,
-    // and treating Body as an affordance leaves every page-scope connector field unwired.
+    // resolves to it so a click on a plain row still counts as a body click.  Callers that decide
+    // "is this a group affordance" must ask this predicate rather than compare against None -- an
+    // empty id is Body, not None, and treating Body as an affordance leaves every page-scope
+    // connector field unwired.
     inline bool IsGroupAffordance(ResultHitAffordance hit) noexcept
     {
         return hit == ResultHitAffordance::Chevron

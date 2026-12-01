@@ -29,7 +29,13 @@ $tempDir = Join-Path $buildRoot 'temp'
 New-Item -ItemType Directory -Force -Path $outDir, $objDir, $tempDir | Out-Null
 $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 if (-not (Test-Path -LiteralPath $locator)) { throw 'Visual Studio Installer/vswhere.exe is required.' }
-$msbuild = @(& $locator -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe') | Select-Object -First 1
+# vswhere lists the 32-bit host first, and a 32-bit MSBuild runs out of address space while it
+# parses the C++ toolset's SARIF stream during a full Rebuild.  Prefer the 64-bit host and keep the
+# 32-bit one only as the fallback for a toolset that ships no amd64 directory.
+$msbuild = @(& $locator -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\amd64\MSBuild.exe') | Select-Object -First 1
+if (-not $msbuild) {
+    $msbuild = @(& $locator -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe') | Select-Object -First 1
+}
 if (-not $msbuild) { throw 'MSBuild was not found.' }
 $project = Join-Path $repo 'apps/ps-gui-native/ps-gui-native.vcxproj'
 $target = if ($Rebuild) { 'Rebuild' } else { 'Build' }

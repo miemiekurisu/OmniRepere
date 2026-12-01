@@ -727,7 +727,6 @@
                                     CornerRadius="8"
                                     Padding="6,1,6,2"
                                     VerticalAlignment="Center"
-                                    Click="OnGroupAffordanceClick"
                                     ToolTipService.ToolTip="展开重复文件列表">
                                     <TextBlock
                                         AutomationProperties.AutomationId="DuplicateBadge"
@@ -746,7 +745,6 @@
                                     CornerRadius="8"
                                     Padding="6,1,6,2"
                                     VerticalAlignment="Center"
-                                    Click="OnGroupAffordanceClick"
                                     ToolTipService.ToolTip="展开相似版本列表">
                                     <TextBlock
                                         AutomationProperties.AutomationId="SimilarBadge"
@@ -766,7 +764,6 @@
                                     Height="32"
                                     Background="Transparent"
                                     VerticalAlignment="Center"
-                                    Click="OnGroupAffordanceClick"
                                     ToolTipService.ToolTip="展开或收起重复与相似版本">
                                     <FontIcon
                                         Glyph="{Binding ChevronGlyph}"
@@ -774,25 +771,26 @@
                                         HorizontalAlignment="Center"
                                         VerticalAlignment="Center" />
                                 </Button>
-                                <Button
-                                    x:Name="OverflowExpandButton"
+                                <!--  The show-more line is an ordinary list row, not a group header:
+                                      the whole sentence is the affordance, and the down arrow is
+                                      decoration.  A Button here would own the gesture and raise a
+                                      Click of its own, so the press path and the Click path could
+                                      both act on one tap; a Border keeps the row a plain list item
+                                      while the automation id still lets the press trace name it. -->
+                                <Border
                                     AutomationProperties.AutomationId="OverflowExpandButton"
-                                    AutomationProperties.Name="展开全部重复与相似版本"
-                                    Style="{StaticResource RowAffordanceButtonStyle}"
                                     Margin="4,0,0,0"
                                     Visibility="{Binding OverflowActionVisibility}"
                                     Width="32"
                                     Height="32"
                                     Background="Transparent"
-                                    VerticalAlignment="Center"
-                                    Click="OnGroupAffordanceClick"
-                                    ToolTipService.ToolTip="展开全部重复与相似版本">
+                                    VerticalAlignment="Center">
                                     <FontIcon
                                         Glyph="&#xE96E;"
                                         FontSize="11"
                                         HorizontalAlignment="Center"
                                         VerticalAlignment="Center" />
-                                </Button>
+                                </Border>
                             </StackPanel>
                         </Grid>
                     </DataTemplate>

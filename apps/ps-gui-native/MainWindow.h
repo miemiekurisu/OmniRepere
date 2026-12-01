@@ -37,10 +37,11 @@ namespace winrt::OmniRepere::implementation
         void OnResultPointerMoved(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnResultPointerPressed(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnResultPointerReleased(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
-        // Guide 7.2 / Microsoft Tree view: the arrow and the two count capsules are real Buttons,
-        // so their Click is the one affordance a pointer, the keyboard and a UIA Invoke all reach.
-        // A Border carries no automation peer, which is why the drawn capsule used to be inert.
-        void OnGroupAffordanceClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        // Guide 7.2 / Microsoft Tree view: the arrow, the two count capsules and the overflow
+        // line are matched by automation id inside OnResultPointerPressed.  Pointer press is the
+        // one authority: a template Click handler and the press path could both fire for the same
+        // tap, and the second one toggled the group back shut.  Keyboard folding stays in
+        // OnResultKeyDown; a UIA Invoke reaches the same button ids through the hit test.
         void OnResultPointerWheelChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         void OnResultPointerExited(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const&);
         // The footer's own "load more": a list dragged to its bottom has no notch, and an automation

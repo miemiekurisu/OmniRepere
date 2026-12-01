@@ -103,6 +103,41 @@ namespace omni::insights::duplicates
         return badge;
     }
 
+    // The two totals one merged exact/similar list has to describe before every member is
+    // materialized.  `sampledMembers` is what the current list actually holds (at most a page of
+    // wire samples plus whatever the expansion cache answered); the wire counts cover the members
+    // that page cannot name yet.
+    //
+    // The simhash plane counts exact text copies as neighbours, so `wireSimilar` already contains
+    // the exact copies whenever both planes have data.  Treating the two wire counts as disjoint
+    // would double-count them and print a total the backend never claimed.  The merged total is
+    // therefore the largest of the three, and the non-exact similar remainder is at most
+    // `wireSimilar - wireDuplicates`.  When the exact group is the larger set, no unknown similar
+    // member can be added from the wire alone.
+    struct MergedTotals
+    {
+        std::uint32_t members = 0;
+        std::uint32_t similar = 0;
+    };
+
+    inline MergedTotals MergedMemberTotals(std::uint32_t sampledMembers,
+        std::uint32_t sampledSimilar, std::uint32_t wireDuplicates,
+        std::uint32_t wireSimilar) noexcept
+    {
+        std::uint32_t members = sampledMembers;
+        members = members > wireDuplicates ? members : wireDuplicates;
+        members = members > wireSimilar ? members : wireSimilar;
+        std::uint32_t similar = sampledSimilar;
+        if (wireSimilar > wireDuplicates) {
+            const std::uint32_t nonExact = wireSimilar - wireDuplicates;
+            similar = similar > nonExact ? similar : nonExact;
+        }
+        if (similar > members) {
+            similar = members;
+        }
+        return MergedTotals{ members, similar };
+    }
+
     // How many member rows an open group draws right now.  A group opens with a bounded first page;
     // asking for the whole group (the overflow line) lifts the bound.  The parent row is not a
     // member and is not counted here.

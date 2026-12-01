@@ -962,6 +962,90 @@ namespace
                 == (std::numeric_limits<std::uint32_t>::max)(),
             L"duppresentation.fully_expanded_does_not_clamp");
 
+        // The wire's exact sample is capped at three rows while duplicates can be any count up to
+        // the storage ceiling.  The trailing line must use the wire census, not the page size, or a
+        // five-copy group with three samples never gets an overflow row at all.
+        {
+            const dup::MergedTotals empty = dup::MergedMemberTotals(0, 0, 0, 0);
+            Check(empty.members == 0u && empty.similar == 0u,
+                L"duppresentation.merged_empty_group_has_no_members");
+            const dup::MergedTotals shortPage =
+                dup::MergedMemberTotals(3, 0, 5, 0);
+            Check(shortPage.members == 5u && shortPage.similar == 0u,
+                L"duppresentation.merged_wire_census_beats_the_sample_page");
+            const dup::MergedTotals exactOnly = dup::MergedMemberTotals(3, 0, 0, 0);
+            Check(exactOnly.members == 3u && exactOnly.similar == 0u,
+                L"duppresentation.merged_page_is_a_lower_bound");
+            const dup::MergedTotals similarOnly =
+                dup::MergedMemberTotals(0, 0, 0, 2);
+            Check(similarOnly.members == 2u && similarOnly.similar == 2u,
+                L"duppresentation.merged_similar_only_group_names_every_member");
+            const dup::MergedTotals noSamples =
+                dup::MergedMemberTotals(3, 0, 0, 2);
+            Check(noSamples.members == 3u && noSamples.similar == 2u,
+                L"duppresentation.merged_page_can_exceed_the_similar_count");
+        }
+
+        // The simhash plane counts an exact copy as a neighbour.  Both wire numbers describe the
+        // same members, so their union is the larger count and the non-exact remainder is the
+        // difference -- adding them would invent rows that do not exist.
+        {
+            const dup::MergedTotals overlap =
+                dup::MergedMemberTotals(2, 0, 2, 6);
+            Check(overlap.members == 6u && overlap.similar == 4u,
+                L"duppresentation.merged_exact_copies_are_already_similar");
+            const dup::MergedTotals cached =
+                dup::MergedMemberTotals(3, 2, 2, 6);
+            Check(cached.members == 6u && cached.similar == 4u,
+                L"duppresentation.merged_cached_similar_keeps_the_real_remainder");
+            const dup::MergedTotals exactWins =
+                dup::MergedMemberTotals(3, 0, 5, 6);
+            Check(exactWins.members == 6u && exactWins.similar == 1u,
+                L"duppresentation.merged_only_the_excess_similar_members_are_new");
+            const dup::MergedTotals identicalPlanes =
+                dup::MergedMemberTotals(3, 0, 5, 5);
+            Check(identicalPlanes.members == 5u && identicalPlanes.similar == 0u,
+                L"duppresentation.merged_equal_planes_are_all_exact");
+            const dup::MergedTotals pageExceedsWire =
+                dup::MergedMemberTotals(4, 4, 2, 6);
+            Check(pageExceedsWire.members == 6u && pageExceedsWire.similar == 4u,
+                L"duppresentation.merged_sampled_similar_survives_the_union");
+        }
+
+        // Boundaries: one member, the sample page edge, the storage ceiling and u32 saturation.
+        {
+            const dup::MergedTotals one = dup::MergedMemberTotals(1, 1, 0, 0);
+            Check(one.members == 1u && one.similar == 1u,
+                L"duppresentation.merged_single_similar_member");
+            const dup::MergedTotals pageEdge =
+                dup::MergedMemberTotals(dup::kInitialExpandedMembers, 0, 0, 0);
+            Check(pageEdge.members == dup::kInitialExpandedMembers && pageEdge.similar == 0u,
+                L"duppresentation.merged_sample_page_edge");
+            const dup::MergedTotals ceiling =
+                dup::MergedMemberTotals(3, 0, dup::kSaturatedAdditionalLocations, 0);
+            Check(ceiling.members == dup::kSaturatedAdditionalLocations && ceiling.similar == 0u,
+                L"duppresentation.merged_storage_ceiling_is_a_floor");
+            const dup::MergedTotals ceilingSimilar =
+                dup::MergedMemberTotals(0, 0, 0, dup::kSaturatedAdditionalLocations);
+            Check(ceilingSimilar.members == dup::kSaturatedAdditionalLocations
+                    && ceilingSimilar.similar == dup::kSaturatedAdditionalLocations,
+                L"duppresentation.merged_saturated_similar_only");
+            const dup::MergedTotals saturatedWire =
+                dup::MergedMemberTotals(0, 0,
+                    (std::numeric_limits<std::uint32_t>::max)(),
+                    (std::numeric_limits<std::uint32_t>::max)());
+            Check(saturatedWire.members == (std::numeric_limits<std::uint32_t>::max)()
+                    && saturatedWire.similar == 0u,
+                L"duppresentation.merged_equal_u32_planes_do_not_wrap");
+            const dup::MergedTotals saturatedSimilar =
+                dup::MergedMemberTotals(1, 1,
+                    (std::numeric_limits<std::uint32_t>::max)(),
+                    (std::numeric_limits<std::uint32_t>::max)());
+            Check(saturatedSimilar.members == (std::numeric_limits<std::uint32_t>::max)()
+                    && saturatedSimilar.similar == 1u,
+                L"duppresentation.merged_sampled_similar_is_clamped_to_the_total");
+        }
+
         // The trailing line: the count it names includes the similar members, and the similar
         // total only rides along when it is a real subset of that count.
         Check(dup::SummarizeHiddenMembers(0, 0).empty(),
