@@ -15,6 +15,10 @@ param(
     # archive.  That is the default now, so this switch changes nothing; it is
     # accepted so older scripts keep working.
     [switch]$WithoutModels,
+    # Optional override for the directory holding the x64 MSVC CRT DLLs
+    # (Microsoft.VC*.CRT).  Packaging resolves it from the installed Visual
+    # Studio toolchain when omitted.
+    [string]$MsvcRuntimeDir,
     # Runs the archive guards against synthetic zips and exits.  This is the
     # regression check for the 1.9 GB archive: it proves both the layout and
     # the size guard actually fire.
@@ -86,6 +90,60 @@ $skipPatterns = @('*.pdb', '*.ilk', '*.exp', '*.lib', '*.log', '*.dmp')
 $MaxApplicationTreeMb = 700
 $MaxApplicationZipMb = 300
 
+# Every shipped executable is linked against the MSVC C/C++ runtime, which is
+# not part of Windows.  A machine without the VC++ 2015-2022 Redistributable
+# cannot start OmniRepere.exe at all, so the application tree carries these
+# unmodified redistributable DLLs beside the exe.  api-ms-win-crt-* is the
+# Windows 10+ UCRT and is deliberately not bundled.
+$msvcRuntimeNames = @(
+    'concrt140.dll',
+    'msvcp140.dll',
+    'msvcp140_1.dll',
+    'msvcp140_2.dll',
+    'msvcp140_atomic_wait.dll',
+    'msvcp140_codecvt_ids.dll',
+    'vcruntime140.dll',
+    'vcruntime140_1.dll',
+    'vcruntime140_threads.dll'
+)
+
+# Three things in the shared staging store are not retail payload:
+# bge-small-zh-v1.5 is the retired ADR-MODEL-006 text embedder kept only for
+# rollback (the shipped embedder is multilingual-e5-small at
+# models/onnx_model_quantized.onnx); dolphin/test_wavs and ppocr/sample1.jpg
+# are integration/bench fixtures.  models/vlm/bin holds the upstream llama.cpp
+# CLI tools from bench work.  None is a catalog entry, so model readiness never
+# probes them and the product never opens them.  Shipping them pads the package
+# and invites confusion about which model is live.
+$modelsSkipNames = @('bge-small-zh-v1.5', 'test_wavs', 'sample1.jpg')
+
+function Trim-ModelPayload {
+    param([Parameter(Mandatory)][string]$ModelsDir)
+    foreach ($name in $modelsSkipNames) {
+        $path = Join-Path $ModelsDir $name
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Recurse -Force
+        }
+    }
+    # The bench fixtures sit at different depths (dolphin/test_wavs,
+    # ppocr/sample1.jpg), so remove them by name anywhere under models/.
+    $fixtureDirs = Get-ChildItem -LiteralPath $ModelsDir -Recurse -Directory -Force -Filter 'test_wavs'
+    foreach ($fixtureDir in ($fixtureDirs | Sort-Object { $_.FullName.Length } -Descending)) {
+        Remove-Item -LiteralPath $fixtureDir.FullName -Recurse -Force
+    }
+    $fixtureFiles = Get-ChildItem -LiteralPath $ModelsDir -Recurse -File -Force -Filter 'sample1.jpg'
+    foreach ($fixtureFile in $fixtureFiles) {
+        Remove-Item -LiteralPath $fixtureFile.FullName -Force
+    }
+    # ps-engine already probes models/vlm, then models/vlm/bin, then
+    # <exe_dir>/runtime/llama, so dropping the CLI copy keeps the bundled
+    # runtime reachable with exactly one llama-server on disk.
+    $vlmBin = Join-Path $ModelsDir 'vlm\bin'
+    if (Test-Path -LiteralPath $vlmBin) {
+        Remove-Item -LiteralPath $vlmBin -Recurse -Force
+    }
+}
+
 # Copies a staged tree, materialising junctions so a shipped tree owns real
 # directories.  Never walks a junction without first resolving its target: a
 # staged tree links models/ and runtime/ to the shared _tmp stores.
@@ -126,6 +184,117 @@ function Copy-Tree {
             Copy-Tree -From $entry.FullName -To (Join-Path $To $entry.Name) -Skip $Skip -Patterns $Patterns
         }
     }
+}
+
+# Resolves the x64 MSVC C/C++ runtime directory that ships with an installed
+# Visual Studio toolchain.  Every discovered candidate is validated against
+# $msvcRuntimeNames before it is accepted: a partial copy would still produce
+# an archive that fails to start on a clean machine.
+function Get-MsvcRuntimeDir {
+    if ($MsvcRuntimeDir) {
+        $override = [System.IO.Path]::GetFullPath($MsvcRuntimeDir)
+        if (-not (Test-Path -LiteralPath $override -PathType Container)) {
+            throw "MSVC runtime directory does not exist: $override"
+        }
+        $candidates = @([pscustomobject]@{
+            Version = [version]'0.0.0.0'
+            Family = Split-Path -Leaf $override
+            Path = $override
+        })
+    }
+    else {
+        $installations = @()
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+            $installations += @(& $vswhere -all -products '*' -property installationPath 2>$null)
+        }
+        $installations += @(
+            'C:\Program Files\Microsoft Visual Studio\2022\Community',
+            'C:\Program Files\Microsoft Visual Studio\2022\Professional',
+            'C:\Program Files\Microsoft Visual Studio\2022\Enterprise',
+            'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools',
+            'C:\Program Files\Microsoft Visual Studio\18\Community'
+        )
+        $candidates = @()
+        foreach ($installation in ($installations | Where-Object { $_ } | Select-Object -Unique)) {
+            $redistRoot = Join-Path $installation 'VC\Redist\MSVC'
+            if (-not (Test-Path -LiteralPath $redistRoot -PathType Container)) {
+                continue
+            }
+            foreach ($versionDir in Get-ChildItem -LiteralPath $redistRoot -Directory) {
+                $x64 = Join-Path $versionDir.FullName 'x64'
+                if (-not (Test-Path -LiteralPath $x64 -PathType Container)) {
+                    continue
+                }
+                $parsed = [version]'0.0.0.0'
+                try {
+                    $parsed = [version]$versionDir.Name
+                }
+                catch {
+                    $parsed = [version]'0.0.0.0'
+                }
+                foreach ($crtDir in Get-ChildItem -LiteralPath $x64 -Directory |
+                        Where-Object { $_.Name -like 'Microsoft.VC*.CRT' }) {
+                    $candidates += [pscustomobject]@{
+                        Version = $parsed
+                        Family = $crtDir.Name
+                        Path = $crtDir.FullName
+                    }
+                }
+            }
+        }
+    }
+    # Prefer the v143 family that produced the shipped binaries; fall back to
+    # any newer CRT family (the redistributables are forward-compatible) when
+    # only that toolchain is installed.  Highest version wins inside a family.
+    $ordered = $candidates | Sort-Object -Property @(
+        @{ Expression = { if ($_.Family -eq 'Microsoft.VC143.CRT') { 0 } else { 1 } } },
+        @{ Expression = { $_.Version }; Descending = $true }
+    )
+    foreach ($candidate in $ordered) {
+        $missing = @($msvcRuntimeNames | Where-Object {
+            -not (Test-Path -LiteralPath (Join-Path $candidate.Path $_) -PathType Leaf)
+        })
+        if ($missing.Count -eq 0) {
+            return $candidate.Path
+        }
+    }
+    throw 'no MSVC x64 CRT directory with the complete redistributable set was found; pass -MsvcRuntimeDir'
+}
+
+# Copies the redistributable MSVC runtime beside the exe and records where the
+# files came from, so support can tell a bundled runtime apart from a system
+# installation.  The notice is the redistribution declaration, not a license
+# grant: the DLLs stay under Microsoft's terms.
+function Add-MsvcRuntime {
+    param([Parameter(Mandatory)][string]$AppDir)
+    $runtimeDir = Get-MsvcRuntimeDir
+    foreach ($name in $msvcRuntimeNames) {
+        Copy-Item -LiteralPath (Join-Path $runtimeDir $name) -Destination (Join-Path $AppDir $name) -Force
+    }
+    $notice = Join-Path $repo 'third_party\msvc-runtime\LICENSE-MSVC-Redistributable.txt'
+    if (-not (Test-Path -LiteralPath $notice -PathType Leaf)) {
+        throw "MSVC runtime license notice missing: $notice"
+    }
+    Copy-Item -LiteralPath $notice -Destination (Join-Path $AppDir 'LICENSE-MSVC-Redistributable.txt') -Force
+    $versions = foreach ($name in $msvcRuntimeNames) {
+        $info = (Get-Item -LiteralPath (Join-Path $AppDir $name)).VersionInfo
+        "  $name  $($info.FileVersion)"
+    }
+    $provenance = @"
+MSVC C/C++ runtime provenance
+
+Copied unmodified from the Microsoft Visual Studio x64 Redistributable.
+Source directory: $runtimeDir
+Licensing and redistribution terms: LICENSE-MSVC-Redistributable.txt
+
+Shipped files and their file versions:
+$($versions -join [Environment]::NewLine)
+"@
+    [System.IO.File]::WriteAllText(
+        (Join-Path $AppDir 'MSVC-RUNTIME-PROVENANCE.txt'),
+        $provenance,
+        [System.Text.UTF8Encoding]::new($false))
 }
 
 function Add-ReleaseDocs {
@@ -279,6 +448,26 @@ function Assert-ZipLayout {
             throw "unknown archive variant: $Variant"
         }
     }
+    if ($Variant -in @('application', 'full')) {
+        # Self-containment check: without these the exe cannot start on a
+        # clean Windows install.  -match is case-insensitive on purpose; the
+        # archive may have been produced on a case-preserving filesystem.
+        foreach ($runtime in @('VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll', 'MSVCP140_1.dll')) {
+            $pattern = '^OmniRepere/' + [regex]::Escape($runtime) + '$'
+            if (-not ($names | Where-Object { $_ -match $pattern })) {
+                throw "archive is missing the MSVC runtime ($runtime): $ZipPath"
+            }
+        }
+    }
+    if ($Variant -eq 'full') {
+        # The full bundle must be the application archive plus the curated
+        # model pack, not a byte-for-byte copy of a working staging tree.
+        foreach ($forbidden in @('/bge-small-zh-v1.5/', '/vlm/bin/', '/test_wavs/', '/sample1.jpg')) {
+            if ($names | Where-Object { $_ -match [regex]::Escape($forbidden) }) {
+                throw "full archive carries non-retail model payload ($forbidden): $ZipPath"
+            }
+        }
+    }
     if ($Variant -eq 'models') {
         # Only the pack's own readme may sit next to models/.  Any other
         # root-level file (MODEL_BOM.json, README.md, ...) also exists in the
@@ -359,6 +548,10 @@ function New-ApplicationTree {
         $appSkip = $skipNames + 'models'
     }
     Copy-Tree -From $source -To $appDir -Skip $appSkip -Patterns $skipPatterns
+    Add-MsvcRuntime -AppDir $appDir
+    if ($IncludeModels) {
+        Trim-ModelPayload -ModelsDir (Join-Path $appDir 'models')
+    }
     if (Test-Path -LiteralPath (Join-Path $appDir 'data')) {
         throw "package must not carry an index: $((Join-Path $appDir 'data'))"
     }
@@ -393,26 +586,9 @@ exact model files and their hashes.
 function New-ModelsTree {
     param([Parameter(Mandatory)][string]$PackageRoot)
     Reset-PackageDir -Path $PackageRoot
-    # Three things in the shared staging store are not retail payload:
-    # bge-small-zh-v1.5 is the retired ADR-MODEL-006 text embedder kept only
-    # for rollback (the shipped embedder is multilingual-e5-small at
-    # models/onnx_model_quantized.onnx); dolphin/test_wavs and ppocr/sample1.jpg
-    # are integration/bench fixtures.  None is a catalog entry, so model
-    # readiness never probes them and the product never opens them.  Shipping
-    # them pads the pack and invites confusion about which model is live.
-    $modelsSkip = @('bge-small-zh-v1.5', 'test_wavs', 'sample1.jpg')
-    Copy-Tree -From $modelsSource -To (Join-Path $PackageRoot 'models') -Skip $modelsSkip -Patterns $skipPatterns
-    # llama.cpp ships with the application archive under runtime/llama.  A
-    # staging tree may also carry a full upstream release under models/vlm/bin
-    # from earlier bench work: that is ~60 MB of CLI tools (llama-bench,
-    # llama-cli, llama-quantize, ...) plus a second copy of every runtime DLL.
-    # Shipping it would make the model pack a binary payload too, so drop it.
-    # ps-engine already probes models/vlm, then models/vlm/bin, then
-    # <exe_dir>/runtime/llama, so the bundled copy remains reachable.
-    $vlmBin = Join-Path $PackageRoot 'models\vlm\bin'
-    if (Test-Path -LiteralPath $vlmBin) {
-        Remove-Item -LiteralPath $vlmBin -Recurse -Force
-    }
+    $modelsDir = Join-Path $PackageRoot 'models'
+    Copy-Tree -From $modelsSource -To $modelsDir -Skip $modelsSkipNames -Patterns $skipPatterns
+    Trim-ModelPayload -ModelsDir $modelsDir
     # MODEL_BOM.json ships once, in the application archive.  Repeating it
     # here makes `extract models pack into the install dir` fail on an
     # already-existing MODEL_BOM.json, which is exactly what a green-install
@@ -507,10 +683,22 @@ function Assert-PackageSelfCheck {
     $app = Join-Path $dir 'app-good.zip'
     New-CheckZip -Path $app -Entries @(
         'OmniRepere/OmniRepere.exe::x',
+        'OmniRepere/VCRUNTIME140.dll::x',
+        'OmniRepere/VCRUNTIME140_1.dll::x',
+        'OmniRepere/MSVCP140.dll::x',
+        'OmniRepere/MSVCP140_1.dll::x',
         'OmniRepere/runtime/onnxruntime.dll::x')
     Assert-ZipLayout -ZipPath $app -Variant 'application'
     Assert-ZipSize -ZipPath $app -Variant 'application'
     Write-Host 'selftest ok: application archive without models/ is accepted'
+
+    $appNoCrt = Join-Path $dir 'app-without-crt.zip'
+    New-CheckZip -Path $appNoCrt -Entries @(
+        'OmniRepere/OmniRepere.exe::x',
+        'OmniRepere/runtime/onnxruntime.dll::x')
+    Expect-GuardThrow -Because 'application archive without the MSVC runtime' -Action {
+        Assert-ZipLayout -ZipPath $appNoCrt -Variant 'application'
+    }
 
     $appModels = Join-Path $dir 'app-with-models.zip'
     New-CheckZip -Path $appModels -Entries @(
@@ -554,7 +742,7 @@ function Assert-PackageSelfCheck {
     }
 
     [System.IO.Directory]::Delete($dir, $true)
-    Write-Host 'package selftest: 7 checks passed'
+    Write-Host 'package selftest: 8 checks passed'
 }
 
 if ($SelfCheck) {

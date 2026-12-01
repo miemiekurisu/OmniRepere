@@ -118,6 +118,7 @@
 | KI-2026-11-30-02 | queryd 空闲常驻约 512–532 MiB：一次性装载后部分归还、无上行斜率（观察项） | P3 | 已记录（观察） |
 | KI-2026-12-01-01 | 视频抽帧注释声称 uniformly-sampled，实际取解码顺序前 8 个关键帧；长 GOP/片头黑场只覆盖开头 | P2 | 已记录（待修） |
 | KI-2026-12-01-02 | 视频相似判定复用文本 SIMHASH_HAMMING_MAX=6，未按视频标定；无序 best-pair 对黑场/片头易假阳性 | P2 | 已记录（待修） |
+| KI-2026-12-02-01 | 干净 Windows 无 VC++ 2015-2022 运行库时，制品 exe（含 llama.dll）无法启动 | P1 | 已修复（2026-12-02，随包分发 MSVC CRT） |
 
 ---
 
@@ -6342,3 +6343,31 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 - 性能：候选扫描保持有界（top_k、root 范围、deadline）。
 
 **代码参考**：`crates/ps-engine/src/text_fp.rs:20`、`crates/ps-engine/src/lib.rs:11141/11179-11190`、`crates/ps-engine/src/identity.rs:917`、`crates/ps-engine/src/indexer.rs:281`。
+
+## KI-2026-12-02-01 — 干净 Windows 无 VC++ 运行库时制品无法启动（P1，已修复）
+
+**发现**：2026-12-02，预发布自包含验收（对应三条硬性要求：解压即自包含、模型不溢出、即开即用）。
+
+**现象**：`OmniRepere.exe`、`personal-indexd.exe`、`personal-queryd.exe`、`personal-searchd.exe`、`ps.exe` 与 `runtime/llama/llama.dll` 均动态导入 `VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`、`MSVCP140.dll`、`MSVCP140_1.dll`。未安装 VC++ 2015-2022 Redistributable 的干净 Windows 无法加载这些模块，程序在启动前即失败。此前制品从未携带这些 DLL。
+
+**证据**：
+
+1. 缺失导入：上述二进制依赖 `vcruntime140/msvcp140` 系列；Windows 10+ 只自带 UCRT（`api-ms-win-crt-*`），不含 MSVC C/C++ 运行库。
+2. 打包修复：`tools/gui-verify/Package.ps1` 新增 `$msvcRuntimeNames`（9 个 DLL）、`Get-MsvcRuntimeDir`（vswhere + VS 路径，优先 `Microsoft.VC143.CRT`，校验完整集合）、`Add-MsvcRuntime`（复制到 exe 旁并生成 `MSVC-RUNTIME-PROVENANCE.txt`）。
+3. 制品校验：`Assert-ZipLayout` 对 application/full 强制要求 `VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`、`MSVCP140.dll`、`MSVCP140_1.dll`；`-SelfCheck` 扩至 8 项，全部通过。
+4. 许可证：随包附 `LICENSE-MSVC-Redistributable.txt`（Microsoft 可分发代码声明，非 GPL），来源说明见 `third_party/msvc-runtime/README.md` 与 `THIRD_PARTY.md`。
+5. 整包实测（2026-12-02）：`OmniRepere-1.1.0-beta-full-win64.zip`（1,222,692,573 字节，258 文件）含 9 个 CRT DLL + 声明 + provenance；解压到全新目录后启动 `personal-searchd.exe config.toml`，`ps.exe models` 输出 `ready 5/6（未启用 1）`，`ps.exe doctor` 输出 `doctor ok`。
+6. 整包同时剔除非零售载荷：退役 `bge-small-zh-v1.5`、`dolphin/test_wavs`、`ppocr/sample1.jpg`、`models/vlm/bin`，`Assert-ZipLayout` 对 full 变体拒绝这些路径。
+
+**根因**：Rust MSVC 目标与捆绑的原生库（llama.cpp、ONNX Runtime）动态链接 MSVC CRT，而 Windows 不自带；打包脚本只复制 exe/DLL，未考虑系统级前置依赖。
+
+**影响**：违反“即开即用”；新用户双击无任何提示即失败，且系统事件日志才是唯一线索。
+
+**验收要点**：
+
+- 干净 Windows（无 VC++ Redist）解压整包后可启动，模型车道就绪、`doctor ok`；
+- 应用包与整包都包含完整 CRT 集合与声明文件；
+- 拆分包（应用 + 模型）同样自包含；
+- `-SelfCheck` 覆盖缺失 CRT 的负向用例。
+
+**代码参考**：`tools/gui-verify/Package.ps1`、`third_party/msvc-runtime/`、`THIRD_PARTY.md`、`documents/RELEASE/2026-11-18_OpenSource_Release_Plan.md`。

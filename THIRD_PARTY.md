@@ -30,6 +30,15 @@ Workspace in-code third-party dependency inventory.
   `MODEL_BOM.json`. Vendored MIT text: `third_party/llama.cpp/LICENSE`, shipped beside
   the binaries as `runtime/llama/LICENSE-llama.cpp`. `libomp.dll` is LLVM OpenMP,
   Apache-2.0 WITH LLVM-exception, notice shipped as `runtime/llama/LICENSE-LLVM-OpenMP`.
+- Bundled MSVC C/C++ runtime (2026-12-01): the application archive carries the
+  unmodified Microsoft Visual C++ 2015-2022 redistributable DLLs
+  (`concrt140`, `msvcp140*`, `vcruntime140*`) beside `OmniRepere.exe`. Every
+  shipped executable and `llama.dll` import them, and Windows does not include
+  them. They remain Microsoft Distributable Code under the Visual Studio
+  license terms, not GPL-3.0-or-later; the declaration and build provenance are
+  shipped as `LICENSE-MSVC-Redistributable.txt` and
+  `MSVC-RUNTIME-PROVENANCE.txt`. Packaging source:
+  `third_party/msvc-runtime/README.md`.
 - Gates: `deny.toml` (licenses/bans/sources/advisories); `cargo deny --offline check`
   all-green on 2026-10-18 (advisories/bans/licenses/sources ok). Pre-existing duplicate-version
   warnings remain and are not gating.

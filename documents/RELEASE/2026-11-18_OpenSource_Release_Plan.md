@@ -114,23 +114,25 @@ OmniRepere/
     _tmp/artifacts/OmniRepere-1.1.0-beta-full-manifest.json    # 整包逐文件 bytes + sha256
   ```
 
-- **当前 beta 制品（2026-12-01 重新打包，旧哈希作废）**：
+- **当前 beta 制品（2026-12-02 重新打包，旧哈希作废）**：
 
   | 包 | zip 字节 | zip 大小 | 解压字节 | 文件数 | SHA-256 |
   |---|---|---|---|---|---|
-  | `OmniRepere-1.1.0-beta-win64.zip` | 120,792,715 | 115.20 MiB（120.79 MB） | 315,163,024 | 232 | `b5e8d67a7a8420956450768c5808a23c9d553a4cd218c0f4f8ec66801a4e36cc` |
-  | `OmniRepere-1.1.0-beta-models-win64.zip` | 1,112,203,849 | 1060.68 MiB（1.04 GiB / 1.11 GB） | 1,399,533,570 | 17 | `8d9b6293166fdf1bd0fcd22221e6461aded59f46165520510425435afa4591ad` |
-  | `OmniRepere-1.1.0-beta-full-win64.zip` | 1,222,066,373 | 1165.45 MiB（1.14 GiB / 1.22 GB） | 1,714,696,594 | 249 | `457f7c656214f7d668aeba75ee437b1d4fe915f90bace14346f656f9751a07bc` |
+  | `OmniRepere-1.1.0-beta-win64.zip` | 121,419,907 | 115.80 MiB（121.42 MB） | 316,658,249 | 243 | `d8cabcff98dc56436aa8437b5a4d32bfcac7624951fa9cc0221b6bb08fa41615` |
+  | `OmniRepere-1.1.0-beta-models-win64.zip` | 1,101,273,306 | 1050.26 MiB（1.03 GiB / 1.10 GB） | 1,399,533,570 | 17 | `a08c6790917af3ad83d9bae573f789566ae39b587abd63ad93a27e7d88b57437` |
+  | `OmniRepere-1.1.0-beta-full-win64.zip` | 1,222,692,573 | 1166.05 MiB（1.14 GiB / 1.22 GB） | 1,716,190,597 | 258 | `75c37093ea11b69b485d633d266a762e9460a343c82250ae19da2c0e32f3b870` |
 
   应用包已做 banned 扫描：不含 `models/`、`data/`、`staging.env`、`manifest.json`、
-  `OmniRepereNoHeap*`；模型包不含退役 Q8 权重与测试夹具。
+  `OmniRepereNoHeap*`；模型包不含退役 Q8 权重与测试夹具。应用包与整包另含
+  MSVC C/C++ 运行库（9 个 DLL + `LICENSE-MSVC-Redistributable.txt` +
+  `MSVC-RUNTIME-PROVENANCE.txt`），干净 Windows 无需预装 VC++ 即可启动。
 
 - **安装顺序（重要）**：先解压应用包得到 `OmniRepere\`，再把模型包解压进同一个
   `OmniRepere\` 目录，得到 `OmniRepere\models\...`。模型包根是 `models\`，不要解压成
   `OmniRepere\models\models\`。
 - 单文件离线整包（U 盘分发 / 新用户即开即用）：`OmniRepere-1.1.0-beta-full-win64.zip`
-  （1,222,066,373 字节，SHA-256 `457f7c656214f7d668aeba75ee437b1d4fe915f90bace14346f656f9751a07bc`，
-  解压 1,714,696,594 字节 / 249 个文件）由上述 `-WithModels` 命令生成；解压一次即含应用与模型。
+  （1,222,692,573 字节，SHA-256 `75c37093ea11b69b485d633d266a762e9460a343c82250ae19da2c0e32f3b870`，
+  解压 1,716,190,597 字节 / 258 个文件）由上述 `-WithModels` 命令生成；解压一次即含应用与模型。
 - `data/` 不进入 zip；首次启动创建并写入。缺失模型时的行为：轻量索引（元数据/文本）照常
   工作；开启重型分析时提示“缺少模型”，引导到“设置 → 模型”下载，不阻塞前台搜索。
 - **运行时不写安装目录之外**：模型下载根为 `<exe_dir>/models`；崩溃转储默认

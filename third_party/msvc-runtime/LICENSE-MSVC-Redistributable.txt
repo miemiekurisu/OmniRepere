@@ -1,0 +1,30 @@
+Microsoft Visual C++ Redistributable runtime files
+==================================================
+
+This file documents the MSVC C/C++ runtime DLLs that
+tools/gui-verify/Package.ps1 copies beside OmniRepere.exe:
+
+  concrt140.dll
+  msvcp140.dll
+  msvcp140_1.dll
+  msvcp140_2.dll
+  msvcp140_atomic_wait.dll
+  msvcp140_codecvt_ids.dll
+  vcruntime140.dll
+  vcruntime140_1.dll
+  vcruntime140_threads.dll
+
+These files are unmodified Microsoft "Distributable Code" taken from the
+Microsoft Visual Studio 2022 x64 Redistributable (Microsoft.VC143.CRT).
+Microsoft permits bundling them with an application under the Microsoft
+Visual Studio license terms:
+
+  https://visualstudio.microsoft.com/license-terms/
+  https://learn.microsoft.com/visualstudio/releases/2022/redistribution
+
+Microsoft retains all rights to these files. They are not licensed under this
+project's GPL-3.0-or-later license, and the project's license does not extend
+to them.
+
+Windows 10 and later provide the Universal C Runtime (api-ms-win-crt-*.dll)
+as part of the operating system, so those files are not bundled.
