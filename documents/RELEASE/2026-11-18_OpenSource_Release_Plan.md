@@ -115,8 +115,8 @@ OmniRepere/
 
   | 包 | zip 字节 | zip 大小 | 解压字节 | 文件数 | SHA-256 |
   |---|---|---|---|---|---|
-  | `OmniRepere-1.1.0-beta-win64.zip` | 117,656,315 | 112.21 MB | 315,162,974 | 232 | `0c9b64f57648f82f04691bb26216d109fe462b435aeecf3960b245ad5db68d6f` |
-  | `OmniRepere-1.1.0-beta-models-win64.zip` | 1,112,203,849 | 1060.68 MB | 1,399,533,570 | 17 | `8d9b6293166fdf1bd0fcd22221e6461aded59f46165520510425435afa4591ad` |
+  | `OmniRepere-1.1.0-beta-win64.zip` | 120,792,715 | 115.20 MiB（120.79 MB） | 315,163,024 | 232 | `b5e8d67a7a8420956450768c5808a23c9d553a4cd218c0f4f8ec66801a4e36cc` |
+  | `OmniRepere-1.1.0-beta-models-win64.zip` | 1,112,203,849 | 1060.68 MiB（1.04 GiB / 1.11 GB） | 1,399,533,570 | 17 | `8d9b6293166fdf1bd0fcd22221e6461aded59f46165520510425435afa4591ad` |
 
   应用包已做 banned 扫描：不含 `models/`、`data/`、`staging.env`、`manifest.json`、
   `OmniRepereNoHeap*`；模型包不含退役 Q8 权重与测试夹具。
