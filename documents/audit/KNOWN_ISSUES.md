@@ -116,6 +116,8 @@
 | KI-2026-11-26-01 | 查询侧 CLIP 文本塔契约断裂：staging `text_tower.onnx` 输出 `last_hidden_state`，代码读取 `text_embeds` → 每次查询 panic 且固定撞 2 s deadline | P0 | 已记录（未修改 production code；修复需改 `clip.rs` 支持外置 `text_dense` 或重导出烘焙图） |
 | KI-2026-11-30-01 | analysis-lane 持久化策略优先于 config seed：既有 data 目录上改 config 的 l2=false 不生效 | P2 | 已记录（待产品决策） |
 | KI-2026-11-30-02 | queryd 空闲常驻约 512–532 MiB：一次性装载后部分归还、无上行斜率（观察项） | P3 | 已记录（观察） |
+| KI-2026-12-01-01 | 视频抽帧注释声称 uniformly-sampled，实际取解码顺序前 8 个关键帧；长 GOP/片头黑场只覆盖开头 | P2 | 已记录（待修） |
+| KI-2026-12-01-02 | 视频相似判定复用文本 SIMHASH_HAMMING_MAX=6，未按视频标定；无序 best-pair 对黑场/片头易假阳性 | P2 | 已记录（待修） |
 
 ---
 
@@ -6256,3 +6258,87 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 - 不引入查询 p95 回归（对比本次 42–114 ms 基线）。
 
 **代码参考**：`personal-queryd` 启动装载路径（向量库/文本存储 open），待定位到具体模块后补充行号。
+
+---
+
+## KI-2026-12-01-01 — 视频抽帧注释声称均匀采样，实际按解码顺序取前 8 个关键帧（P2，待修）
+
+**发现**：2026-12-01，回答「视频关键帧抽取细节」时核对代码。
+
+**现象**：`crates/ps-media/src/frames.rs:2` 的模块注释写 `uniformly-sampled keyframes`，但 `crates/ps-media/src/pipeline.rs:283` 实际传入 ffmpeg `-skip_frame nokey -frames:v 8`，即按解码顺序取前 8 个关键帧，并非按时间轴均匀采样。`FrameJpeg.index` 也明确为 decode order, not pts（`frames.rs:32-33`）。
+
+**证据**：
+
+1. 注释与实现不一致：`crates/ps-media/src/frames.rs:2` vs `crates/ps-media/src/pipeline.rs:283`。
+2. ffmpeg 参数：`-skip_frame nokey`、`scale=w=512:h=-2:force_original_aspect_ratio=decrease`、`-frames:v 8`、`mjpeg -q:v 4`（`pipeline.rs:283-302`），输出流上限 `FRAMES_OUTPUT_CAP = 4 MiB`。
+3. 帧结构与注释：`frames.rs:32` `pub index: usize` + “Decode order (not pts): caller treats lanes as frame-agnostic.”
+4. 边界常量：`VIDEO_FRAMES_MAX=8`（`frames.rs:18`）、`PIPELINE_WALL=30 s`（`pipeline.rs:29`）、`PIPELINE_HARD_MAX=300 s`（`pipeline.rs:32`）、`PIPELINE_STALL=20 s`（`pipeline.rs:37`）。
+5. 使用方：`crates/ps-engine/src/indexer.rs:5677-5683` 直接对返回帧序做 phash 与 caption 门控，不读取时间戳。
+
+**根因**：v1 为压低解码成本选择了 keyframe-only 顺序抽取；注释沿用了“均匀采样”的表述，实现从未按 PTS 做 `fps=`/`select` 均匀 seek。
+
+**影响**：
+
+- 长 GOP（关键帧稀疏）视频只覆盖开头若干秒，中后段场景不进入 phash / caption，检索与相似判定均受影响；
+- 片头黑场或台标占满 8 帧时，相似判定与语义描述质量进一步下降；
+- 与 vLLM/Qwen 侧“全时长均匀 + 带 PTS”的行为不一致，跨工具对照产生口径差；
+- 修正需改变帧选择并扩展 tail 存储（PTS），属索引结构变更，必须重索引。
+
+**修复方向**：
+
+1. 按 PTS 均匀采样：已知总时长时用均匀 `-ss` seek，或用 `-vf fps=N` / `select='not(mod(n,k))'` 配合 `-vsync 0`；
+2. `FrameJpeg` 增加 `pts_ms: Option<u64>`（从 `showinfo`/`-progress` 解析），tail 版本递增并增列；
+3. 相似判定改为同区间容忍（±1 帧或容差 window）；
+4. 保留现有全部上限（8 帧、4 MiB、30 s/300 s/20 s），只替换采样策略。
+
+**验收要点**：
+
+- 30 min 与 2 h 样本的抽取时间戳覆盖 [0, duration]，间隔近似均匀；
+- 长 GOP 样本不再只命中片头；
+- 无 PTS 的容器降级为顺序抽取，并记录一次可观测日志；
+- tail 版本号递增，旧索引启动时明确提示需重索引；
+- 单测覆盖 1 帧 / 8 帧 / 超 8 帧 / 损坏容器 / 无 ffmpeg。
+
+**代码参考**：`crates/ps-media/src/frames.rs:2/18/32`、`crates/ps-media/src/pipeline.rs:29/32/37/283-302`、`crates/ps-engine/src/indexer.rs:5677-5683`。
+
+---
+
+## KI-2026-12-01-02 — 视频相似阈值未按视频标定，且无序 best-pair 对黑场/片头易假阳性（P2，待修）
+
+**发现**：2026-12-01，核对视频相似判定阈值与扫描范围。
+
+**现象**：`video_similar` 对探针与候选的 phash tail 做 8×8 最小 Hamming 距离，命中条件为 `best <= crate::text_fp::SIMHASH_HAMMING_MAX`（当前 6）。该常量是文本 SimHash 的阈值，未针对视频 phash 单独标定；配对也无时间轴约束。
+
+**证据**：
+
+1. 阈值定义：`crates/ps-engine/src/text_fp.rs:20` `SIMHASH_HAMMING_MAX: u32 = 6`。
+2. 判定：`crates/ps-engine/src/lib.rs:11189-11190` `if let Some(best) = best && best <= crate::text_fp::SIMHASH_HAMMING_MAX`。
+3. 无序 best-pair：`crates/ps-engine/src/lib.rs:11179-11188`，A 的任一帧可与 B 的任一帧配对。
+4. 扫描范围：`crates/ps-engine/src/lib.rs:11141` `video_similar()` 仅同 `root_id`、`IdentityScan` 线性扫描、凑满 `top_k` 提前退出。
+5. 帧上限：`crates/ps-engine/src/identity.rs:917` `VIDEO_PHASHES_MAX = 8`。
+6. caption 门控另用 `KEYFRAME_CAPTION_MIN_HAMMING=8`（`crates/ps-engine/src/indexer.rs:281`），与相似判定阈值不一致。
+
+**根因**：视频相似沿用文本近重复常量；best-pair 允许 A 的第 1 帧匹配 B 的第 8 帧；黑场、片头台标、纯色帧的 phash 彼此极近，造成跨内容假阳性。
+
+**影响**：
+
+- 不同视频因片头/黑场被判为相似，用户侧出现无关“相似版本”；
+- 视频没有 `photo_dupes` 那类后台两两任务，只能查询时按 root 扫描，跨磁盘同一视频不可见；
+- 阈值与 caption 门控（8）口径不一致，难以解释与调参。
+
+**修复方向**：
+
+1. 新增视频专用常量（如 `VIDEO_PHASH_HAMMING_MAX`），用分层样本标定（同源转码 / 裁剪 / 仅片头相同 / 无关内容），不以文本阈值代替；
+2. 配对改为时间轴对齐：要求 `|pts_a - pts_b| <= tolerance`，或按分位帧索引对齐；
+3. 参与匹配前过滤黑场/纯色帧（熵或方差阈值）；
+4. 评估跨 root 的全局视频相似任务，与 `photo_dupes` 的资源预算模型对齐。
+
+**验收要点**：
+
+- 标注集上同源视频召回不降、无关视频假阳性显著下降；
+- 黑白片头/片尾不单独构成相似证据；
+- 阈值与 caption 门控的关系有文档说明；
+- 若引入 PTS/tail 版本变化，明确重索引要求；
+- 性能：候选扫描保持有界（top_k、root 范围、deadline）。
+
+**代码参考**：`crates/ps-engine/src/text_fp.rs:20`、`crates/ps-engine/src/lib.rs:11141/11179-11190`、`crates/ps-engine/src/identity.rs:917`、`crates/ps-engine/src/indexer.rs:281`。
