@@ -13225,7 +13225,10 @@ namespace winrt::OmniRepere::implementation
             return;
         }
         implementation->overflowSelfTestTerm =
-            EnvironmentText(L"OMNIREPERE_GUI_OVERFLOWSELFTERM", L"中兴");
+            EnvironmentText(L"OMNIREPERE_GUI_OVERFLOWSELFTERM", L"");
+        if (implementation->overflowSelfTestTerm.empty()) {
+            return;
+        }
         implementation->overflowSelfTestStep = 0;
         implementation->overflowSelfTestSteps = static_cast<int>(polls) + 2;
         implementation->overflowSelfTestFired = false;
