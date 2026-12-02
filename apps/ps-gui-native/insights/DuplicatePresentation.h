@@ -108,12 +108,12 @@ namespace omni::insights::duplicates
     // wire samples plus whatever the expansion cache answered); the wire counts cover the members
     // that page cannot name yet.
     //
-    // The simhash plane counts exact text copies as neighbours, so `wireSimilar` already contains
-    // the exact copies whenever both planes have data.  Treating the two wire counts as disjoint
-    // would double-count them and print a total the backend never claimed.  The merged total is
-    // therefore the largest of the three, and the non-exact similar remainder is at most
-    // `wireSimilar - wireDuplicates`.  When the exact group is the larger set, no unknown similar
-    // member can be added from the wire alone.
+    // The two wire counts are disjoint by contract: `wireDuplicates` names additional exact copies
+    // and `wireSimilar` names near-duplicates, which the engine's similarity plane explicitly
+    // excludes from the exact groups (same content token never counts as similar).  One merged list
+    // therefore holds `wireDuplicates + wireSimilar` members below the parent; adding them is the
+    // census, not a double count.  `sampledMembers` can still exceed the wire when an expansion
+    // cache answered with more rows than the search reply carried, so the total is their maximum.
     struct MergedTotals
     {
         std::uint32_t members = 0;
@@ -124,14 +124,11 @@ namespace omni::insights::duplicates
         std::uint32_t sampledSimilar, std::uint32_t wireDuplicates,
         std::uint32_t wireSimilar) noexcept
     {
-        std::uint32_t members = sampledMembers;
-        members = members > wireDuplicates ? members : wireDuplicates;
-        members = members > wireSimilar ? members : wireSimilar;
-        std::uint32_t similar = sampledSimilar;
-        if (wireSimilar > wireDuplicates) {
-            const std::uint32_t nonExact = wireSimilar - wireDuplicates;
-            similar = similar > nonExact ? similar : nonExact;
-        }
+        constexpr std::uint32_t kMax = (std::numeric_limits<std::uint32_t>::max)();
+        const std::uint32_t wireMembers =
+            wireSimilar > kMax - wireDuplicates ? kMax : wireDuplicates + wireSimilar;
+        std::uint32_t members = sampledMembers > wireMembers ? sampledMembers : wireMembers;
+        std::uint32_t similar = sampledSimilar > wireSimilar ? sampledSimilar : wireSimilar;
         if (similar > members) {
             similar = members;
         }

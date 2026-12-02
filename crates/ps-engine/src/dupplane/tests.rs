@@ -93,6 +93,14 @@ fn hash_of(seed: u8) -> Hash {
     hash
 }
 
+/// Distinct content token per object, for tests that need N different files.
+fn token_of(object: u64) -> Hash {
+    let mut hash = [0u8; 32];
+    hash[..8].copy_from_slice(&object.to_le_bytes());
+    hash[8] = 0xA5;
+    hash
+}
+
 fn group_bytes(members: &[(u64, u64)], overflow: bool) -> Vec<u8> {
     ContentGroupRow {
         members: members.to_vec(),
@@ -280,17 +288,28 @@ fn snapshot_one_group() -> DupPlaneSnapshot {
         groups,
         metas,
         similar: HashMap::new(),
+        clusters: HashMap::new(),
     }
 }
 
 fn head(revision: u64, groups: u32, metas: u32, similar: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.push(VERSION);
+    // v2 header: tests that build a snapshot by hand exercise the stable
+    // similar-section layout; v3 only appends a trailing cluster section.
+    out.push(VERSION_V2);
     out.extend_from_slice(&revision.to_le_bytes());
     out.extend_from_slice(&groups.to_le_bytes());
     out.extend_from_slice(&metas.to_le_bytes());
     out.extend_from_slice(&similar.to_le_bytes());
+    out
+}
+
+/// v3 header plus an empty trailing cluster section.
+fn head_v3(revision: u64, groups: u32, metas: u32, similar: u32, clusters: u32) -> Vec<u8> {
+    let mut out = head(revision, groups, metas, similar);
+    out[MAGIC.len()] = VERSION;
+    out.extend_from_slice(&clusters.to_le_bytes());
     out
 }
 
@@ -393,7 +412,7 @@ fn empty_snapshot_encodes_and_decodes_to_empty_lookups() {
     assert!(empty.group(&hash_of(1)).is_none());
     assert!(empty.member_meta(0, 0).is_none());
     let bytes = empty.encode().expect("encode empty");
-    assert_eq!(bytes.len(), MAGIC.len() + 1 + 20);
+    assert_eq!(bytes.len(), MAGIC.len() + 1 + 24);
     let decoded = DupPlaneSnapshot::decode(&bytes).expect("decode empty");
     assert_eq!(decoded.group_count(), 0);
     assert_eq!(decoded.meta_count(), 0);
@@ -445,6 +464,22 @@ fn decode_rejects_bad_magic_and_unsupported_version() {
     bytes[MAGIC.len()] = VERSION + 1;
     let error = DupPlaneSnapshot::decode(&bytes).expect_err("version");
     assert!(error.contains("version"), "got {error}");
+}
+
+#[test]
+fn v3_snapshot_decodes_trailing_cluster_section() {
+    let bytes = head_v3(9, 0, 0, 0, 0);
+    let decoded = DupPlaneSnapshot::decode(&bytes).expect("decode");
+    assert_eq!(decoded.revision(), 9);
+    assert!(decoded.clusters.is_empty());
+
+    // A declared cluster count without its 16-byte entries is truncated.
+    let truncated = head_v3(9, 0, 0, 0, 1);
+    assert!(
+        DupPlaneSnapshot::decode(&truncated)
+            .expect_err("truncated clusters")
+            .contains("cluster count exceeds remaining")
+    );
 }
 
 #[test]
@@ -632,6 +667,7 @@ fn encode_rejects_structural_shapes_the_decoder_refuses() {
         groups,
         metas: HashMap::new(),
         similar: HashMap::new(),
+        clusters: HashMap::new(),
     };
     assert!(
         wide_snapshot
@@ -654,6 +690,7 @@ fn encode_rejects_structural_shapes_the_decoder_refuses() {
         groups: HashMap::new(),
         metas,
         similar: HashMap::new(),
+        clusters: HashMap::new(),
     };
     assert!(
         long_path
@@ -687,6 +724,7 @@ fn encode_refuses_to_size_a_snapshot_beyond_the_reader_cap() {
         groups: HashMap::new(),
         metas,
         similar: HashMap::new(),
+        clusters: HashMap::new(),
     };
     assert!(
         oversized
@@ -708,6 +746,7 @@ fn encode_rejects_counts_over_the_decoder_caps() {
         groups,
         metas: HashMap::new(),
         similar: HashMap::new(),
+        clusters: HashMap::new(),
     };
     assert!(
         too_many_groups
@@ -732,6 +771,7 @@ fn encode_rejects_counts_over_the_decoder_caps() {
         groups: HashMap::new(),
         metas,
         similar: HashMap::new(),
+        clusters: HashMap::new(),
     };
     assert!(
         too_many_metas
@@ -1093,17 +1133,22 @@ fn similar_plane_reports_a_scan_failure() {
 fn similar_plane_saturates_a_count_at_u16_max() {
     let mut similar = HashMap::new();
     similar.insert(7u64, u16::MAX);
-    bump_similar(&mut similar, 7);
+    bump_similar_by(&mut similar, 7, 1);
     assert_eq!(similar.get(&7), Some(&u16::MAX));
-    bump_similar(&mut similar, 8);
+    bump_similar_by(&mut similar, 8, 1);
     assert_eq!(similar.get(&8), Some(&1));
 }
 
 #[test]
 fn similar_pairs_reports_bucket_saturation() {
     // Every row shares band 0, so the band-0 bucket overflows its cap.
-    let mut rows: Vec<(u64, u64)> = (0..(SIMILAR_BUCKET_MAX as u64 + 1))
-        .map(|index| (index << 8, index))
+    let mut rows: Vec<SimRow> = (0..(SIMILAR_BUCKET_MAX as u64 + 1))
+        .map(|index| SimRow {
+            hash: index << 8,
+            root: 1,
+            object: index,
+            token: None,
+        })
         .collect();
     rows.sort_unstable();
     let (_similar, truncated) = similar_pairs(&rows, u64::MAX);
@@ -1112,11 +1157,31 @@ fn similar_pairs_reports_bucket_saturation() {
 
 #[test]
 fn similar_pairs_reports_pair_budget_exhaustion() {
-    let rows = [(0u64, 1u64), (1u64 << 8, 2u64)];
+    // Two single-member clusters that collide in band 0. The pass charges one
+    // visit per member of both clusters, i.e. two units for the pair.
+    let rows = [
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 1,
+            token: None,
+        },
+        SimRow {
+            hash: 1u64 << 8,
+            root: 1,
+            object: 2,
+            token: None,
+        },
+    ];
     let (similar, truncated) = similar_pairs(&rows, 0);
     assert!(truncated);
     assert!(similar.is_empty());
-    let (similar, truncated) = similar_pairs(&rows, 1);
+    let (_similar, truncated) = similar_pairs(&rows, 1);
+    assert!(
+        truncated,
+        "a pair costs both members, so one unit cannot pay"
+    );
+    let (similar, truncated) = similar_pairs(&rows, 2);
     assert!(
         !truncated,
         "an exactly paid budget must not report truncation"
@@ -1127,14 +1192,208 @@ fn similar_pairs_reports_pair_budget_exhaustion() {
 
 #[test]
 fn similar_pairs_keeps_the_earlier_pairs_when_the_budget_runs_out() {
-    // Three identical hashes: the first pair completes, the second attempt
-    // hits the exhausted budget and stops the pass.
-    let rows = [(0u64, 1u64), (0u64, 2u64), (0u64, 3u64)];
-    let (similar, truncated) = similar_pairs(&rows, 1);
+    // Three distinct hashes that all collide in band 0: the first pair
+    // completes, the second attempt hits the exhausted budget and stops.
+    let rows = [
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 1,
+            token: None,
+        },
+        SimRow {
+            hash: 1u64 << 8,
+            root: 1,
+            object: 2,
+            token: None,
+        },
+        SimRow {
+            hash: 2u64 << 8,
+            root: 1,
+            object: 3,
+            token: None,
+        },
+    ];
+    let (similar, truncated) = similar_pairs(&rows, 2);
     assert!(truncated);
     assert_eq!(similar.get(&1), Some(&1));
     assert_eq!(similar.get(&2), Some(&1));
     assert_eq!(similar.get(&3), None);
+}
+
+#[test]
+fn similar_pairs_never_counts_exact_copies_as_similar() {
+    // Same SimHash, same content token: the rows are one exact-copy group and
+    // therefore contribute nothing to the similar plane.
+    let token = Some(hash_of(7));
+    let rows = [
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 1,
+            token,
+        },
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 2,
+            token,
+        },
+    ];
+    let (similar, truncated) = similar_pairs(&rows, 0);
+    assert!(!truncated);
+    assert!(similar.is_empty());
+}
+
+#[test]
+fn similar_pairs_counts_distinct_content_at_the_same_hash() {
+    // Same SimHash but different content tokens: genuinely different files
+    // that happen to hash alike, so each is the other's neighbour.
+    let rows = [
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 1,
+            token: Some(hash_of(1)),
+        },
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 2,
+            token: Some(hash_of(2)),
+        },
+    ];
+    let (similar, truncated) = similar_pairs(&rows, 0);
+    assert!(!truncated);
+    assert_eq!(similar.get(&1), Some(&1));
+    assert_eq!(similar.get(&2), Some(&1));
+}
+
+#[test]
+fn similar_pairs_excludes_cross_hash_exact_copies() {
+    // Two hashes one bit apart but one shared content token: exact copies
+    // must not appear as similar even across different SimHash values.
+    let token = Some(hash_of(9));
+    let rows = [
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 1,
+            token,
+        },
+        SimRow {
+            hash: 1u64 << 8,
+            root: 1,
+            object: 2,
+            token,
+        },
+    ];
+    let (similar, truncated) = similar_pairs(&rows, 2);
+    assert!(!truncated);
+    assert!(similar.is_empty());
+}
+
+#[test]
+fn similar_pairs_keeps_a_huge_exact_cluster_out_of_the_band_buckets() {
+    // 3000 distinct content tokens under one SimHash used to overflow the
+    // 2048-entry band bucket and truncate the whole plane. Clusters cost one
+    // bucket slot and linear time instead.
+    let rows: Vec<SimRow> = (0..3_000u64)
+        .map(|object| SimRow {
+            hash: 0,
+            root: 1,
+            object,
+            token: Some(token_of(object)),
+        })
+        .collect();
+    let (similar, truncated) = similar_pairs(&rows, 0);
+    assert!(!truncated);
+    assert_eq!(similar.len(), 3_000);
+    assert_eq!(similar.get(&0), Some(&2_999));
+}
+
+#[test]
+fn similar_pairs_never_counts_cross_root_neighbours() {
+    // Two different files in two roots share a SimHash. `similar_to` never
+    // scans another root, so a cross-root neighbour must not enter the plane:
+    // otherwise the badge advertises an expansion that can never resolve.
+    let rows = [
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 1,
+            token: Some(hash_of(1)),
+        },
+        SimRow {
+            hash: 0,
+            root: 2,
+            object: 2,
+            token: Some(hash_of(2)),
+        },
+    ];
+    let (similar, truncated) = similar_pairs(&rows, u64::MAX);
+    assert!(!truncated);
+    assert!(similar.is_empty());
+}
+
+#[test]
+fn similar_pairs_never_counts_cross_root_exact_copies() {
+    // The same content token in two roots is one file stored twice. It is the
+    // duplicate plane's answer, never a similar neighbour on either side.
+    let token = Some(hash_of(3));
+    let rows = [
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 1,
+            token,
+        },
+        SimRow {
+            hash: 0,
+            root: 2,
+            object: 2,
+            token,
+        },
+    ];
+    let (similar, truncated) = similar_pairs(&rows, 0);
+    assert!(!truncated);
+    assert!(similar.is_empty());
+}
+
+#[test]
+fn similar_plane_keeps_clusters_root_local() {
+    // One root holds two distinct files at the same hash; a second root holds
+    // an exact copy of one of them. Only the same-root pair is a neighbour and
+    // only it may be folded into a cluster.
+    let rows = [
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 10,
+            token: Some(hash_of(1)),
+        },
+        SimRow {
+            hash: 0,
+            root: 1,
+            object: 11,
+            token: Some(hash_of(2)),
+        },
+        SimRow {
+            hash: 0,
+            root: 2,
+            object: 20,
+            token: Some(hash_of(2)),
+        },
+    ];
+    let plane = similar_plane(&rows, u64::MAX);
+    assert!(!plane.truncated);
+    assert_eq!(plane.similar.get(&10), Some(&1));
+    assert_eq!(plane.similar.get(&11), Some(&1));
+    assert_eq!(plane.similar.get(&20), None);
+    let left = plane.clusters.get(&10).copied();
+    assert!(left.is_some());
+    assert_eq!(left, plane.clusters.get(&11).copied());
+    assert_eq!(plane.clusters.get(&20), None);
 }
 
 #[test]

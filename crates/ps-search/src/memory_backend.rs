@@ -310,7 +310,6 @@ impl MemoryBackend {
                     && query_tokens.iter().all(|q| {
                         (substring_flank
                             && q.chars().count() >= MIN_NGRAM
-                            && q.chars().count() <= MAX_NGRAM
                             && text_lower.contains(q.as_str()))
                             || terms.iter().any(|t| t == q)
                     });
@@ -737,9 +736,7 @@ pub fn name_path_term_match_with_terms(
         false
     } else {
         tokens.iter().all(|token| {
-            (token.chars().count() >= MIN_NGRAM
-                && token.chars().count() <= MAX_NGRAM
-                && text_lower.contains(token.as_str()))
+            (token.chars().count() >= MIN_NGRAM && text_lower.contains(token.as_str()))
                 || terms.iter().any(|term| term == token)
         })
     }

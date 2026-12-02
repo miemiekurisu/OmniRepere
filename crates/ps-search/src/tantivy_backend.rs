@@ -997,11 +997,20 @@ fn field_clause(
                 // clause cannot match: its floor is MIN_NGRAM >= 2.
                 match single_cjk_substring_query(word_field, &tokens[0]) {
                     Some(regex) => Box::new(ConstScoreQuery::new(regex, 1.0)),
-                    None => Box::new(BooleanQuery::new(vec![
-                        (Occur::Should, term_query(word_field, &tokens[0])),
-                        (Occur::Should, term_query(ngram_field, &tokens[0])),
-                    ]
-                        as Vec<(Occur, Box<dyn Query>)>)),
+                    // A single alphanumeric run longer than MAX_NGRAM has no
+                    // ngram term (the dictionary stops at 8 chars) and is not
+                    // a word term of a longer name, so both exact clauses
+                    // miss it. One word-dictionary scan finds any substring
+                    // of a longer run without a reindex: typing
+                    // `EkuOMCAUw` must hit `EkuOMCAUwAAIsnp.jpg`.
+                    None => match long_substring_query(word_field, &tokens[0]) {
+                        Some(regex) => Box::new(ConstScoreQuery::new(regex, 1.0)),
+                        None => Box::new(BooleanQuery::new(vec![
+                            (Occur::Should, term_query(word_field, &tokens[0])),
+                            (Occur::Should, term_query(ngram_field, &tokens[0])),
+                        ]
+                            as Vec<(Occur, Box<dyn Query>)>)),
+                    },
                 }
             }
             LexicalField::SourceOcr
@@ -1029,11 +1038,18 @@ fn field_clause(
                         let token_query: Box<dyn Query> = if token.chars().count() < MIN_NGRAM {
                             term_query(word_field, token)
                         } else {
-                            Box::new(BooleanQuery::new(vec![
-                                (Occur::Should, term_query(word_field, token)),
-                                (Occur::Should, term_query(ngram_field, token)),
-                            ]
-                                as Vec<(Occur, Box<dyn Query>)>))
+                            // Same >MAX_NGRAM rule as the single-token arm:
+                            // without the word-dictionary scan an AND query
+                            // whose token is longer than 8 chars can never be
+                            // satisfied, so it would silently drop the row.
+                            match long_substring_query(word_field, token) {
+                                Some(regex) => Box::new(ConstScoreQuery::new(regex, 1.0)),
+                                None => Box::new(BooleanQuery::new(vec![
+                                    (Occur::Should, term_query(word_field, token)),
+                                    (Occur::Should, term_query(ngram_field, token)),
+                                ]
+                                    as Vec<(Occur, Box<dyn Query>)>)),
+                            }
                         };
                         clauses.push((Occur::Must, token_query));
                     }
@@ -4478,6 +4494,57 @@ mod fold_tokenizer_tests {
         let miss = backend
             .search(&LexicalRequest {
                 query: "一二三四五六七八一".into(),
+                top_k: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(miss.hits.is_empty(), "invented a hit: {miss:?}");
+    }
+
+    /// ASCII counterpart of the CJK boundary test: the reported UAT case was
+    /// `EkuOMCAU` (8 chars, still an ngram term) hitting
+    /// `EKuOMCAUwAAIsnp.jpg` while `EkuOMCAUw` (9 chars, above the ngram
+    /// dictionary) returned nothing. The 16-char full stem must hit too.
+    #[test]
+    fn long_ascii_name_and_path_substrings_hit_the_real_index() {
+        let backend = TantivyBackend::open(&scratch("long-ascii")).unwrap();
+        let name = "EKuOMCAUwAAIsnp.jpg";
+        let path = "W:/downloads/complete/other/EKuOMCAUwAAIsnp.jpg";
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(LexicalField::Name, name.into());
+        fields.insert(LexicalField::Path, path.into());
+        fields.insert(LexicalField::Extension, "jpg".into());
+        backend
+            .apply_batch(&[IndexOp::Upsert(SearchDoc {
+                object_id: ObjectId(9_001),
+                parent_object_id: None,
+                fields,
+            })])
+            .unwrap();
+
+        for needle in ["EkuOMCAU", "EkuOMCAUw", "EkuOMCAUwAAIsnp"] {
+            let hits = backend
+                .search(&LexicalRequest {
+                    query: needle.into(),
+                    top_k: 5,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(hits.hits.len(), 1, "missed {needle}: {hits:?}");
+            let matched = &hits.hits[0].matched;
+            assert!(
+                matched.contains(&LexicalField::Name),
+                "{needle} did not report Name: {matched:?}"
+            );
+            assert!(
+                matched.contains(&LexicalField::Path),
+                "{needle} did not report Path: {matched:?}"
+            );
+        }
+
+        let miss = backend
+            .search(&LexicalRequest {
+                query: "EkuOMCAUx".into(),
                 top_k: 5,
                 ..Default::default()
             })

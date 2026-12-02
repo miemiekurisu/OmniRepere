@@ -36,11 +36,15 @@ pub const DUP_MIRROR_DIR: &str = "dup-plane";
 pub const DUP_MIRROR_CURRENT: &str = "current.json";
 /// Snapshot file magic (`PSDUP1`).
 const MAGIC: &[u8; 6] = b"PSDUP1";
-/// Current snapshot layout. v2 appends the bounded simhash-neighbour section
-/// (`SearchHit.similar`, A3); v1 snapshots still decode with that section
-/// empty, so an index published by an older build keeps working until the
-/// next publication rewrites it.
-const VERSION: u8 = 2;
+/// Current snapshot layout. v2 appended the bounded simhash-neighbour section
+/// (`SearchHit.similar`, A3); v3 appends the near-duplicate cluster section
+/// that maps every object with a similar neighbour to its cluster
+/// representative, so the fold can merge similar-only rows into one first
+/// screen row. Older versions still decode with the missing sections empty,
+/// so an index published by an older build keeps working until the next
+/// publication rewrites it.
+const VERSION: u8 = 3;
+const VERSION_V2: u8 = 2;
 const VERSION_LEGACY: u8 = 1;
 /// Largest snapshot the query mirror will read into memory.
 pub const MAX_MIRROR_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -63,6 +67,8 @@ const GROUP_ENTRY_OVERHEAD: usize = 32 + 1 + 1;
 const META_ENTRY_OVERHEAD: usize = 8 + 8 + 8 + 2;
 /// Fixed bytes of one encoded similar entry (object + count).
 const SIMILAR_ENTRY_OVERHEAD: usize = 8 + 2;
+/// Fixed bytes of one encoded cluster entry (object + representative).
+const CLUSTER_ENTRY_OVERHEAD: usize = 8 + 8;
 /// 8 disjoint 8-bit bands cover every bit of the 64-bit SimHash, so two hashes
 /// at Hamming distance <= 7 are guaranteed to share at least one band. The
 /// near-duplicate gate is 6 (`text_fp::SIMHASH_HAMMING_MAX`), well inside that
@@ -139,6 +145,11 @@ pub struct DupPlaneSnapshot {
     /// A3: object -> count of near-duplicate rows (SimHash Hamming distance
     /// within `text_fp::SIMHASH_HAMMING_MAX`), saturated at `u16::MAX`.
     similar: HashMap<u64, u16>,
+    /// A3/v3: object -> representative object of its near-duplicate cluster.
+    /// Only objects with at least one similar neighbour are present. The
+    /// representative is the smallest object id in the cluster, so the fold
+    /// can merge similar-only rows deterministically.
+    clusters: HashMap<u64, u64>,
 }
 
 impl DupPlaneSnapshot {
@@ -183,6 +194,18 @@ impl DupPlaneSnapshot {
     #[must_use]
     pub fn similar_count(&self) -> usize {
         self.similar.len()
+    }
+
+    /// Representative object of `object_id`'s near-duplicate cluster, `None`
+    /// when the object has no known similar neighbour.
+    #[must_use]
+    pub fn similar_cluster(&self, object_id: u64) -> Option<u64> {
+        self.clusters.get(&object_id).copied()
+    }
+
+    #[must_use]
+    pub fn cluster_count(&self) -> usize {
+        self.clusters.len()
     }
 
     /// Encodes the snapshot into the on-disk wire form. Count fields are u32
@@ -247,12 +270,26 @@ impl DupPlaneSnapshot {
             .len()
             .checked_mul(SIMILAR_ENTRY_OVERHEAD)
             .ok_or("dup plane similar byte size overflow")?;
+        let cluster_count = u32::try_from(self.clusters.len())
+            .map_err(|_| "dup plane cluster count over u32".to_owned())?;
+        if self.clusters.len() > MAX_MIRROR_SIMILAR {
+            return Err(format!(
+                "dup plane cluster count {} over cap",
+                self.clusters.len()
+            ));
+        }
+        let cluster_bytes = self
+            .clusters
+            .len()
+            .checked_mul(CLUSTER_ENTRY_OVERHEAD)
+            .ok_or("dup plane cluster byte size overflow")?;
         let total = MAGIC
             .len()
-            .checked_add(1 + 8 + 8 + 4)
+            .checked_add(1 + 8 + 12 + 4)
             .and_then(|base| base.checked_add(group_bytes))
             .and_then(|base| base.checked_add(meta_bytes))
             .and_then(|base| base.checked_add(similar_bytes))
+            .and_then(|base| base.checked_add(cluster_bytes))
             .ok_or("dup plane snapshot size overflow")?;
         if total > MAX_MIRROR_FILE_BYTES as usize {
             return Err(format!(
@@ -291,6 +328,11 @@ impl DupPlaneSnapshot {
             out.extend_from_slice(&object.to_le_bytes());
             out.extend_from_slice(&count.to_le_bytes());
         }
+        out.extend_from_slice(&cluster_count.to_le_bytes());
+        for (object, representative) in &self.clusters {
+            out.extend_from_slice(&object.to_le_bytes());
+            out.extend_from_slice(&representative.to_le_bytes());
+        }
         Ok(out)
     }
 }
@@ -306,12 +348,12 @@ impl DupPlaneSnapshot {
             return Err("dup plane snapshot magic mismatch".to_owned());
         }
         let version = prefix[MAGIC.len()];
-        if version != VERSION && version != VERSION_LEGACY {
+        if version != VERSION && version != VERSION_V2 && version != VERSION_LEGACY {
             return Err(format!("dup plane snapshot version {version} unsupported"));
         }
         // v2 appends a similar-count field after the meta count; v1 stops at
         // the meta count, so both layouts share the same 23-byte prefix.
-        let head_len = MAGIC.len() + 1 + 8 + if version == VERSION { 12 } else { 8 };
+        let head_len = MAGIC.len() + 1 + 8 + if version >= VERSION_V2 { 12 } else { 8 };
         let head = bytes
             .get(..head_len)
             .ok_or_else(|| "dup plane snapshot truncated".to_owned())?;
@@ -320,7 +362,7 @@ impl DupPlaneSnapshot {
             .map_err(|_| "dup plane group count over usize".to_owned())?;
         let meta_count = usize::try_from(le_u32(head, MAGIC.len() + 13, "meta count")?)
             .map_err(|_| "dup plane meta count over usize".to_owned())?;
-        let similar_count = if version == VERSION {
+        let similar_count = if version >= VERSION_V2 {
             usize::try_from(le_u32(head, MAGIC.len() + 17, "similar count")?)
                 .map_err(|_| "dup plane similar count over usize".to_owned())?
         } else {
@@ -416,6 +458,35 @@ impl DupPlaneSnapshot {
             let count = u16::from_le_bytes([chunk[8], chunk[9]]);
             similar.insert(object, count);
         }
+        // v3 appends one cluster section after the similar entries: a u32
+        // entry count followed by fixed-size (object, representative) pairs.
+        // v1/v2 snapshots carry no cluster map and decode to an empty one.
+        let mut clusters: HashMap<u64, u64> = HashMap::new();
+        if version >= VERSION {
+            let count_bytes = cursor.take(4).ok_or("dup plane cluster count truncated")?;
+            let cluster_count = usize::try_from(u32::from_le_bytes([
+                count_bytes[0],
+                count_bytes[1],
+                count_bytes[2],
+                count_bytes[3],
+            ]))
+            .map_err(|_| "dup plane cluster count over usize".to_owned())?;
+            if cluster_count > MAX_MIRROR_SIMILAR {
+                return Err(format!("dup plane cluster count {cluster_count} over cap"));
+            }
+            if cluster_count > cursor.remaining() / CLUSTER_ENTRY_OVERHEAD {
+                return Err("dup plane cluster count exceeds remaining bytes".to_owned());
+            }
+            clusters = HashMap::with_capacity(cluster_count);
+            for _ in 0..cluster_count {
+                let chunk = cursor
+                    .take(CLUSTER_ENTRY_OVERHEAD)
+                    .ok_or("dup plane cluster truncated")?;
+                let object = le_u64(chunk, 0, "cluster object")?;
+                let representative = le_u64(chunk, 8, "cluster representative")?;
+                clusters.insert(object, representative);
+            }
+        }
         if cursor.remaining() != 0 {
             return Err("dup plane snapshot has trailing bytes".to_owned());
         }
@@ -425,6 +496,7 @@ impl DupPlaneSnapshot {
             groups,
             metas,
             similar,
+            clusters,
         })
     }
 }
@@ -483,6 +555,8 @@ pub struct PublishReport {
     pub metas: usize,
     /// A3: objects that carry a near-duplicate count in the snapshot.
     pub similar: usize,
+    /// v3: objects that carry a fold cluster representative.
+    pub clusters: usize,
     /// A3: a bound (row cap, member cap, bucket cap, pair budget) clipped the
     /// neighbour pass, so some rows carry no count for this revision.
     pub similar_truncated: bool,
@@ -608,13 +682,16 @@ pub fn publish_bounded(
             pointers.insert(*object, *token);
         }
     }
-    let (similar, similar_truncated) = build_similar_plane(store, chunk_rows, row_cap)?;
+    let similar_scan = build_similar_scan(store, chunk_rows, row_cap)?;
+    let similar = similar_scan.similar;
+    let similar_truncated = similar_scan.truncated;
     let snapshot = DupPlaneSnapshot {
         revision,
         pointers,
         groups,
         metas,
         similar,
+        clusters: similar_scan.clusters,
     };
     // `encode` already refused anything over `MAX_MIRROR_FILE_BYTES` (and did
     // so before allocating), so publication either writes a readable snapshot
@@ -627,11 +704,12 @@ pub fn publish_bounded(
     let file = dir.join(&name);
     write_atomic(&file, &bytes)?;
     let current = format!(
-        "{{\"revision\":{revision},\"file\":\"{name}\",\"bytes\":{},\"groups\":{},\"metas\":{},\"similar\":{},\"similar_truncated\":{}}}\n",
+        "{{\"revision\":{revision},\"file\":\"{name}\",\"bytes\":{},\"groups\":{},\"metas\":{},\"similar\":{},\"clusters\":{},\"similar_truncated\":{}}}\n",
         bytes.len(),
         snapshot.group_count(),
         snapshot.meta_count(),
         snapshot.similar_count(),
+        snapshot.cluster_count(),
         similar_truncated
     );
     write_atomic(&dir.join(DUP_MIRROR_CURRENT), current.as_bytes())?;
@@ -643,6 +721,7 @@ pub fn publish_bounded(
         groups: snapshot.group_count(),
         metas: snapshot.meta_count(),
         similar: snapshot.similar_count(),
+        clusters: snapshot.cluster_count(),
         similar_truncated,
         bytes: bytes.len() as u64,
         scan_truncated,
@@ -653,23 +732,43 @@ pub fn publish_bounded(
 /// Builds the bounded SimHash-neighbour plane behind `SearchHit.similar` (A3).
 ///
 /// The pass is deliberately cheap and finite: it scans the identity plane for
-/// rows that carry a SimHash, then only compares pairs that collide in at least
+/// rows that carry a SimHash and keeps each row's content token so exact
+/// copies are never also counted as similar, then only compares pairs that
+/// collide in at least
 /// one of eight 8-bit bands (an LSH guarantee that cannot miss a pair at
 /// Hamming distance `<= 7`, i.e. everything inside `SIMHASH_HAMMING_MAX`). Every
 /// bound (row cap, member cap, per-bucket cap, pair budget) reports through the
 /// returned `truncated` flag instead of silently biasing a later prefix, and
 /// all iteration runs over sorted structures so a budget-limited run is
 /// reproducible across machines.
+#[cfg(test)]
 fn build_similar_plane(
     store: &dyn EngineStateStore,
     chunk_rows: usize,
     row_cap: usize,
 ) -> Result<(HashMap<u64, u16>, bool), String> {
+    let scan = build_similar_scan(store, chunk_rows, row_cap)?;
+    Ok((scan.similar, scan.truncated))
+}
+
+/// Everything one similarity scan produces: the per-object neighbour counts,
+/// the object -> cluster-representative map and the truncation flag.
+struct SimilarScan {
+    similar: HashMap<u64, u16>,
+    clusters: HashMap<u64, u64>,
+    truncated: bool,
+}
+
+fn build_similar_scan(
+    store: &dyn EngineStateStore,
+    chunk_rows: usize,
+    row_cap: usize,
+) -> Result<SimilarScan, String> {
     let chunk_rows = chunk_rows.clamp(1, PUBLISH_SCAN_CHUNK_ROWS);
     let row_cap = row_cap.clamp(1, PUBLISH_SCAN_ROW_CAP);
     let (start, end) = identity::identity_scan_bounds();
-    // `(sim_hash, object)` pairs, sorted before the LSH pass.
-    let mut rows: Vec<(u64, u64)> = Vec::new();
+    // `(sim_hash, object, content token)` rows, sorted before the LSH pass.
+    let mut rows: Vec<SimRow> = Vec::new();
     let mut truncated = false;
     let mut cursor_key: Vec<u8> = start;
     let mut scanned: usize = 0;
@@ -683,7 +782,7 @@ fn build_similar_plane(
         let mut last: Vec<u8> = Vec::new();
         for (key, value) in &page {
             last.clone_from(key);
-            let Some((_root, object)) = identity::identity_key_parts(key) else {
+            let Some((root, object)) = identity::identity_key_parts(key) else {
                 continue;
             };
             // A row that fails to decode is not evidence of anything: skipping
@@ -698,7 +797,15 @@ fn build_similar_plane(
                 truncated = true;
                 break;
             }
-            rows.push((hash, object));
+            // The content token (full digest or head/tail sample) is the
+            // authoritative exact-copy key: two rows with the same token are
+            // the same file and must never also be counted as "similar".
+            rows.push(SimRow {
+                hash,
+                root,
+                object,
+                token: record.dedupe_token(),
+            });
         }
         scanned = scanned.saturating_add(page.len());
         if truncated || scanned >= row_cap {
@@ -719,29 +826,145 @@ fn build_similar_plane(
     }
 
     if rows.is_empty() {
-        return Ok((HashMap::new(), truncated));
+        return Ok(SimilarScan {
+            similar: HashMap::new(),
+            clusters: HashMap::new(),
+            truncated,
+        });
     }
     rows.sort_unstable();
     rows.dedup();
 
-    let (similar, pairs_truncated) = similar_pairs(&rows, SIMILAR_PAIR_BUDGET);
-    Ok((similar, truncated || pairs_truncated))
+    let plane = similar_plane(&rows, SIMILAR_PAIR_BUDGET);
+    Ok(SimilarScan {
+        truncated: truncated || plane.truncated,
+        similar: plane.similar,
+        clusters: plane.clusters,
+    })
 }
 
-/// LSH probe over sorted, de-duplicated `(sim_hash, object)` rows.
+/// One identity row as the similarity pass needs it: the owning root, the
+/// 64-bit SimHash, the object id and the content token that proves exact
+/// sameness.
 ///
-/// Returns the per-object neighbour counts plus whether any bound (per-band
-/// bucket cap or total pair budget) stopped the pass early. `rows` must be
-/// sorted and de-duplicated: the caller guarantees a deterministic iteration
-/// order so a budget-limited run is reproducible.
-fn similar_pairs(rows: &[(u64, u64)], pair_budget: u64) -> (HashMap<u64, u16>, bool) {
+/// The root is part of the identity because `similar_to` only answers from the
+/// owning root. Counting neighbours across roots would publish a badge that
+/// the expansion can never resolve, so the plane stays root-local.
+///
+/// Field order keeps runs of `(hash, root)` contiguous: sorting by hash first
+/// then root means one scan split suffices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SimRow {
+    hash: u64,
+    root: u64,
+    object: u64,
+    token: Option<Hash>,
+}
+
+/// One maximal run of [`SimRow`]s sharing one SimHash value.
+///
+/// Exact copies always share a SimHash, so a run holds every exact copy of its
+/// hash plus any genuinely near-duplicate rows. Keeping runs whole lets the
+/// counting below subtract whole content groups in `O(m)` instead of
+/// `O(m^2)`, and keeps one huge copy cluster from filling an LSH band bucket
+/// and starving unrelated near-duplicates out of the plane.
+struct HashCluster {
+    hash: u64,
+    /// Owning root. Neighbours are only ever counted inside one root,
+    /// matching the expansion path (`similar_to`) exactly.
+    root: u64,
+    /// Members in object order, each with its content token.
+    members: Vec<(u64, Option<Hash>)>,
+    /// Content token -> member count inside this cluster. A member without a
+    /// token is a content group of one and never shares a token.
+    groups: HashMap<Hash, usize>,
+}
+
+/// Splits sorted, de-duplicated [`SimRow`]s into maximal runs of one hash.
+fn hash_clusters(rows: &[SimRow]) -> Vec<HashCluster> {
+    let mut clusters: Vec<HashCluster> = Vec::new();
+    let mut start = 0usize;
+    while start < rows.len() {
+        let hash = rows[start].hash;
+        let root = rows[start].root;
+        let mut end = start + 1;
+        while end < rows.len() && rows[end].hash == hash && rows[end].root == root {
+            end += 1;
+        }
+        let mut groups: HashMap<Hash, usize> = HashMap::new();
+        let mut members: Vec<(u64, Option<Hash>)> = Vec::with_capacity(end - start);
+        for row in &rows[start..end] {
+            members.push((row.object, row.token));
+            if let Some(token) = row.token {
+                let slot = groups.entry(token).or_insert(0);
+                *slot = slot.saturating_add(1);
+            }
+        }
+        clusters.push(HashCluster {
+            hash,
+            root,
+            members,
+            groups,
+        });
+        start = end;
+    }
+    clusters
+}
+
+/// LSH probe over sorted, de-duplicated [`SimRow`]s.
+///
+/// Returns the per-object neighbour counts plus whether any bound (member cap,
+/// per-band bucket cap or total pair budget) stopped the pass early. Input
+/// order is fixed by the caller so a budget-limited run is reproducible.
+///
+/// Rows at the same SimHash are counted as whole clusters. Within one cluster
+/// every member is a distance-0 neighbour of every member of the *other*
+/// content groups, so one `O(m)` pass adds `m - own_group` to each member.
+/// Exact copies therefore never enter the similar plane, and a cluster of any
+/// size costs linear time and no band bucket.
+fn similar_plane(rows: &[SimRow], pair_budget: u64) -> SimilarPlane {
     let mut truncated = false;
     let mut similar: HashMap<u64, u16> = HashMap::new();
+    let clusters = hash_clusters(rows);
+
+    // Union-find over object ids. Members of one SimHash run form one
+    // component (they are distance-0 neighbours unless they are exact copies),
+    // and every accepted cross-hash pair unions the two components. The fold
+    // then merges all rows of one component into a single parent row.
+    let mut unions = UnionFind::new();
+    for cluster in &clusters {
+        if let Some(&(first, _)) = cluster.members.first() {
+            unions.add(first);
+            for &(object, _) in &cluster.members[1..] {
+                unions.add(object);
+                unions.union(first, object);
+            }
+        }
+    }
+
+    for cluster in &clusters {
+        let count = cluster.members.len();
+        for &(object, token) in &cluster.members {
+            // `unwrap_or(1)` covers both "no content evidence" and the
+            // impossible "token missing from its own run": both mean the
+            // object is alone in its group.
+            let same_group = token
+                .and_then(|token| cluster.groups.get(&token).copied())
+                .unwrap_or(1);
+            let neighbours = count.saturating_sub(same_group);
+            if neighbours > 0 {
+                bump_similar_by(&mut similar, object, neighbours);
+            }
+        }
+    }
+
+    // One bucket entry per cluster, not per row: an exact-copy cluster has a
+    // single representative no matter how many copies it holds.
     let mut buckets: Vec<std::collections::BTreeMap<u8, Vec<usize>>> =
         vec![std::collections::BTreeMap::new(); SIMILAR_BAND_COUNT as usize];
-    for (index, &(hash, _)) in rows.iter().enumerate() {
+    for (index, cluster) in clusters.iter().enumerate() {
         for band in 0..SIMILAR_BAND_COUNT {
-            let key = ((hash >> (band * SIMILAR_BAND_BITS)) & 0xFF) as u8;
+            let key = ((cluster.hash >> (band * SIMILAR_BAND_BITS)) & 0xFF) as u8;
             let list = buckets[band as usize].entry(key).or_default();
             if list.len() >= SIMILAR_BUCKET_MAX {
                 truncated = true;
@@ -752,13 +975,19 @@ fn similar_pairs(rows: &[(u64, u64)], pair_budget: u64) -> (HashMap<u64, u16>, b
     }
 
     let mut budget = pair_budget;
-    for (band, bucket) in buckets.iter().enumerate() {
+    'bands: for (band, bucket) in buckets.iter().enumerate() {
         for list in bucket.values() {
             for left in 0..list.len() {
                 for right in (left + 1)..list.len() {
-                    let (hash_a, object_a) = rows[list[left]];
-                    let (hash_b, object_b) = rows[list[right]];
-                    if object_a == object_b {
+                    let a = &clusters[list[left]];
+                    let b = &clusters[list[right]];
+                    // A cluster is one `(root, hash)` run, so the same hash
+                    // from two roots lands in one bucket as two clusters.
+                    // Neither same-hash pairs (distance-0 rows must be proven
+                    // by `similar_to`, which excludes exact tokens) nor
+                    // cross-root pairs (the expansion never scans another
+                    // root) may enter the plane.
+                    if a.hash == b.hash || a.root != b.root {
                         continue;
                     }
                     // A pair that shares bytes in several bands is counted once:
@@ -766,7 +995,7 @@ fn similar_pairs(rows: &[(u64, u64)], pair_budget: u64) -> (HashMap<u64, u16>, b
                     let mut owned = true;
                     for earlier in 0..band {
                         let shift = (earlier as u32) * SIMILAR_BAND_BITS;
-                        if ((hash_a >> shift) & 0xFF) == ((hash_b >> shift) & 0xFF) {
+                        if ((a.hash >> shift) & 0xFF) == ((b.hash >> shift) & 0xFF) {
                             owned = false;
                             break;
                         }
@@ -774,33 +1003,154 @@ fn similar_pairs(rows: &[(u64, u64)], pair_budget: u64) -> (HashMap<u64, u16>, b
                     if !owned {
                         continue;
                     }
-                    // Only an evaluated pair spends the budget: a pair that
-                    // shares bytes in several bands is visited once per band but
-                    // must not drain the budget before it is actually checked.
-                    if budget == 0 {
-                        truncated = true;
-                        return (similar, truncated);
-                    }
-                    budget -= 1;
-                    let distance = text_fp::SimHash(Some(hash_a))
-                        .hamming(text_fp::SimHash(Some(hash_b)))
+                    let distance = text_fp::SimHash(Some(a.hash))
+                        .hamming(text_fp::SimHash(Some(b.hash)))
                         .unwrap_or(u32::MAX);
                     if distance > text_fp::SIMHASH_HAMMING_MAX {
                         continue;
                     }
-                    bump_similar(&mut similar, object_a);
-                    bump_similar(&mut similar, object_b);
+                    // Every member of both runs is visited once to add its
+                    // cross-run neighbours, so that is what the budget
+                    // accounts for. A pair outside the gate touches nothing.
+                    let cost = (a.members.len() as u64).saturating_add(b.members.len() as u64);
+                    if budget < cost {
+                        truncated = true;
+                        break 'bands;
+                    }
+                    budget -= cost;
+                    count_cross_neighbours(a, b, &mut similar);
+                    count_cross_neighbours(b, a, &mut similar);
+                    if let (Some(&(a_object, _)), Some(&(b_object, _))) =
+                        (a.members.first(), b.members.first())
+                    {
+                        unions.union(a_object, b_object);
+                    }
                 }
             }
         }
     }
-    (similar, truncated)
+    let cluster_map = unions.active_clusters(&similar);
+    SimilarPlane {
+        similar,
+        clusters: cluster_map,
+        truncated,
+    }
 }
 
-/// Adds one near-duplicate to `object`'s count, saturating at `u16::MAX`.
-fn bump_similar(similar: &mut HashMap<u64, u16>, object_id: u64) {
+/// Count-only view of [`similar_plane`] retained for the existing tests and
+/// callers that do not need the fold clusters.
+#[cfg(test)]
+fn similar_pairs(rows: &[SimRow], pair_budget: u64) -> (HashMap<u64, u16>, bool) {
+    let plane = similar_plane(rows, pair_budget);
+    (plane.similar, plane.truncated)
+}
+
+/// Result of the neighbour pass, including the fold cluster map.
+struct SimilarPlane {
+    similar: HashMap<u64, u16>,
+    clusters: HashMap<u64, u64>,
+    truncated: bool,
+}
+
+/// Minimal union-find keyed by object id; the representative is always the
+/// smallest object id in the component, which keeps the published map
+/// deterministic across runs.
+struct UnionFind {
+    parent: HashMap<u64, u64>,
+}
+
+impl UnionFind {
+    fn new() -> Self {
+        Self {
+            parent: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, object: u64) {
+        self.parent.entry(object).or_insert(object);
+    }
+
+    fn find(&mut self, object: u64) -> u64 {
+        let mut root = object;
+        while let Some(&parent) = self.parent.get(&root) {
+            if parent == root {
+                break;
+            }
+            root = parent;
+        }
+        let mut current = object;
+        while let Some(&parent) = self.parent.get(&current) {
+            if parent == root {
+                break;
+            }
+            self.parent.insert(current, root);
+            current = parent;
+        }
+        root
+    }
+
+    fn union(&mut self, left: u64, right: u64) {
+        let left_root = self.find(left);
+        let right_root = self.find(right);
+        if left_root == right_root {
+            return;
+        }
+        let (low, high) = if left_root < right_root {
+            (left_root, right_root)
+        } else {
+            (right_root, left_root)
+        };
+        self.parent.insert(high, low);
+    }
+
+    /// Publishes a representative only for members of a multi-object component
+    /// that also carries at least one similar neighbour. Exact-only components
+    /// are already folded by content token and need no cluster entry.
+    fn active_clusters(&mut self, similar: &HashMap<u64, u16>) -> HashMap<u64, u64> {
+        let objects: Vec<u64> = self.parent.keys().copied().collect();
+        let mut sizes: HashMap<u64, usize> = HashMap::new();
+        for &object in &objects {
+            let root = self.find(object);
+            let slot = sizes.entry(root).or_insert(0);
+            *slot = slot.saturating_add(1);
+        }
+        let mut active: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for &object in similar.keys() {
+            if self.parent.contains_key(&object) {
+                active.insert(self.find(object));
+            }
+        }
+        let mut clusters = HashMap::new();
+        for &object in &objects {
+            let root = self.find(object);
+            if sizes.get(&root).copied().unwrap_or(0) > 1 && active.contains(&root) {
+                clusters.insert(object, root);
+            }
+        }
+        clusters
+    }
+}
+
+/// Adds, for every member of `from`, the number of `to` members that are not
+/// an exact copy of it (same content token).
+fn count_cross_neighbours(from: &HashCluster, to: &HashCluster, similar: &mut HashMap<u64, u16>) {
+    let count = to.members.len();
+    for &(object, token) in &from.members {
+        let excluded = token
+            .and_then(|token| to.groups.get(&token).copied())
+            .unwrap_or(0);
+        let neighbours = count.saturating_sub(excluded);
+        if neighbours > 0 {
+            bump_similar_by(similar, object, neighbours);
+        }
+    }
+}
+
+/// Adds `count` near-duplicates to `object`'s count, saturating at `u16::MAX`.
+fn bump_similar_by(similar: &mut HashMap<u64, u16>, object_id: u64, count: usize) {
+    let step = u16::try_from(count).unwrap_or(u16::MAX);
     let slot = similar.entry(object_id).or_insert(0);
-    *slot = slot.saturating_add(1);
+    *slot = slot.saturating_add(step);
 }
 
 /// Writes `bytes` durably to a temp file next to `target`, then renames it onto
@@ -1179,6 +1529,18 @@ impl DupView<'_> {
         match self {
             Self::State(_) => None,
             Self::Mirror(snapshot) => snapshot.similar(object_id),
+        }
+    }
+
+    /// v3: representative object of `object_id`'s similar cluster.
+    ///
+    /// Like [`DupView::similar`], only the mirror carries the neighbour plane;
+    /// the ingest-side state view has no cluster and returns `None`.
+    #[must_use]
+    pub fn similar_cluster(&self, object_id: u64) -> Option<u64> {
+        match self {
+            Self::State(_) => None,
+            Self::Mirror(snapshot) => snapshot.similar_cluster(object_id),
         }
     }
 }

@@ -10810,6 +10810,45 @@ impl Engine {
             selected.push(annotated);
         }
 
+        // v3 merge: rows that belong to one near-duplicate cluster become one
+        // parent row. Exact folds above already collapsed identical content;
+        // this second pass joins the distinct-content rows that the published
+        // cluster map says are similar, so the first screen never shows two
+        // rows the user perceives as the same result. Folders never merge and
+        // the highest-scoring row keeps its original position.
+        if !selected.is_empty() {
+            let mut merged: Vec<Option<SearchHit>> = selected.into_iter().map(Some).collect();
+            let mut cluster_slots: HashMap<u64, usize> = HashMap::new();
+            for index in 0..merged.len() {
+                let Some(hit) = merged[index].as_ref() else {
+                    continue;
+                };
+                if hit.kind == "folder" {
+                    continue;
+                }
+                let object_id = hit.object_id;
+                let score = hit.score;
+                let Some(representative) = view.similar_cluster(object_id) else {
+                    continue;
+                };
+                match cluster_slots.get(&representative).copied() {
+                    Some(slot) => {
+                        let keep_existing = merged[slot]
+                            .as_ref()
+                            .is_some_and(|existing| score.total_cmp(&existing.score).is_gt());
+                        if keep_existing {
+                            merged[slot] = merged[index].take();
+                        }
+                        merged[index] = None;
+                    }
+                    None => {
+                        cluster_slots.insert(representative, index);
+                    }
+                }
+            }
+            selected = merged.into_iter().flatten().collect();
+        }
+
         selected.sort_by(folder_first_order);
         selected.truncate(requested);
         for hit in selected.iter_mut() {
@@ -11442,18 +11481,27 @@ impl Engine {
         } else {
             vec![root_id]
         };
-        let mut resolved: Option<(u64, u64)> = None;
+        let mut resolved: Option<(u64, identity::IdentityRecord)> = None;
         for root in roots {
             let mine = identity::identity_get(self.state.as_ref(), root, object_id)
                 .map_err(|e| e.to_string())?;
-            if let Some(hash) = mine.and_then(|rec| rec.sim_hash) {
-                resolved = Some((root, hash));
+            if let Some(record) = mine
+                && record.sim_hash.is_some()
+            {
+                resolved = Some((root, record));
                 break;
             }
         }
-        let Some((scan_root, mine_hash)) = resolved else {
+        let Some((scan_root, mine)) = resolved else {
             return Ok((0, Vec::new()));
         };
+        let Some(mine_hash) = mine.sim_hash else {
+            return Ok((0, Vec::new()));
+        };
+        // Exact copies are the duplicate plane's answer. Returning them here
+        // as well would list one physical file twice ("similar" plus the same
+        // content row) and make the row count disagree with the expansion.
+        let mine_token = mine.dedupe_token();
         let mut found: Vec<(u32, identity::IdentityRecord)> = Vec::new();
         let mut scan =
             identity::IdentityScan::new(self.state.as_ref(), scan_root, indexer::DIFF_CHUNK_ROWS);
@@ -11462,6 +11510,9 @@ impl Engine {
                 break;
             };
             if candidate == object_id {
+                continue;
+            }
+            if mine_token.is_some() && rec.dedupe_token() == mine_token {
                 continue;
             }
             let Some(sim_hash) = rec.sim_hash else {

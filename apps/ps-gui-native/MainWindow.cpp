@@ -11730,7 +11730,10 @@ namespace winrt::OmniRepere::implementation
         // KI-2026-11-14-04 answered this token for this generation, so the cached list is a
         // census of the group the engine stores and both batch verbs may name it.  Without an
         // answer the list is only the handful of samples the search reply carried.
-        bool duplicateComplete = false;
+        // An empty duplicate half is trivially complete: the similar half may still be the whole
+        // group.  Seeding this false made every similar-only group refuse both batch verbs and the
+        // expansion, because "no exact copies" was mistaken for "census not answered yet".
+        bool duplicateComplete = duplicates == 0;
         if (duplicates != 0) {
             duplicateComplete = MergeExpansionCensus(state);
             if (!duplicateComplete) {

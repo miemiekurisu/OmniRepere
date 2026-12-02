@@ -17,7 +17,11 @@ param(
     [switch]$SelfContained,
     # Forwarded to Stage.ps1: stage against an alternative model store, e.g. an
     # empty one, to reproduce a brand-new install for first-run testing.
-    [string]$ModelsSource
+    [string]$ModelsSource,
+    # Forwarded to Stage.ps1: keep the models/ and runtime/ directories already
+    # inside the staged tree and refresh only the payload.  Rebuilding a UAT
+    # tree must not delete or re-link weights the user downloaded in place.
+    [switch]$PreserveStagedAssets
 )
 
 Set-StrictMode -Version Latest
@@ -158,6 +162,7 @@ Write-Host '[staging] assembling staging tree'
 $stageArgs = @('-NoProfile', '-File', (Join-Path $PSScriptRoot 'Stage.ps1'), '-Configuration', $Configuration)
 if ($AdvancedAnalysis) { $stageArgs += '-AdvancedAnalysis' }
 if ($SelfContained) { $stageArgs += '-SelfContained' }
+if ($PreserveStagedAssets) { $stageArgs += '-PreserveStagedAssets' }
 if ($ModelsSource) { $stageArgs += @('-ModelsSource', $ModelsSource) }
 $stageArgs += @('-Watch', $Watch)
 & pwsh @stageArgs

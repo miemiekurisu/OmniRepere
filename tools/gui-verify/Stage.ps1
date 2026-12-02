@@ -22,7 +22,13 @@ param(
     # shared _tmp stores.  Junctions are the fast path for local rebuilds; a
     # self-contained tree behaves like a green install and can be moved or
     # zipped as one directory.
-    [switch]$SelfContained
+    [switch]$SelfContained,
+    # Keep the models/ and runtime/ directories already inside the staged tree
+    # and refresh only the application payload.  This is the UAT layout the
+    # product ships: one self-contained OmniRepere directory owns its weights,
+    # llama.cpp runtime, index and previews, so a rebuild must never delete or
+    # re-link them to a shared store outside the application directory.
+    [switch]$PreserveStagedAssets
 )
 
 Set-StrictMode -Version Latest
@@ -62,18 +68,35 @@ foreach ($name in $rustExes) {
     }
 }
 
-$modelsSource = if ($ModelsSource) {
-    [System.IO.Path]::GetFullPath($ModelsSource)
-} else {
-    [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\models'))
-}
-$runtimeSource = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\runtime'))
-foreach ($source in @($modelsSource, $runtimeSource)) {
-    if (-not $source.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "staging link target escaped _tmp: $source"
+$stagedModels = Join-Path $out 'models'
+$stagedRuntime = Join-Path $out 'runtime'
+if ($PreserveStagedAssets) {
+    # The staged tree is the source of truth for its own assets: a UAT session
+    # may have downloaded weights, a model panel may have replaced one, and a
+    # model download must stay inside the application directory.  Existing
+    # directories are reused verbatim; only the payload is refreshed.
+    foreach ($staged in @($stagedModels, $stagedRuntime)) {
+        if (-not (Test-Path -LiteralPath $staged -PathType Container)) {
+            throw "staging asset directory missing: $staged (run once without -PreserveStagedAssets to seed it)"
+        }
     }
-    if (-not (Test-Path -LiteralPath $source -PathType Container)) {
-        throw "staging payload source missing: $source"
+    $modelsSource = [System.IO.Path]::GetFullPath($stagedModels)
+    $runtimeSource = [System.IO.Path]::GetFullPath($stagedRuntime)
+}
+else {
+    $modelsSource = if ($ModelsSource) {
+        [System.IO.Path]::GetFullPath($ModelsSource)
+    } else {
+        [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\models'))
+    }
+    $runtimeSource = [System.IO.Path]::GetFullPath((Join-Path $repo '_tmp\runtime'))
+    foreach ($source in @($modelsSource, $runtimeSource)) {
+        if (-not $source.StartsWith($tmpRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "staging link target escaped _tmp: $source"
+        }
+        if (-not (Test-Path -LiteralPath $source -PathType Container)) {
+            throw "staging payload source missing: $source"
+        }
     }
 }
 
@@ -171,6 +194,7 @@ if (Test-Path -LiteralPath $out) {
         # `data` holds the index, databases and logs.  Rebuilding binaries and
         # assets must never discard the user's index, so it survives staging.
         if ($child.Name -eq 'data') { continue }
+        if ($PreserveStagedAssets -and $child.Name -in @('models', 'runtime')) { continue }
         if ($child.Name -in $aliasNames) { continue }
         Remove-StagingEntry -Path $child.FullName
     }
@@ -246,14 +270,25 @@ for ($i = 0; $i -lt $aliasNames.Length; $i++) {
 }
 $modelsLink = Join-Path $out 'models'
 $runtimeLink = Join-Path $out 'runtime'
-if ($SelfContained) {
+$retiredModels = @('vlm\Qwen3.5-0.8B-Q8_0.gguf')
+if ($PreserveStagedAssets) {
+    # Assets already live in the staged tree; nothing to copy or link.  The
+    # retired Q8 arm is still stripped so a green install never ships it.
+    foreach ($retired in $retiredModels) {
+        $dead = Join-Path $modelsLink $retired
+        if (Test-Path -LiteralPath $dead) {
+            Remove-Item -LiteralPath $dead -Force
+        }
+    }
+}
+elseif ($SelfContained) {
     Copy-Item -LiteralPath $modelsSource -Destination $modelsLink -Recurse -Force
     Copy-Item -LiteralPath $runtimeSource -Destination $runtimeLink -Recurse -Force
     # RETIRED quant (user verdict 2026-11-25): Q4_K_M is the only shipped VLM weight,
     # so the 774 MB Q8_0 gguf must not ride along in a green install.  The model store
     # keeps it only as an ADR-MODEL-005 bench arm, which is why the cleanup is scoped to
     # the staged copy and never touches the junction (dev) mode.
-    foreach ($retired in @('vlm\Qwen3.5-0.8B-Q8_0.gguf')) {
+    foreach ($retired in $retiredModels) {
         $dead = Join-Path $modelsLink $retired
         if (Test-Path -LiteralPath $dead) {
             Remove-Item -LiteralPath $dead -Force
@@ -418,7 +453,7 @@ $files = @($manifestRoots | ForEach-Object {
             sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
         }
     }
-$links = if ($SelfContained) {
+$links = if ($SelfContained -or $PreserveStagedAssets) {
     @()
 }
 else {
@@ -430,7 +465,7 @@ else {
 $manifest = [ordered]@{
     tag = $Tag
     configuration = $Configuration
-    self_contained = [bool]$SelfContained
+    self_contained = [bool]($SelfContained -or $PreserveStagedAssets)
     built_at = (Get-Date).ToUniversalTime().ToString('o')
     commit = (& git -C $repo rev-parse HEAD)
     dirty = ((& git -C $repo status --porcelain | Measure-Object).Count -gt 0)
@@ -451,7 +486,7 @@ $payloadBytes = ($files | Measure-Object -Property bytes -Sum).Sum
     gui_exe_sha256 = (Get-FileHash -LiteralPath (Join-Path $out 'OmniRepere.exe') -Algorithm SHA256).Hash
     daemon_sha256 = (Get-FileHash -LiteralPath (Join-Path $out 'personal-searchd.exe') -Algorithm SHA256).Hash
     data_dir = $dataDir
-    self_contained = [bool]$SelfContained
+    self_contained = [bool]($SelfContained -or $PreserveStagedAssets)
     models_dir = $modelsLink
     runtime_dir = $runtimeLink
 } | ConvertTo-Json -Depth 3
