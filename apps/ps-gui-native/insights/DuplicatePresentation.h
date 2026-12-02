@@ -34,6 +34,15 @@ namespace omni::insights::duplicates
     // hostile or buggy frame could carry.
     inline constexpr std::size_t kMaxBadgeChars = 24;
 
+    // ResultItem carries the engine's unsigned 64-bit object id in an int64_t slot, so a legitimate
+    // identity with the high bit set arrives negative.  Zero is the only "no object" sentinel;
+    // sign-testing this field rejected every id at or above 2^63 and made their similar groups
+    // silently unexpandable because the neighbour request was never sent.
+    inline bool HasObjectIdentity(std::int64_t objectId) noexcept
+    {
+        return objectId != 0;
+    }
+
     // A group that is open but not fully expanded shows this many member rows before the
     // "click to expand more" line.  Small enough that the list keeps its shape, large enough that
     // the first few alternatives are visible without another click.
@@ -104,16 +113,18 @@ namespace omni::insights::duplicates
     }
 
     // The two totals one merged exact/similar list has to describe before every member is
-    // materialized.  `sampledMembers` is what the current list actually holds (at most a page of
-    // wire samples plus whatever the expansion cache answered); the wire counts cover the members
-    // that page cannot name yet.
+    // materialized.  `sampledMembers` is what the current list actually holds (the batch's sample
+    // page plus whatever the expansion caches answered) and `sampledSimilar` is how many of those
+    // rows are near-duplicates.  `wireDuplicates` is the engine's census of additional exact
+    // copies, which can exceed the sample page and therefore acts as a lower bound.
     //
-    // The two wire counts are disjoint by contract: `wireDuplicates` names additional exact copies
-    // and `wireSimilar` names near-duplicates, which the engine's similarity plane explicitly
-    // excludes from the exact groups (same content token never counts as similar).  One merged list
-    // therefore holds `wireDuplicates + wireSimilar` members below the parent; adding them is the
-    // census, not a double count.  `sampledMembers` can still exceed the wire when an expansion
-    // cache answered with more rows than the search reply carried, so the total is their maximum.
+    // `hit.similar` deliberately does not appear here.  A similar count is a promise that the
+    // neighbour plane has members, not a set of rows this pass can draw: the similarity group is
+    // enumerated lazily by a worker and arrives in SimilarCache, so before that answer the group
+    // holds nothing to show.  Counting the unenumerated wire count as a hidden member drew
+    // "点击展开更多，还有 1 个（含 1 个相似文件）" over an empty list, and that line could never
+    // expand because no member existed behind it.  Similar members enter this census only through
+    // `sampledSimilar`, i.e. once their rows are actually part of `sampledMembers`.
     struct MergedTotals
     {
         std::uint32_t members = 0;
@@ -121,18 +132,21 @@ namespace omni::insights::duplicates
     };
 
     inline MergedTotals MergedMemberTotals(std::uint32_t sampledMembers,
-        std::uint32_t sampledSimilar, std::uint32_t wireDuplicates,
-        std::uint32_t wireSimilar) noexcept
+        std::uint32_t sampledSimilar, std::uint32_t wireDuplicates) noexcept
     {
         constexpr std::uint32_t kMax = (std::numeric_limits<std::uint32_t>::max)();
-        const std::uint32_t wireMembers =
-            wireSimilar > kMax - wireDuplicates ? kMax : wireDuplicates + wireSimilar;
-        std::uint32_t members = sampledMembers > wireMembers ? sampledMembers : wireMembers;
-        std::uint32_t similar = sampledSimilar > wireSimilar ? sampledSimilar : wireSimilar;
-        if (similar > members) {
-            similar = members;
+        if (sampledSimilar > sampledMembers) {
+            sampledSimilar = sampledMembers;
         }
-        return MergedTotals{ members, similar };
+        const std::uint32_t sampledExact = sampledMembers - sampledSimilar;
+        const std::uint32_t exact =
+            sampledExact > wireDuplicates ? sampledExact : wireDuplicates;
+        // Saturation only matters if a corrupt or hostile reply names a wire census near u32::MAX
+        // while the similar answer is also non-empty; a wrap into a small count would make the
+        // overflow sentence claim a remainder that does not exist.
+        const std::uint32_t members =
+            sampledSimilar > kMax - exact ? kMax : exact + sampledSimilar;
+        return MergedTotals{ members, sampledSimilar };
     }
 
     // How many member rows an open group draws right now.  A group opens with a bounded first page;

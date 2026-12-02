@@ -964,74 +964,72 @@ namespace
 
         // The wire's exact sample is capped at three rows while duplicates can be any count up to
         // the storage ceiling.  The trailing line must use the wire census, not the page size, or a
-        // five-copy group with three samples never gets an overflow row at all.
+        // five-copy group with three samples never gets an overflow row at all.  The similar count
+        // travels the opposite way: it names members the neighbour plane has, but neither the batch
+        // nor an expansion cache has produced their rows yet, so it is never a member by itself.
         {
-            const dup::MergedTotals empty = dup::MergedMemberTotals(0, 0, 0, 0);
+            const dup::MergedTotals empty = dup::MergedMemberTotals(0, 0, 0);
             Check(empty.members == 0u && empty.similar == 0u,
                 L"duppresentation.merged_empty_group_has_no_members");
             const dup::MergedTotals shortPage =
-                dup::MergedMemberTotals(3, 0, 5, 0);
+                dup::MergedMemberTotals(3, 0, 5);
             Check(shortPage.members == 5u && shortPage.similar == 0u,
                 L"duppresentation.merged_wire_census_beats_the_sample_page");
-            const dup::MergedTotals exactOnly = dup::MergedMemberTotals(3, 0, 0, 0);
+            const dup::MergedTotals exactOnly = dup::MergedMemberTotals(3, 0, 0);
             Check(exactOnly.members == 3u && exactOnly.similar == 0u,
                 L"duppresentation.merged_page_is_a_lower_bound");
-            const dup::MergedTotals similarOnly =
-                dup::MergedMemberTotals(0, 0, 0, 2);
-            Check(similarOnly.members == 2u && similarOnly.similar == 2u,
-                L"duppresentation.merged_similar_only_group_names_every_member");
-            const dup::MergedTotals noSamples =
-                dup::MergedMemberTotals(3, 0, 0, 2);
-            Check(noSamples.members == 3u && noSamples.similar == 2u,
-                L"duppresentation.merged_page_can_exceed_the_similar_count");
+            // Release blocker: a row badges "另有 1 个相似版本" while its SimilarCache is cold.
+            // The group holds no rows, so it must not grow an overflow line that can never expand.
+            const dup::MergedTotals pendingSimilar = dup::MergedMemberTotals(0, 0, 0);
+            Check(pendingSimilar.members == 0u && pendingSimilar.similar == 0u,
+                L"duppresentation.pending_similar_is_not_a_hidden_member");
+            // Once the neighbour answer is cached its rows are real members of the one list.
+            const dup::MergedTotals cachedSimilar = dup::MergedMemberTotals(1, 1, 0);
+            Check(cachedSimilar.members == 1u && cachedSimilar.similar == 1u,
+                L"duppresentation.cached_similar_joins_the_list_as_a_member");
         }
 
-        // The two wire counts are disjoint by contract: the engine's similarity plane subtracts
-        // exact copies (same content token) before publishing, so one merged list holds their sum.
-        // Treating them as overlapping was what produced a phantom "另有 1 个相似版本" on a pure
-        // exact-copy group that expanded to a single row.
+        // Exact copies and similar versions share one merged list.  The exact plane's wire count
+        // still bounds members the sample page cannot name; the similar plane contributes only the
+        // rows that were actually cached, so its census is `sampledSimilar`, never the wire number.
         {
             const dup::MergedTotals disjoint =
-                dup::MergedMemberTotals(2, 0, 2, 6);
-            Check(disjoint.members == 8u && disjoint.similar == 6u,
-                L"duppresentation.merged_exact_and_similar_are_disjoint");
+                dup::MergedMemberTotals(2, 0, 2);
+            Check(disjoint.members == 2u && disjoint.similar == 0u,
+                L"duppresentation.merged_exact_census_keeps_its_lower_bound");
             const dup::MergedTotals cached =
-                dup::MergedMemberTotals(3, 2, 2, 6);
-            Check(cached.members == 8u && cached.similar == 6u,
-                L"duppresentation.merged_cached_page_never_shrinks_the_census");
+                dup::MergedMemberTotals(3, 2, 2);
+            Check(cached.members == 4u && cached.similar == 2u,
+                L"duppresentation.merged_cached_similar_is_counted_once");
             const dup::MergedTotals pageExceedsWire =
-                dup::MergedMemberTotals(12, 9, 2, 6);
+                dup::MergedMemberTotals(12, 9, 2);
             Check(pageExceedsWire.members == 12u && pageExceedsWire.similar == 9u,
                 L"duppresentation.merged_cached_similar_survives_the_sum");
         }
 
         // Boundaries: one member, the sample page edge, the storage ceiling and u32 saturation.
         {
-            const dup::MergedTotals one = dup::MergedMemberTotals(1, 1, 0, 0);
+            const dup::MergedTotals one = dup::MergedMemberTotals(1, 1, 0);
             Check(one.members == 1u && one.similar == 1u,
                 L"duppresentation.merged_single_similar_member");
             const dup::MergedTotals pageEdge =
-                dup::MergedMemberTotals(dup::kInitialExpandedMembers, 0, 0, 0);
+                dup::MergedMemberTotals(dup::kInitialExpandedMembers, 0, 0);
             Check(pageEdge.members == dup::kInitialExpandedMembers && pageEdge.similar == 0u,
                 L"duppresentation.merged_sample_page_edge");
             const dup::MergedTotals ceiling =
-                dup::MergedMemberTotals(3, 0, dup::kSaturatedAdditionalLocations, 0);
+                dup::MergedMemberTotals(3, 0, dup::kSaturatedAdditionalLocations);
             Check(ceiling.members == dup::kSaturatedAdditionalLocations && ceiling.similar == 0u,
                 L"duppresentation.merged_storage_ceiling_is_a_floor");
-            const dup::MergedTotals ceilingSimilar =
-                dup::MergedMemberTotals(0, 0, 0, dup::kSaturatedAdditionalLocations);
-            Check(ceilingSimilar.members == dup::kSaturatedAdditionalLocations
-                    && ceilingSimilar.similar == dup::kSaturatedAdditionalLocations,
-                L"duppresentation.merged_saturated_similar_only");
+            // A wire census at the ceiling plus a cached similar row must saturate, not wrap into
+            // a small remainder the overflow line would then claim.
             const dup::MergedTotals saturatedWire =
-                dup::MergedMemberTotals(0, 0,
-                    (std::numeric_limits<std::uint32_t>::max)(),
+                dup::MergedMemberTotals(1, 1,
                     (std::numeric_limits<std::uint32_t>::max)());
             Check(saturatedWire.members == (std::numeric_limits<std::uint32_t>::max)()
-                    && saturatedWire.similar == (std::numeric_limits<std::uint32_t>::max)(),
-                L"duppresentation.merged_u32_planes_saturate_without_wrapping");
+                    && saturatedWire.similar == 1u,
+                L"duppresentation.merged_u32_census_and_similar_saturate_without_wrapping");
             const dup::MergedTotals clamped =
-                dup::MergedMemberTotals(1, 5, 0, 0);
+                dup::MergedMemberTotals(1, 5, 0);
             Check(clamped.members == 1u && clamped.similar == 1u,
                 L"duppresentation.merged_sampled_similar_is_clamped_to_the_total");
         }
@@ -1057,6 +1055,20 @@ namespace
         Check(dup::SummarizeHiddenMembers((std::numeric_limits<std::uint32_t>::max)(), 1)
                 == L"点击展开更多，还有 4294967295 个（含 1 个相似文件）",
             L"duppresentation.the_hidden_count_does_not_wrap");
+
+        // The winrt projection carries an unsigned 64-bit object id through an int64_t slot, so a
+        // legal id may be negative.  Only zero means "no object"; a sign test rejected every id at
+        // or above 2^63 and silently dropped their neighbour requests.
+        Check(!dup::HasObjectIdentity(0),
+            L"duppresentation.zero_is_the_only_missing_object_identity");
+        Check(dup::HasObjectIdentity(1),
+            L"duppresentation.an_ordinary_object_id_is_present");
+        Check(dup::HasObjectIdentity(-1),
+            L"duppresentation.a_high_bit_object_id_is_present");
+        Check(dup::HasObjectIdentity(std::numeric_limits<std::int64_t>::min()),
+            L"duppresentation.the_lowest_int64_is_a_legal_object_id");
+        Check(dup::HasObjectIdentity(std::numeric_limits<std::int64_t>::max()),
+            L"duppresentation.the_highest_int64_is_a_legal_object_id");
 
         // The rows an opened group adds below its parent.  The parent already names its own
         // location, so feeding that path back as a child was the bug that made one file look like

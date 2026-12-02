@@ -5544,9 +5544,14 @@ namespace winrt::OmniRepere::implementation
             // KI-2026-11-14-04: a new question is a new answer, so every cached group answer and
             // every queued expansion belongs to a generation the pointer can no longer open.
             implementation->expansionCache.Clear();
+            implementation->similarCache.Clear();
             {
                 std::lock_guard lock{ implementation->mutex };
                 implementation->groupExpansionRequests.clear();
+                // A queued neighbour query names an object id from the retired generation; the
+                // answer could never be stored under the new one, so drop the work instead of
+                // spending a daemon round trip to throw it away.
+                implementation->similarExpansionRequests.clear();
             }
             implementation->candidatePage = 1;
             // A new question retires the walk into the old answer: its cursor indexes a ranking
@@ -7564,10 +7569,15 @@ namespace winrt::OmniRepere::implementation
                     ++shownSimilar;
                 }
             }
+            // `hit.similar` is a promise that the neighbour plane holds rows, not rows this pass
+            // can name: the similarity group arrives through SimilarCache, and until it does the
+            // cached list is empty.  Feeding that wire count into the census drew a
+            // "点击展开更多，还有 1 个（含 1 个相似文件）" line over a group with nothing behind
+            // it.  Only `listedSimilar` (rows already in `copies`) may join the member count.
             const insights::duplicates::MergedTotals totals =
                 insights::duplicates::MergedMemberTotals(
                     static_cast<std::uint32_t>(copies.size()), listedSimilar,
-                    hit.duplicates, hit.similar);
+                    hit.duplicates);
             const std::uint32_t shownCount = static_cast<std::uint32_t>(shown);
             const std::uint32_t hiddenCount =
                 totals.members > shownCount ? totals.members - shownCount : 0u;
@@ -7968,7 +7978,11 @@ namespace winrt::OmniRepere::implementation
 
     bool MainWindow::RequestSimilarExpansion(std::int64_t objectId, std::uint64_t generation)
     {
-        if (!implementation || objectId <= 0) {
+        // A 64-bit object id with its high bit set is a legal identity, not a negative value:
+        // ResultItem stores the unsigned wire id in an int64_t slot, so only zero may be rejected
+        // here.  The old `<= 0` test dropped every id at or above 2^63, which is exactly why a row
+        // could badge "另有 1 个相似版本" and never send the neighbour query that would list it.
+        if (!implementation || !insights::duplicates::HasObjectIdentity(objectId)) {
             return false;
         }
         {
