@@ -3842,11 +3842,6 @@ namespace winrt::OmniRepere::implementation
             }
             return;
         }
-        // Guide 11: Right expands and Left collapses the duplicate group of the Active Result, and
-        // they are claimed here for the same reason Shift+F10 is -- the text host of the query box
-        // consumes a caret-moving arrow and marks the keystroke handled before it reaches the box's
-        // own KeyDown handler, so a handler on the box silently never runs.  With no results, or with
-        // accessible focus in the right column, the arrows keep their native meaning.
         // Guide 11: the arrows move the Active Result while the keyboard stays where it is, and they are
         // claimed here rather than on the query box because the box is the surface that eats them: its
         // text host consumes a caret-moving arrow and marks the keystroke handled, so the handler on the
@@ -3865,9 +3860,15 @@ namespace winrt::OmniRepere::implementation
             }
             return;
         }
+        // Left/Right belong to the query box: after a search the caret must still move through the
+        // words the user typed.  The root therefore claims these two only while accessible focus is
+        // inside the result list, where they keep guide 11's meaning -- Right opens and Left folds
+        // the duplicate group of the Active Result.  From the query box and the tab row the arrow
+        // reaches the text host natively; claiming it first would swallow the caret movement.
         if (arguments.Key() == Windows::System::VirtualKey::Right
             || arguments.Key() == Windows::System::VirtualKey::Left) {
-            if (ResultList().Items().Size() != 0 && !IsDetailsPaneFocused()) {
+            if (ResultList().Items().Size() != 0 && !IsDetailsPaneFocused()
+                && IsResultListFocused()) {
                 arguments.Handled(true);
                 ToggleSelectedDuplicate(arguments.Key() == Windows::System::VirtualKey::Right);
             }
