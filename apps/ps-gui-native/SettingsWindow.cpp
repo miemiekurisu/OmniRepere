@@ -769,6 +769,10 @@ namespace winrt::OmniRepere::implementation
         // the next 1 Hz probe to arrive.
         bool serviceBusy = false;
         bool lastServiceConnected = false;
+        // The global-pause button's label and its action are two views of one fact.  Keep the
+        // fact here, written by the same render that paints the label, so a click never has to
+        // parse the label back into a verb.
+        bool globalIndexPaused = false;
         // The root-set signature the visible rows were painted from.  Written by RenderRoots
         // on the UI thread, read by RenderServiceState on the same thread; a probe that sees a
         // different signature asks for one reload instead of leaving the list stale.
@@ -2090,6 +2094,7 @@ namespace winrt::OmniRepere::implementation
                             HistoryRetentionOptionIndex(*historyRetentionDays));
                     }
                     if (paused.has_value()) {
+                        window->implementation->globalIndexPaused = *paused;
                         window->GlobalIndexButton().Content(
                             winrt::box_value(*paused ? L"恢复后台索引" : L"暂停后台索引"));
                     }
@@ -2597,8 +2602,10 @@ namespace winrt::OmniRepere::implementation
     void SettingsWindow::OnGlobalIndexClick(winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
-        SubmitGlobalIndexing(winrt::unbox_value<winrt::hstring>(GlobalIndexButton().Content())
-            == L"暂停后台索引");
+        if (!implementation) {
+            return;
+        }
+        SubmitGlobalIndexing(!implementation->globalIndexPaused);
     }
 
     void SettingsWindow::OnSaveExcludesClick(winrt::Windows::Foundation::IInspectable const&,
