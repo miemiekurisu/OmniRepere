@@ -351,7 +351,10 @@ impl ModelDownloadHandle {
                     };
                 }
                 let resume = part_len(&self.inner.root.join(artifact.dest_rel));
-                ModelDownloadRow::queued(artifact.id, artifact.size, resume)
+                // Not installed and not admitted to the queue: report a state
+                // the panel can render as an action.  A `Queued` placeholder
+                // here made a fresh install look like sixteen running jobs.
+                ModelDownloadRow::missing(artifact.id, artifact.size, resume)
             })
             .collect()
     }
@@ -1307,9 +1310,15 @@ mod tests {
         let tokenizer = rows.iter().find(|row| row.id == installed.id).unwrap();
         assert_eq!(tokenizer.state, ModelDownloadState::Done);
         let detector = rows.iter().find(|row| row.id == resumed.id).unwrap();
-        assert_eq!(detector.state, ModelDownloadState::Queued);
+        assert_eq!(detector.state, ModelDownloadState::Missing);
         assert_eq!(detector.done, 1234);
         assert_eq!(detector.resume_bytes, 1234);
+        // No file and no `.part`: the row is missing, not queued, so a fresh
+        // install cannot report in-flight downloads that nobody requested.
+        let absent = rows.iter().find(|row| row.id == "bge_model").unwrap();
+        assert_eq!(absent.state, ModelDownloadState::Missing);
+        assert_eq!(absent.done, 0);
+        assert_eq!(absent.resume_bytes, 0);
     });
 
     timed_test!(shutdown_stops_worker_and_is_idempotent, 30, {

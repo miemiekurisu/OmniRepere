@@ -1001,6 +1001,11 @@ pub enum ModelDownloadState {
     Done,
     Failed,
     Cancelled,
+    /// The artifact is neither installed on disk nor admitted to the download
+    /// queue in this process.  Distinct from `Queued`: a fresh install must not
+    /// report every catalog row as an in-flight job.  Appended last so the
+    /// existing postcard ordinals stay stable.
+    Missing,
 }
 
 /// Bounded progress row. `total` is the expected artifact size, `done` the
@@ -1022,6 +1027,20 @@ impl ModelDownloadRow {
         Self {
             id: id.to_owned(),
             state: ModelDownloadState::Queued,
+            done: resume_bytes,
+            total,
+            resume_bytes,
+            message: String::new(),
+        }
+    }
+
+    /// A catalog artifact that is not installed and not queued: the panel must
+    /// render it as an action, not as in-flight work.
+    #[must_use]
+    pub fn missing(id: &str, total: u64, resume_bytes: u64) -> Self {
+        Self {
+            id: id.to_owned(),
+            state: ModelDownloadState::Missing,
             done: resume_bytes,
             total,
             resume_bytes,
@@ -6601,6 +6620,15 @@ mod tests {
         assert_eq!(row.total, 1000);
         assert_eq!(row.resume_bytes, 250);
         assert!(row.message.is_empty());
+
+        // `Missing` is the fresh-install state: nothing on disk, nothing
+        // queued.  A resume prefix is still reported as durable bytes.
+        let missing = ModelDownloadRow::missing("bge_model", 900, 512);
+        assert_eq!(missing.state, ModelDownloadState::Missing);
+        assert_eq!(missing.done, 512);
+        assert_eq!(missing.total, 900);
+        assert_eq!(missing.resume_bytes, 512);
+        assert!(missing.message.is_empty());
     }
 
     #[test]

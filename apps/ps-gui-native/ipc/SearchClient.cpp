@@ -3298,7 +3298,7 @@ namespace omni::ipc
                 ModelDownloadRow row;
                 row.id = reader.String(MaxDownloadIdBytes);
                 const std::uint64_t state = reader.Varint();
-                if (state > 5) {
+                if (state > 6) {
                     throw std::runtime_error{ "IPC model download state is invalid" };
                 }
                 row.state = static_cast<ModelDownloadState>(state);

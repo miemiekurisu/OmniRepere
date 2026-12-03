@@ -3564,6 +3564,9 @@ namespace winrt::OmniRepere::implementation
             case omni::ipc::ModelDownloadState::Cancelled:
                 converted.state = insights::DownloadState::Cancelled;
                 break;
+            case omni::ipc::ModelDownloadState::Missing:
+                converted.state = insights::DownloadState::Missing;
+                break;
             default:
                 converted.state = insights::DownloadState::Failed;
                 converted.message = L"后台返回了未知下载状态";

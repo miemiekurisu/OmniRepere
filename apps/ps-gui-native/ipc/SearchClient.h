@@ -350,6 +350,9 @@ namespace omni::ipc
         Done,
         Failed,
         Cancelled,
+        // Not installed and not queued.  Sent for fresh-install catalog rows so
+        // the panel can offer a download instead of showing in-flight work.
+        Missing,
     };
 
     // One bounded download row. `done` is durable bytes on disk (including a

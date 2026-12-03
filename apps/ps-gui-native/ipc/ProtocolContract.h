@@ -320,6 +320,9 @@ namespace omni::ipc::wire
 
     inline constexpr std::uint64_t DownloadStateCancelled = 5;
 
+    // Neither installed nor queued; the row is an action, not a transfer.
+    inline constexpr std::uint64_t DownloadStateMissing = 6;
+
     // Wire bounds mirrored from messages.rs; a longer row list is malformed
     // rather than merely large.
     inline constexpr std::uint64_t MaxDownloadRows = 64;

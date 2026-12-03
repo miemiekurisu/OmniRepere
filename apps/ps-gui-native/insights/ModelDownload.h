@@ -452,6 +452,7 @@ namespace omni::insights
         Done,
         Failed,
         Cancelled,
+        Missing,
     };
 
     inline constexpr std::optional<DownloadState> DownloadStateFromOrdinal(
@@ -470,6 +471,8 @@ namespace omni::insights
             return DownloadState::Failed;
         case 5:
             return DownloadState::Cancelled;
+        case 6:
+            return DownloadState::Missing;
         default:
             return std::nullopt;
         }
@@ -496,6 +499,8 @@ namespace omni::insights
             return L"失败";
         case DownloadState::Cancelled:
             return L"已取消";
+        case DownloadState::Missing:
+            return L"未下载";
         }
         return L"未知";
     }
@@ -615,7 +620,8 @@ namespace omni::insights
             text += L"% · ";
         }
         text += DownloadStateText(row.state);
-        if (row.resumeBytes != 0 && IsDownloadActive(row.state)) {
+        if (row.resumeBytes != 0
+            && (IsDownloadActive(row.state) || row.state == DownloadState::Missing)) {
             text += L" · 复用 ";
             text += FormatBytes(row.resumeBytes);
         }
@@ -638,6 +644,9 @@ namespace omni::insights
     {
         if (state == DownloadState::Failed || state == DownloadState::Cancelled) {
             return L"重试";
+        }
+        if (state == DownloadState::Missing) {
+            return L"下载";
         }
         return L"";
     }

@@ -14116,8 +14116,11 @@ namespace omni::diagnostics
         Check(md::DownloadStateFromOrdinal(5).value_or(DownloadState::Failed)
                 == DownloadState::Cancelled,
             L"modeldownload.state_ordinal_cancelled");
-        Check(!md::DownloadStateFromOrdinal(6).has_value(),
-            L"modeldownload.state_ordinal_six_unknown");
+        Check(md::DownloadStateFromOrdinal(6).value_or(DownloadState::Failed)
+                == DownloadState::Missing,
+            L"modeldownload.state_ordinal_missing");
+        Check(!md::DownloadStateFromOrdinal(7).has_value(),
+            L"modeldownload.state_ordinal_seven_unknown");
         Check(!md::DownloadStateFromOrdinal(255).has_value(),
             L"modeldownload.state_ordinal_max_unknown");
         Check(md::IsDownloadActive(DownloadState::Queued)
@@ -14126,17 +14129,18 @@ namespace omni::diagnostics
             L"modeldownload.active_states");
         Check(!md::IsDownloadActive(DownloadState::Done)
                 && !md::IsDownloadActive(DownloadState::Failed)
-                && !md::IsDownloadActive(DownloadState::Cancelled),
+                && !md::IsDownloadActive(DownloadState::Cancelled)
+                && !md::IsDownloadActive(DownloadState::Missing),
             L"modeldownload.inactive_states");
         std::set<std::wstring> stateTexts;
-        for (std::uint8_t ordinal = 0; ordinal <= 5; ++ordinal) {
+        for (std::uint8_t ordinal = 0; ordinal <= 6; ++ordinal) {
             const DownloadState state = *md::DownloadStateFromOrdinal(ordinal);
             const std::wstring text{ md::DownloadStateText(state) };
             Check(!text.empty(), L"modeldownload.state_text_present",
                 L"ordinal=" + std::to_wstring(ordinal));
             stateTexts.insert(text);
         }
-        CheckCount(stateTexts.size(), 6u, L"modeldownload.state_texts_distinct");
+        CheckCount(stateTexts.size(), 7u, L"modeldownload.state_texts_distinct");
 
         using md::ProgressPermille;
         CheckCount(ProgressPermille(0, 0), 0u, L"modeldownload.permille_zero_total");
@@ -14512,6 +14516,10 @@ namespace omni::diagnostics
             L"\u91cd\u8bd5", L"modeldownload.failed_row_offers_retry");
         CheckEq(std::wstring{ md::DownloadRowActionLabel(md::DownloadState::Cancelled) },
             L"\u91cd\u8bd5", L"modeldownload.cancelled_row_offers_retry");
+        CheckEq(std::wstring{ md::DownloadRowActionLabel(md::DownloadState::Missing) },
+            L"\u4e0b\u8f7d", L"modeldownload.missing_row_offers_download");
+        CheckEq(std::wstring{ md::DownloadStateText(md::DownloadState::Missing) },
+            L"\u672a\u4e0b\u8f7d", L"modeldownload.missing_row_text");
         Check(md::DownloadRowActionLabel(md::DownloadState::Queued)[0] == L'\0'
                 && md::DownloadRowActionLabel(md::DownloadState::Downloading)[0] == L'\0'
                 && md::DownloadRowActionLabel(md::DownloadState::Verifying)[0] == L'\0'
