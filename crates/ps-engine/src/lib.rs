@@ -3869,6 +3869,13 @@ fn load_runtime_policy(
     Ok((include_hidden, index_mode, idle_policy))
 }
 
+/// Loads the durable user exclude rules at startup. A missing row means the
+/// user never saved one; a corrupt row fails startup loudly rather than
+/// silently weakening a hard exclusion rule.
+fn load_exclude_dirs(state: &dyn ps_engine_state::EngineStateStore) -> Result<Vec<String>, String> {
+    state::exclude_dirs_get(state).map_err(|e| e.to_string())
+}
+
 fn policy_override_mode(mode: IndexMode) -> Option<ps_exec::governor::GovernorMode> {
     match mode {
         IndexMode::Auto => None,
@@ -4406,6 +4413,7 @@ impl Engine {
         let heavy_router = Arc::new(HeavyRouter::new());
         let heavy_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (include_hidden, index_mode, idle_policy) = load_runtime_policy(state.as_ref())?;
+        let exclude_dirs = load_exclude_dirs(state.as_ref())?;
         let policy = Arc::new(ResourcePolicy::new());
         policy.set_mode_override(policy_override_mode(index_mode));
         policy.set_idle_policy(idle_policy.idle_only, idle_policy.interval_secs);
@@ -4499,7 +4507,7 @@ impl Engine {
             vlm_runtime,
             vlm_epoch,
             cloud: Arc::clone(&cloud),
-            exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
+            exclusions: Arc::new(RwLock::new(cloud_policy(&exclude_dirs, &cloud))),
             vectors,
             embedder,
             models,
@@ -13991,12 +13999,12 @@ impl Engine {
                         Err(e) => Response::Error { message: e },
                     }
                 }
-                IndexAction::SetExcludeDirs(rules) => {
-                    let changed = self.set_exclusions(&rules);
-                    Response::Ack {
+                IndexAction::SetExcludeDirs(rules) => match self.set_exclusions(&rules) {
+                    Ok(changed) => Response::Ack {
                         message: format!("exclude rules applied; roots reconciled: {changed}"),
-                    }
-                }
+                    },
+                    Err(e) => Response::Error { message: e },
+                },
                 IndexAction::SetIndexMode(mode) => match self.set_index_mode(mode) {
                     Ok(()) => Response::Ack {
                         message: format!("index mode set to {}", mode.tag()),
@@ -14676,7 +14684,13 @@ impl Engine {
     /// The pinned cloud-sync guard is folded in here rather than stored as
     /// settings, so saving a shorter exclude list can never unprotect a
     /// cloud-sync folder (standing ruling 2026-10-20).
-    fn set_exclusions(&self, rules: &[String]) -> usize {
+    ///
+    /// Durable state is written before the runtime matcher changes: a failed
+    /// write leaves the previous rules live and surfaces to the caller, so a
+    /// rule can never be "applied but lost on restart" (hard-rule requirement
+    /// 2026-12-04).
+    fn set_exclusions(&self, rules: &[String]) -> Result<usize, String> {
+        state::exclude_dirs_put(self.state.as_ref(), rules).map_err(|e| e.to_string())?;
         let next = cloud_policy(rules, &self.cloud);
         let mut current = self
             .exclusions
@@ -14690,16 +14704,24 @@ impl Engine {
         };
         drop(current);
         if !changed {
-            return 0;
+            return Ok(0);
         }
         let registry = self
             .indexers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        registry
+        Ok(registry
             .values()
             .map(|runtime| runtime.indexer.mark_needs_reconcile())
-            .count()
+            .count())
+    }
+
+    #[cfg(test)]
+    fn live_exclusions(&self) -> Arc<Exclusions> {
+        self.exclusions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Snapshot of live root ids (for the index-service registry diff).
@@ -27554,7 +27576,7 @@ mod tests {
         let mut engine = Engine::open(&data_dir).expect("engine opens");
         engine.cloud = Arc::new(CloudGuard::from_paths([cloud.clone()]));
         let user_rule = base.join("node_modules").to_string_lossy().into_owned();
-        engine.set_exclusions(&[user_rule]);
+        engine.set_exclusions(&[user_rule]).expect("rule persists");
         let live = || {
             engine
                 .exclusions
@@ -27564,7 +27586,7 @@ mod tests {
         };
         assert!(live().is_excluded(&cloud.join("a.jpg")));
         // Saving an empty list removes the user rule and keeps the protection.
-        engine.set_exclusions(&[]);
+        engine.set_exclusions(&[]).expect("empty list persists");
         let after = live();
         assert!(
             after.rules().is_empty(),
@@ -27573,6 +27595,45 @@ mod tests {
         assert!(
             after.is_excluded(&cloud.join("a.jpg")),
             "the guard must survive the save"
+        );
+    }
+
+    #[test]
+    fn exclude_rules_survive_a_restart_and_stay_a_hard_rule() {
+        let data_dir = tmp_dir("ps-engine", "exclude-restart");
+        let base = tmp_dir("ps-engine", "exclude-restart-corpus");
+        let excluded = base.join("target");
+        let kept = base.join("src");
+        std::fs::create_dir_all(&excluded).expect("exclude dir");
+        std::fs::create_dir_all(&kept).expect("keep dir");
+        let rule = excluded.to_string_lossy().into_owned();
+
+        {
+            let engine = Engine::open(&data_dir).expect("engine opens");
+            assert!(engine.live_exclusions().rules().is_empty());
+            engine
+                .set_exclusions(std::slice::from_ref(&rule))
+                .expect("rule persists");
+        }
+
+        let reopened = Engine::open(&data_dir).expect("engine reopens");
+        let live = reopened.live_exclusions();
+        assert_eq!(live.rules().len(), 1, "the saved rule must load on restart");
+        assert!(live.is_excluded(&excluded.join("deep").join("a.txt")));
+        assert!(!live.is_excluded(&kept.join("a.txt")));
+
+        // The GUI status surface reads the same user layer.
+        let status = match reopened.handle(Request::IndexStatus) {
+            Response::IndexInfo { status } => status,
+            other => panic!("{other:?}"),
+        };
+        let canonical_rule = ps_fs::strip_verbatim(
+            &std::fs::canonicalize(&excluded).expect("canonicalize the excluded rule"),
+        );
+        assert_eq!(
+            status.exclude_dirs,
+            vec![canonical_rule.to_string_lossy().into_owned()],
+            "the status surface reports the canonical rule the matcher applies"
         );
     }
 

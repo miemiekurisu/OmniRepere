@@ -31,6 +31,15 @@ pub const ANALYSIS_L2_CLIP_KEY: &[u8] = b"policy/analysis_l2_clip";
 pub const ANALYSIS_VIDEO_FRAMES_KEY: &[u8] = b"policy/analysis_video_frames";
 pub const ANALYSIS_VIDEO_ASR_SECONDS_KEY: &[u8] = b"policy/analysis_video_asr_seconds";
 pub const ANALYSIS_CONCEPTS_KEY: &[u8] = b"policy/analysis_concepts";
+pub const EXCLUDE_DIRS_KEY: &[u8] = b"policy/exclude_dirs";
+
+/// Mirrors `ps_ipc::MAX_EXCLUDE_RULES`: the IPC layer rejects longer lists,
+/// and persisted rows must decode with the same bound.
+pub const MAX_EXCLUDE_RULES: usize = 64;
+/// Mirrors `ps_ipc::MAX_PATH_LEN` (Windows extended-path ceiling).
+pub const MAX_EXCLUDE_RULE_LEN: usize = 32_767;
+/// Fixed per-rule length prefix in the durable row.
+const EXCLUDE_RULE_LEN_PREFIX: usize = 4;
 
 /// Cursor-row prefix: `b'c' + u64_be(root_id)` -> 32-byte journal cursor.
 pub const JOURNAL_CURSOR_PREFIX: u8 = b'c';
@@ -162,6 +171,100 @@ pub fn u64_policy_put(
         return Err(StateError::Corrupt(format!("{name} policy value")));
     }
     store.put_batch(&[(key.to_vec(), value.to_be_bytes().to_vec())])
+}
+
+/// Upper bound of one encoded exclude row, checked with checked arithmetic so
+/// the allocation can never be driven by a corrupt length.
+fn max_exclude_row_len() -> Option<usize> {
+    MAX_EXCLUDE_RULES
+        .checked_mul(EXCLUDE_RULE_LEN_PREFIX.checked_add(MAX_EXCLUDE_RULE_LEN)?)?
+        .checked_add(EXCLUDE_RULE_LEN_PREFIX)
+}
+
+/// Reads the persisted user exclude rules. A missing row means "no user
+/// rules" (the caller still folds in the pinned cloud guard). Any malformed
+/// row is surfaced as corruption instead of silently dropping a hard rule.
+pub fn exclude_dirs_get(store: &dyn EngineStateStore) -> StateResult<Vec<String>> {
+    let Some(bytes) = store.get(EXCLUDE_DIRS_KEY)? else {
+        return Ok(Vec::new());
+    };
+    let Some(max_len) = max_exclude_row_len() else {
+        return Err(StateError::Corrupt("exclude dirs policy bound".into()));
+    };
+    if bytes.len() > max_len {
+        return Err(StateError::Corrupt("exclude dirs policy too large".into()));
+    }
+    let mut rules = Vec::new();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        if rules.len() >= MAX_EXCLUDE_RULES {
+            return Err(StateError::Corrupt(
+                "exclude dirs policy too many rules".into(),
+            ));
+        }
+        let remaining = bytes.len() - offset;
+        if remaining < EXCLUDE_RULE_LEN_PREFIX {
+            return Err(StateError::Corrupt(
+                "exclude dirs policy truncated length".into(),
+            ));
+        }
+        let mut raw_len = [0u8; EXCLUDE_RULE_LEN_PREFIX];
+        raw_len.copy_from_slice(&bytes[offset..offset + EXCLUDE_RULE_LEN_PREFIX]);
+        let rule_len = u32::from_be_bytes(raw_len) as usize;
+        offset += EXCLUDE_RULE_LEN_PREFIX;
+        if rule_len == 0 || rule_len > MAX_EXCLUDE_RULE_LEN || bytes.len() - offset < rule_len {
+            return Err(StateError::Corrupt(
+                "exclude dirs policy bad rule length".into(),
+            ));
+        }
+        let rule = std::str::from_utf8(&bytes[offset..offset + rule_len])
+            .map_err(|_| StateError::Corrupt("exclude dirs policy not utf-8".into()))?;
+        offset += rule_len;
+        rules.push(rule.to_owned());
+    }
+    Ok(rules)
+}
+
+/// Persists the user exclude rules. Encoding is length-prefixed UTF-8 so no
+/// path character can ever be interpreted as a separator, and the caller's
+/// list is validated against the same bounds the IPC layer enforces.
+pub fn exclude_dirs_put(store: &dyn EngineStateStore, rules: &[String]) -> StateResult<()> {
+    if rules.len() > MAX_EXCLUDE_RULES {
+        return Err(StateError::Corrupt(
+            "exclude dirs policy too many rules".into(),
+        ));
+    }
+    let Some(max_len) = max_exclude_row_len() else {
+        return Err(StateError::Corrupt("exclude dirs policy bound".into()));
+    };
+    let mut bytes = Vec::new();
+    for rule in rules {
+        let len = rule.len();
+        if len == 0
+            || len > MAX_EXCLUDE_RULE_LEN
+            || rule.contains('\0')
+            || !Path::new(rule).is_absolute()
+        {
+            return Err(StateError::Corrupt(
+                "exclude dirs policy invalid rule".into(),
+            ));
+        }
+        let Some(next_len) = bytes
+            .len()
+            .checked_add(EXCLUDE_RULE_LEN_PREFIX)
+            .and_then(|n| n.checked_add(len))
+        else {
+            return Err(StateError::Corrupt(
+                "exclude dirs policy size overflow".into(),
+            ));
+        };
+        if next_len > max_len {
+            return Err(StateError::Corrupt("exclude dirs policy too large".into()));
+        }
+        bytes.extend_from_slice(&(len as u32).to_be_bytes());
+        bytes.extend_from_slice(rule.as_bytes());
+    }
+    store.put_batch(&[(EXCLUDE_DIRS_KEY.to_vec(), bytes)])
 }
 
 /// Bump when FileRecord layout meaning changes; old records then re-process
@@ -2137,5 +2240,93 @@ mod tests {
         );
         assert_eq!(EMPTY_SCAN_CONFIRM, 2);
         assert_eq!(EMPTY_SCAN_CONFIRM_MIN_GAP_MS, 30_000);
+    });
+
+    fn absolute_rule(suffix: &str) -> String {
+        #[cfg(windows)]
+        let root = "C:\\";
+        #[cfg(not(windows))]
+        let root = "/";
+        format!("{root}{suffix}")
+    }
+
+    timed_test!(exclude_dirs_roundtrip_bounds_and_corruption, 30, {
+        let dir = tmp_dir("exclude-dirs-codec");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+
+        // Absent row: no user rules (the pinned cloud guard is separate).
+        assert!(exclude_dirs_get(store.as_ref()).unwrap().is_empty());
+
+        // Unicode and separator variety survive byte-exactly.
+        let one = vec![absolute_rule("工作\\目标")];
+        exclude_dirs_put(store.as_ref(), &one).unwrap();
+        assert_eq!(exclude_dirs_get(store.as_ref()).unwrap(), one);
+
+        // Empty list persists as an empty row and reads back empty.
+        exclude_dirs_put(store.as_ref(), &[]).unwrap();
+        assert!(exclude_dirs_get(store.as_ref()).unwrap().is_empty());
+
+        // Maximum legal count round-trips; one past it is rejected.
+        let max_rules: Vec<String> = (0..MAX_EXCLUDE_RULES)
+            .map(|i| absolute_rule(&format!("d{i}")))
+            .collect();
+        exclude_dirs_put(store.as_ref(), &max_rules).unwrap();
+        assert_eq!(exclude_dirs_get(store.as_ref()).unwrap(), max_rules);
+        let too_many: Vec<String> = (0..=MAX_EXCLUDE_RULES)
+            .map(|i| absolute_rule(&format!("d{i}")))
+            .collect();
+        assert!(exclude_dirs_put(store.as_ref(), &too_many).is_err());
+
+        // Boundary +-1 bytes on one rule.
+        let root = if cfg!(windows) { 3 } else { 1 };
+        let exact = "a".repeat(MAX_EXCLUDE_RULE_LEN - root);
+        let exact_rule = absolute_rule(&exact);
+        assert_eq!(exact_rule.len(), MAX_EXCLUDE_RULE_LEN);
+        exclude_dirs_put(store.as_ref(), &[exact_rule]).unwrap();
+        let over = "a".repeat(MAX_EXCLUDE_RULE_LEN - root + 1);
+        assert!(
+            exclude_dirs_put(store.as_ref(), &[absolute_rule(&over)]).is_err(),
+            "one byte over the rule cap is rejected"
+        );
+
+        // Invalid caller input never reaches the durable row.
+        for bad in ["".to_owned(), "relative\\dir".to_owned(), "a\0b".to_owned()] {
+            assert!(exclude_dirs_put(store.as_ref(), &[bad]).is_err());
+        }
+
+        // Corrupt rows surface instead of silently weakening a hard rule.
+        store
+            .put_batch(&[(EXCLUDE_DIRS_KEY.to_vec(), vec![0, 0, 0])])
+            .unwrap();
+        assert!(
+            exclude_dirs_get(store.as_ref()).is_err(),
+            "truncated prefix"
+        );
+        let mut overlong = Vec::new();
+        overlong.extend_from_slice(
+            &u32::try_from(MAX_EXCLUDE_RULE_LEN + 1)
+                .unwrap()
+                .to_be_bytes(),
+        );
+        overlong.extend_from_slice(&[b'a'; 8]);
+        store
+            .put_batch(&[(EXCLUDE_DIRS_KEY.to_vec(), overlong)])
+            .unwrap();
+        assert!(exclude_dirs_get(store.as_ref()).is_err(), "overlong rule");
+        let invalid_utf8 = {
+            let mut row = Vec::new();
+            row.extend_from_slice(&2u32.to_be_bytes());
+            row.extend_from_slice(&[0xFF, 0xFE]);
+            row
+        };
+        store
+            .put_batch(&[(EXCLUDE_DIRS_KEY.to_vec(), invalid_utf8)])
+            .unwrap();
+        assert!(exclude_dirs_get(store.as_ref()).is_err(), "invalid utf-8");
+        let too_large = vec![0u8; max_exclude_row_len().unwrap() + 1];
+        store
+            .put_batch(&[(EXCLUDE_DIRS_KEY.to_vec(), too_large)])
+            .unwrap();
+        assert!(exclude_dirs_get(store.as_ref()).is_err(), "oversized row");
     });
 }
