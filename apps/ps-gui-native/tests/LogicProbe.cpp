@@ -42,6 +42,7 @@
 #include "ipc/SearchCancellation.h"
 #include "ipc/WireFormat.h"
 #include "platform/MonitorDpi.h"
+#include "platform/NetworkPath.h"
 
 #include <algorithm>
 #include <array>
@@ -3348,7 +3349,254 @@ namespace
             L"pathpresentation.folder_rule_agrees_on_file");
     }
 
-    void RunRelated()
+    // Presentation-only drive mapping: the GUI shows the drive letter for a UNC path that a local
+    // drive maps to; every other spelling stays byte-for-byte what the engine reported.  The
+    // mapping table is injected so the test never depends on what is mounted on the build host.
+    // A drive can map a sub-directory of a share (X: -> \\batocera\share\roms), which is why the
+    // matcher has to take the longest UNC prefix on a component boundary rather than a share root.
+    inline std::vector<omni::platform::network::MappedDrive> g_networkPathDrives;
+    inline int g_networkPathEnumerations = 0;
+
+    inline void ProbeDriveEnumerator(std::vector<omni::platform::network::MappedDrive>& out)
+    {
+        ++g_networkPathEnumerations;
+        out = g_networkPathDrives;
+    }
+
+    void RunNetworkPath()
+    {
+        namespace net = omni::platform::network;
+
+        std::vector<net::MappedDrive> const mappings{
+            { L'Z', LR"(\\nas\media)" },
+            { L'X', LR"(\\batocera\share\roms)" },
+        };
+
+        //  Share-level mapping: a UNC path below it becomes a drive path, the root becomes "Z:\".
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\film\a.mkv)", mappings),
+            LR"(Z:\film\a.mkv)", L"networkpath.unc_file_maps_to_drive");
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media)", mappings), LR"(Z:\)",
+            L"networkpath.share_root_maps_to_drive_root");
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\)", mappings), LR"(Z:\)",
+            L"networkpath.share_trailing_separator_maps_to_drive_root");
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\\\)", mappings), LR"(Z:\)",
+            L"networkpath.multiple_trailing_separators");
+        CheckEq(net::MapUncToDrive(LR"(//nas/media/forward)", mappings), LR"(Z:\forward)",
+            L"networkpath.forward_slashes_accepted");
+        CheckEq(net::MapUncToDrive(LR"(\\?\UNC\nas\media\deep\file)", mappings),
+            LR"(Z:\deep\file)", L"networkpath.extended_unc_accepted");
+        CheckEq(net::MapUncToDrive(LR"(\\?\unc\nas\media\x)", mappings), LR"(Z:\x)",
+            L"networkpath.extended_unc_prefix_case_insensitive");
+        CheckEq(net::MapUncToDrive(L"//?/UNC/nas/media/x", mappings), LR"(Z:\x)",
+            L"networkpath.extended_unc_forward_slashes");
+        CheckEq(net::MapUncToDrive(LR"(\\?\unc\NAS\Media\y)", mappings), LR"(Z:\y)",
+            L"networkpath.extended_unc_mixed_case");
+        CheckEq(net::MapUncToDrive(LR"(\\NAS\Media\Deep\File)", mappings),
+            LR"(Z:\Deep\File)", L"networkpath.server_and_share_case_insensitive");
+        std::vector<net::MappedDrive> const unicodeShare{
+            { L'N', L"\\\\\u670D\u52A1\u5668\\\u5171\u4EAB" },
+        };
+        CheckEq(net::MapUncToDrive(L"\\\\\u670D\u52A1\u5668\\\u5171\u4EAB\\\u6587\u4EF6", unicodeShare),
+            L"N:\\\u6587\u4EF6", L"networkpath.non_ascii_share_maps");
+
+        //  Component boundary: a sibling name that merely starts with the share must not match.
+        CheckEq(net::MapUncToDrive(LR"(\\nas\median\a)", mappings), LR"(\\nas\median\a)",
+            L"networkpath.sibling_component_not_matched");
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media2\a)", mappings), LR"(\\nas\media2\a)",
+            L"networkpath.sibling_suffix_not_matched");
+        CheckEq(net::MapUncToDrive(LR"(\\nas)", mappings), LR"(\\nas)",
+            L"networkpath.server_without_share_untouched");
+
+        //  Sub-directory mapping: X: stands for \\batocera\share\roms, not for the whole share.
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share\roms\game.iso)", mappings),
+            LR"(X:\game.iso)", L"networkpath.subdirectory_mapping_maps_child");
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share\roms)", mappings), LR"(X:\)",
+            L"networkpath.subdirectory_target_maps_to_drive_root");
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share\roms\)", mappings), LR"(X:\)",
+            L"networkpath.subdirectory_trailing_separator");
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share\roms2\a)", mappings),
+            LR"(\\batocera\share\roms2\a)", L"networkpath.subdirectory_sibling_not_matched");
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share)", mappings), LR"(\\batocera\share)",
+            L"networkpath.subdirectory_parent_not_mapped");
+        CheckEq(net::MapUncToDrive(LR"(\\BATOCERA\Share\ROMS\a.rom)", mappings),
+            LR"(X:\a.rom)", L"networkpath.subdirectory_case_insensitive");
+
+        //  Longest prefix wins: the sub-directory mapping beats a mapping of the parent share.
+        std::vector<net::MappedDrive> const nested{
+            { L'Y', LR"(\\batocera\share)" },
+            { L'X', LR"(\\batocera\share\roms)" },
+        };
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share\roms\a)", nested), LR"(X:\a)",
+            L"networkpath.longest_prefix_wins");
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share\other\a)", nested), LR"(Y:\other\a)",
+            L"networkpath.parent_mapping_still_applies");
+        std::vector<net::MappedDrive> const orderFlipped{
+            { L'X', LR"(\\batocera\share\roms)" },
+            { L'Y', LR"(\\batocera\share)" },
+        };
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share\roms\a)", orderFlipped), LR"(X:\a)",
+            L"networkpath.longest_prefix_independent_of_input_order");
+
+        //  Non-UNC input, device namespaces and an empty table pass through untouched.
+        CheckEq(net::MapUncToDrive(LR"(C:\Work\a.txt)", mappings), LR"(C:\Work\a.txt)",
+            L"networkpath.local_path_untouched");
+        CheckEq(net::MapUncToDrive(L"", mappings), L"", L"networkpath.empty_input");
+        CheckEq(net::MapUncToDrive(LR"(\\?\C:\Windows\notepad.exe)", mappings),
+            LR"(\\?\C:\Windows\notepad.exe)", L"networkpath.device_path_rejected");
+        CheckEq(net::MapUncToDrive(LR"(\\.\pipe\omni)", mappings), LR"(\\.\pipe\omni)",
+            L"networkpath.pipe_rejected");
+        CheckEq(net::MapUncToDrive(LR"(\\?\Volume{0000}\x)", mappings),
+            LR"(\\?\Volume{0000}\x)", L"networkpath.volume_guid_rejected");
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\a)", std::vector<net::MappedDrive>{}),
+            LR"(\\nas\media\a)", L"networkpath.empty_table_keeps_input");
+
+        //  Targets are canonicalised: '/' separators, folded runs and a trailing separator all
+        //  describe the same share, so a hand-written table behaves like a WNetGetConnection one.
+        std::vector<net::MappedDrive> const oddTarget{
+            { L'Q', LR"(//nas//media/)" },
+            { L'R', LR"(C:\not-a-share)" },
+            { L'1', LR"(\\nas\media)" },
+        };
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\a)", oddTarget), LR"(Q:\a)",
+            L"networkpath.target_canonicalised");
+        CheckCount(oddTarget.size(), 3u, L"networkpath.fixture_has_invalid_entries");
+
+        //  Drive to UNC: used for storage-form exclusion rules, not for display.
+        CheckEq(net::MapDriveToUnc(LR"(Z:\film\a.mkv)", mappings),
+            LR"(\\nas\media\film\a.mkv)", L"networkpath.drive_path_maps_to_unc");
+        CheckEq(net::MapDriveToUnc(LR"(Z:\)", mappings), LR"(\\nas\media)",
+            L"networkpath.drive_root_maps_to_share");
+        CheckEq(net::MapDriveToUnc(LR"(z:\film\)", mappings), LR"(\\nas\media\film)",
+            L"networkpath.lowercase_drive_and_trailing_separator");
+        CheckEq(net::MapDriveToUnc(LR"(Z:/film/a.mkv)", mappings),
+            LR"(\\nas\media\film\a.mkv)", L"networkpath.forward_slashes_normalised");
+        CheckEq(net::MapDriveToUnc(LR"(Z:)", mappings), LR"(Z:)",
+            L"networkpath.bare_drive_not_a_location");
+        CheckEq(net::MapDriveToUnc(LR"(C:relative)", mappings), LR"(C:relative)",
+            L"networkpath.drive_relative_untouched");
+        CheckEq(net::MapDriveToUnc(LR"(\\nas\media\x)", mappings), LR"(\\nas\media\x)",
+            L"networkpath.unc_input_untouched");
+        CheckEq(net::MapDriveToUnc(LR"(Q:\a)", mappings), LR"(Q:\a)",
+            L"networkpath.unmapped_drive_untouched");
+        CheckEq(net::MapDriveToUnc(LR"(X:\game.iso)", mappings),
+            LR"(\\batocera\share\roms\game.iso)", L"networkpath.subdirectory_drive_to_unc");
+        CheckEq(net::MapDriveToUnc(LR"(X:\)", mappings), LR"(\\batocera\share\roms)",
+            L"networkpath.subdirectory_drive_root_to_unc");
+
+        //  Snapshot cache: one enumeration serves every repaint until the TTL expires; an empty
+        //  table (no remote drive) is remembered longer than a populated one.
+        g_networkPathDrives = mappings;
+        g_networkPathEnumerations = 0;
+        net::MappedDriveCache cache;
+        auto const first = cache.Snapshot(&ProbeDriveEnumerator, 1'000);
+        CheckCount(static_cast<std::size_t>(g_networkPathEnumerations), 1u,
+            L"networkpath.cache_first_snapshot_enumerates");
+        CheckCount(cache.RefreshCount(), 1u, L"networkpath.cache_refresh_counted");
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\a)", first), LR"(Z:\a)",
+            L"networkpath.cache_snapshot_maps");
+        CheckEq(net::MapUncToDrive(LR"(\\batocera\share\roms\a)", first), LR"(X:\a)",
+            L"networkpath.cache_snapshot_maps_subdirectory");
+        cache.Snapshot(&ProbeDriveEnumerator, 30'999);
+        CheckCount(static_cast<std::size_t>(g_networkPathEnumerations), 1u,
+            L"networkpath.cache_positive_hit_before_ttl");
+        cache.Snapshot(&ProbeDriveEnumerator, 31'000);
+        CheckCount(static_cast<std::size_t>(g_networkPathEnumerations), 2u,
+            L"networkpath.cache_positive_expires_at_ttl");
+        //  A backwards clock step must not pin the old snapshot until wall time catches up.
+        cache.Snapshot(&ProbeDriveEnumerator, 30'000);
+        CheckCount(static_cast<std::size_t>(g_networkPathEnumerations), 3u,
+            L"networkpath.cache_clock_regression_refreshes");
+
+        g_networkPathDrives.clear();
+        cache.Reset();
+        CheckCount(cache.RefreshCount(), 0u, L"networkpath.cache_reset_clears_count");
+        auto const empty = cache.Snapshot(&ProbeDriveEnumerator, 0);
+        CheckCount(cache.RefreshCount(), 1u, L"networkpath.cache_empty_counts_refresh");
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\a)", empty), LR"(\\nas\media\a)",
+            L"networkpath.cache_empty_table_maps_nothing");
+        cache.Snapshot(&ProbeDriveEnumerator, 59'999);
+        CheckCount(cache.RefreshCount(), 1u, L"networkpath.cache_empty_hit_before_ttl");
+        cache.Snapshot(&ProbeDriveEnumerator, 60'000);
+        CheckCount(cache.RefreshCount(), 2u, L"networkpath.cache_empty_expires_at_ttl");
+
+        //  A stalled enumerator must not poison the table; a failed refresh keeps the last one
+        //  usable until the next attempt overwrites it.
+        g_networkPathDrives = mappings;
+        cache.Reset();
+        auto const seeded = cache.Snapshot(&ProbeDriveEnumerator, 5'000);
+        g_networkPathDrives.clear();
+        auto const refreshed = cache.Snapshot(&ProbeDriveEnumerator, 40'000);
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\a)", refreshed), LR"(\\nas\media\a)",
+            L"networkpath.cache_refresh_replaces_table");
+        CheckEq(net::MapUncToDrive(LR"(\\nas\media\a)", seeded), LR"(Z:\a)",
+            L"networkpath.cache_old_snapshot_still_usable");
+
+        //  Arbitrary strings must never crash and never gain a drive that was not resolved.
+        std::mt19937 generator(20261204u);
+        const std::wstring alphabet = L"abZ:\\/?:. _";
+        std::uniform_int_distribution<int> length(0, 40);
+        std::uniform_int_distribution<std::size_t> pick(0, alphabet.size() - 1);
+        for (int iteration = 0; iteration < 300; ++iteration) {
+            std::wstring input;
+            const int size = length(generator);
+            for (int index = 0; index < size; ++index) {
+                input.push_back(alphabet[pick(generator)]);
+            }
+            const std::wstring mapped = net::MapUncToDrive(input, mappings);
+            const bool looks_mapped = mapped.size() >= 3
+                && (mapped[0] == L'Z' || mapped[0] == L'X')
+                && mapped[1] == L':' && mapped[2] == L'\\';
+            Check(mapped == input || looks_mapped,
+                L"networkpath.random_input_only_rewrites_unc");
+            const std::wstring stored = net::MapDriveToUnc(input, mappings);
+            const bool looks_unc = input.size() >= 3 && (input[0] == L'Z' || input[0] == L'z')
+                && input[1] == L':' && (input[2] == L'\\' || input[2] == L'/');
+            Check(stored == input || (looks_unc && stored.compare(0, 2, L"\\\\") == 0),
+                L"networkpath.random_input_only_expands_mapped_drive");
+        }
+
+        //  Windows-facing helpers: local paths must round-trip without touching the drive table.
+        CheckEq(net::DisplayPathForUnc(LR"(C:\Work\a.txt)"), LR"(C:\Work\a.txt)",
+            L"networkpath.display_local_path_untouched");
+        CheckEq(net::DisplayPathForUnc(L""), L"", L"networkpath.display_empty");
+        CheckEq(net::DisplayPathForUnc(LR"(\\?\C:\Windows\notepad.exe)"),
+            LR"(\\?\C:\Windows\notepad.exe)", L"networkpath.display_device_path_untouched");
+        CheckEq(net::StoragePathForMappedDrive(LR"(\\nas-not-mounted-here\share\a.txt)"),
+            LR"(\\nas-not-mounted-here\share\a.txt)", L"networkpath.storage_unc_untouched");
+        CheckEq(net::StoragePathForMappedDrive(L"relative\\path"), L"relative\\path",
+            L"networkpath.storage_relative_untouched");
+        CheckEq(net::StoragePathForMappedDrive(LR"(C:\Work\a.txt)"), LR"(C:\Work\a.txt)",
+            L"networkpath.storage_local_untouched");
+
+        //  Real machine: every remote drive resolves, and its target (which may name a
+        //  sub-directory) round-trips through both display and storage helpers.
+        std::vector<net::MappedDrive> real;
+        net::QueryMappedDrives(real);
+        for (const net::MappedDrive& drive : real) {
+            Check(drive.letter >= L'A' && drive.letter <= L'Z',
+                L"networkpath.real_drive_letter_is_upper_ascii");
+            Check(drive.target.size() >= 5 && drive.target.compare(0, 2, L"\\\\") == 0
+                && drive.target.back() != L'\\',
+                L"networkpath.real_drive_target_is_canonical_unc", L"unc=" + drive.target);
+            CheckEq(net::QueryUncForDrive(drive.letter), drive.target,
+                L"networkpath.real_drive_query_matches_table");
+
+            const std::wstring probe = drive.target + L"\\probe.txt";
+            std::wstring expectedDisplay;
+            expectedDisplay.push_back(drive.letter);
+            expectedDisplay.append(L":\\probe.txt");
+            Check(net::DisplayPathForUnc(probe) == expectedDisplay,
+                L"networkpath.real_drive_displays_as_letter", L"target=" + drive.target);
+            Check(net::DisplayPathForUnc(probe).find(L"\\\\") == std::wstring::npos,
+                L"networkpath.real_drive_display_hides_server");
+
+            Check(net::StoragePathForMappedDrive(expectedDisplay) == probe,
+                L"networkpath.real_drive_storage_expands_to_unc", L"target=" + drive.target);
+        }
+        if (real.empty()) {
+            Line(L"SKIP networkpath.no_remote_drive_attached");
+        }
+    }    void RunRelated()
     {
         auto origin = MakeHit(L"video", L"a.mkv", L"C:\\Media\\a.mkv");
         origin.objectId = 1u;
@@ -15062,6 +15310,7 @@ namespace omni::diagnostics
         matched = run(L"docpreview", RunDocumentPreview) || matched;
         matched = run(L"info", RunInfo) || matched;
         matched = run(L"pathpresentation", RunPathPresentation) || matched;
+        matched = run(L"networkpath", RunNetworkPath) || matched;
         matched = run(L"related", RunRelated) || matched;
         matched = run(L"quicklook", RunQuickLook) || matched;
         matched = run(L"quicklook_overlay", RunQuickLookOverlay) || matched;
@@ -15125,6 +15374,7 @@ namespace omni::diagnostics
             RunDocumentPreview();
             RunInfo();
             RunPathPresentation();
+            RunNetworkPath();
             RunRelated();
             RunQuickLook();
             RunQuickLookOverlay();

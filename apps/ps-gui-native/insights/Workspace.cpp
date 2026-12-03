@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "insights/Workspace.h"
 
+#include "platform/NetworkPath.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -160,7 +162,10 @@ namespace omni::insights
                 if (root.id != rootId) {
                     continue;
                 }
-                return root.label.empty() ? root.path : root.label;
+                //  A source row names the root the way a person opens it, so a share added
+                //  through its UNC target reads as the drive letter.
+                return root.label.empty()
+                    ? omni::platform::network::DisplayPathForUnc(root.path) : root.label;
             }
             return std::wstring{};
         }
@@ -1938,9 +1943,12 @@ namespace omni::insights
         case GroupMode::ParentFolder:
         {
             std::wstring const parent = ParentFolderLabel(hit.path);
+            //  The header is display text; the token stays the physical parent so collapse
+            //  state and filtering never depend on how the share is spelled on screen.
             key.label = parent.empty()
                 ? std::wstring(L"未知位置")
-                : ClampText(parent, MaxFacetLabelChars);
+                : ClampText(omni::platform::network::DisplayPathForUnc(parent),
+                    MaxFacetLabelChars);
             key.token = GroupTokenKey(L"folder:", parent);
             break;
         }

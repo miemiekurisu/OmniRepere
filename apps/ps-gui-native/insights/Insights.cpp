@@ -2,6 +2,7 @@
 #include "insights/Insights.h"
 #include "insights/KindGlyph.h"
 #include "insights/SearchMatchHighlight.h"
+#include "platform/NetworkPath.h"
 
 #include <algorithm>
 #include <cmath>
@@ -501,7 +502,10 @@ namespace omni::insights
             directory ? FilterAction::None : FilterAction::Kind, hit.kind);
         std::wstring const parent = ParentDirectory(hit.path);
         if (!parent.empty()) {
-            Push(L"位置", Clamp(parent, 512u), FilterAction::Folder, parent);
+            //  The facet value is what the user reads; the action value stays the physical
+            //  parent so filtering and opening keep talking to the engine in its own spelling.
+            Push(L"位置", Clamp(omni::platform::network::DisplayPathForUnc(parent), 512u),
+                FilterAction::Folder, parent);
         }
         // A folder's dots belong to its name ("v1.0"), never to a file extension.
         std::wstring const extension = directory
@@ -767,7 +771,8 @@ namespace omni::insights
         if (content.footnote.empty()) {
             std::wstring const parent = ParentDirectory(hit.path);
             if (!parent.empty()) {
-                content.footnote = Clamp(parent, 256u);
+                content.footnote = Clamp(
+                    omni::platform::network::DisplayPathForUnc(parent), 256u);
             }
         }
         return content;

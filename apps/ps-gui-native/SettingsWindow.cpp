@@ -18,6 +18,7 @@
 #include "ipc/Diagnostics.h"
 #include "ipc/SearchClient.h"
 #include "platform/ShellCapabilities.h"
+#include "platform/NetworkPath.h"
 #include "SettingsWindow.g.cpp"
 #include <array>
 #include <chrono>
@@ -310,7 +311,8 @@ namespace winrt::OmniRepere::implementation
                 ? status.roots.size() : MaxDiagnosticsRootLines;
             for (std::size_t index = 0; index < shownRoots; ++index) {
                 omni::ipc::IndexRootStatus const& root = status.roots[index];
-                std::wstring line = L"  " + root.path;
+                std::wstring line = L"  "
+                    + omni::platform::network::DisplayPathForUnc(root.path);
                 line += root.enabled ? L" | 启用" : L" | 已暂停";
                 line += L" | 文件 " + std::to_wstring(root.indexedFiles);
                 line += root.needsReconcile ? L" | 待整理" : L"";
@@ -580,9 +582,88 @@ namespace winrt::OmniRepere::implementation
             return { std::move(rules), {} };
         }
 
+        //  Exclusion rules are stored against the spelling of the root that covers them: a root
+        //  added as Z:\ matches Z:\... rules, a root added as \\server\share matches UNC rules.
+        //  The box always shows a drive letter, so the worker rewrites each rule into the form
+        //  whose root actually covers it before handing it to the daemon.
+        wchar_t UpperAscii(wchar_t character)
+        {
+            return character >= L'a' && character <= L'z'
+                ? static_cast<wchar_t>(character - L'a' + L'A') : character;
+        }
+
+        std::wstring StorageCompareKey(std::wstring_view path)
+        {
+            std::size_t begin = 0;
+            if (path.size() >= 8 && UpperAscii(path[0]) == L'\\' && path[1] == L'\\'
+                && path[2] == L'?' && path[3] == L'\\'
+                && UpperAscii(path[4]) == L'U' && UpperAscii(path[5]) == L'N'
+                && UpperAscii(path[6]) == L'C' && path[7] == L'\\') {
+                begin = 8;
+            }
+            std::wstring key;
+            key.reserve(path.size() - begin);
+            for (std::size_t index = begin; index < path.size(); ++index) {
+                const wchar_t character = path[index] == L'/' ? L'\\' : path[index];
+                key.push_back(UpperAscii(character));
+            }
+            //  "Z:\" has to read as "Z:" so a rule below the root keeps its component boundary.
+            while (key.size() > 1 && key.back() == L'\\') {
+                key.pop_back();
+            }
+            return key;
+        }
+
+        bool IsWithinRoot(std::wstring_view candidate, std::wstring_view root)
+        {
+            const std::wstring key = StorageCompareKey(candidate);
+            const std::wstring base = StorageCompareKey(root);
+            if (base.empty() || base.size() > key.size()) {
+                return false;
+            }
+            if (key.compare(0, base.size(), base) != 0) {
+                return false;
+            }
+            return key.size() == base.size() || key[base.size()] == L'\\';
+        }
+
+        bool LooksUnc(std::wstring_view path)
+        {
+            return path.size() >= 2 && (path[0] == L'\\' || path[0] == L'/')
+                && (path[1] == L'\\' || path[1] == L'/');
+        }
+
+        std::wstring ExcludeStorageForm(std::wstring const& rule,
+            std::vector<omni::ipc::RootInfo> const& roots)
+        {
+            const std::wstring driveForm = omni::platform::network::DisplayPathForUnc(rule);
+            const std::wstring uncForm = omni::platform::network::StoragePathForMappedDrive(rule);
+            bool driveCovered = false;
+            bool uncCovered = false;
+            for (omni::ipc::RootInfo const& root : roots) {
+                if (root.path.empty()) {
+                    continue;
+                }
+                driveCovered = driveCovered || IsWithinRoot(driveForm, root.path);
+                uncCovered = uncCovered || IsWithinRoot(uncForm, root.path);
+            }
+            if (driveCovered && !uncCovered) {
+                return driveForm;
+            }
+            if (uncCovered && !driveCovered) {
+                return uncForm;
+            }
+            if (driveCovered && uncCovered) {
+                //  Both spellings have a root; keep the one the user typed so saving the box
+                //  without changes does not silently flip the rule's spelling.
+                return LooksUnc(rule) ? uncForm : driveForm;
+            }
+            return rule;
+        }
+
         std::wstring DeriveLabel(std::wstring const& root)
         {
-            std::wstring trimmed = root;
+            std::wstring trimmed = omni::platform::network::DisplayPathForUnc(root);
             while (trimmed.size() > 1 && (trimmed.back() == L'\\' || trimmed.back() == L'/')) {
                 trimmed.pop_back();
             }
@@ -1187,11 +1268,23 @@ namespace winrt::OmniRepere::implementation
                         RefreshServiceSnapshot(client, probe);
                         break;
                     case ActionKind::ExcludeRules:
-                        status = client.SetExcludeDirs(action.excludeRules);
+                    {
+                        //  The editor shows drive letters, but a rule only matches when it is
+                        //  spelled like the root that covers it.  Fold each line into the
+                        //  covering root's storage form here, on the worker, so the click never
+                        //  waits on a drive enumeration.
+                        std::vector<std::wstring> folded;
+                        folded.reserve(action.excludeRules.size());
+                        const std::vector<omni::ipc::RootInfo> rootList = client.ListRoots();
+                        for (std::wstring const& rule : action.excludeRules) {
+                            folded.push_back(ExcludeStorageForm(rule, rootList));
+                        }
+                        status = client.SetExcludeDirs(folded);
                         // The box is re-rendered afterwards, so it has to show what the daemon
                         // actually kept rather than what the worker hoped to have written.
                         excludes = client.GetExcludeDirs();
                         break;
+                    }
                     case ActionKind::SaveHotkey:
                     {
                         std::wstring currentHotkey = client.GetSetting(L"gui.hotkey");
@@ -2102,9 +2195,15 @@ namespace winrt::OmniRepere::implementation
                         window->ExcludeBox().Text(winrt::hstring{
                             excludes->empty() ? L"" : [&excludes]
                             {
-                                std::wstring value = excludes->front();
+                                //  The daemon keeps the spelling a root was added with; the
+                                //  editor always speaks drive letters, so a share under Z: reads
+                                //  as Z:\ there and as \\server\share nowhere on screen.
+                                std::wstring value =
+                                    omni::platform::network::DisplayPathForUnc(excludes->front());
                                 for (std::size_t index = 1; index < excludes->size(); ++index) {
-                                    value += L"\r\n" + (*excludes)[index];
+                                    value += L"\r\n"
+                                        + omni::platform::network::DisplayPathForUnc(
+                                            (*excludes)[index]);
                                 }
                                 return value;
                             }() });
@@ -2751,7 +2850,7 @@ namespace winrt::OmniRepere::implementation
         {
             text += L"\r\n";
         }
-        text += path;
+        text += omni::platform::network::DisplayPathForUnc(path);
         ExcludeBox().Text(winrt::hstring{ text });
         if (text.size() <= static_cast<std::size_t>(INT32_MAX))
         {
@@ -3251,8 +3350,12 @@ namespace winrt::OmniRepere::implementation
             enabled.push_back(root.enabled);
             auto item = winrt::make<implementation::RootSettingsItem>();
             item.RootId(root.id);
-            item.Label(root.label.empty() ? root.path : root.label);
-            item.Path(root.path);
+            //  Label and Path are the two fields the template paints; both must read as the
+            //  drive letter the user navigates by.  paths keeps root.path raw for the signature
+            //  and RootId matching below.
+            item.Label(root.label.empty()
+                ? omni::platform::network::DisplayPathForUnc(root.path) : root.label);
+            item.Path(omni::platform::network::DisplayPathForUnc(root.path));
             item.Enabled(root.enabled);
             item.Status(root.enabled ? L"已启用" : L"已暂停");
             implementation->rootItems.Append(item);

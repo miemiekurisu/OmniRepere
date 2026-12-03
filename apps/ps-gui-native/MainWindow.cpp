@@ -37,6 +37,7 @@
 #include "platform/NativeResultMenu.h"
 #include "platform/MonitorDpi.h"
 #include "platform/ShellIcons.h"
+#include "platform/NetworkPath.h"
 #include "resource.h"
 #include <shlobj.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
@@ -6121,7 +6122,7 @@ namespace winrt::OmniRepere::implementation
         }
 
         const winrt::hstring location{
-            ElidePathMiddle(pathPresentation.parent, MaxLocationChars) };
+            ElidePathMiddle(omni::platform::network::DisplayPathForUnc(pathPresentation.parent), MaxLocationChars) };
         if (item.Location() != location) {
             item.Location(location);
         }
@@ -6696,7 +6697,7 @@ namespace winrt::OmniRepere::implementation
             }
         }
         if (pathText) {
-            pathText.Text(item.Path());
+            pathText.Text(omni::platform::network::DisplayPathForUnc(std::wstring{ item.Path() }));
         }
         // Same rule as the row: the daemon wins, and the bounded stat worker covers the columns
         // the mock always draws.  The inspector asks for exactly one file, so it does not have to
@@ -12697,7 +12698,10 @@ namespace winrt::OmniRepere::implementation
                 }
                 ++offlineCount;
                 if (offlineLeaf.empty()) {
-                    offlineLeaf = PathLeafName(root.path);
+                    //  Display only: a root added as a UNC server share should name the drive letter the user
+                    //  actually navigates by; the raw path stays in offlineRootPrefixes below.
+                    offlineLeaf = PathLeafName(
+                        omni::platform::network::DisplayPathForUnc(root.path));
                 }
                 if (implementation->offlineRootPrefixes.size() < MaxOfflineRoots) {
                     implementation->offlineRootPrefixes.push_back(root.path);
