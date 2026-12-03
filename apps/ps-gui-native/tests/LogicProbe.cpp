@@ -1056,6 +1056,79 @@ namespace
                 == L"点击展开更多，还有 4294967295 个（含 1 个相似文件）",
             L"duppresentation.the_hidden_count_does_not_wrap");
 
+        // One shared plan drives both the member rows and the trailing line.  A similar-only row
+        // must never produce overflow: the neighbour census promises rows, not rows this pass can
+        // draw, and the old window-derived total printed an unexpandable "还有 1 个（含 1 个相似
+        // 文件）" over an empty group.
+        {
+            const dup::MergedPlan nothing = dup::PlanMergedGroup(0, 0, 0, false);
+            Check(nothing.shown == 0u && nothing.hidden == 0u && nothing.hiddenSimilar == 0u,
+                L"duppresentation.plan_empty_group_has_no_rows_and_no_overflow");
+            Check(nothing.overflow.empty(),
+                L"duppresentation.plan_empty_group_prints_no_trailing_line");
+
+            // An exact wire census with no materialized sample still names a real member the
+            // group token can expand, so the trailing line is legal here.
+            const dup::MergedPlan wireOnly = dup::PlanMergedGroup(0, 0, 1, false);
+            Check(wireOnly.shown == 0u && wireOnly.hidden == 1u && wireOnly.hiddenSimilar == 0u,
+                L"duppresentation.plan_wire_only_exact_member_is_hidden_not_drawn");
+            Check(wireOnly.overflow == L"点击展开更多，还有 1 个",
+                L"duppresentation.plan_wire_only_exact_prints_the_trailing_line");
+
+            // One materialized similar row is a drawn member, not a hidden census.
+            const dup::MergedPlan similarRow = dup::PlanMergedGroup(0, 1, 0, false);
+            Check(similarRow.shown == 1u && similarRow.hidden == 0u,
+                L"duppresentation.plan_materialized_similar_row_is_drawn_without_overflow");
+            Check(similarRow.overflow.empty(),
+                L"duppresentation.plan_materialized_similar_row_prints_no_trailing_line");
+
+            // A single exact copy needs no expansion row at all.
+            const dup::MergedPlan oneCopy = dup::PlanMergedGroup(1, 0, 1, false);
+            Check(oneCopy.shown == 1u && oneCopy.hidden == 0u && oneCopy.overflow.empty(),
+                L"duppresentation.plan_one_exact_copy_needs_no_expansion");
+        }
+
+        // The first page is three rows.  Exact rows occupy the head, so a census larger than the
+        // page leaves the tail hidden and the sentence names the exact remainder without a similar
+        // clause unless a similar row is also beyond the page.
+        {
+            const dup::MergedPlan hiddenExact = dup::PlanMergedGroup(2, 1, 3, false);
+            Check(hiddenExact.shown == dup::kInitialExpandedMembers,
+                L"duppresentation.plan_page_is_bounded_to_three_members");
+            Check(hiddenExact.hidden == 1u && hiddenExact.hiddenSimilar == 0u,
+                L"duppresentation.plan_hidden_exact_member_is_not_counted_as_similar");
+            Check(hiddenExact.overflow == L"点击展开更多，还有 1 个",
+                L"duppresentation.plan_hidden_exact_member_prints_the_exact_clause");
+
+            const dup::MergedPlan hiddenMixed = dup::PlanMergedGroup(1, 4, 5, false);
+            Check(hiddenMixed.shown == dup::kInitialExpandedMembers,
+                L"duppresentation.plan_mixed_page_stays_bounded");
+            Check(hiddenMixed.hidden == 6u && hiddenMixed.hiddenSimilar == 2u,
+                L"duppresentation.plan_hidden_similar_is_the_tail_of_the_census");
+            Check(hiddenMixed.overflow
+                    == L"点击展开更多，还有 6 个（含 2 个相似文件）",
+                L"duppresentation.plan_hidden_mixed_group_names_both_kinds");
+        }
+
+        // Fully expanded draws every materialized row and prints no trailing line when the census
+        // is covered.
+        {
+            const dup::MergedPlan full = dup::PlanMergedGroup(4, 0, 4, true);
+            Check(full.shown == 4u && full.hidden == 0u && full.overflow.empty(),
+                L"duppresentation.plan_fully_expanded_group_prints_no_overflow");
+        }
+
+        // Hostile frames: an exact/similar pair near u32::MAX saturates instead of wrapping into a
+        // small hidden count that would claim a remainder which does not exist.
+        {
+            const dup::MergedPlan saturated = dup::PlanMergedGroup(
+                (std::numeric_limits<std::uint32_t>::max)(), 1, 0, true);
+            Check(saturated.shown == (std::numeric_limits<std::uint32_t>::max)(),
+                L"duppresentation.plan_u32_saturation_does_not_wrap_the_page");
+            Check(saturated.hidden == 0u && saturated.overflow.empty(),
+                L"duppresentation.plan_u32_saturation_prints_no_overflow");
+        }
+
         // The winrt projection carries an unsigned 64-bit object id through an int64_t slot, so a
         // legal id may be negative.  Only zero means "no object"; a sign test rejected every id at
         // or above 2^63 and silently dropped their neighbour requests.

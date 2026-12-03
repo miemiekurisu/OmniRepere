@@ -7508,10 +7508,21 @@ namespace winrt::OmniRepere::implementation
             // line.  Only an explicit press on that line lifts the bound for this one group, which
             // keeps the list short while still telling the person how much it holds.
             const bool fully = objectId == implementation->fullyExpandedObjectId;
-            const std::size_t shown = std::min<std::size_t>(
-                insights::duplicates::VisibleMemberCount(
-                    static_cast<std::uint32_t>(copies.size()), fully),
-                copies.size());
+            // Draw and describe the group from one shared plan.  copies holds the exact rows first
+            // and the similar rows after them, so the tail is the similar block and the plan can
+            // subtract what this page shows without the window re-deriving the census.
+            std::uint32_t listedSimilar = 0;
+            for (bool similar : copyIsSimilar) {
+                if (similar) {
+                    ++listedSimilar;
+                }
+            }
+            const std::uint32_t listedExact =
+                static_cast<std::uint32_t>(copies.size()) - listedSimilar;
+            const insights::duplicates::MergedPlan plan =
+                insights::duplicates::PlanMergedGroup(
+                    listedExact, listedSimilar, hit.duplicates, fully);
+            const std::size_t shown = plan.shown;
             for (std::size_t copy = 0; copy < shown; ++copy) {
                 // Same slot as the previous pass, so the row keeps its container: a streamed
                 // batch that leaves the group open must not flicker the copies.
@@ -7549,52 +7560,17 @@ namespace winrt::OmniRepere::implementation
                 group->items.end());
             group->childSimilar.assign(copyIsSimilar.begin(),
                 copyIsSimilar.begin() + static_cast<std::ptrdiff_t>(shown));
-            // The parent row is itself one of the counted locations, so the wire counts below it
-            // are what the list still has to name.  A page that stops at three members leaves the
-            // rest behind the "expand more" line, and that line says both totals so the one list
-            // never hides that it holds exact copies and near-duplicates.
-            // The wire carries only a handful of exact samples, so copies.size() is a page, not a
-            // census: a group with duplicates = 5 and three samples must still offer the two
-            // unnamed members.  The pure header owns the overlap rule between the exact and
-            // simhash planes; here we only count what the page actually lists so the trailing
-            // line can subtract it.
-            std::uint32_t listedSimilar = 0;
-            std::uint32_t shownSimilar = 0;
-            for (std::size_t copy = 0; copy < copies.size(); ++copy) {
-                if (!copyIsSimilar[copy]) {
-                    continue;
-                }
-                ++listedSimilar;
-                if (copy < shown) {
-                    ++shownSimilar;
-                }
-            }
-            // `hit.similar` is a promise that the neighbour plane holds rows, not rows this pass
-            // can name: the similarity group arrives through SimilarCache, and until it does the
-            // cached list is empty.  Feeding that wire count into the census drew a
-            // "点击展开更多，还有 1 个（含 1 个相似文件）" line over a group with nothing behind
-            // it.  Only `listedSimilar` (rows already in `copies`) may join the member count.
-            const insights::duplicates::MergedTotals totals =
-                insights::duplicates::MergedMemberTotals(
-                    static_cast<std::uint32_t>(copies.size()), listedSimilar,
-                    hit.duplicates);
-            const std::uint32_t shownCount = static_cast<std::uint32_t>(shown);
-            const std::uint32_t hiddenCount =
-                totals.members > shownCount ? totals.members - shownCount : 0u;
-            // Exact members are listed first, so every hidden similar member is a tail member.
-            // The clamp keeps a wire disagreement from suppressing the clause entirely.
-            const std::uint32_t hiddenSimilar = std::min<std::uint32_t>(hiddenCount,
-                totals.similar > shownSimilar ? totals.similar - shownSimilar : 0u);
-            const std::wstring hidden =
-                insights::duplicates::SummarizeHiddenMembers(hiddenCount, hiddenSimilar);
-            if (hidden.empty()) {
+            // The plan is the only place the census and the page size meet.  `hit.similar` stays
+            // out of it on purpose: a similar count is a promise of rows in the neighbour plane,
+            // and counting it before those rows exist drew a line that could never expand.
+            if (plan.overflow.empty()) {
                 group->overflow = nullptr;
             }
             else {
                 if (group->overflow == nullptr) {
                     group->overflow = make<implementation::ResultItem>();
                 }
-                RenderOverflowRow(group->overflow, hidden);
+                RenderOverflowRow(group->overflow, plan.overflow);
             }
         }
     }
@@ -12368,7 +12344,11 @@ namespace winrt::OmniRepere::implementation
                             // The token describes a group whose members just changed, so a cached
                             // census is stale even when the token matches.
                             implementation->expansionCache.Clear();
-                            if (keepExpandedObjectId > 0) {
+                            // The id is the unsigned wire identity in an int64_t slot: an id at
+                            // or above 2^63 arrives negative and is still a real object.  A sign
+                            // test here skipped the eviction, so the next render reused the
+                            // stale similar answer of the group the person had just edited.
+                            if (insights::duplicates::HasObjectIdentity(keepExpandedObjectId)) {
                                 implementation->similarCache.Erase(
                                     static_cast<std::uint64_t>(keepExpandedObjectId));
                             }

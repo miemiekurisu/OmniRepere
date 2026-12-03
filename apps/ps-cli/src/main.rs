@@ -1464,10 +1464,22 @@ fn format_evidence_line(evidence: Option<ps_ipc::MatchEvidence>) -> String {
 }
 
 fn format_duplicate_suffix(hit: &ps_ipc::SearchHit) -> String {
-    if hit.duplicates == 0 {
+    // The CLI doubles as the UAT probe, so every promise a row can carry has
+    // to be visible here.  Without `samples` and `similar` a row that claims
+    // "expand for more" but names no copy cannot be told apart from a healthy
+    // aggregate, which is exactly the shape that used to draw a phantom
+    // overflow line in the GUI.  `samples` counts the copies this reply can
+    // name right now; `similar` is the neighbour-plane census, whose rows
+    // arrive only through a separate request.
+    if hit.duplicates == 0 && hit.similar == 0 && hit.group_token.is_none() {
         return String::new();
     }
-    let mut out = format!(" duplicates={}", hit.duplicates);
+    let mut out = format!(
+        " duplicates={} samples={} similar={}",
+        hit.duplicates,
+        hit.duplicate_sample.len(),
+        hit.similar,
+    );
     if let Some(token) = hit.group_token {
         out.push_str(&format!(" group={}", format_group_token(&token)));
     }
@@ -3219,6 +3231,40 @@ mod tests {
             "no confirmed duplicates\n"
         );
         assert_eq!(format_duplicates(&[], "similar"), "no confirmed similar\n");
+    }
+
+    #[test]
+    fn format_duplicate_suffix_names_every_promise_a_row_carries() {
+        // A plain row carries nothing, so it stays silent.
+        assert_eq!(
+            format_duplicate_suffix(&ps_ipc::SearchHit::default()),
+            String::new()
+        );
+        // A similar-only row must still print its census: the GUI badge and
+        // the expansion both key off it, and a probe cannot see it otherwise.
+        let similar_only = ps_ipc::SearchHit {
+            similar: 1,
+            ..ps_ipc::SearchHit::default()
+        };
+        assert_eq!(
+            format_duplicate_suffix(&similar_only),
+            " duplicates=0 samples=0 similar=1"
+        );
+        let grouped = ps_ipc::SearchHit {
+            duplicates: 2,
+            group_token: Some([0xAB; 32]),
+            duplicate_sample: vec![ps_ipc::GroupSample {
+                object_id: 7,
+                name: "a.txt".into(),
+                path: "/x/a.txt".into(),
+            }],
+            similar: 1,
+            ..ps_ipc::SearchHit::default()
+        };
+        let text = format_duplicate_suffix(&grouped);
+        assert!(text.contains("duplicates=2 samples=1 similar=1"), "{text}");
+        assert!(text.contains("group=abab"), "{text}");
+        assert!(text.contains("also=a.txt@/x/a.txt"), "{text}");
     }
 
     #[test]

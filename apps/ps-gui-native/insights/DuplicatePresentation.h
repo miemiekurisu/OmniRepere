@@ -176,6 +176,62 @@ namespace omni::insights::duplicates
         return text;
     }
 
+    // One merged exact+similar group reduced to what a single render pass may draw.  The parent row
+    // names one location, so `listedExact` and `listedSimilar` are the member rows this pass can
+    // actually materialize below it (the batch's sample page plus whatever expansion caches
+    // answered), and `wireDuplicates` is the engine's census of additional exact copies.  Exact
+    // rows are listed first, which is what lets the hidden-similar count be derived from the tail.
+    //
+    // This composition is the one thing the window and the regression probe must agree on: the
+    // overflow sentence may name only members the expansion can produce, so a similar census never
+    // enters the total before its rows exist, and the member count is a census floor rather than a
+    // page size.  Keeping it here means a wire shape that used to draw a phantom line is testable
+    // without a window, a daemon or a display.
+    struct MergedPlan
+    {
+        // Member rows to draw this pass (never the parent row).
+        std::uint32_t shown = 0;
+        // Members left behind the overflow line.
+        std::uint32_t hidden = 0;
+        // How many of `hidden` are near-duplicates rather than exact copies.
+        std::uint32_t hiddenSimilar = 0;
+        // Empty when nothing is hidden; otherwise the exact sentence the trailing row shows.
+        std::wstring overflow;
+    };
+
+    // Not noexcept: the returned sentence owns a string, and a failed allocation must surface to
+    // the caller rather than terminate the window inside a render pass.
+    inline MergedPlan PlanMergedGroup(std::uint32_t listedExact, std::uint32_t listedSimilar,
+        std::uint32_t wireDuplicates, bool fullyExpanded)
+    {
+        MergedPlan plan;
+        constexpr std::uint32_t kMax = (std::numeric_limits<std::uint32_t>::max)();
+        // Both inputs are bounded by the wire (samples <= 3, similar <= u16), so the only way this
+        // add can saturate is a hostile frame; saturate rather than wrap into a small count.
+        const std::uint32_t listedMembers =
+            listedSimilar > kMax - listedExact ? kMax : listedExact + listedSimilar;
+        const MergedTotals totals =
+            MergedMemberTotals(listedMembers, listedSimilar, wireDuplicates);
+        // The first page bounds only what is drawn; the wire census can still exceed it, which is
+        // exactly what the trailing line exists for.  Fully expanded draws every row in hand.
+        plan.shown = fullyExpanded
+            ? listedMembers
+            : (listedMembers < kInitialExpandedMembers ? listedMembers : kInitialExpandedMembers);
+        plan.hidden = totals.members > plan.shown ? totals.members - plan.shown : 0u;
+        // Exact rows occupy the head of the list, so a page that stops inside the exact block
+        // shows no similar row at all and every similar member is still hidden.
+        const std::uint32_t exactShown = listedExact < plan.shown ? listedExact : plan.shown;
+        const std::uint32_t similarShown =
+            listedSimilar < plan.shown - exactShown ? listedSimilar : plan.shown - exactShown;
+        const std::uint32_t similarHidden =
+            totals.similar > similarShown ? totals.similar - similarShown : 0u;
+        // A wire disagreement must not print "含 N 个相似文件" with N above the total; clamping
+        // keeps the sentence a subset claim instead of suppressing it entirely.
+        plan.hiddenSimilar = similarHidden < plan.hidden ? similarHidden : plan.hidden;
+        plan.overflow = SummarizeHiddenMembers(plan.hidden, plan.hiddenSimilar);
+        return plan;
+    }
+
     // One physical location the wire named.  `key` is the caller's normalized path key, so this
     // header stays free of platform path rules; `objectId` is the engine's file identity.
     struct CopySample
