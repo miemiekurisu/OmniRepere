@@ -2131,12 +2131,24 @@ pub struct Engine {
     /// absent keeps the engine lexical-only with zero behavior drift.
     vectors: Option<Arc<ps_vectors::FlatStore>>,
     embedder: Option<Arc<std::sync::Mutex<ps_model::BertMeanPoolEmbedder>>>,
+    /// KI-2026-11-25-07: why the BGE artifacts did not open this process.
+    /// `None` when the lane loaded, when artifacts were absent at startup
+    /// (normal lexical-only install), or when the query mirror is not the
+    /// owner. Set only when complete artifacts existed but `open` failed, so
+    /// diagnostics can tell "missing" from "present but broken".
+    embedder_open_error: Option<String>,
     /// Shared model plane for indexers (photo OCR + file text vectors).
     /// Present only when BGE artifacts load; OCR inside is optional and
     /// gated separately (PS_OCR gate / artifact presence).
     models: Option<Arc<ModelPlane>>,
     /// Batch 3E speech lane; absent keeps audio files metadata-only.
     speech: Option<Arc<SpeechPlane>>,
+    /// KI-2026-11-25-08: why the speech plane did not open this process.
+    /// `None` when it loaded or when the lane was gated off / incomplete
+    /// (normal states). Set only when every artifact passed preflight but the
+    /// VAD/ASR session failed to open, so diagnostics stop inventing
+    /// "ASR 打开失败" for a lane that was never attempted.
+    speech_open_error: Option<String>,
     /// 70A §5.1 ObjectInformation/IDF ledger; absent keeps the concept
     /// lane lexical-only (warn-and-continue on open failure).
     concepts: Option<Arc<ps_concepts::ConceptStore>>,
@@ -4327,8 +4339,10 @@ impl Engine {
         );
         // Vector plane: model artifacts under $PS_MODEL_DIR or data_dir/model.
         // Any failure here is warn-and-continue (lexical-only semantics).
-        let embedder =
-            Self::open_embedder(data_dir).map(|bge| Arc::new(std::sync::Mutex::new(bge)));
+        // KI-2026-11-25-07: keep the open failure so diagnostics can tell
+        // "artifacts missing" from "artifacts present but broken".
+        let (bge, embedder_open_error) = Self::open_embedder(data_dir);
+        let embedder = bge.map(|bge| Arc::new(std::sync::Mutex::new(bge)));
         let vectors = match ps_vectors::FlatStore::open(
             &data_dir.join("vectors.bin"),
             ps_model::TEXT_EMBED_DIM,
@@ -4376,7 +4390,12 @@ impl Engine {
             })),
             _ => None,
         };
-        let speech = Self::open_speech(data_dir);
+        // KI-2026-11-25-08: `Err` carries the real preflight-passed open
+        // failure; a gated-off or incomplete lane is still `Ok(None)`.
+        let (speech, speech_open_error) = match Self::open_speech(data_dir) {
+            Ok(speech) => (speech, None),
+            Err(reason) => (None, Some(reason)),
+        };
         // 70A §5.1 ledger: warn-and-continue semantics like every other
         // lane — a failed open costs only the concept boost/path, the
         // lexical index stays the contract.
@@ -4510,8 +4529,10 @@ impl Engine {
             exclusions: Arc::new(RwLock::new(cloud_policy(&exclude_dirs, &cloud))),
             vectors,
             embedder,
+            embedder_open_error,
             models,
             speech,
+            speech_open_error,
             concepts,
             policy,
             preview,
@@ -4580,7 +4601,7 @@ impl Engine {
         // The queue only exists when the worker was actually spawned; an
         // artifact-ready lane behind a disabled worker is not "ready".
         let heavy_enabled = self.heavy_queue.is_some() && Self::heavy_lanes_enabled();
-        let bge_ready = self.embedder.is_some();
+        let bge_loaded = self.embedder.is_some();
         let ocr_ready = Self::heavy_ocr_artifacts_present(self.data_dir.as_path());
         let det_ready = self
             .models
@@ -4616,29 +4637,30 @@ impl Engine {
         // names the *specific* blocker instead of the old, misleading
         // "ASR未配置": a compiled build with complete artifacts that still
         // failed to open is the only remaining case.
-        let asr = if asr_ready {
-            ModelLaneStatus {
-                ready: true,
-                enabled: !asr_gate_off,
-                detail: "已装载".to_owned(),
-            }
-        } else {
-            let reason = speech_open_plan(
-                resolve_speech_artifacts(self.data_dir.as_path()),
-                asr_gate_off,
-                ps_asr::SHERPA_RUNTIME_COMPILED,
-            )
-            .err()
-            .unwrap_or("ASR 打开失败");
-            ModelLaneStatus {
-                ready: false,
-                enabled: !asr_gate_off,
-                detail: reason.to_owned(),
-            }
-        };
+        // KI-2026-11-25-08: never invent "ASR 打开失败". Three distinct
+        // states exist: (a) loaded; (b) preflight names a specific blocker
+        // (gate off / incomplete artifacts / runtime not compiled); (c)
+        // preflight passes but the VAD/ASR session failed this process — the
+        // real error is cached in `speech_open_error`. A lane whose
+        // artifacts arrived after startup is "ready after restart".
+        let asr_plan = speech_open_plan(
+            resolve_speech_artifacts(self.data_dir.as_path()),
+            asr_gate_off,
+            ps_asr::SHERPA_RUNTIME_COMPILED,
+        );
+        let asr = Self::asr_lane_status(
+            asr_ready,
+            !asr_gate_off,
+            self.speech_open_error.as_deref(),
+            asr_plan.as_ref().err().copied(),
+        );
 
         ModelStatus {
-            bge: Self::model_lane_status(bge_ready, bge_ready, true, true, "BGE"),
+            bge: Self::bge_lane_status(
+                bge_loaded,
+                Self::bge_artifacts_present(self.data_dir.as_path()),
+                self.embedder_open_error.as_deref(),
+            ),
             ocr: Self::model_lane_status(false, ocr_ready, !ocr_gate_off, heavy_enabled, "OCR"),
             det: Self::model_lane_status(
                 det_ready,
@@ -4690,6 +4712,80 @@ impl Engine {
                 ready: false,
                 enabled: true,
                 detail: format!("{name}工件缺失"),
+            }
+        }
+    }
+
+    /// Pure BGE-lane projector (KI-2026-11-25-07). Unlike the heavy lanes a
+    /// broken text embedder is not "artifact missing": complete artifacts
+    /// that failed to open must name the real error, and artifacts that
+    /// arrived after startup must say a restart is required rather than
+    /// claiming the lane is broken.
+    fn bge_lane_status(
+        loaded: bool,
+        artifacts_present: bool,
+        open_error: Option<&str>,
+    ) -> ModelLaneStatus {
+        if loaded {
+            ModelLaneStatus {
+                ready: true,
+                enabled: true,
+                detail: "已装载".to_owned(),
+            }
+        } else if let Some(error) = open_error {
+            ModelLaneStatus {
+                ready: false,
+                enabled: true,
+                detail: format!("BGE工件存在但装载失败：{error}"),
+            }
+        } else if artifacts_present {
+            ModelLaneStatus {
+                ready: false,
+                enabled: true,
+                detail: "BGE工件就绪，重启服务后生效".to_owned(),
+            }
+        } else {
+            ModelLaneStatus {
+                ready: false,
+                enabled: true,
+                detail: "BGE工件缺失".to_owned(),
+            }
+        }
+    }
+
+    /// Pure ASR-lane projector (KI-2026-11-25-08). A gated-off or
+    /// incomplete lane keeps the preflight's specific reason; a lane whose
+    /// preflight passed but whose session failed reports the cached real
+    /// error; artifacts that arrived after startup require a restart.
+    fn asr_lane_status(
+        loaded: bool,
+        enabled: bool,
+        open_error: Option<&str>,
+        preflight_error: Option<&str>,
+    ) -> ModelLaneStatus {
+        if loaded {
+            ModelLaneStatus {
+                ready: true,
+                enabled,
+                detail: "已装载".to_owned(),
+            }
+        } else if let Some(error) = open_error {
+            ModelLaneStatus {
+                ready: false,
+                enabled,
+                detail: format!("ASR 装载失败：{error}"),
+            }
+        } else if let Some(reason) = preflight_error {
+            ModelLaneStatus {
+                ready: false,
+                enabled,
+                detail: reason.to_owned(),
+            }
+        } else {
+            ModelLaneStatus {
+                ready: false,
+                enabled,
+                detail: "ASR工件就绪，重启服务后生效".to_owned(),
             }
         }
     }
@@ -4834,8 +4930,10 @@ impl Engine {
         }
         // Query-side BGE embeds the QUERY text only; the vector mirror
         // file is scanned read-only (torn tail = owner's next commit).
-        let embedder =
-            Self::open_embedder(data_dir).map(|bge| Arc::new(std::sync::Mutex::new(bge)));
+        // KI-2026-11-25-07: the query mirror reports the same honest
+        // missing-vs-broken distinction as the ingest plane.
+        let (bge, embedder_open_error) = Self::open_embedder(data_dir);
+        let embedder = bge.map(|bge| Arc::new(std::sync::Mutex::new(bge)));
         let vectors = match ps_vectors::FlatStore::open_read_only(
             &data_dir.join("vectors.bin"),
             ps_model::TEXT_EMBED_DIM,
@@ -4962,8 +5060,10 @@ impl Engine {
             exclusions: Arc::new(RwLock::new(cloud_policy(&[], &cloud))),
             vectors,
             embedder,
+            embedder_open_error,
             models,
             speech: None,
+            speech_open_error: None,
             concepts: match ps_concepts::ConceptStore::open_read_only(
                 &data_dir.join("concepts.sqlite"),
             ) {
@@ -5012,23 +5112,43 @@ impl Engine {
         &self.ranking
     }
 
-    /// Resolves text-embedding artifacts (env override first, then data_dir/model).
-    /// Missing artifacts are normal (lexical-only engine), open failures warn.
-    fn open_embedder(data_dir: &Path) -> Option<ps_model::BertMeanPoolEmbedder> {
+    /// Whether the complete BGE artifact set (weights + tokenizer) exists on
+    /// disk right now. Uses the same resolver as [`Self::open_embedder`], so
+    /// diagnostics and the loader can never disagree about *location*.
+    fn bge_artifacts_present(data_dir: &Path) -> bool {
         let dir = artifact_root(data_dir);
+        let model_present = MODEL_FILE_CANDIDATES
+            .iter()
+            .any(|name| dir.join(name).exists());
+        model_present && dir.join("tokenizer.json").is_file()
+    }
+
+    /// Resolves text-embedding artifacts (env override first, then data_dir/model).
+    ///
+    /// Returns `(embedder, open_error)`:
+    /// - `(Some, None)` — loaded.
+    /// - `(None, None)` — artifacts absent; a normal lexical-only install.
+    /// - `(None, Some(e))` — artifacts complete but `open` failed (KI-2026-11-25-07).
+    fn open_embedder(data_dir: &Path) -> (Option<ps_model::BertMeanPoolEmbedder>, Option<String>) {
+        if !Self::bge_artifacts_present(data_dir) {
+            return (None, None);
+        }
+        let dir = artifact_root(data_dir);
+        // Presence was just proven; `find` cannot fail, and the path is only
+        // used as an input to the loader.
         let model = MODEL_FILE_CANDIDATES
             .iter()
             .map(|name| dir.join(name))
             .find(|p| p.exists());
         let tokenizer = dir.join("tokenizer.json");
-        let (Some(model), true) = (model, tokenizer.exists()) else {
-            return None;
+        let Some(model) = model else {
+            return (None, None);
         };
         match ps_model::BertMeanPoolEmbedder::open_e5_small(&model, &tokenizer, 1) {
-            Ok(bge) => Some(bge),
+            Ok(bge) => (Some(bge), None),
             Err(e) => {
                 eprintln!("warn: embedding model open failed: {e}; lexical-only mode");
-                None
+                (None, Some(e.to_string()))
             }
         }
     }
@@ -5411,10 +5531,14 @@ impl Engine {
         (stop, handle)
     }
 
-    /// Resolves the speech lane (Batch 3E, ADR-MODEL-004). A gate-off or an
-    /// incomplete artifact set is a normal install state and stays silent;
-    /// only a compiled build whose complete artifacts failed to open warns.
-    fn open_speech(data_dir: &Path) -> Option<Arc<SpeechPlane>> {
+    /// Resolves the speech lane (Batch 3E, ADR-MODEL-004).
+    ///
+    /// `Ok(None)` is a normal install state: gate off, runtime not compiled,
+    /// or an incomplete artifact set — nothing was attempted. `Err(reason)`
+    /// means every artifact passed preflight but a VAD/ASR session failed to
+    /// open, and is stored so diagnostics can report the real cause
+    /// (KI-2026-11-25-08) instead of inventing "ASR 打开失败".
+    fn open_speech(data_dir: &Path) -> Result<Option<Arc<SpeechPlane>>, String> {
         let gate_off = std::env::var_os(ASR_GATE_ENV).is_some_and(|v| v == "0");
         let plan = match speech_open_plan(
             resolve_speech_artifacts(data_dir),
@@ -5424,7 +5548,7 @@ impl Engine {
             Ok(plan) => plan,
             Err(reason) => {
                 tracing::debug!(reason, "speech lane off");
-                return None;
+                return Ok(None);
             }
         };
 
@@ -5432,7 +5556,7 @@ impl Engine {
             Ok(session) => SileroVadAdapter(session),
             Err(e) => {
                 tracing::warn!(error = %e, "silero VAD open failed; speech lane off");
-                return None;
+                return Err(format!("Silero VAD 打开失败：{e}"));
             }
         };
         let backend = match ps_asr::DolphinBackend::new(ps_asr::DolphinConfig {
@@ -5446,13 +5570,13 @@ impl Engine {
             Ok(backend) => backend,
             Err(e) => {
                 tracing::warn!(error = %e, "dolphin ASR open failed; speech lane off");
-                return None;
+                return Err(format!("Dolphin ASR 打开失败：{e}"));
             }
         };
-        Some(Arc::new(SpeechPlane {
+        Ok(Some(Arc::new(SpeechPlane {
             vad: std::sync::Mutex::new(Box::new(vad_session)),
             asr: Arc::new(backend),
-        }))
+        })))
     }
 
     /// Whether a query that produced NO lexical row may widen through the
@@ -17035,6 +17159,66 @@ mod tests {
         assert!(lane(false, true, true, true).ready);
         assert_eq!(lane(false, false, true, true).detail, "Lane工件缺失");
         assert!(!lane(false, false, true, true).ready);
+    }
+
+    #[test]
+    fn bge_lane_status_distinguishes_missing_broken_and_restart_required() {
+        // Loaded wins regardless of the other inputs.
+        let loaded = Engine::bge_lane_status(true, false, Some("ignored"));
+        assert!(loaded.ready);
+        assert!(loaded.enabled);
+        assert_eq!(loaded.detail, "已装载");
+
+        // Complete artifacts that failed to open name the real error.
+        let broken = Engine::bge_lane_status(false, true, Some("onnx session build failed"));
+        assert!(!broken.ready);
+        assert!(broken.enabled);
+        assert_eq!(
+            broken.detail,
+            "BGE工件存在但装载失败：onnx session build failed"
+        );
+
+        // Artifacts arrived after startup: not broken, but needs a restart.
+        let restart = Engine::bge_lane_status(false, true, None);
+        assert!(!restart.ready);
+        assert!(restart.enabled);
+        assert_eq!(restart.detail, "BGE工件就绪，重启服务后生效");
+
+        // Normal lexical-only install.
+        let missing = Engine::bge_lane_status(false, false, None);
+        assert!(!missing.ready);
+        assert!(missing.enabled);
+        assert_eq!(missing.detail, "BGE工件缺失");
+    }
+
+    #[test]
+    fn asr_lane_status_reports_real_failure_and_preflight_reason() {
+        let loaded = Engine::asr_lane_status(true, true, Some("ignored"), Some("ignored"));
+        assert!(loaded.ready);
+        assert_eq!(loaded.detail, "已装载");
+
+        // Preflight passed (artifacts complete, runtime compiled) but the
+        // VAD/ASR session failed: report the cached real error, not a
+        // fabricated "ASR 打开失败".
+        let broken =
+            Engine::asr_lane_status(false, true, Some("Dolphin ASR 打开失败：lib missing"), None);
+        assert!(!broken.ready);
+        assert!(broken.enabled);
+        assert_eq!(
+            broken.detail,
+            "ASR 装载失败：Dolphin ASR 打开失败：lib missing"
+        );
+
+        // Preflight names the specific blocker (gate / artifact / runtime).
+        let blocked = Engine::asr_lane_status(false, false, None, Some("未启用（PS_ASR=0）"));
+        assert!(!blocked.ready);
+        assert!(!blocked.enabled);
+        assert_eq!(blocked.detail, "未启用（PS_ASR=0）");
+
+        // Artifacts arrived after startup; a restart is required.
+        let restart = Engine::asr_lane_status(false, true, None, None);
+        assert!(!restart.ready);
+        assert_eq!(restart.detail, "ASR工件就绪，重启服务后生效");
     }
 
     #[test]
