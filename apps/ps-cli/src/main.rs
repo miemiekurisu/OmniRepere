@@ -456,7 +456,22 @@ fn run(cli: Cli) -> anyhow::Result<String> {
             _ => bail!("unexpected response to status"),
         },
         Command::Stop => match conn.request(Request::Shutdown)? {
-            Response::Bye => Ok("daemon stopping".into()),
+            Response::Bye => {
+                // KI-2026-11-22-01: a Bye only means the daemon *accepted*
+                // the shutdown; the three processes may still be draining.
+                // Close our connection and wait (bounded) until the endpoint
+                // stops accepting connections, so `ps stop` cannot report
+                // success while the daemons are still alive.
+                drop(conn);
+                wait_for_daemon_exit(
+                    || daemon_accepting(&endpoint),
+                    std::thread::sleep,
+                    STOP_TIMEOUT,
+                    STOP_POLL,
+                )
+                .map_err(|e| anyhow::anyhow!(e))?;
+                Ok("daemon stopped".into())
+            }
             _ => bail!("unexpected response to stop"),
         },
         Command::Search {
@@ -1120,6 +1135,47 @@ fn ack_text(response: Response, command: &str) -> anyhow::Result<String> {
         Response::Ack { message } => Ok(message),
         Response::Error { message } => bail!("{command} rejected: {message}"),
         _ => bail!("unexpected response to {command}"),
+    }
+}
+
+/// Upper bound for `ps stop` to observe the daemon endpoints going away.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+/// Delay between liveness probes while waiting for shutdown.
+const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+/// Per-probe connect deadline; keeps a wedged listener from parking us.
+const STOP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// True while something still accepts connections at `endpoint`.
+fn daemon_accepting(endpoint: &str) -> bool {
+    ps_ipc::connect_within(endpoint, STOP_PROBE_TIMEOUT).is_ok()
+}
+
+/// Polls `alive` until it reports the daemon gone or `timeout` elapses.
+///
+/// `alive` returns `true` while the endpoint still answers. `sleep` is the
+/// wait between probes (injectable so tests stay instant).
+fn wait_for_daemon_exit<F, S>(
+    mut alive: F,
+    mut sleep: S,
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+) -> Result<(), String>
+where
+    F: FnMut() -> bool,
+    S: FnMut(std::time::Duration),
+{
+    let started = std::time::Instant::now();
+    loop {
+        if !alive() {
+            return Ok(());
+        }
+        if started.elapsed() >= timeout {
+            return Err(format!(
+                "daemon still accepting connections after {} s; stop timed out",
+                timeout.as_secs()
+            ));
+        }
+        sleep(poll);
     }
 }
 
@@ -2944,6 +3000,59 @@ mod tests {
                 .to_string(),
             "unexpected response to x"
         );
+    }
+
+    #[test]
+    fn wait_for_daemon_exit_returns_when_probe_reports_gone() {
+        let mut probes = 0;
+        let mut sleeps = 0;
+        wait_for_daemon_exit(
+            || {
+                probes += 1;
+                false
+            },
+            |_| sleeps += 1,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(10),
+        )
+        .expect("gone immediately");
+        assert_eq!(probes, 1);
+        assert_eq!(sleeps, 0, "no sleep needed once the endpoint is gone");
+    }
+
+    #[test]
+    fn wait_for_daemon_exit_polls_until_gone() {
+        let mut remaining = 3;
+        let mut sleeps = 0;
+        wait_for_daemon_exit(
+            || {
+                remaining -= 1;
+                remaining > 0
+            },
+            |poll| {
+                sleeps += 1;
+                assert_eq!(poll, std::time::Duration::from_millis(10));
+            },
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(10),
+        )
+        .expect("eventually gone");
+        assert_eq!(sleeps, 2, "sleeps between the three probes");
+    }
+
+    #[test]
+    fn wait_for_daemon_exit_times_out_when_still_alive() {
+        let mut sleeps = 0;
+        let err = wait_for_daemon_exit(
+            || true,
+            |_| sleeps += 1,
+            std::time::Duration::from_secs(0),
+            std::time::Duration::from_millis(10),
+        )
+        .expect_err("must time out");
+        assert!(err.contains("stop timed out"), "{err}");
+        assert!(err.contains("0 s"), "{err}");
+        assert_eq!(sleeps, 0, "zero budget fails before sleeping");
     }
 
     #[test]
