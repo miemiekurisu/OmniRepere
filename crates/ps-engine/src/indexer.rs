@@ -730,6 +730,25 @@ impl Default for IndexerConfig {
     }
 }
 
+/// Which pass owns the per-root `indexed_files` progress series
+/// (KI-2026-11-25-09).
+///
+/// The GUI shows "已索引 M / 共 N" per root. A complete census can count
+/// every successfully applied plan, because the baseline already excludes
+/// unchanged files. An incomplete (truncated/denied) census only proves
+/// *new* files; a modification re-upserts an already-counted path and would
+/// push `M` past `N`. Watcher/incremental passes maintain their own delta and
+/// must never advance this series.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgressTrack {
+    /// Pass does not own the progress series.
+    Off,
+    /// Complete census: every successfully applied plan advances the series.
+    Complete,
+    /// Incomplete census: only plans with no prior row advance the series.
+    PartialNewOnly,
+}
+
 pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     root_id: u64,
     root_path: PathBuf,
@@ -764,10 +783,6 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// (hidden/dot names, symlinks/reparse points, exclusion rules, mid-scan
     /// races). Display-only; unrelated to `permission_denied` OS denials.
     skipped_files: AtomicU64,
-    /// True only while a complete-census `reconcile` owns the progress series.
-    /// Watcher/incremental upserts maintain their own counter delta and must
-    /// never advance this series, or the Settings line double-counts files.
-    progress_tracking: AtomicBool,
     /// Set before a root is unregistered or the daemon shuts down. Long
     /// maintenance passes check it at every file / chunk boundary, abort
     /// before applying a partial census, and re-arm the reconcile flag. A
@@ -1043,7 +1058,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             expected_files: AtomicU64::new(0),
             census_published: AtomicBool::new(false),
             skipped_files: AtomicU64::new(0),
-            progress_tracking: AtomicBool::new(false),
             maintenance_cancel: AtomicBool::new(false),
             extract_errors: AtomicU64::new(0),
             hash_reuses: AtomicU64::new(0),
@@ -1521,7 +1535,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         self.expected_files.store(0, Ordering::Relaxed);
         self.census_published.store(false, Ordering::Relaxed);
         self.skipped_files.store(0, Ordering::Relaxed);
-        self.progress_tracking.store(false, Ordering::Relaxed);
         if let Err(e) = state_set_root(
             self.state.as_ref(),
             self.root_id,
@@ -1640,9 +1653,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
         let _phase = crate::index_timing::start("light.reconcile").root(self.root_id);
         self.reconcile_requested.store(false, Ordering::SeqCst);
-        // A prior failed pass must never leave the incremental progress series
-        // armed for a watcher upsert.
-        self.progress_tracking.store(false, Ordering::Relaxed);
         if let Ok(mut pending) = self.pending.lock() {
             pending.overflow = false;
         }
@@ -1736,7 +1746,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // a partial row set can never tombstone state rows; re-arm so the
         // next owner (resumed service or re-registered root) retries.
         if self.maintenance_cancelled() {
-            self.progress_tracking.store(false, Ordering::Relaxed);
             self.reconcile_requested.store(true, Ordering::SeqCst);
             return Err(CANCELLED_PASS.to_string());
         }
@@ -1750,7 +1759,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .diff_against_state(&rows, scan_complete)
             .map_err(|e| format!("engine state diff failed: {e}"))?;
         if self.maintenance_cancelled() {
-            self.progress_tracking.store(false, Ordering::Relaxed);
             self.reconcile_requested.store(true, Ordering::SeqCst);
             return Err(CANCELLED_PASS.to_string());
         }
@@ -1795,34 +1803,36 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // The plan distinguishes new files from modifications. A complete scan
         // derives the exact total directly; an incomplete one can only safely
         // add newly proven files while retaining unvisited rows.
-        let new_files = u64::try_from(
-            diff.upserts
-                .iter()
-                .filter(|plan| plan.old.is_none())
-                .count(),
-        )
-        .unwrap_or(u64::MAX);
         self.apply_removes(&diff.removes, true)
             .map_err(|e| format!("apply removes failed: {e}"))?;
         let upsert_total = diff.upserts.len();
-        if scan_complete {
+        let progress = if scan_complete {
             // Publish the census denominator BEFORE the extraction pass. The
             // Settings line must show "M / N" for the whole pass instead of
             // "scanning" until every media probe finishes. Already-matching
             // files are done; the remaining plans advance in
-            // apply_upserts_locked after each committed flush.
+            // apply_upserts_locked per ingested plan (not once per commit),
+            // so the bar advances continuously during long media chunks.
             let already_done =
                 u64::try_from(rows.len().saturating_sub(upsert_total)).unwrap_or(u64::MAX);
             self.expected_files.store(expected_files, Ordering::Relaxed);
             self.skipped_files.store(skipped_files, Ordering::Relaxed);
             self.indexed_files.store(already_done, Ordering::Relaxed);
-            self.progress_tracking.store(true, Ordering::Relaxed);
             // The denominator is honest from this point on, even while the
             // extraction pass is still filling `indexed_files`.
             self.census_published.store(true, Ordering::Relaxed);
-        }
-        let applied = self.apply_upserts(diff.upserts.into_iter(), upsert_total);
-        self.progress_tracking.store(false, Ordering::Relaxed);
+            ProgressTrack::Complete
+        } else {
+            // KI-2026-11-25-09: an incomplete census still owns the series,
+            // but only newly-proven plans may advance it. A modification
+            // re-upserts an already-counted path, and a deferred plan is
+            // retried by the next pass, so counting either would let `M`/`N`
+            // inflate across retries. `apply_upserts_locked` advances
+            // `indexed_files` and `expected_files` together as soon as each
+            // new plan is ingested (not per commit), keeping `M <= N`.
+            ProgressTrack::PartialNewOnly
+        };
+        let applied = self.apply_upserts(diff.upserts.into_iter(), upsert_total, progress);
         let upserted = applied.map_err(|e| format!("apply upserts failed: {e}"))?;
 
         if scan_complete {
@@ -1836,12 +1846,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.expected_files.store(expected_files, Ordering::Relaxed);
             self.skipped_files.store(skipped_files, Ordering::Relaxed);
         } else {
-            let previous = self.indexed_files.load(Ordering::Relaxed);
-            self.indexed_files
-                .store(previous.saturating_add(new_files), Ordering::Relaxed);
-            let prev_expected = self.expected_files.load(Ordering::Relaxed);
-            self.expected_files
-                .store(prev_expected.saturating_add(new_files), Ordering::Relaxed);
             tracing::warn!(
                 root = self.root_id,
                 path = %self.root_path.display(),
@@ -1949,7 +1953,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         self.apply_removes(&removes, true)
             .map_err(|e| format!("apply removes failed: {e}"))?;
         let upsert_total = upserts.len();
-        self.apply_upserts(upserts.into_iter(), upsert_total)
+        // Watcher/incremental passes keep their own occupancy delta below;
+        // letting the pass also advance the census series would double-count.
+        self.apply_upserts(upserts.into_iter(), upsert_total, ProgressTrack::Off)
             .map_err(|e| format!("apply upserts failed: {e}"))?;
         let current = self.indexed_files.load(Ordering::Relaxed);
         self.indexed_files.store(
@@ -2513,6 +2519,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut guard,
             true,
             &mut verdict,
+            ProgressTrack::Off,
         )
         .map_err(RescanError::Permanent)?;
         // A withheld plan wrote nothing. Report it as retryable so the heavy
@@ -3662,12 +3669,20 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         &self,
         upserts: I,
         total_hint: usize,
+        progress: ProgressTrack,
     ) -> Result<u64, String> {
         // Serializes against the heavy worker's forced rescans on the same
         // root: seg/text bookkeeping must not interleave (ADR-HEAVY-001).
         let mut upsert_guard = Some(self.lock_upsert());
         let mut verdict = ExtractVerdict::NotAttempted;
-        self.apply_upserts_locked(upserts, total_hint, &mut upsert_guard, false, &mut verdict)
+        self.apply_upserts_locked(
+            upserts,
+            total_hint,
+            &mut upsert_guard,
+            false,
+            &mut verdict,
+            progress,
+        )
     }
 
     /// Body of an upsert pass. `upsert_guard` is passed in rather than held
@@ -3685,6 +3700,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         upsert_guard: &mut Option<std::sync::MutexGuard<'a, ()>>,
         force_extract: bool,
         verdict: &mut ExtractVerdict,
+        progress: ProgressTrack,
     ) -> Result<u64, String> {
         let _ocr_batch_end = OcrBatchGuard(&self.ocr_batch_hint);
         // bug #21: a mass pass with more plans than the configured thresholds
@@ -3729,7 +3745,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let mut group_deltas: Vec<crate::content_group::GroupDelta> = Vec::new();
         let mut in_flight_bytes: u64 = 0;
         let mut applied = 0u64;
-        let mut progress_batch = 0u64;
         let mut deferred_plans = 0u64;
         for plan in upserts {
             // Cancellation is checked per FILE, before any decode/probe work:
@@ -3798,7 +3813,28 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 continue;
             }
             applied += 1;
-            progress_batch = progress_batch.saturating_add(1);
+            // KI-2026-11-25-09: count the file as ingested the moment its
+            // plan built successfully — not at the next commit flush. A
+            // media-heavy chunk can run for tens of minutes before it
+            // flushes, and advancing only on commit made the Settings
+            // progress freeze for that whole window and then jump (the
+            // reported "frozen then jumped" symptom). A deferred plan never
+            // reaches this point, so a retried plan is still counted exactly
+            // once, on the pass that actually ingests it.
+            let counts = match progress {
+                ProgressTrack::Off => false,
+                ProgressTrack::Complete => true,
+                ProgressTrack::PartialNewOnly => plan.old.is_none(),
+            };
+            if counts {
+                self.indexed_files.fetch_add(1, Ordering::Relaxed);
+                if progress == ProgressTrack::PartialNewOnly {
+                    // The denominator proves the same new file in the same
+                    // step, keeping M <= N without pre-counting plans that a
+                    // later pass may defer and re-plan.
+                    self.expected_files.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             obj_ops.push(IndexOp::Upsert(object_doc));
             content_ops.extend(file_ops);
             if !heavy_state_rows.is_empty() {
@@ -3880,11 +3916,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     &mut concept_rows,
                     &mut group_deltas,
                 )?;
-                if self.progress_tracking.load(Ordering::Relaxed) {
-                    self.indexed_files
-                        .fetch_add(progress_batch, Ordering::Relaxed);
-                }
-                progress_batch = 0;
                 // `flush` drained `text_ops`, so the buffered-body counter
                 // must start over: keeping the pre-flush total made every
                 // later file trip the budget again, turning a mass pass into
@@ -3914,10 +3945,6 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             &mut concept_rows,
             &mut group_deltas,
         )?;
-        if self.progress_tracking.load(Ordering::Relaxed) {
-            self.indexed_files
-                .fetch_add(progress_batch, Ordering::Relaxed);
-        }
         if deferred_plans > 0 {
             tracing::warn!(
                 root = self.root_id,
@@ -7203,6 +7230,7 @@ mod tests {
     struct CountingBackend {
         inner: MemoryBackend,
         apply_calls: std::sync::Arc<AtomicU64>,
+        reject_commits: std::sync::atomic::AtomicBool,
     }
 
     impl CountingBackend {
@@ -7210,7 +7238,13 @@ mod tests {
             Self {
                 inner: MemoryBackend::open(Path::new(":memory:")).expect("memory backend"),
                 apply_calls,
+                reject_commits: std::sync::atomic::AtomicBool::new(false),
             }
+        }
+        /// Makes every commit fail so a test can prove per-plan counting is
+        /// not gated on a successful flush.
+        fn reject_commits(&self) {
+            self.reject_commits.store(true, Ordering::Relaxed);
         }
     }
 
@@ -7223,6 +7257,11 @@ mod tests {
             ops: &[IndexOp],
         ) -> ps_search::backend::LexicalResult<ps_search::backend::CommitToken> {
             self.apply_calls.fetch_add(1, Ordering::Relaxed);
+            if self.reject_commits.load(Ordering::Relaxed) {
+                return Err(ps_search::backend::LexicalError::Backend(
+                    "injected commit failure".to_owned(),
+                ));
+            }
             self.inner.apply_batch(ops)
         }
         fn search(
@@ -7405,6 +7444,59 @@ mod tests {
         assert_eq!(
             obj, 3,
             "object lane rides the same 3 content flushes — its own threshold never fires, so no object-only commits"
+        );
+    });
+
+    timed_test!(progress_advances_per_plan_before_the_commit_flush, 30, {
+        let root = tmp_dir("progress-preflush", "root");
+        for i in 0..3 {
+            write_file(&root, &format!("p{i}.txt"), format!("plan body {i}"));
+        }
+        let dir = tmp_dir("progress-preflush", "state");
+        let store = open_state_store(StateBackend::Redb, &dir).expect("state store opens");
+        let textstore: Arc<dyn TextStore> =
+            Arc::new(FileTextStore::open(dir.join("textstore"), 64 * 1024 * 1024).expect("ts"));
+        let timeline: Arc<dyn TextStore> =
+            Arc::new(ps_search::InMemoryTextStore::new(64 * 1024 * 1024));
+        let content =
+            std::sync::Arc::new(CountingBackend::new(std::sync::Arc::new(AtomicU64::new(0))));
+        content.reject_commits();
+        let indexer = Indexer::new(
+            1,
+            root.to_path_buf(),
+            Arc::new(MemoryBackend::open(Path::new(":memory:")).expect("object backend")),
+            std::sync::Arc::clone(&content),
+            Arc::from(store),
+            textstore,
+            timeline,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                // One end-of-pass content flush only, so the failure lands
+                // strictly after every plan was counted.
+                object_chunk_ops: MAX_BATCH_OPS,
+                ingest_chunk_ops: MAX_BATCH_OPS,
+                ..IndexerConfig::default()
+            },
+            None,
+            None,
+            None,
+        );
+
+        let result = indexer.reconcile();
+        assert!(
+            result.is_err(),
+            "the rejected commit must surface as a pass error"
+        );
+        assert_eq!(
+            indexer.indexed_files(),
+            3,
+            "KI-2026-11-25-09: each plan advances `indexed_files` as it is ingested, never waiting for the (here failing) commit flush"
+        );
+        assert_eq!(
+            indexer.expected_files(),
+            3,
+            "the complete-census denominator was published up front"
         );
     });
 
@@ -7596,6 +7688,109 @@ mod tests {
         assert!(!indexer.census_published());
         assert_eq!(indexer.expected_files(), 0);
         assert_eq!(indexer.indexed_files(), 0);
+    });
+
+    timed_test!(partial_census_progress_advances_then_finishes_exact, 30, {
+        let root = tmp_dir("partial-progress", "root");
+        let mut indexer = make_indexer("partial-progress", &root);
+        indexer.reconcile().expect("empty baseline");
+        assert_eq!(indexer.indexed_files(), 0);
+        assert_eq!(indexer.expected_files(), 0);
+        assert!(indexer.census_published());
+
+        write_file(&root, "a.txt", "alpha body");
+        write_file(&root, "b.txt", "bravo body");
+        write_file(&root, "c.txt", "charlie body");
+        indexer.config.scan.max_files = 2;
+        let partial = indexer
+            .reconcile()
+            .expect("capped pass still indexes what it saw");
+        assert!(partial.truncated, "max_files=2 over 3 files truncates");
+        assert_eq!(partial.files_seen, 2);
+        assert_eq!(partial.upserted, 2);
+        assert_eq!(
+            indexer.expected_files(),
+            2,
+            "KI-2026-11-25-09: denominator grows by proven new files"
+        );
+        assert_eq!(
+            indexer.indexed_files(),
+            2,
+            "every applied new plan advances the series exactly once"
+        );
+        assert!(indexer.indexed_files() <= indexer.expected_files());
+
+        indexer.config.scan.max_files = 1_000_000;
+        let complete = indexer.reconcile().expect("complete pass");
+        assert!(!complete.truncated);
+        assert_eq!(complete.files_seen, 3);
+        assert_eq!(indexer.expected_files(), 3);
+        assert_eq!(indexer.indexed_files(), 3);
+        assert!(indexer.census_published());
+        assert_eq!(state_file_count(&indexer), 3);
+    });
+
+    timed_test!(partial_progress_never_counts_modifications, 30, {
+        let root = tmp_dir("partial-modify", "root");
+        let existing = write_file(&root, "note.txt", "original body");
+        let indexer = make_indexer("partial-modify", &root);
+        indexer.reconcile().expect("baseline");
+        assert_eq!(indexer.indexed_files(), 1);
+        assert_eq!(indexer.expected_files(), 1);
+        let existing_id = path_object_id(&existing);
+        let old = indexer
+            .state_record(existing_id)
+            .expect("state read")
+            .expect("baseline row");
+
+        std::fs::write(&existing, "changed body, longer than before").expect("rewrite");
+        let existing_meta = std::fs::metadata(&existing).expect("metadata");
+        let modified = PlanUpsert {
+            path: existing.clone(),
+            object_id: existing_id,
+            size: existing_meta.len(),
+            mtime_ms: mtime_ms(existing_meta.modified().ok()),
+            old: Some(old),
+        };
+        let added_path = write_file(&root, "brand-new.txt", "brand new body");
+        let added_meta = std::fs::metadata(&added_path).expect("metadata");
+        let added = PlanUpsert {
+            path: added_path.clone(),
+            object_id: path_object_id(&added_path),
+            size: added_meta.len(),
+            mtime_ms: mtime_ms(added_meta.modified().ok()),
+            old: None,
+        };
+
+        let mut guard = Some(indexer.lock_upsert());
+        let mut verdict = ExtractVerdict::NotAttempted;
+        indexer
+            .apply_upserts_locked(
+                std::iter::once(modified).chain(std::iter::once(added)),
+                2,
+                &mut guard,
+                false,
+                &mut verdict,
+                ProgressTrack::PartialNewOnly,
+            )
+            .expect("partial apply");
+        drop(guard);
+        assert_eq!(
+            indexer.indexed_files(),
+            2,
+            "a modification re-upsert must not advance the series"
+        );
+        assert_eq!(
+            indexer.expected_files(),
+            2,
+            "the denominator grows only by the committed new plan"
+        );
+        assert!(indexer.indexed_files() <= indexer.expected_files());
+
+        indexer.reconcile().expect("complete pass");
+        assert_eq!(indexer.expected_files(), 2);
+        assert_eq!(indexer.indexed_files(), 2);
+        assert_eq!(state_file_count(&indexer), 2);
     });
 
     timed_test!(hidden_indexing_policy_reconciles_both_directions, 30, {
@@ -15226,7 +15421,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             let mut guard = Some(indexer.lock_upsert());
             let mut verdict = ExtractVerdict::NotAttempted;
             indexer
-                .apply_upserts_locked(std::iter::once(plan), 1, &mut guard, false, &mut verdict)
+                .apply_upserts_locked(
+                    std::iter::once(plan),
+                    1,
+                    &mut guard,
+                    false,
+                    &mut verdict,
+                    ProgressTrack::Off,
+                )
                 .expect("gated ordinary pass");
             assert_eq!(
                 verdict,
@@ -15369,7 +15571,14 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let mut guard = Some(indexer.lock_upsert());
         let mut verdict = ExtractVerdict::NotAttempted;
         indexer
-            .apply_upserts_locked(std::iter::once(plan), 1, &mut guard, false, &mut verdict)
+            .apply_upserts_locked(
+                std::iter::once(plan),
+                1,
+                &mut guard,
+                false,
+                &mut verdict,
+                ProgressTrack::Off,
+            )
             .expect("gated pass");
         assert_eq!(
             verdict,
@@ -16565,6 +16774,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 &mut guard,
                 false,
                 &mut ExtractVerdict::NotAttempted,
+                ProgressTrack::Off,
             )
             .expect_err("a cancelled pass must abort");
         assert_eq!(err, CANCELLED_PASS);
