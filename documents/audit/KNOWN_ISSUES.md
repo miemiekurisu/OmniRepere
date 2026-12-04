@@ -93,18 +93,18 @@
 | KI-2026-11-21-08 | launcher 子进程死亡后不收敛：索引平面死、查询平面仍在服务 socket，GUI 绿灯但索引不动 | P2 | 已修复（2026-11-21，单一监督循环保留两个 `Child` 句柄，见本节实施记录） |
 | KI-2026-11-21-09 | 应用内模型下载未实现：README 曾承诺“设置 → 模型”tab，beta 实际以独立模型包分发 | P2 | 已修复（2026-11-25：应用内下载页与站点/镜像选择见 KI-2026-11-24-01；llama.cpp 推理运行时改为随应用包装配，见 KI-2026-11-25-05；离线模型包继续保留） |
 | KI-2026-11-21-10 | VLM caption 回显操作提示词的中段片段（`可辨认的主体与动作：` 等），污染内容索引 | P2 | 已修复（2026-11-21，`sanitize_caption` 边缘片段剥离 + 5 个单测） |
-| KI-2026-11-22-01 | `ps stop` 返回成功但三进程未在 40 秒内退出，停止语义不可靠 | P2 | 已记录（未修改；修复方向与验收见同节） |
+| KI-2026-11-22-01 | `ps stop` 返回成功但三进程未在 40 秒内退出，停止语义不可靠 | P2 | 已修复（2026-12-04，发送 Shutdown 后有界等待 40 s 直至 endpoint 不再接受连接，超时返回非零；3 个单测；零 IPC 线格式变更） |
 | KI-2026-11-24-01 | 模型下载页交互不合格（未内置 ModelScope/HF 基础地址与按钮即进度条） | P1 | 已修复（2026-11-25，站点选择 + 镜像站点地址 + 按钮即进度条 + 行内进度/重试；零 IPC 线格式变更，无需重索引；见同节实现记录） |
-| KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标；`ps-vectors` / `ps-log` / `ps-exec` / `ps-engine-state` / `ps-business` / `ps-ipc` 六个 crate 的**真实**未覆盖行已逐条闭合（`ps-business` 实测 `real=0`；`ps-ipc` 仅余 20 行无法注入的度量债，见本条"第四批"） |
+| KI-2026-11-24-02 | llvm-cov 覆盖率未达 AGENTS.md §5.1 的 100% 发布门 | P1 | 本轮按用户决定不修（发布门度量项，非代码缺陷）；门径已建成可复现；覆盖率 **82.64%**（35,318 / 42,737；7,419 行 / 71 文件未覆盖）仍未达标；`ps-vectors` / `ps-log` / `ps-exec` / `ps-engine-state` / `ps-business` / `ps-ipc` 六个 crate 的**真实**未覆盖行已逐条闭合（`ps-business` 实测 `real=0`；`ps-ipc` 仅余 20 行无法注入的度量债，见本条"第四批"） |
 | KI-2026-11-25-01 | `ps-exec` 的 Linux 测试构建无法编译，§5.3 跨平台覆盖率门在该 crate 上无法执行 | P1 | 已修复（2026-11-25，`imp::{niceness, classify_niceness}` 改 `pub(super)` + 测试显式导入） |
 | KI-2026-11-25-02 | worker panic 后 pool slot 永不归还，池容量单向缩小直至 heavy 队列再也起不了 worker | P1 | 已修复（2026-11-25，`SlotLease` drop 归还 + 真实 panic 回归测试） |
 | KI-2026-11-25-03 | 业务库迁移每一级都把 `user_version` 直接写成最终版本，半迁移 schema 可被静默接受 | P1 | 已修复（2026-11-25，数据驱动有界阶梯 + 逐级 `user_version` + 断链/环/过冲三条拒绝路径） |
 | KI-2026-11-25-04 | staging 可装配到未带 sherpa 运行时的 ps-asr 产物，ASR 车道对新用户永久"未编译" | P1 | 已根除（2026-11-25，Build-Staging 用 cargo build-script 记录强制证明 staged 制品含 `with_sherpa`，见同节） |
 | KI-2026-11-25-05 | llama.cpp 未随应用包装配、引擎也不解析 `runtime/llama`：新用户下载完全部可下载工件后 VLM 车道仍永久不可用，且诊断把缺运行时误报成缺权重 | P1 | 已修复（2026-11-25，Build-Staging 装配+硬守卫、引擎 `<exe_dir>/runtime/llama` 兜底、诊断拆成"缺运行时/缺权重"两条、MIT NOTICE 随包；零索引与线格式变更，无需重索引，见同节） |
 | KI-2026-11-25-06 | 只下载 VLM 权重未下载文本向量时 VLM 车道误报"重型车道未运行（后台服务未启用）"，真实原因是 light plane 缺失 | P2 | 已记录（未修改 production code；建议把 heavy 不可用原因做成显式枚举后由 `vlm_lane_status` 消费，见同节） |
-| KI-2026-11-25-07 | 应用内模型下载完成后车道不热生效，且 bge 车道把"本进程从未装载"误报成"BGE工件缺失"（工件实测在位且字节数与 catalog 一致） | P1 | 已记录（未修改 production code） |
-| KI-2026-11-25-08 | ASR 诊断把"从未尝试打开"编造成 "ASR 打开失败"，真实 bail 原因只进 debug 级日志 | P1 | 已记录（未修改 production code） |
-| KI-2026-11-25-09 | 设置页 per-root `files` 进度计数长时间冻结后跳变，并与 `hashes` 两套口径并存互相矛盾 | P1 | 已记录（未修改 production code） |
+| KI-2026-11-25-07 | 应用内模型下载完成后车道不热生效，且 bge 车道把"本进程从未装载"误报成"BGE工件缺失"（工件实测在位且字节数与 catalog 一致） | P1 | 已修复（2026-12-04，bge 三态诊断：工件缺失 / 工件在但装载失败（真实错误）/ 工件就绪需重启；下载后文案"重启服务后生效"；单测覆盖） |
+| KI-2026-11-25-08 | ASR 诊断把"从未尝试打开"编造成 "ASR 打开失败"，真实 bail 原因只进 debug 级日志 | P1 | 已修复（2026-12-04，缓存本进程 open_speech 的真实结果；未尝试不再谎报"ASR 打开失败"，VAD/ASR 打开失败带真实原因；单测覆盖） |
+| KI-2026-11-25-09 | 设置页 per-root `files` 进度计数长时间冻结后跳变，并与 `hashes` 两套口径并存互相矛盾 | P1 | 已修复（2026-12-04，ProgressTrack 三态 + 每个 plan 摄入即计数（不等 commit flush），消除冻结后跳变；defer/重试不膨胀；回归测试） |
 | KI-2026-11-25-10 | 名字以 `.` 开头的文件/目录无条件跳过，点号目录内真实媒体对搜索永久不可见（实测 1.15 GB） | P2 | 已记录（待产品决策） |
 | KI-2026-11-25-11 | 单字 CJK 查询延迟约为多字/ASCII 查询 4 倍；"随文档数超线性增长"已在 11:16 复测中反证 | P3 | 已记录（性能观察，未修改 production code） |
 | KI-2026-11-25-12 | GUI Private Bytes 在设置页打开期间单调线性增长（+0.185 MB/min，132/132 采样无一回落），违反有界资源原则 | P2 | 已记录（未修改 production code，机理待证） |
@@ -4877,7 +4877,7 @@ scan expected_total=141280 skipped_total=144
 
 - 严重性：P2（停止语义不可靠；脚本/运维无法确认后台已收敛，残留进程继续占用 CPU 与磁盘）
 - 发现时间：2026-11-22 04:45 CST
-- 状态：**已记录（未修改）**；本轮 llama.cpp 设置提交不夹带 shutdown 改动。
+- 状态：**已修复（2026-12-04）**；见本条末尾"修复记录"。
 - 现象：对 staging 实例执行 `ps.exe stop`（带 staging `config.toml`）返回 `daemon stopping`；
   等待 40 秒后 `personal-searchd.exe`、`personal-indexd.exe`、`personal-queryd.exe` 三者仍存活，
   其中 `indexd` 累计 CPU 已达约 156 秒；最终只能 `Stop-Process -Force` 清理。
@@ -4896,6 +4896,11 @@ scan expected_total=141280 skipped_total=144
   无残留 `llama-server` 子进程。
 - 复现材料：`_tmp/staging/OmniRepere/Release/data/logs/{daemon,queryd,indexd}.log`；
   当前 staging 实例（PID 16212/136248/137708/40992）未受影响。
+- 修复记录（2026-12-04）：
+  - `apps/ps-cli/src/main.rs:458` Stop 分支：`Response::Bye` → `drop(conn)` → `wait_for_daemon_exit(...)` → `Ok("daemon stopped")`。
+  - 常量 `STOP_TIMEOUT=40s` / `STOP_POLL=100ms` / `STOP_PROBE_TIMEOUT=500ms`（`main.rs:1141` 附近）；`daemon_accepting` 用 `ps_ipc::connect_within`（`crates/ps-ipc/src/lib.rs:8` 导出）。
+  - `wait_for_daemon_exit` 泛型可注入 sleep；3 个单测：`wait_for_daemon_exit_returns_when_probe_reports_gone` / `_polls_until_gone` / `_times_out_when_still_alive`（`cargo test -p ps-cli -- wait_for_daemon_exit` → 3 passed）。
+  - 超时返回非零错误（`daemon still accepting connections after N s; stop timed out`），不再谎报成功。零 IPC 线格式变更 ⇒ 无需重索引。
 
 
 ---
@@ -4956,7 +4961,7 @@ scan expected_total=141280 skipped_total=144
 
 - 严重性：P1（发布门项；§5.1 要求自有 production Rust code 行/函数/区域覆盖率均为 100%）
 - 发现时间：2026-11-24 11:02 CST（全工作区干净重编译后实测）
-- 状态：**部分处理** —— 门径机制已建成并可执行（`xtask/coverage-policy.txt` + `cargo xtask coverage` /
+- 状态：**本轮不修（用户决定）** —— 该条是发布门度量项，非代码缺陷；门径机制已建成并可执行（`xtask/coverage-policy.txt` + `cargo xtask coverage` /
   `cargo xtask coverage-audit`），覆盖率本身仍未达标；pre-release C2 第 215 行保持 `[~]`
 - 门径机制（2026-11-24 建成；覆盖率报告按 AGENTS §42 只留在 `_tmp`，不得提交）：`xtask/coverage-policy.txt` 为单一来源
   （棘轮地板 `min-lines 82` + 逐个写明理由的非生产目标排除 + §5.4 例外清单）；`cargo xtask coverage` 以生产口径产出 lcov
@@ -4998,6 +5003,9 @@ scan expected_total=141280 skipped_total=144
 - 测量命令：`cargo xtask coverage`（手工等价展开见 UAT 报告 §3.1；`--test-threads=4` 必须，默认 16 会触发
   `timed_test!` 看门狗 `abort()`，非产品缺陷）
 - 关联：`documents/UAT/2026-11-24/UAT_E5_Threshold_E2E_Coverage_2026-11-24.md` §3.1（命令）与 §3.2–3.7（明细表）
+- 本轮决定（2026-12-04）：按用户决定**不修**。这是一项发布门度量（指标），不是 production 缺陷；门径已可复现：
+  地板 `min-lines 82` 实测 82.64% → PASS；AGENTS §5.1「零未覆盖行」仍 FAIL，作为棘轮计划保留，待后续按成本递增逐 crate 抬高地板。
+  本轮未新增/修改与该条相关的 production code。
 - 进度（2026-11-25）：`ps-exec` 31 行未覆盖队列已按 §3.3 逐条闭合（governor 电源/几何/Shell 三张决策表 + pool 账本 + spawn 失败与 panic 路径，
   `crates/ps-exec/src/governor.rs`），同批顺带修掉 KI-2026-11-25-01 / KI-2026-11-25-02 两个真实缺陷；
   全量 lcov 复算与 `min-lines` 抬高留到下一批一起做，避免中途重复 instrument 构建。
@@ -5263,7 +5271,7 @@ scan expected_total=141280 skipped_total=144
 
 - 严重性：P1（新用户主路径被误导；语义文本检索静默失效）
 - 发现时间：2026-11-25 10:03 CST
-- 状态：已记录（未修改 production code）
+- 状态：已修复（2026-12-04）—— 见本条末尾"修复记录"。
 - 现场：staging 实例 `OmniRepere.exe` 88400 / `personal-indexd` 130216，2026-11-25 07:35:37 本地启动。
 
 ### 现象
@@ -5324,6 +5332,13 @@ bge: Self::model_lane_status(bge_ready, bge_ready, true, true, "BGE"),   // lib.
 ### 代码参考
 
 `crates/ps-engine/src/lib.rs:350-353`、`380-398`、`4541`、`4599`、`4615-4652`、`4975-4991`；`crates/ps-model/src/catalog.rs:165-200`。
+- 修复记录（2026-12-04）：
+  - `crates/ps-engine/src/lib.rs:2139` 新增 `embedder_open_error: Option<String>`；`open_embedder`（`:5132`）改为返回 `(Option<Embedder>, Option<String>)`：
+    `(Some,None)`=装载；`(None,None)`=工件缺失（正常 lexical-only）；`(None,Some(e))`=工件齐全但 open 失败（真实错误）。
+  - `bge_artifacts_present`（`:5118`）与 loader 使用同一 `artifact_root`，诊断与装载不会就"位置"分歧。
+  - `model_status()` 经纯投影 `bge_lane_status`（`:4724`）输出三态："已装载" / "BGE工件存在但装载失败：{error}" / "BGE工件就绪，重启服务后生效" / "BGE工件缺失"。
+  - 下载后不热挂载：文案明确"重启服务后生效"，符合验收（不要求进程内热生效）。
+  - 单测：`bge_lane_status_distinguishes_missing_broken_and_restart_required`（`cargo test -p ps-engine --lib lane_status` → 4 passed）。
 
 ---
 
@@ -5331,7 +5346,7 @@ bge: Self::model_lane_status(bge_ready, bge_ready, true, true, "BGE"),   // lib.
 
 - 严重性：P1（诊断误导，掩盖 A 类"无热生效"缺陷）
 - 发现时间：2026-11-25 10:05 CST
-- 状态：已记录（未修改 production code）
+- 状态：已修复（2026-12-04）—— 见本条末尾"修复记录"。
 
 ### 现象
 
@@ -5367,6 +5382,12 @@ let reason = speech_open_plan(
 ### 代码参考
 
 `crates/ps-engine/src/lib.rs:4338`、`4577-4595`、`5379`、`1040-1070`。
+- 修复记录（2026-12-04）：
+  - `crates/ps-engine/src/lib.rs:2151` 新增 `speech_open_error: Option<String>`；`open_speech`（`:5541`）改为 `Result<Option<Arc<SpeechPlane>>, String>`：
+    `Ok(None)`=正常（gate off / 运行时未编译 / 工件不全，未尝试）；`Err(reason)`=preflight 通过但 VAD/ASR 打开失败（真实原因，如 `Silero VAD 打开失败：{e}` / `Dolphin ASR 打开失败：{e}`）。
+  - Ingest 构造缓存该结果（`:4395`）；Query mirror 不拥有 speech 平面，置 `speech_open_error: None`（`:5066`），不臆造未发生的失败。
+  - `model_status()` 经纯投影 `asr_lane_status`（`:4760`）：已装载 / 装载失败带真实原因 / preflight 具名原因 / "ASR工件就绪，重启服务后生效"；删除 `unwrap_or("ASR 打开失败")`。
+  - 单测：`asr_lane_status_reports_real_failure_and_preflight_reason`（`cargo test -p ps-engine --lib lane_status` → 4 passed）。
 
 ---
 
@@ -5374,7 +5395,7 @@ let reason = speech_open_plan(
 
 - 严重性：P1（用户可见进度误导，正是用户多次反馈的"进度不对/卡住"）
 - 发现时间：2026-11-25 09:35 CST（10:14 复核）
-- 状态：已记录（未修改 production code）
+- 状态：已修复（2026-12-04）—— 见本条末尾"修复记录"。
 
 ### 现象与实测读数
 
@@ -5434,6 +5455,14 @@ let reason = speech_open_plan(
 - 12:33 时 `files` 29,022（79.6%）对 `hashes` 29,530（81.0%），差 508；`files` 仍低于 `hashes`，与 09:59 观测到的大小关系反转同类。
 - 同一窗口 ingest 实际持续提交（`objects` 33,273 → 36,273，+3,000，`gen` 47 → 50），证明**冻结纯属计数口径问题，与流水线是否工作无关**。
 - 结论不变：对外百分比必须以单一权威计数点为准，`files` 退为内部诊断。
+- 修复记录（2026-12-04）：
+  - `crates/ps-engine/src/indexer.rs:743` 新增 `enum ProgressTrack { Off, Complete, PartialNewOnly }`，删除 `progress_tracking: AtomicBool`。
+  - `reconcile()`（`:1813`）：完整普查 → `Complete`（先发布分母、已匹配文件计入 `already_done`）；不完整普查 → `PartialNewOnly`（不再提前 `expected_files += new_files`，删除旧的 prospective 双计）。
+  - `apply_upserts` / `apply_upserts_locked`（`:3668` / `:3696`）在 `applied += 1;` 后**立即**按 plan 计数（`:3827-3835`），不再等待 commit flush —— 根源是旧 `advance_progress` 在 flush 后调用、`DEFAULT_INGEST_CHUNK_OPS=40_000` 使媒体密集批次数十分钟冻结后跳变。
+  - 权重：`Off` 不计数；`Complete` 计；`PartialNewOnly` 仅 `plan.old.is_none()`，且同步 `expected_files.fetch_add(1)` 保持 `M <= N`；defer 不计数、modify 不计数、重试不膨胀。
+  - 删除整个 `advance_progress` 与所有 `progress_tracking` 引用；其它调用点置 `ProgressTrack::Off`。
+  - 回归测试 `progress_advances_per_plan_before_the_commit_flush`（`:7450`）：`CountingBackend` 注入 commit 失败，断言 `reconcile()` 返回 Err 但 `indexed_files()==3`、`expected_files()==3`，证明计数先于 flush；`partial_` 系 4 个测试通过。
+  - 权衡：按"plan 成功构建"计数，若随后 flush 失败 `indexed_files` 会短暂高估；完整普查结束时用 `store(rows.len())` 精确覆盖。权衡已记入 `_tmp/audit/ps-engine/2026-12-04-2230.md`。
 
 ---
 
