@@ -272,7 +272,9 @@ pub fn decode_rgb_frame(
             PhotoFrame::from_parts(width, height, rgb.into_raw())
                 .map_err(|_| FrameError::Unreadable)
         }
-        Err(PhotoError::TooLarge(_) | PhotoError::EncodedTooLarge(_)) => Err(FrameError::Oversize),
+        Err(PhotoError::TooLarge { .. } | PhotoError::EncodedTooLarge(_)) => {
+            Err(FrameError::Oversize)
+        }
         Err(PhotoError::ResourceLimit { need, available }) => {
             Err(FrameError::ResourceLimit { need, available })
         }

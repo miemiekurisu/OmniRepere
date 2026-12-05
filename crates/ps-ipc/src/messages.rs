@@ -751,6 +751,18 @@ pub struct RootStatus {
     /// Display-only; unrelated to `permission_denied_skipped` OS denials.
     #[serde(default)]
     pub skipped_files: u64,
+    /// Session-cumulative oversized-file identity resolutions handled by the
+    /// head/tail sample lane (computed or stat-identical reuse). Without this
+    /// a large-media root could show `0` hashes while sampling normally.
+    /// Additive trailing field (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub hash_samples: u64,
+    /// Session-cumulative hash attempts whose file read failed (full digest
+    /// or sample). Non-zero means identity was not established for that
+    /// entry; the daemon logs every failure at WARN. Additive trailing field
+    /// (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub hash_failures: u64,
 }
 
 /// Older daemons cannot report [`IndexStatus::heavy_enabled`]; absence must
@@ -3939,6 +3951,8 @@ mod tests {
             permission_denied_skipped: 2,
             hash_reuses: 11,
             hash_computes: u64::MAX,
+            hash_samples: 7,
+            hash_failures: 3,
             offline: true,
             offline_since_ms: 1_234,
             expected_files: 4,
@@ -4776,6 +4790,8 @@ mod tests {
                     permission_denied_skipped: 0,
                     hash_reuses: 0,
                     hash_computes: 0,
+                    hash_samples: 0,
+                    hash_failures: 0,
                     offline: false,
                     offline_since_ms: 0,
                     expected_files: 0,
@@ -4836,6 +4852,8 @@ mod tests {
                 permission_denied_skipped: 0,
                 hash_reuses: 0,
                 hash_computes: 0,
+                hash_samples: 0,
+                hash_failures: 0,
                 offline: false,
                 offline_since_ms: 0,
                 expected_files: 0,

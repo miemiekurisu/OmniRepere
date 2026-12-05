@@ -404,7 +404,7 @@ pub fn snapshot_database_into(source: &Path, target: &Path) -> Result<()> { ... 
 
 ### 12.3 已知残留
 - 诊断修复只改变文案归因，不改变“文本平面缺失时 heavy worker 不创建”的行为（按设计）。
-- 视频相似阈值标定（12-01-02）、预览缓存可配（25-13）、解码上限（25-14/15）、采样计数（25-16）、
+- 视频相似阈值标定（12-01-02）、预览缓存可配（25-13）、解码上限（25-14）、
   analysis-lane 策略覆盖（30-01）继续按披露/延后处理。
 - 覆盖率门（24-02）按**生产口径**实测 **86.00% 行**（23,130 / 26,894）、函数 52.69%，AGENTS §5.1
   「零未覆盖行」判定 FAIL；棘轮地板 `min-lines 82` PASS。89.91% 是含 `#[cfg(test)]` 脚手架的原始
@@ -423,3 +423,37 @@ pub fn snapshot_database_into(source: &Path, target: &Path) -> Result<()> { ... 
   `audit_reports_stale_exceptions_as_violations` 改写为只断言 stale exception。
 - `cargo test -p xtask`：69 passed / 0 failed；`coverage-audit --ratchet-only` exit 0，5 条误报消失。
 - 该修复只影响开发期度量工具，不进制品、不改索引/线格式 → **无需重索引**。
+
+## 13. RC8 补充修复（2026-12-06）
+
+**范围**：诊断诚实性收尾（KI-2026-11-25-15/16）；不改 schema/索引/向量格式 → **无需重索引**，staging 现有索引继续可用。
+
+### 13.1 已实施
+1. **KI-2026-11-25-15**：`PhotoError::TooLarge(u64)` 改为 `TooLarge { pixels, cause }`，
+   `DecodeRefusal` 区分 `ZeroDimension` / `AxisExceeded` / `AreaExceeded` / `PlaneOverflow`；
+   `decode_refusal_for()` 统一判定顺序（zero → axis → area），Display 按成因输出数值与上限。
+   行为不变，仅诊断细分。
+2. **KI-2026-11-25-16**：indexer 新增 `hash_samples`/`hash_failures`（会话累计、Relaxed 原子）；
+   全量哈希与采样车道的读失败均计数并升为 WARN；`RootStatus` 追加两个 `serde(default)` 尾字段，
+   CLI 状态行改为 `hashes=Xc/Yr/Zs/Wf`，UAT 收敛比较纳入两计数。
+
+### 13.2 测试与门禁
+- 新增/更新 `identity_sample_reused_for_stat_identical_upsert`、`identity_legacy_sample_is_recomputed_under_current_layout`、
+  `identity_sample_read_failure_leaves_sample_none`、`identity_full_hash_read_failure_counts`、
+  `sample_backfill_reads_oversized_row_then_latches_done`、`sample_backfill_read_failure_skips_row_and_advances_cursor`、
+  `stat_change_rebuilds_identity_digest`、`assert_fresh_indexer_accessors` 的计数断言。
+- `cargo fmt --all -- --check`：通过。
+- `cargo check --workspace --all-targets --all-features`：通过。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`：通过（零 warning）。
+- `cargo test --workspace --all-targets --all-features -- --test-threads=1`：**61 套件全部 ok，
+  3046 passed / 0 failed / 7 ignored**（rc7 为 3043 passed，净增 3 个用例）；日志 `_tmp/rc8_full_test.log`。
+- `cargo test -p ps-uat --test eval_scenarios`：**1 passed**；avg Recall@5=0.997、Recall@20=0.998、
+  MRR@5=0.812、nDCG@20=0.860；延迟 p50=2.89ms、p95=6.66ms、p99=15.83ms（2226 采样）。
+- 逐行审计：`_tmp/audit/rc_rc8/20261206_024511.md`。
+
+### 13.3 部署
+- 本轮产物未替换 staging 二进制；staging 四进程与索引保持不变。是否需要替换由用户确认。
+- **UAT 门环境要求**：`ps-uat` 的 e2e 基线门会拉起 `_tmp/target/release` 下的 daemon 二进制。
+  若 release daemons 早于本次 wire 变更构建，旧 daemon 返回旧 `RootStatus` 帧，
+  新 client 反序列化报 `DeserializeBadBool`——这是 IPC 版本偏斜，不是代码缺陷。
+  正确流程：先 `cargo build --release -p ps-indexd -p ps-queryd`，再跑 `cargo test -p ps-uat`。

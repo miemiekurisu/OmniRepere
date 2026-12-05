@@ -191,8 +191,12 @@ pub enum PhotoError {
     Unsupported,
     /// Container ok, payload/refuse-policy rejects decode.
     Skipped,
-    /// Decoded-plane policies exceeded.
-    TooLarge(u64),
+    /// Decoded-plane policies exceeded. `cause` records which policy fired so
+    /// zero-size, axis, area and layout refusals are distinguishable in logs.
+    TooLarge {
+        pixels: u64,
+        cause: DecodeRefusal,
+    },
     /// Encoded container above [`PHOTO_DECODE_MAX_JPEG_BYTES`]. Policy
     /// refusal: never retried and never reported as corrupt.
     EncodedTooLarge(u64),
@@ -206,15 +210,51 @@ pub enum PhotoError {
     Encode(String),
 }
 
+/// Why a decode was refused by the size policy. Diagnostic only: every
+/// variant is a permanent refusal, never a retryable deferral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeRefusal {
+    /// One dimension is zero; not a decodable photo plane.
+    ZeroDimension { width: u32, height: u32 },
+    /// Width or height exceeds the single-axis cap.
+    AxisExceeded {
+        width: u32,
+        height: u32,
+        max_axis: u32,
+    },
+    /// Total pixel count exceeds the area cap.
+    AreaExceeded { pixels: u64, max_pixels: u64 },
+    /// `pixels * 3` (or its usize conversion) does not fit the address space.
+    PlaneOverflow { pixels: u64 },
+}
+
 impl core::fmt::Display for PhotoError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             PhotoError::Io(e) => write!(f, "photo io: {e}"),
             PhotoError::Unsupported => write!(f, "unsupported photo container"),
             PhotoError::Skipped => write!(f, "photo decode skipped by policy"),
-            PhotoError::TooLarge(pixels) => {
-                write!(f, "photo decode refused: {pixels} pixels above policy")
-            }
+            PhotoError::TooLarge { cause, .. } => match cause {
+                DecodeRefusal::ZeroDimension { width, height } => {
+                    write!(f, "photo decode refused: zero-sized image {width}x{height}")
+                }
+                DecodeRefusal::AxisExceeded {
+                    width,
+                    height,
+                    max_axis,
+                } => write!(
+                    f,
+                    "photo decode refused: {width}x{height} exceeds {max_axis}px axis policy"
+                ),
+                DecodeRefusal::AreaExceeded { pixels, max_pixels } => write!(
+                    f,
+                    "photo decode refused: {pixels} pixels above policy limit {max_pixels}"
+                ),
+                DecodeRefusal::PlaneOverflow { pixels } => write!(
+                    f,
+                    "photo decode refused: RGB plane layout overflows at {pixels} pixels"
+                ),
+            },
             PhotoError::EncodedTooLarge(bytes) => {
                 write!(
                     f,
@@ -772,20 +812,47 @@ pub fn photo_metrics(path: &std::path::Path) -> Result<PhotoMetrics, PhotoError>
     Ok(photo_metrics_of(&DynamicImage::ImageRgb8(img), header))
 }
 
-fn decode_policy_refused_for(header: PhotoHeader, max_pixels: u64, max_axis: u32) -> bool {
-    header.width == 0
-        || header.height == 0
-        || header.width > max_axis
-        || header.height > max_axis
-        || u64::from(header.width)
-            .checked_mul(u64::from(header.height))
-            .is_none_or(|pixels| pixels > max_pixels)
+fn decode_refusal_for(
+    header: PhotoHeader,
+    max_pixels: u64,
+    max_axis: u32,
+) -> Option<DecodeRefusal> {
+    if header.width == 0 || header.height == 0 {
+        return Some(DecodeRefusal::ZeroDimension {
+            width: header.width,
+            height: header.height,
+        });
+    }
+    if header.width > max_axis || header.height > max_axis {
+        return Some(DecodeRefusal::AxisExceeded {
+            width: header.width,
+            height: header.height,
+            max_axis,
+        });
+    }
+    // u32 * u32 always fits u64: (2^32 - 1)^2 < u64::MAX.
+    let pixels = u64::from(header.width) * u64::from(header.height);
+    if pixels > max_pixels {
+        return Some(DecodeRefusal::AreaExceeded { pixels, max_pixels });
+    }
+    None
+}
+
+fn decode_policy_refusal(header: PhotoHeader) -> Option<DecodeRefusal> {
+    decode_refusal_for(header, PHOTO_DECODE_MAX_PIXELS, PHOTO_DECODE_MAX_AXIS)
+}
+
+fn too_large(header: PhotoHeader, cause: DecodeRefusal) -> PhotoError {
+    PhotoError::TooLarge {
+        pixels: u64::from(header.width) * u64::from(header.height),
+        cause,
+    }
 }
 
 /// Default policy: the global photo caps. Caller-specific caps (video
 /// keyframes, PDF page scans) can only be *tighter*, never looser.
 fn decode_policy_refused(header: PhotoHeader) -> bool {
-    decode_policy_refused_for(header, PHOTO_DECODE_MAX_PIXELS, PHOTO_DECODE_MAX_AXIS)
+    decode_policy_refusal(header).is_some()
 }
 
 fn decode_image_for_header(
@@ -915,17 +982,16 @@ fn decode_plane_from_reader<R: std::io::BufRead + std::io::Seek>(
         Err(_) => return Err(PhotoError::Unsupported),
     };
     let (width, height) = decoder.dimensions();
-    if width == 0 || height == 0 || width > max_axis || height > max_axis {
-        return Err(PhotoError::TooLarge(
-            u64::from(width).saturating_mul(u64::from(height)),
-        ));
+    let header = PhotoHeader {
+        width,
+        height,
+        ..PhotoHeader::default()
+    };
+    if let Some(cause) = decode_refusal_for(header, max_pixels, max_axis) {
+        return Err(too_large(header, cause));
     }
-    let pixels = u64::from(width)
-        .checked_mul(u64::from(height))
-        .ok_or(PhotoError::TooLarge(u64::MAX))?;
-    if pixels > max_pixels {
-        return Err(PhotoError::TooLarge(pixels));
-    }
+    // u32 * u32 always fits u64; the policy above already proved it nonzero.
+    let pixels = u64::from(width) * u64::from(height);
     let color = decoder.color_type();
     let total = decoder.total_bytes();
     // The decoder's own buffer has to fit the proven budget. Checking it here
@@ -940,7 +1006,10 @@ fn decode_plane_from_reader<R: std::io::BufRead + std::io::Seek>(
             available: commit.unwrap_or(0),
         });
     }
-    let len = usize::try_from(total).map_err(|_| PhotoError::TooLarge(pixels))?;
+    let len = usize::try_from(total).map_err(|_| PhotoError::TooLarge {
+        pixels,
+        cause: DecodeRefusal::PlaneOverflow { pixels },
+    })?;
     let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve_exact(len)
         .map_err(|_| PhotoError::ResourceLimit {
@@ -1137,8 +1206,14 @@ fn rgb8_plane_layout(width: u32, height: u32) -> Result<(u64, usize), PhotoError
     }
     // u32 * u32 always fits u64; the *3 term is the only overflow risk.
     let pixels = u64::from(width).saturating_mul(u64::from(height));
-    let bytes = pixels.checked_mul(3).ok_or(PhotoError::TooLarge(pixels))?;
-    let len = usize::try_from(bytes).map_err(|_| PhotoError::TooLarge(pixels))?;
+    let bytes = pixels.checked_mul(3).ok_or(PhotoError::TooLarge {
+        pixels,
+        cause: DecodeRefusal::PlaneOverflow { pixels },
+    })?;
+    let len = usize::try_from(bytes).map_err(|_| PhotoError::TooLarge {
+        pixels,
+        cause: DecodeRefusal::PlaneOverflow { pixels },
+    })?;
     Ok((bytes, len))
 }
 
@@ -1675,10 +1750,8 @@ pub fn is_photo_ext(ext: &str) -> bool {
 /// then a full decode to rgb8. Errors surface as PhotoError, never panic.
 pub fn photo_rgb_frame(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), PhotoError> {
     let header = photo_header(path)?;
-    if decode_policy_refused(header) {
-        return Err(PhotoError::TooLarge(
-            u64::from(header.width).saturating_mul(u64::from(header.height)),
-        ));
+    if let Some(cause) = decode_policy_refusal(header) {
+        return Err(too_large(header, cause));
     }
     // `decode_image_for_header` reserves the pixel buffer fallibly and hands
     // back an RGB8 plane: an exhausted commit budget is a retryable
@@ -1761,10 +1834,8 @@ fn rgb_plane_from_encoded_policy_with_commit(
             ..PhotoHeader::default()
         })
         .map_err(|_| PhotoError::Unsupported)?;
-    if decode_policy_refused_for(header, max_pixels, max_axis) {
-        return Err(PhotoError::TooLarge(
-            u64::from(header.width).saturating_mul(u64::from(header.height)),
-        ));
+    if let Some(cause) = decode_refusal_for(header, max_pixels, max_axis) {
+        return Err(too_large(header, cause));
     }
     let max_alloc = match decode_admission(header, encoded_len, commit) {
         DecodeAdmission::Run { max_alloc } => max_alloc,
@@ -1802,10 +1873,8 @@ impl PhotoFrame {
     /// corrupt/malicious header.
     pub fn decode(path: &std::path::Path) -> Result<Self, PhotoError> {
         let header = photo_header(path)?;
-        if decode_policy_refused(header) {
-            return Err(PhotoError::TooLarge(
-                u64::from(header.width).saturating_mul(u64::from(header.height)),
-            ));
+        if let Some(cause) = decode_policy_refusal(header) {
+            return Err(too_large(header, cause));
         }
         // Bounded decode (commit-checked, fallible): see
         // `decode_plane_from_reader`.
@@ -2343,6 +2412,105 @@ mod tests {
         assert!(decode_policy_refused(header(u32::MAX, u32::MAX)));
     }
 
+    #[test]
+    fn decode_refusal_reports_the_actual_cause() {
+        let header = |width: u32, height: u32| PhotoHeader {
+            width,
+            height,
+            ..PhotoHeader::default()
+        };
+        let cap = PHOTO_DECODE_MAX_PIXELS;
+        let axis = PHOTO_DECODE_MAX_AXIS;
+
+        assert_eq!(
+            decode_refusal_for(header(0, 10), cap, axis),
+            Some(DecodeRefusal::ZeroDimension {
+                width: 0,
+                height: 10
+            })
+        );
+        assert_eq!(
+            decode_refusal_for(header(10, 0), cap, axis),
+            Some(DecodeRefusal::ZeroDimension {
+                width: 10,
+                height: 0
+            })
+        );
+
+        // Axis cap: boundary and boundary + 1 on both axes.
+        assert_eq!(decode_refusal_for(header(axis, 1), cap, axis), None);
+        assert_eq!(
+            decode_refusal_for(header(axis + 1, 1), cap, axis),
+            Some(DecodeRefusal::AxisExceeded {
+                width: axis + 1,
+                height: 1,
+                max_axis: axis
+            })
+        );
+        assert_eq!(
+            decode_refusal_for(header(1, axis + 1), cap, axis),
+            Some(DecodeRefusal::AxisExceeded {
+                width: 1,
+                height: axis + 1,
+                max_axis: axis
+            })
+        );
+
+        // Area cap: boundary is accepted, boundary + 1 is refused.
+        assert_eq!(decode_refusal_for(header(6_000, 4_000), cap, axis), None);
+        assert_eq!(
+            decode_refusal_for(header(6_000, 4_001), cap, axis),
+            Some(DecodeRefusal::AreaExceeded {
+                pixels: 24_006_000,
+                max_pixels: 24_000_000
+            })
+        );
+
+        // Each cause renders its own message instead of the old shared one.
+        assert_eq!(
+            too_large(
+                header(0, 9_000),
+                DecodeRefusal::ZeroDimension {
+                    width: 0,
+                    height: 9_000
+                }
+            )
+            .to_string(),
+            "photo decode refused: zero-sized image 0x9000"
+        );
+        assert_eq!(
+            too_large(
+                header(axis + 1, 1),
+                DecodeRefusal::AxisExceeded {
+                    width: axis + 1,
+                    height: 1,
+                    max_axis: axis
+                }
+            )
+            .to_string(),
+            "photo decode refused: 8193x1 exceeds 8192px axis policy"
+        );
+        assert_eq!(
+            PhotoError::TooLarge {
+                pixels: 24_006_000,
+                cause: DecodeRefusal::AreaExceeded {
+                    pixels: 24_006_000,
+                    max_pixels: 24_000_000
+                }
+            }
+            .to_string(),
+            "photo decode refused: 24006000 pixels above policy limit 24000000"
+        );
+        assert_eq!(
+            PhotoError::TooLarge {
+                pixels: 1,
+                cause: DecodeRefusal::PlaneOverflow { pixels: 1 }
+            }
+            .to_string(),
+            "photo decode refused: RGB plane layout overflows at 1 pixels"
+        );
+    }
+
     fn admission_need(width: u32, height: u32, encoded: u64) -> u64 {
         u64::from(width)
             .saturating_mul(u64::from(height))
@@ -2769,7 +2937,7 @@ mod tests {
         std::fs::write(&huge, &bytes).unwrap();
         assert!(matches!(
             photo_rgb_frame(&huge),
-            Err(PhotoError::TooLarge(_))
+            Err(PhotoError::TooLarge { .. })
         ));
         let zero = dir.join("zero.png");
         let mut zbytes = bytes;
@@ -2777,7 +2945,10 @@ mod tests {
         std::fs::write(&zero, &zbytes).unwrap();
         assert!(matches!(
             photo_rgb_frame(&zero),
-            Err(PhotoError::TooLarge(_))
+            Err(PhotoError::TooLarge {
+                cause: DecodeRefusal::ZeroDimension { .. },
+                ..
+            })
         ));
     }
 
@@ -2811,7 +2982,10 @@ mod tests {
         std::fs::write(&huge, &bytes).unwrap();
         assert!(matches!(
             PhotoFrame::decode(&huge),
-            Err(PhotoError::TooLarge(_))
+            Err(PhotoError::TooLarge {
+                cause: DecodeRefusal::AxisExceeded { .. },
+                ..
+            })
         ));
 
         // corrupt payload never panics
@@ -3000,8 +3174,15 @@ mod tests {
             "photo decode skipped by policy"
         );
         assert_eq!(
-            PhotoError::TooLarge(42).to_string(),
-            "photo decode refused: 42 pixels above policy"
+            PhotoError::TooLarge {
+                pixels: 42,
+                cause: DecodeRefusal::AreaExceeded {
+                    pixels: 42,
+                    max_pixels: 24_000_000,
+                },
+            }
+            .to_string(),
+            "photo decode refused: 42 pixels above policy limit 24000000"
         );
         assert_eq!(
             PhotoError::Encode("bad jpeg".into()).to_string(),
@@ -3164,7 +3345,10 @@ mod tests {
         ));
         assert!(matches!(
             rgb8_plane_layout(u32::MAX, u32::MAX),
-            Err(PhotoError::TooLarge(_))
+            Err(PhotoError::TooLarge {
+                cause: DecodeRefusal::PlaneOverflow { .. },
+                ..
+            })
         ));
 
         // Minimum: one pixel is three bytes, and it is a usable layout.
@@ -3186,7 +3370,10 @@ mod tests {
             assert_eq!(at_edge.0, 6_148_914_691_205_575_100u64 * 3);
             assert!(matches!(
                 rgb8_plane_layout(s + 1, s + 1),
-                Err(PhotoError::TooLarge(_))
+                Err(PhotoError::TooLarge {
+                    cause: DecodeRefusal::PlaneOverflow { .. },
+                    ..
+                })
             ));
         }
     }

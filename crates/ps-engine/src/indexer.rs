@@ -795,6 +795,14 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// BLAKE3 digest (physical identity hold) vs recomputed one.
     hash_reuses: AtomicU64,
     hash_computes: AtomicU64,
+    /// Oversized-file sample-lane resolutions (computed or reused). Kept
+    /// apart from the full-digest counters so a media root cannot report
+    /// `0` hashes while sampling normally.
+    hash_samples: AtomicU64,
+    /// Hash attempts whose file read failed, across both lanes. Diagnostic:
+    /// a rising value means identity was silently absent for those entries
+    /// before this counter existed.
+    hash_failures: AtomicU64,
     /// Session-cumulative count of entries skipped for OS access denial.
     /// Not persisted:peats on restart, which the CLI hints make explicit.
     permission_denied: AtomicU64,
@@ -1062,6 +1070,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             extract_errors: AtomicU64::new(0),
             hash_reuses: AtomicU64::new(0),
             hash_computes: AtomicU64::new(0),
+            hash_samples: AtomicU64::new(0),
+            hash_failures: AtomicU64::new(0),
             permission_denied: AtomicU64::new(0),
             last_reconcile: Mutex::new(std::time::Instant::now()),
             hash_buf: std::sync::Mutex::new(Vec::new()),
@@ -1337,6 +1347,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         (
             self.hash_reuses.load(Ordering::Relaxed),
             self.hash_computes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Session-cumulative (sample-lane resolutions, hash read failures).
+    /// Samples include stat-identical reuses; failures cover both the full
+    /// digest and the sample lane and are also logged at WARN.
+    pub fn hash_activity_stats(&self) -> (u64, u64) {
+        (
+            self.hash_samples.load(Ordering::Relaxed),
+            self.hash_failures.load(Ordering::Relaxed),
         )
     }
 
@@ -2070,9 +2090,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
             let old_token = record.dedupe_token();
             match read(&path, size, &mut buf) {
-                Ok(sample) => record.sample = Some(sample),
+                Ok(sample) => {
+                    record.sample = Some(sample);
+                    self.hash_samples
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 Err(e) => {
-                    tracing::debug!(object = object_id, error = %e, "sample backfill read skipped");
+                    self.hash_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        root = self.root_id,
+                        object = object_id,
+                        path = %path.display(),
+                        size,
+                        error = %e,
+                        "sample backfill read failed; identity left unset"
+                    );
                     continue;
                 }
             }
@@ -3338,7 +3371,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => {
-                        tracing::debug!(path = %plan.path.display(), error = %e, "hash skipped");
+                        self.hash_failures
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(
+                            root = self.root_id,
+                            path = %plan.path.display(),
+                            size = plan.size,
+                            error = %e,
+                            "full hash read failed; identity left unset"
+                        );
                     }
                 }
             }
@@ -3361,6 +3402,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 && let Some(sample) = stored.sample
             {
                 record.sample = Some(sample);
+                self.hash_samples
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // Same stat-identical contract as the full-hash branch: carry
                 // the decoded metadata tails forward so a deferred-heavy
                 // re-upsert cannot drop them.
@@ -3376,9 +3419,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     crate::identity::SAMPLE_WINDOW_BYTES,
                     &mut buf,
                 ) {
-                    Ok(sample) => record.sample = Some(sample),
+                    Ok(sample) => {
+                        record.sample = Some(sample);
+                        self.hash_samples
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     Err(e) => {
-                        tracing::debug!(path = %plan.path.display(), error = %e, "sample skipped");
+                        self.hash_failures
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tracing::warn!(
+                            root = self.root_id,
+                            path = %plan.path.display(),
+                            size = plan.size,
+                            error = %e,
+                            "sample hash read failed; identity left unset"
+                        );
                     }
                 }
             }
@@ -6485,7 +6540,7 @@ pub(crate) fn path_extension(path: &Path) -> String {
 fn photo_decode_is_policy_refusal(err: &ps_media::photo::PhotoError) -> bool {
     matches!(
         err,
-        ps_media::photo::PhotoError::TooLarge(_)
+        ps_media::photo::PhotoError::TooLarge { .. }
             | ps_media::photo::PhotoError::EncodedTooLarge(_)
             | ps_media::photo::PhotoError::Skipped
     )
@@ -6964,7 +7019,13 @@ mod tests {
     #[test]
     fn photo_decode_policy_refusal_classification_covers_every_variant() {
         assert!(photo_decode_is_policy_refusal(
-            &ps_media::photo::PhotoError::TooLarge(42)
+            &ps_media::photo::PhotoError::TooLarge {
+                pixels: 42,
+                cause: ps_media::photo::DecodeRefusal::AreaExceeded {
+                    pixels: 42,
+                    max_pixels: 1,
+                },
+            }
         ));
         assert!(photo_decode_is_policy_refusal(
             &ps_media::photo::PhotoError::Skipped
@@ -7874,6 +7935,7 @@ mod tests {
         assert_eq!(indexer.subtitle_errors(), 0);
         assert_eq!(indexer.frame_errors(), 0);
         assert_eq!(indexer.hash_reuse_stats(), (0, 0));
+        assert_eq!(indexer.hash_activity_stats(), (0, 0));
         assert_eq!(indexer.permission_denied_skipped(), 0);
         assert_eq!(indexer.pending_len(), 0);
         assert!(!indexer.pending_overflow());
@@ -8878,6 +8940,11 @@ mod tests {
             Some(crate::identity::content_hash(&path).unwrap()),
             "digest matches new content"
         );
+        assert_eq!(
+            indexer.hash_activity_stats(),
+            (0, 0),
+            "the full-hash lane must not inflate the sample counters"
+        );
     });
 
     timed_test!(identity_sample_reused_for_stat_identical_upsert, 60, {
@@ -8897,6 +8964,7 @@ mod tests {
         let first_rec = identity_of(&indexer, &path).expect("identity row");
         assert_eq!(first_rec.hash, None, "oversized file is not full-hashed");
         let first = first_rec.sample.expect("head/middle/tail sample");
+        assert_eq!(indexer.hash_activity_stats(), (1, 0));
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
 
         // Rewrite the head window but restore size+mtime: the stat-identical
@@ -8930,6 +8998,11 @@ mod tests {
             Some(first),
             "stat-identical re-upsert reuses the stored sample"
         );
+        assert_eq!(
+            indexer.hash_activity_stats(),
+            (2, 0),
+            "a reused sample still occupies one sample lane"
+        );
 
         // A moved mtime breaks the stat gate: the sample is recomputed from
         // the new bytes, so the digest must differ from the reused one.
@@ -8960,6 +9033,7 @@ mod tests {
             .sample
             .expect("sample");
         assert_ne!(recomputed, first, "changed content + mtime re-samples");
+        assert_eq!(indexer.hash_activity_stats(), (3, 0));
     });
 
     timed_test!(
@@ -8980,6 +9054,7 @@ mod tests {
                 .and_then(|rec| rec.sample)
                 .expect("current sample");
             assert_eq!(first.version, crate::identity::SAMPLE_VERSION);
+            assert_eq!(indexer.hash_activity_stats(), (1, 0));
 
             // Downgrade the stored row to the legacy layout while keeping the
             // stat gate happy (same size+mtime). A stat-identical re-upsert must
@@ -9022,6 +9097,11 @@ mod tests {
                 Some(crate::identity::SAMPLE_VERSION),
                 "a legacy sample must be re-derived under the current layout"
             );
+            assert_eq!(
+                indexer.hash_activity_stats(),
+                (2, 0),
+                "the legacy re-sample is counted"
+            );
         }
     );
 
@@ -9043,6 +9123,24 @@ mod tests {
             rec.sample.is_none(),
             "a failed window read must never fabricate a sample"
         );
+        assert_eq!(indexer.hash_activity_stats(), (0, 1));
+    });
+
+    timed_test!(identity_full_hash_read_failure_counts, 30, {
+        let root = tmp_dir("identity-hash-fail", "root");
+        let indexer = make_indexer("identity-hash-fail", &root);
+        let plan = PlanUpsert {
+            path: root.join("vanished-small.bin"),
+            object_id: 9003,
+            size: 4096,
+            mtime_ms: 1,
+            old: None,
+        };
+        let (_, encoded, token) = indexer.identity_row(&plan, None, None, None, None, false);
+        assert!(token.is_none());
+        let rec = crate::identity::IdentityRecord::decode(&encoded).unwrap();
+        assert!(rec.hash.is_none());
+        assert_eq!(indexer.hash_activity_stats(), (0, 1));
     });
 
     timed_test!(identity_row_survives_state_read_error, 30, {
@@ -16455,6 +16553,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(identity_of(&indexer, &big).unwrap().sample.is_none());
 
         assert_eq!(indexer.backfill_samples().unwrap(), 1);
+        assert_eq!(indexer.hash_activity_stats(), (1, 0));
         let rec = identity_of(&indexer, &big).unwrap();
         let sample = rec.sample.expect("sample written");
         assert_eq!(sample.version, crate::identity::SAMPLE_VERSION);
@@ -16469,6 +16568,11 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             indexer.backfill_samples().unwrap(),
             0,
             "a latched cursor is zero work"
+        );
+        assert_eq!(
+            indexer.hash_activity_stats(),
+            (1, 0),
+            "a latched sweep starts no new sample lane"
         );
 
         // A settled v2 row is never re-read even if the cursor is rewound.
@@ -16742,6 +16846,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "a permanently broken file must not pin the cursor"
         );
         assert!(cursor.done, "the sweep finished past the only row");
+        assert_eq!(indexer.hash_activity_stats(), (0, 1));
     }
 
     #[test]

@@ -420,6 +420,8 @@ pub fn wait_converged(endpoint: &str, budget: Duration) -> Result<ps_ipc::IndexS
                             |(previous, current)| {
                                 previous.hash_computes == current.hash_computes
                                     && previous.hash_reuses == current.hash_reuses
+                                    && previous.hash_samples == current.hash_samples
+                                    && previous.hash_failures == current.hash_failures
                                     && previous.needs_reconcile == current.needs_reconcile
                             },
                         )

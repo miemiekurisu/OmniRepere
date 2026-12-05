@@ -110,10 +110,10 @@
 | KI-2026-11-25-12 | GUI Private Bytes 在设置页打开期间单调线性增长（+0.185 MB/min，132/132 采样无一回落），违反有界资源原则 | P2 | 已记录（未修改 production code，机理待证） |
 | KI-2026-11-25-13 | 预览缓存受 256 MiB 字节预算硬约束且不可配置，大库下早期预览被 LRU 永久逐出 | P3 | 已记录（未修改 production code） |
 | KI-2026-11-25-14 | 单边 > 8192 px 的超长竖屏截图被 axis 上限整体拒绝，OCR/CLIP/PicoDet/pHash 全部永久缺失，而其面积与解码内存需求都低于策略允许值 | P2 | 已记录（待产品决策） |
-| KI-2026-11-25-15 | 解码策略拒绝的诊断把 axis / 零尺寸 / 面积三种原因统一打印成 "N pixels above policy"，取证时看似自相矛盾 | P4 | 已记录（未修改 production code） |
-| KI-2026-11-25-16 | 状态行 hashes=Xc/0r 只统计全文件 BLAKE3，超过 64 MiB 走采样车道的文件（本次 5,516 个 / 14.3%）在状态行完全无归属，「按设计采样」与「哈希静默失败」不可区分 | P4 | 已记录（未修改 production code） |
+| KI-2026-11-25-15 | 解码策略拒绝的诊断把 axis / 零尺寸 / 面积三种原因统一打印成 "N pixels above policy"，取证时看似自相矛盾 | P4 | 已修复（2026-12-06，`DecodeRefusal` 四成因 + 分因文案；边界/文案单测） |
+| KI-2026-11-25-16 | 状态行 hashes=Xc/0r 只统计全文件 BLAKE3，超过 64 MiB 走采样车道的文件（本次 5,516 个 / 14.3%）在状态行完全无归属，「按设计采样」与「哈希静默失败」不可区分 | P4 | 已修复（2026-12-06，`hash_samples`/`hash_failures` + WARN + IPC/CLI/UAT 投影；五分支计数断言） |
 | KI-2026-11-25-17 | 视频封面被预览缓存逐出后**永久空白**：查询侧只读、`ensure` 对非图片扩展名返回 `Unsupported`、GUI 对视频扩展名显式跳过兜底解码 —— 图片自愈而视频不自愈（修正 KI-13 的「每次都会现场重建」结论） | P2 | 已修复（双域缓存；历史已驱逐封面待有界回填通道，见下文「修复（2026-11-26）」） |
-| KI-2026-11-26-01 | 查询侧 CLIP 文本塔契约断裂：staging `text_tower.onnx` 输出 `last_hidden_state`，代码读取 `text_embeds` → 每次查询 panic 且固定撞 2 s deadline | P0 | 已记录（未修改 production code；修复需改 `clip.rs` 支持外置 `text_dense` 或重导出烘焙图） |
+| KI-2026-11-26-01 | 查询侧 CLIP 文本塔契约断裂：staging `text_tower.onnx` 输出 `last_hidden_state`，代码读取 `text_embeds` → 每次查询 panic 且固定撞 2 s deadline | P0 | 已修复（2026-11-26，提交 `434ad8e`：支持 `last_hidden_state` + 外置 `text_dense`，缺失输出返回 `ClipError::MissingOutput` 不 panic） |
 | KI-2026-11-30-01 | analysis-lane 持久化策略优先于 config seed：既有 data 目录上改 config 的 l2=false 不生效 | P2 | 已记录（待产品决策） |
 | KI-2026-11-30-02 | queryd 空闲常驻约 512–532 MiB：一次性装载后部分归还、无上行斜率（观察项） | P3 | 已记录（观察） |
 | KI-2026-12-01-01 | 视频抽帧注释声称 uniformly-sampled，实际取解码顺序前 8 个关键帧；长 GOP/片头黑场只覆盖开头 | P2 | 注释已修复（2026-12-06，模块文档改为"解码序前 N 个关键帧"并指向本条）；分段均匀采样按既定计划延后，列入 Known Limitations |
@@ -5762,6 +5762,9 @@ OCR、CLIP 向量、PicoDet 概念、pHash 相似度四条车道同时静默跳�
 状态：已确认（P4，可诊断性） 发现：2026-11-25 全新安装实机压测 负责人：待定
 关联：KI-2026-11-25-14（本缺陷正是其归因困难的直接原因）；AGENTS.md §31「Error Type」/§32「日志」
 
+> RC8（2026-12-06）已修复：`DecodeRefusal` 区分零尺寸/轴超限/面积超限/平面溢出，Display 按成因输出；
+> 边界与文案测试覆盖。以下为原始取证记录。
+
 ### 现象与误导性
 
 日志 `photo decode declined by policy; pixel lanes and metrics skipped` 的下一句语义是「N pixels above policy」，
@@ -5808,6 +5811,9 @@ Display 只有一句（`photo.rs:215-217`），既不带 `w/h`，也不带「违
 
 
 **优先级 P4（可观测性 / 计数口径）** ｜ **状态：已记录，未修改 production code** ｜ 发现方式：2026-11-25 新用户全新安装 staging 实机压测（5 h 10 m 首扫）+ 只读枚举独立对账。
+
+> RC8（2026-12-06）已修复：新增 `hash_samples`/`hash_failures` 会话计数，全量与采样读失败均 WARN，
+> 状态行扩展为 `hashes=Xc/Yr/Zs/Wf`，IPC/UAT 同步；以下为原始取证记录。
 
 
 
@@ -6031,6 +6037,9 @@ KI-13「影响」一节写的「更早的文件每次都要**现场重新生成*
 ---
 
 ## KI-2026-11-26-01 查询侧 CLIP 文本塔契约断裂（P0）
+
+> 已修复（提交 `434ad8e`）：`clip.rs` 同时接受烘焙 `text_embeds` 与上游 `last_hidden_state` + `text_dense.safetensors`；
+> 输出名缺失走 `ClipError::MissingOutput`，不再 panic。以下为原始取证记录。
 
 **发现**：2026-11-26 20:25 CST，staging 压测实例（启动 07:06:37，HEAD `9db2a3c`）。
 

@@ -2670,6 +2670,8 @@ struct IndexerStatusFacts {
     permission_denied_skipped: u64,
     hash_reuses: u64,
     hash_computes: u64,
+    hash_samples: u64,
+    hash_failures: u64,
     census_published: bool,
     offline: bool,
     offline_since_ms: u64,
@@ -12326,6 +12328,7 @@ impl Engine {
                     crate::indexer::SourceStatus::Offline { since_ms, .. } => (true, since_ms),
                 };
                 let (hash_reuses, hash_computes) = runtime.indexer.hash_reuse_stats();
+                let (hash_samples, hash_failures) = runtime.indexer.hash_activity_stats();
                 facts.insert(
                     *root_id,
                     IndexerStatusFacts {
@@ -12337,6 +12340,8 @@ impl Engine {
                         permission_denied_skipped: runtime.indexer.permission_denied_skipped(),
                         hash_reuses,
                         hash_computes,
+                        hash_samples,
+                        hash_failures,
                         census_published: runtime.indexer.census_published(),
                         offline,
                         offline_since_ms,
@@ -12390,6 +12395,8 @@ impl Engine {
                 permission_skipped,
                 hash_reuses,
                 hash_computes,
+                hash_samples,
+                hash_failures,
                 census_published,
                 offline,
                 offline_since_ms,
@@ -12403,6 +12410,8 @@ impl Engine {
                     fact.permission_denied_skipped,
                     fact.hash_reuses,
                     fact.hash_computes,
+                    fact.hash_samples,
+                    fact.hash_failures,
                     fact.census_published,
                     fact.offline,
                     fact.offline_since_ms,
@@ -12411,7 +12420,7 @@ impl Engine {
                     let flag = state::state_get_root(self.state.as_ref(), root_id_u)
                         .map_err(|e| e.to_string())?
                         .is_some_and(|flag| flag.needs_reconcile);
-                    (flag, 0, 0, 0, false, 0, 0, 0, false, false, 0)
+                    (flag, 0, 0, 0, false, 0, 0, 0, 0, 0, false, false, 0)
                 }
             };
             if root.enabled && !offline && !census_published {
@@ -12450,6 +12459,8 @@ impl Engine {
                 permission_denied_skipped: permission_skipped,
                 hash_reuses,
                 hash_computes,
+                hash_samples,
+                hash_failures,
                 offline,
                 offline_since_ms,
                 expected_files,

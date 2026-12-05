@@ -112,12 +112,12 @@
 ### P4
 
 #### KI-2026-11-25-15 — 解码拒绝诊断把 axis/零尺寸/面积三种原因统一打印为 “N pixels above policy”
-- **判定**：仍存在。
-- **证据**：`crates/ps-media/src/photo.rs:216` `"photo decode refused: {pixels} pixels above policy"`，`:919`（axis/零）与 `:927`（面积）都构造同一 `PhotoError::TooLarge`，Display 对三种成因打印同一句。无 `AxisExceeded/AreaExceeded/ZeroDimensions` 细分。
+- **判定**：✅ 已修复（RC8，2026-12-06）。
+- **证据**：`DecodeRefusal::{ZeroDimension,AxisExceeded,AreaExceeded,PlaneOverflow}` + 分因 Display；`decode_refusal_for()` 边界单测覆盖 zero / axis±1 / area±1 / overflow / 文案。
 
 #### KI-2026-11-25-16 — 状态行 `hashes=Xc/0r` 漏算采样车道
-- **判定**：仍存在。
-- **证据**：`crates/ps-ipc/src/messages.rs:728-730` `RootStatus` 仅 `hash_reuses/hash_computes`，无 `hash_samples/hash_failures`；`crates/ps-engine/src/indexer.rs:3374` 采样车道失败仅 `tracing::debug!(... "sample skipped")`，成功/失败都不触碰计数器。“按设计采样”与“哈希静默失败”不可区分。
+- **判定**：✅ 已修复（RC8，2026-12-06）。
+- **证据**：`RootStatus` 追加 `hash_samples/hash_failures`（serde default 兼容旧端）；indexer 两条车道读失败均计数并 WARN；CLI 状态行 `hashes=Xc/Yr/Zs/Wf`；UAT 收敛比较纳入两计数；五分支测试断言。
 
 ---
 
@@ -143,7 +143,7 @@
 2. **裁决覆盖率门**（KI-2026-11-24-02，P1）：按 DoD §5.1 它是发布阻断项。要么继续按 `coverage-policy.txt` 的棘轮计划补齐，要么由用户**显式豁免**并在发布说明记录当前 82.64% 与缺口分布。
 3. **诊断诚实性三连**（KI-2026-11-25-07/08/06，P1/P2）：BGE/ASR/VLM 车道状态会对新用户**误报**（“工件缺失/打开失败/后台服务未启用”）。这类误报会直接污染首启体验与取证，建议发布前修复或在 UI 文案降级为中性描述。
 4. **进度口径**（KI-2026-11-25-09，P1）：`files` 冻结后跳变是用户多次反馈的进度不可信来源，建议纳入发布前修复窗口。
-5. **其余 P2/P4**：媒体解码上限（14/15）、视频采样与相似（12-01-01/02）、预览缓存可配（13）、`ps stop` 可靠性（22-01）、analysis-lane 策略覆盖（30-01）、采样车道计数（25-16）——按产品节奏排期，发布说明以《Known Limitations》披露。
+5. **其余 P2/P4**：媒体解码上限（14）、视频采样与相似（12-01-02）、预览缓存可配（13）、`ps stop` 可靠性（22-01）、analysis-lane 策略覆盖（30-01）——按产品节奏排期，发布说明以《Known Limitations》披露。（15/16 已在 RC8 修复，移出本条。）
 6. **运行期观测项**（§4）：在固定机器执行既定 A/B/C 复测再决定是否作为发布阻断；尤其 KI-2026-11-25-12 的 GUI 内存斜率应取证定性。
 
 ---
@@ -163,11 +163,12 @@
 | KI-2026-11-25-10 POSIX 点文件 | P2 | ✅ 已修复 | `(starts '.' \|\| hidden_attribute) && !include_hidden`（`crates/ps-fs/src/lib.rs:380`）；提交 `12e0476` |
 | KI-2026-11-25-06 heavy 车道误报 | P2 | ✅ 已修复（本轮） | `heavy_lane_block_reason()` 四态原因 + 两个车道投影消费；5 分支单测 |
 | KI-2026-12-01-01 抽帧注释不实 | P2 | ✅ 注释已修复（本轮） | `crates/ps-media/src/frames.rs` 模块文档改为“解码序前 N 个关键帧”；分段均匀采样按计划延后并披露 |
+| KI-2026-11-25-15 解码拒绝诊断同句 | P4 | ✅ 已修复（本轮） | `DecodeRefusal` 四成因 + 分因文案；边界/文案单测 |
+| KI-2026-11-25-16 采样车道计数缺失 | P4 | ✅ 已修复（本轮） | `hash_samples/hash_failures` + WARN + IPC/CLI/UAT 投影；五分支计数断言 |
 
 ### 仍开放（披露 / 延后，不改 RC 代码）
 
 - KI-2026-11-25-13 预览缓存 256 MiB 硬编码；KI-2026-11-25-14 单边 >8192 px 拒绝；
-  KI-2026-11-25-15 解码拒绝诊断同句；KI-2026-11-25-16 采样车道计数缺失；
   KI-2026-11-30-01 analysis-lane 持久化优先于 config；KI-2026-12-01-02 视频相似复用文本 Hamming 阈值。
 - KI-2026-11-24-02 覆盖率门（生产口径 **86.00% 行**，23,130 / 26,894；函数 3,407 / 6,465 = 52.69%；
   AGENTS §5.1「零未覆盖行」判定 FAIL）仍待用户显式豁免或棘轮补齐。89.91% 是含 `#[cfg(test)]`

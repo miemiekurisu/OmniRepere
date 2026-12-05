@@ -80,7 +80,7 @@ impl From<PhotoError> for PreviewError {
             PhotoError::Io(e) => PreviewError::Io(e.to_string()),
             PhotoError::Unsupported => PreviewError::Unsupported,
             PhotoError::Skipped => PreviewError::Unsupported,
-            PhotoError::TooLarge(_) | PhotoError::EncodedTooLarge(_) => PreviewError::TooLarge,
+            PhotoError::TooLarge { .. } | PhotoError::EncodedTooLarge(_) => PreviewError::TooLarge,
             PhotoError::ResourceLimit { need, available } => PreviewError::ResourceLimit(format!(
                 "needs {need} bytes, commit headroom {available}"
             )),
@@ -893,7 +893,17 @@ mod tests {
             (PhotoError::Io(std::io::Error::other("disk")), "Io", "disk"),
             (PhotoError::Unsupported, "Unsupported", ""),
             (PhotoError::Skipped, "Unsupported", ""),
-            (PhotoError::TooLarge(10), "TooLarge", ""),
+            (
+                PhotoError::TooLarge {
+                    pixels: 10,
+                    cause: ps_media::photo::DecodeRefusal::AreaExceeded {
+                        pixels: 10,
+                        max_pixels: 1,
+                    },
+                },
+                "TooLarge",
+                "",
+            ),
             (PhotoError::EncodedTooLarge(64), "TooLarge", ""),
             (
                 PhotoError::ResourceLimit {

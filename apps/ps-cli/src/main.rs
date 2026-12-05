@@ -1321,7 +1321,7 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
         .sum();
     for root in &status.roots {
         out.push_str(&format!(
-            "#{} \u{21bb}{} \u{1F916}{} files={} expected={} skipped={} denied={} hashes={}c/{}r offline={} path={}\n",
+            "#{} \u{21bb}{} \u{1F916}{} files={} expected={} skipped={} denied={} hashes={}c/{}r/{}s/{}f offline={} path={}\n",
             root.id,
             if root.needs_reconcile { "yes" } else { "no" },
             if root.watcher_alive { "up" } else { "--" },
@@ -1335,6 +1335,8 @@ fn format_index_status(status: &ps_ipc::IndexStatus) -> String {
             root.permission_denied_skipped,
             root.hash_computes,
             root.hash_reuses,
+            root.hash_samples,
+            root.hash_failures,
             if root.offline { "yes" } else { "no" },
             root.path
         ));
@@ -3098,6 +3100,8 @@ mod tests {
                 permission_denied_skipped: 0,
                 hash_reuses: 0,
                 hash_computes: 1,
+                hash_samples: 0,
+                hash_failures: 0,
                 offline: false,
                 offline_since_ms: 0,
                 expected_files: 0,
@@ -3147,6 +3151,8 @@ mod tests {
                 permission_denied_skipped: 7,
                 hash_reuses: 12,
                 hash_computes: 34,
+                hash_samples: 5,
+                hash_failures: 1,
                 offline: false,
                 offline_since_ms: 0,
                 expected_files: 41_999,
@@ -3173,7 +3179,7 @@ mod tests {
         );
         assert!(
             text.contains(
-                "#3 \u{21bb}yes \u{1F916}-- files=41997 expected=41999 skipped=2 denied=7 hashes=34c/12r offline=no path=/sync/tax"
+                "#3 \u{21bb}yes \u{1F916}-- files=41997 expected=41999 skipped=2 denied=7 hashes=34c/12r/5s/1f offline=no path=/sync/tax"
             ),
             "{text}"
         );
@@ -3227,6 +3233,8 @@ mod tests {
                 permission_denied_skipped: 0,
                 hash_reuses: 0,
                 hash_computes: 0,
+                hash_samples: 0,
+                hash_failures: 0,
                 offline: false,
                 offline_since_ms: 0,
                 expected_files: 0,
