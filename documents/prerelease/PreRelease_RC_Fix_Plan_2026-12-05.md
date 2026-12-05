@@ -380,3 +380,33 @@ pub fn snapshot_database_into(source: &Path, target: &Path) -> Result<()> { ... 
 - 探针（v3）：`_tmp/probe_rc4/snapshot_source_probe.py`（旧/新 schema、空库、非 SQLite）、`crash_hot_journal_probe.py`（崩溃残留 journal）
 - 官方原文（2026-12-05）：`lang_vacuum.html` §2.1 consistent snapshot / INTO 目标必须不存在；`wal.html` 只读 WAL 的 `-shm`/目录写权限；`atomiccommit.html` hot journal 回滚语义。
 - 官方：rusqlite `OpenFlags`、sqlite.org `backup_finish`/`pragma_query_only`/`wal`、Microsoft `MoveFileExW`
+
+## 12. RC7 补充修复（2026-12-06）
+
+**范围**：诊断诚实性收尾 + 文档真实性；不改 schema/索引/向量格式 → **无需重索引**，staging 现有索引继续可用。
+
+### 12.1 已实施
+1. **KI-2026-11-25-06**：新增 `Engine::heavy_lane_block_reason(worker_present, gate_enabled, light_plane_ready, artifacts_present)`，
+   按“操作意图优先”顺序输出四态真实原因：`PS_HEAVY=0，后台服务未启用` / `文本向量平面未就绪（BGE 或向量库缺失）` /
+   `重型模型工件缺失` / `后台服务未启用`（worker 缺失兜底）。`model_lane_status` 与 `vlm_lane_status`
+   改为消费 `Option<&str>`；仅在工件就绪时输出 `重型车道未运行（<原因>）`，`loaded` / `未启用` 分支语义不变。
+2. **KI-2026-12-01-01**：`crates/ps-media/src/frames.rs` 模块注释改为诚实描述（解码顺序前 N 个关键帧），
+   显式指向该条；抽帧行为不改，分段均匀采样按既定计划延后。
+
+### 12.2 测试与门禁
+- 新增 `heavy_lane_block_reason_names_the_real_blocker`（5 分支）；更新 `model_lane_status_reports_loaded_gate_disabled_and_lazy_states`
+  与 `vlm_lane_status_names_the_missing_half`（缺失文本平面不得再显示“后台服务未启用”）。
+- `cargo fmt --all -- --check`：通过。
+- `cargo check --workspace --all-targets --all-features`：通过。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`：通过（零 warning）。
+- `cargo test --workspace --all-targets --all-features -- --test-threads=1`：**3043 passed / 0 failed**（61 个套件；日志 `_tmp/rc_full_test.log`）。
+- 逐行审计：`_tmp/audit/rc_rc7/20261206_011520.md`。
+
+### 12.3 已知残留
+- 诊断修复只改变文案归因，不改变“文本平面缺失时 heavy worker 不创建”的行为（按设计）。
+- 视频相似阈值标定（12-01-02）、预览缓存可配（25-13）、解码上限（25-14/15）、采样计数（25-16）、
+  analysis-lane 策略覆盖（30-01）继续按披露/延后处理。
+- 覆盖率门（24-02）维持 89.91% 行 / 83.34% 函数，等待用户豁免或棘轮补齐。
+
+### 12.4 部署
+- 本轮产物未替换 staging 二进制；staging 四进程与索引保持不变。是否需要替换由用户确认。

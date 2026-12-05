@@ -1,8 +1,13 @@
 //! Batch 4B-2 keyframe lane (doc §70A/§72): stream a bounded number of
-//! uniformly-sampled keyframes out of a video container as JPEG bytes via
-//! a single ffmpeg process (decode-only, `-skip_frame nokey`), split the
-//! `image2pipe` stream by JPEG markers mid-read, and hand decoded RGB
+//! keyframes out of a video container as JPEG bytes via a single ffmpeg
+//! process (decode-only, `-skip_frame nokey` capped by `-frames:v`), split
+//! the `image2pipe` stream by JPEG markers mid-read, and hand decoded RGB
 //! frames to the photo pipeline callers.
+//!
+//! Sampling is the first N keyframes in decode order, not a uniform sweep
+//! over the timeline: a long GOP or a long black/logo lead-in only covers
+//! the opening of the clip. Segment-wise uniform sampling is a tracked
+//! limitation (`KI-2026-12-01-01`) rather than a property of this lane.
 //!
 //! Bounds everywhere: frame count, per-frame bytes, total stream bytes,
 //! wall clock — the child is killed the moment any bound trips. Absent

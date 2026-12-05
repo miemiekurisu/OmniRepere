@@ -148,4 +148,29 @@
 
 ---
 
-*本文仅为只读审计结论，未修改任何 production code。证据行号基于 HEAD `f8a724b`；复核快照与门禁日志见 `_tmp/audit/`（可随 `_tmp` 清理）。*
+## §6. RC 修复复核更新（2026-12-06）
+
+> 本文正文是 HEAD `f8a724b` 时的只读审计快照。下述条目在 RC 修复窗口（`92dff2a` →
+> 本轮）已落地；正文中的“仍存在/待修”判定以本节为准。门禁：`fmt --check` / `check` /
+> `clippy -D warnings` 全绿；workspace `--all-targets --all-features` 全量测试 3043 passed / 0 failed。
+
+| KI | 原判定 | 2026-12-06 状态 | 证据 |
+|---|---|---|---|
+| KI-2026-11-25-07 BGE 误报 | P1 | ✅ 已修复 | `bge_lane_status()`（`crates/ps-engine/src/lib.rs`）区分 loaded / 装载失败(真实错误) / 重启生效 / 工件缺失；提交 `287fc8c` |
+| KI-2026-11-25-08 ASR 捏造打开失败 | P1 | ✅ 已修复 | `asr_lane_status()` 消费 preflight 原因与 `speech_open_error`；提交 `287fc8c` |
+| KI-2026-11-25-09 进度冻结跳变 | P1 | ✅ 已修复 | `ProgressTrack::Complete/PartialNewOnly` + 摄入即计数；提交 `cb6d7b8` |
+| KI-2026-11-22-01 `ps stop` 假成功 | P2 | ✅ 已修复 | `wait_for_daemon_exit(..., STOP_TIMEOUT, STOP_POLL)`（`apps/ps-cli/src/main.rs`）；提交 `92dff2a` |
+| KI-2026-11-25-10 POSIX 点文件 | P2 | ✅ 已修复 | `(starts '.' \|\| hidden_attribute) && !include_hidden`（`crates/ps-fs/src/lib.rs:380`）；提交 `12e0476` |
+| KI-2026-11-25-06 heavy 车道误报 | P2 | ✅ 已修复（本轮） | `heavy_lane_block_reason()` 四态原因 + 两个车道投影消费；5 分支单测 |
+| KI-2026-12-01-01 抽帧注释不实 | P2 | ✅ 注释已修复（本轮） | `crates/ps-media/src/frames.rs` 模块文档改为“解码序前 N 个关键帧”；分段均匀采样按计划延后并披露 |
+
+### 仍开放（披露 / 延后，不改 RC 代码）
+
+- KI-2026-11-25-13 预览缓存 256 MiB 硬编码；KI-2026-11-25-14 单边 >8192 px 拒绝；
+  KI-2026-11-25-15 解码拒绝诊断同句；KI-2026-11-25-16 采样车道计数缺失；
+  KI-2026-11-30-01 analysis-lane 持久化优先于 config；KI-2026-12-01-02 视频相似复用文本 Hamming 阈值。
+- KI-2026-11-24-02 覆盖率门（当前 89.91% 行 / 83.34% 函数）仍待用户显式豁免或棘轮补齐。
+
+---
+
+*本文正文仅为只读审计结论（基于 HEAD `f8a724b`）。§6 由 RC 修复窗口回写；证据行号随代码演进可能漂移。复核记录见 `_tmp/audit/rc_rc7/`（可随 `_tmp` 清理）。*

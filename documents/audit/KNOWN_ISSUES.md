@@ -101,11 +101,11 @@
 | KI-2026-11-25-03 | 业务库迁移每一级都把 `user_version` 直接写成最终版本，半迁移 schema 可被静默接受 | P1 | 已修复（2026-11-25，数据驱动有界阶梯 + 逐级 `user_version` + 断链/环/过冲三条拒绝路径） |
 | KI-2026-11-25-04 | staging 可装配到未带 sherpa 运行时的 ps-asr 产物，ASR 车道对新用户永久"未编译" | P1 | 已根除（2026-11-25，Build-Staging 用 cargo build-script 记录强制证明 staged 制品含 `with_sherpa`，见同节） |
 | KI-2026-11-25-05 | llama.cpp 未随应用包装配、引擎也不解析 `runtime/llama`：新用户下载完全部可下载工件后 VLM 车道仍永久不可用，且诊断把缺运行时误报成缺权重 | P1 | 已修复（2026-11-25，Build-Staging 装配+硬守卫、引擎 `<exe_dir>/runtime/llama` 兜底、诊断拆成"缺运行时/缺权重"两条、MIT NOTICE 随包；零索引与线格式变更，无需重索引，见同节） |
-| KI-2026-11-25-06 | 只下载 VLM 权重未下载文本向量时 VLM 车道误报"重型车道未运行（后台服务未启用）"，真实原因是 light plane 缺失 | P2 | 已记录（未修改 production code；建议把 heavy 不可用原因做成显式枚举后由 `vlm_lane_status` 消费，见同节） |
+| KI-2026-11-25-06 | 只下载 VLM 权重未下载文本向量时 VLM 车道误报"重型车道未运行（后台服务未启用）"，真实原因是 light plane 缺失 | P2 | 已修复（2026-12-06，`heavy_lane_block_reason` 显式四态：PS_HEAVY gate / 文本向量平面未就绪 / 重型工件缺失 / worker 缺失；`model_lane_status` 与 `vlm_lane_status` 消费该原因；5 分支单测 + 车道投影回归；零 IPC 线格式变更） |
 | KI-2026-11-25-07 | 应用内模型下载完成后车道不热生效，且 bge 车道把"本进程从未装载"误报成"BGE工件缺失"（工件实测在位且字节数与 catalog 一致） | P1 | 已修复（2026-12-04，bge 三态诊断：工件缺失 / 工件在但装载失败（真实错误）/ 工件就绪需重启；下载后文案"重启服务后生效"；单测覆盖） |
 | KI-2026-11-25-08 | ASR 诊断把"从未尝试打开"编造成 "ASR 打开失败"，真实 bail 原因只进 debug 级日志 | P1 | 已修复（2026-12-04，缓存本进程 open_speech 的真实结果；未尝试不再谎报"ASR 打开失败"，VAD/ASR 打开失败带真实原因；单测覆盖） |
 | KI-2026-11-25-09 | 设置页 per-root `files` 进度计数长时间冻结后跳变，并与 `hashes` 两套口径并存互相矛盾 | P1 | 已修复（2026-12-04，ProgressTrack 三态 + 每个 plan 摄入即计数（不等 commit flush），消除冻结后跳变；defer/重试不膨胀；回归测试） |
-| KI-2026-11-25-10 | 名字以 `.` 开头的文件/目录无条件跳过，点号目录内真实媒体对搜索永久不可见（实测 1.15 GB） | P2 | 已记录（待产品决策） |
+| KI-2026-11-25-10 | 名字以 `.` 开头的文件/目录无条件跳过，点号目录内真实媒体对搜索永久不可见（实测 1.15 GB） | P2 | 已修复（2026-12-06，POSIX walker `(dot || hidden_attr) && !include_hidden`，与 Windows walker/watcher 语义对齐；`include_hidden=true` 时可索引点号目录） |
 | KI-2026-11-25-11 | 单字 CJK 查询延迟约为多字/ASCII 查询 4 倍；"随文档数超线性增长"已在 11:16 复测中反证 | P3 | 已记录（性能观察，未修改 production code） |
 | KI-2026-11-25-12 | GUI Private Bytes 在设置页打开期间单调线性增长（+0.185 MB/min，132/132 采样无一回落），违反有界资源原则 | P2 | 已记录（未修改 production code，机理待证） |
 | KI-2026-11-25-13 | 预览缓存受 256 MiB 字节预算硬约束且不可配置，大库下早期预览被 LRU 永久逐出 | P3 | 已记录（未修改 production code） |
@@ -116,7 +116,7 @@
 | KI-2026-11-26-01 | 查询侧 CLIP 文本塔契约断裂：staging `text_tower.onnx` 输出 `last_hidden_state`，代码读取 `text_embeds` → 每次查询 panic 且固定撞 2 s deadline | P0 | 已记录（未修改 production code；修复需改 `clip.rs` 支持外置 `text_dense` 或重导出烘焙图） |
 | KI-2026-11-30-01 | analysis-lane 持久化策略优先于 config seed：既有 data 目录上改 config 的 l2=false 不生效 | P2 | 已记录（待产品决策） |
 | KI-2026-11-30-02 | queryd 空闲常驻约 512–532 MiB：一次性装载后部分归还、无上行斜率（观察项） | P3 | 已记录（观察） |
-| KI-2026-12-01-01 | 视频抽帧注释声称 uniformly-sampled，实际取解码顺序前 8 个关键帧；长 GOP/片头黑场只覆盖开头 | P2 | 已记录（待修） |
+| KI-2026-12-01-01 | 视频抽帧注释声称 uniformly-sampled，实际取解码顺序前 8 个关键帧；长 GOP/片头黑场只覆盖开头 | P2 | 注释已修复（2026-12-06，模块文档改为"解码序前 N 个关键帧"并指向本条）；分段均匀采样按既定计划延后，列入 Known Limitations |
 | KI-2026-12-01-02 | 视频相似判定复用文本 SIMHASH_HAMMING_MAX=6，未按视频标定；无序 best-pair 对黑场/片头易假阳性 | P2 | 已记录（待修） |
 | KI-2026-12-02-01 | 干净 Windows 无 VC++ 2015-2022 运行库时，制品 exe（含 llama.dll）无法启动 | P1 | 已修复（2026-12-02，随包分发 MSVC CRT） |
 
@@ -5245,9 +5245,16 @@ scan expected_total=141280 skipped_total=144
 
 ## KI-2026-11-25-06 — 只下载 VLM 权重而未下载文本向量时，VLM 车道文案误报为"后台服务未启用"
 
+- **2026-12-06 更新：已修复。** `model_status()` 现在通过
+  `Engine::heavy_lane_block_reason(worker_present, gate_enabled, light_plane_ready, artifacts_present)`
+  计算真实阻断原因（`PS_HEAVY=0` / 文本向量平面未就绪 / 重型模型工件缺失 / 后台服务未启用），
+  `model_lane_status` 与 `vlm_lane_status` 仅在工件就绪时消费该原因并输出
+  `重型车道未运行（<真实原因>）`。回归测试：`heavy_lane_block_reason_names_the_real_blocker`
+  （5 分支）与两处车道投影测试。
+
 - 严重性：P2（新用户可遇到：下载页可以只勾 VLM 两项；文案指向错误，用户会去找"后台服务"开关）
 - 发现时间：2026-11-25 22:40 CST（KI-2026-11-25-05 端到端验证过程中撞到的中间态）
-- 状态：**已记录，本轮不改 production code**（发布前只随 KI-2026-11-25-05 一并复核，避免在 UAT 门前动状态机）
+- 状态：**已修复（2026-12-06）**。原先为避免 UAT 门前动状态机而延后；RC 修复窗口以纯投影 helper 落地，不触碰状态机与 IPC 线格式。
 - 现象：`models-fresh` 里放 `vlm/Qwen3.5-0.8B-Q4_K_M.gguf` + `vlm/mmproj-Q8_0.gguf`、
   但不放文本向量（根目录 `model_quantized.onnx` / `onnx_model_quantized.onnx`）时，
   `lanes --l2 true` 后 `models` 显示
@@ -6291,9 +6298,12 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 
 ---
 
-## KI-2026-12-01-01 — 视频抽帧注释声称均匀采样，实际按解码顺序取前 8 个关键帧（P2，待修）
+## KI-2026-12-01-01 — 视频抽帧注释声称均匀采样，实际按解码顺序取前 8 个关键帧（P2，注释已修复，采样延后）
 
 **发现**：2026-12-01，回答「视频关键帧抽取细节」时核对代码。
+
+**2026-12-06 更新**：模块注释已改为诚实描述（"first N keyframes in decode order"，并显式指向本条）；
+抽帧行为未改，分段均匀采样仍按既定计划延后，发布说明以 Known Limitations 披露。
 
 **现象**：`crates/ps-media/src/frames.rs:2` 的模块注释写 `uniformly-sampled keyframes`，但 `crates/ps-media/src/pipeline.rs:283` 实际传入 ffmpeg `-skip_frame nokey -frames:v 8`，即按解码顺序取前 8 个关键帧，并非按时间轴均匀采样。`FrameJpeg.index` 也明确为 decode order, not pts（`frames.rs:32-33`）。
 

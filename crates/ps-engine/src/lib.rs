@@ -4729,7 +4729,6 @@ impl Engine {
     pub fn model_status(&self) -> ModelStatus {
         // The queue only exists when the worker was actually spawned; an
         // artifact-ready lane behind a disabled worker is not "ready".
-        let heavy_enabled = self.heavy_queue.is_some() && Self::heavy_lanes_enabled();
         let bge_loaded = self.embedder.is_some();
         let ocr_ready = Self::heavy_ocr_artifacts_present(self.data_dir.as_path());
         let det_ready = self
@@ -4749,6 +4748,16 @@ impl Engine {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        // KI-2026-11-25-06: the old boolean collapsed four distinct blockers
+        // into one misleading "后台服务未启用". Keep the real reason so a
+        // missing text-vector plane (BGE or vector store) or missing heavy
+        // artifacts is never reported as an operator-disabled service.
+        let heavy_block = Self::heavy_lane_block_reason(
+            self.heavy_queue.is_some(),
+            Self::heavy_lanes_enabled(),
+            self.models.is_some(),
+            Self::heavy_artifacts_present(self.data_dir.as_path(), Some(&vlm_runtime)),
+        );
         // Both halves stay observable: the runtime travels with the app
         // package, the weights with the in-app download page, so a disabled
         // lane must say which of the two a user is actually missing.
@@ -4790,17 +4799,41 @@ impl Engine {
                 Self::bge_artifacts_present(self.data_dir.as_path()),
                 self.embedder_open_error.as_deref(),
             ),
-            ocr: Self::model_lane_status(false, ocr_ready, !ocr_gate_off, heavy_enabled, "OCR"),
+            ocr: Self::model_lane_status(false, ocr_ready, !ocr_gate_off, heavy_block, "OCR"),
             det: Self::model_lane_status(
                 det_ready,
                 det_ready || Self::heavy_det_artifacts_present(self.data_dir.as_path()),
                 !det_gate_off,
-                heavy_enabled,
+                heavy_block,
                 "PicoDet",
             ),
-            clip: Self::model_lane_status(false, clip_ready, !clip_gate_off, heavy_enabled, "CLIP"),
-            vlm: Self::vlm_lane_status(vlm_ready, l2_enabled, heavy_enabled, vlm_exe_present),
+            clip: Self::model_lane_status(false, clip_ready, !clip_gate_off, heavy_block, "CLIP"),
+            vlm: Self::vlm_lane_status(vlm_ready, l2_enabled, heavy_block, vlm_exe_present),
             asr,
+        }
+    }
+
+    /// Pure heavy-lane blocker projector (KI-2026-11-25-06). `None` means a
+    /// worker exists and can open the lane; otherwise the honest reason is
+    /// named so diagnostics never blame "后台服务未启用" for a missing text
+    /// plane or missing artifacts. Gate intent outranks environment facts:
+    /// an operator who set `PS_HEAVY=0` should see that first.
+    fn heavy_lane_block_reason(
+        worker_present: bool,
+        gate_enabled: bool,
+        light_plane_ready: bool,
+        artifacts_present: bool,
+    ) -> Option<&'static str> {
+        if !gate_enabled {
+            Some("PS_HEAVY=0，后台服务未启用")
+        } else if !light_plane_ready {
+            Some("文本向量平面未就绪（BGE 或向量库缺失）")
+        } else if !artifacts_present {
+            Some("重型模型工件缺失")
+        } else if !worker_present {
+            Some("后台服务未启用")
+        } else {
+            None
         }
     }
 
@@ -4809,7 +4842,7 @@ impl Engine {
         loaded: bool,
         ready: bool,
         enabled: bool,
-        heavy_enabled: bool,
+        heavy_block: Option<&str>,
         name: &str,
     ) -> ModelLaneStatus {
         if loaded {
@@ -4824,17 +4857,18 @@ impl Engine {
                 enabled: false,
                 detail: "未启用（可在设置开启）".to_owned(),
             }
-        } else if ready && !heavy_enabled {
-            ModelLaneStatus {
-                ready: false,
-                enabled: true,
-                detail: "重型车道未运行（后台服务未启用）".to_owned(),
-            }
         } else if ready {
-            ModelLaneStatus {
-                ready: true,
-                enabled: true,
-                detail: "工件就绪，按需装载".to_owned(),
+            match heavy_block {
+                Some(reason) => ModelLaneStatus {
+                    ready: false,
+                    enabled: true,
+                    detail: format!("重型车道未运行（{reason}）"),
+                },
+                None => ModelLaneStatus {
+                    ready: true,
+                    enabled: true,
+                    detail: "工件就绪，按需装载".to_owned(),
+                },
             }
         } else {
             ModelLaneStatus {
@@ -4927,7 +4961,7 @@ impl Engine {
     fn vlm_lane_status(
         ready: bool,
         enabled: bool,
-        heavy_enabled: bool,
+        heavy_block: Option<&str>,
         exe_present: bool,
     ) -> ModelLaneStatus {
         if !enabled {
@@ -4936,17 +4970,18 @@ impl Engine {
                 enabled: false,
                 detail: "未启用（可在设置开启）".to_owned(),
             }
-        } else if ready && !heavy_enabled {
-            ModelLaneStatus {
-                ready: false,
-                enabled: true,
-                detail: "重型车道未运行（后台服务未启用）".to_owned(),
-            }
         } else if ready {
-            ModelLaneStatus {
-                ready: true,
-                enabled: true,
-                detail: "工件就绪，按需装载".to_owned(),
+            match heavy_block {
+                Some(reason) => ModelLaneStatus {
+                    ready: false,
+                    enabled: true,
+                    detail: format!("重型车道未运行（{reason}）"),
+                },
+                None => ModelLaneStatus {
+                    ready: true,
+                    enabled: true,
+                    detail: "工件就绪，按需装载".to_owned(),
+                },
             }
         } else if !exe_present {
             ModelLaneStatus {
@@ -17602,27 +17637,75 @@ mod tests {
 
     #[test]
     fn model_lane_status_reports_loaded_gate_disabled_and_lazy_states() {
-        let lane = |loaded, ready, enabled, heavy| {
+        let lane = |loaded, ready, enabled, heavy: Option<&str>| {
             Engine::model_lane_status(loaded, ready, enabled, heavy, "Lane")
         };
-        assert_eq!(lane(true, false, true, false).detail, "已装载");
-        assert!(lane(true, false, true, false).ready);
+        assert_eq!(lane(true, false, true, Some("ignored")).detail, "已装载");
+        assert!(lane(true, false, true, Some("ignored")).ready);
         assert_eq!(
-            lane(false, true, false, true).detail,
+            lane(false, true, false, None).detail,
             "未启用（可在设置开启）"
         );
-        assert!(!lane(false, true, false, true).ready);
-        assert!(!lane(false, true, false, true).enabled);
+        assert!(!lane(false, true, false, None).ready);
+        assert!(!lane(false, true, false, None).enabled);
+        let blocked = lane(false, true, true, Some("PS_HEAVY=0，后台服务未启用"));
         assert_eq!(
-            lane(false, true, true, false).detail,
-            "重型车道未运行（后台服务未启用）"
+            blocked.detail,
+            "重型车道未运行（PS_HEAVY=0，后台服务未启用）"
         );
-        assert!(!lane(false, true, true, false).ready);
-        assert!(lane(false, true, true, false).enabled);
-        assert_eq!(lane(false, true, true, true).detail, "工件就绪，按需装载");
-        assert!(lane(false, true, true, true).ready);
-        assert_eq!(lane(false, false, true, true).detail, "Lane工件缺失");
-        assert!(!lane(false, false, true, true).ready);
+        assert!(!blocked.ready);
+        assert!(blocked.enabled);
+        // KI-2026-11-25-06: a missing text plane must never be reported as
+        // "后台服务未启用" — the detail must carry the real blocker.
+        let missing_plane = lane(
+            false,
+            true,
+            true,
+            Some("文本向量平面未就绪（BGE 或向量库缺失）"),
+        );
+        assert_eq!(
+            missing_plane.detail,
+            "重型车道未运行（文本向量平面未就绪（BGE 或向量库缺失））"
+        );
+        assert!(!missing_plane.ready && missing_plane.enabled);
+        assert_eq!(lane(false, true, true, None).detail, "工件就绪，按需装载");
+        assert!(lane(false, true, true, None).ready);
+        // Missing artifacts stay lane-specific even while the worker is blocked.
+        assert_eq!(
+            lane(false, false, true, Some("重型模型工件缺失")).detail,
+            "Lane工件缺失"
+        );
+        assert!(!lane(false, false, true, None).ready);
+    }
+
+    #[test]
+    fn heavy_lane_block_reason_names_the_real_blocker() {
+        // Operator intent outranks environment facts.
+        assert_eq!(
+            Engine::heavy_lane_block_reason(false, false, false, false),
+            Some("PS_HEAVY=0，后台服务未启用")
+        );
+        assert_eq!(
+            Engine::heavy_lane_block_reason(true, false, true, true),
+            Some("PS_HEAVY=0，后台服务未启用")
+        );
+        // KI-2026-11-25-06: the missing text plane is not "service off".
+        assert_eq!(
+            Engine::heavy_lane_block_reason(true, true, false, true),
+            Some("文本向量平面未就绪（BGE 或向量库缺失）")
+        );
+        assert_eq!(
+            Engine::heavy_lane_block_reason(true, true, true, false),
+            Some("重型模型工件缺失")
+        );
+        assert_eq!(
+            Engine::heavy_lane_block_reason(false, true, true, true),
+            Some("后台服务未启用")
+        );
+        assert_eq!(
+            Engine::heavy_lane_block_reason(true, true, true, true),
+            None
+        );
     }
 
     #[test]
@@ -17776,25 +17859,35 @@ mod tests {
 
     #[test]
     fn vlm_lane_status_names_the_missing_half() {
-        let lane = |ready, enabled, heavy, exe| Engine::vlm_lane_status(ready, enabled, heavy, exe);
-        let gated = lane(false, false, true, true);
+        let lane = |ready, enabled, heavy: Option<&str>, exe| {
+            Engine::vlm_lane_status(ready, enabled, heavy, exe)
+        };
+        let gated = lane(false, false, None, true);
         assert_eq!(gated.detail, "未启用（可在设置开启）");
         assert!(!gated.ready && !gated.enabled);
-        let no_worker = lane(true, true, false, true);
-        assert_eq!(no_worker.detail, "重型车道未运行（后台服务未启用）");
+        let no_worker = lane(
+            true,
+            true,
+            Some("文本向量平面未就绪（BGE 或向量库缺失）"),
+            true,
+        );
+        assert_eq!(
+            no_worker.detail,
+            "重型车道未运行（文本向量平面未就绪（BGE 或向量库缺失））"
+        );
         assert!(!no_worker.ready && no_worker.enabled);
-        let armed = lane(true, true, true, true);
+        let armed = lane(true, true, None, true);
         assert_eq!(armed.detail, "工件就绪，按需装载");
         assert!(armed.ready && armed.enabled);
         // Gate open but no runtime: blame the application package, not weights.
-        let no_runtime = lane(false, true, true, false);
+        let no_runtime = lane(false, true, None, false);
         assert_eq!(
             no_runtime.detail,
             "缺少 llama-server 推理运行时（应用包 runtime/llama）"
         );
         assert!(!no_runtime.ready && no_runtime.enabled);
         // Runtime present, weights absent: blame the download page.
-        let no_weights = lane(false, true, true, true);
+        let no_weights = lane(false, true, None, true);
         assert_eq!(no_weights.detail, "缺少 VLM 权重（GGUF 与 mmproj）");
         assert!(!no_weights.ready && no_weights.enabled);
     }
