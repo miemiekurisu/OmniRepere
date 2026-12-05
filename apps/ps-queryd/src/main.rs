@@ -125,6 +125,16 @@ fn main() -> anyhow::Result<()> {
 /// (doc sec 4 first-batch budget). `Engine::handle_with_request_id` collects
 /// the whole burst instead, which answers the same frames late, and
 /// `ps_ipc::Handler` documents a buffered burst as a budget failure.
+/// Clears the restore pause on the query plane's root snapshot on every exit
+/// from a forwarded restore, including a panic in the forward hop.
+struct RestoreFlag<'a>(&'a Engine);
+
+impl Drop for RestoreFlag<'_> {
+    fn drop(&mut self) {
+        self.0.set_restore_active(false);
+    }
+}
+
 struct QueryPlaneHandler {
     engine: Arc<Engine>,
     shutdown: Arc<ServerShutdown>,
@@ -177,6 +187,32 @@ impl Handler for QueryPlaneHandler {
                 );
             }
             return emit(response);
+        }
+        // Root mutations are committed by the ingest process, which the query
+        // plane's cached root view cannot observe in-process: after the ack
+        // the local snapshot must be invalidated and re-read. A restore swaps
+        // business.db wholesale, so pause snapshot refresh across the hop and
+        // refresh once the swap is acknowledged.
+        match &request {
+            Request::AddRoot { .. } | Request::RemoveRoot { .. } | Request::SetRoot { .. } => {
+                let response = forward_to(&self.ingest_endpoint, request);
+                if matches!(response, Response::Ack { .. }) {
+                    self.engine.invalidate_and_refresh_root_registry();
+                }
+                return emit(response);
+            }
+            Request::RestoreBusiness { .. } => {
+                let response = {
+                    self.engine.set_restore_active(true);
+                    let _reset = RestoreFlag(&self.engine);
+                    forward_to(&self.ingest_endpoint, request)
+                };
+                if matches!(response, Response::Ack { .. }) {
+                    self.engine.invalidate_and_refresh_root_registry();
+                }
+                return emit(response);
+            }
+            _ => {}
         }
         if should_serve_locally(&request) {
             // Local mirror. A streaming family reaches `emit` as the phase

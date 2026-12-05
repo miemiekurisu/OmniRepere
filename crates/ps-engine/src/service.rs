@@ -821,7 +821,7 @@ fn registry_step(
             "watch handle lost; root degraded for re-attach"
         );
     }
-    let roots = match engine.roots_for_registry(now_ms) {
+    let roots = match engine.roots_for_registry(engine.root_registry_now_ms()) {
         Ok(roots) => roots,
         Err(e) => {
             // transient (store lock/IO): skip this tick, retry with backoff
@@ -829,8 +829,9 @@ fn registry_step(
             return Ok(());
         }
     };
-    let mut wanted: std::collections::HashMap<u64, String> = HashMap::with_capacity(roots.len());
-    for root in roots {
+    let mut wanted: std::collections::HashMap<u64, String> =
+        HashMap::with_capacity(roots.roots.len());
+    for root in roots.roots.iter() {
         if !root.enabled {
             continue;
         }
@@ -1661,7 +1662,11 @@ mod tests {
         wait_status("victim indexed", &engine, root_id, 30, |status| {
             status.indexed_files == 1
         });
-        assert!(!search_hits(&engine, "doomed").is_empty());
+        // Progress advances as each plan is ingested (KI-2026-11-25-09), so
+        // the search commit can trail the counter by one bounded flush.
+        poll_until("victim searchable", 30, || {
+            (!search_hits(&engine, "doomed").is_empty()).then_some(())
+        });
 
         let _ = engine.handle(Request::RemoveRoot { id: root_id });
         poll_until("doomed purged from search", 30, || {
@@ -1693,6 +1698,13 @@ mod tests {
             30,
             |status| status.indexed_files == 1,
         );
+        // `indexed_files` advances per ingest plan, before the commit flush
+        // (KI-2026-11-25-09). Disabling cancels maintenance, which would drop a
+        // plan that is counted but not yet durable; the contract under test is
+        // "committed data survives unregister", so wait for a durable read.
+        poll_until("kept searchable before disable", 30, || {
+            (!search_hits(&engine, "persist").is_empty()).then_some(())
+        });
 
         let _ = engine.handle(Request::SetRoot {
             id: root_id,

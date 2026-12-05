@@ -1321,7 +1321,7 @@ namespace winrt::OmniRepere::implementation
                 return;
             }
             const auto spans = omni::insights::FindMatchHighlights(
-                std::wstring_view{ text.c_str(), text.size() }, query);
+                std::wstring_view{ text.c_str(), text.size() }, query, true);
             if (spans.empty()) {
                 return;
             }

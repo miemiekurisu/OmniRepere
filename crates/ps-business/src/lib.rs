@@ -6,8 +6,9 @@
 //! BusinessProjector (later phase) is the only bridge into search planes.
 
 use std::path::Path;
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 /// Current schema version; every incompatible change requires a migration fn.
 pub const SCHEMA_VERSION: i64 = 10;
@@ -31,6 +32,20 @@ pub enum BusinessError {
     Sqlite(#[from] rusqlite::Error),
     #[error("{0}")]
     Validation(String),
+}
+
+impl BusinessError {
+    /// True when SQLite refused a read because a hot rollback journal is
+    /// pending and this handle is read-only: SQLite cannot roll the journal
+    /// back, so it surfaces `SQLITE_READONLY` (extended
+    /// `SQLITE_READONLY_ROLLBACK`) instead of a journal-specific code.
+    pub fn is_readonly_rollback(&self) -> bool {
+        matches!(
+            self,
+            BusinessError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::ReadOnly
+        )
+    }
 }
 
 pub struct Note {
@@ -375,6 +390,33 @@ fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Copies `source` into a fresh `target` through `VACUUM INTO`, which reads one
+/// consistent snapshot (committed WAL frames included) instead of a raw file
+/// copy that can catch a half-written page.
+///
+/// Deliberately does not check `user_version`: restore accepts older user
+/// backups, and the later `BusinessStore::open(target)` validates or migrates
+/// them. Does not set `query_only` — `VACUUM INTO` needs to write its
+/// destination and a query-only connection rejects it.
+pub fn snapshot_database_into(source: &Path, target: &Path) -> Result<()> {
+    if target.exists() {
+        return Err(BusinessError::Validation(
+            "snapshot target already exists".into(),
+        ));
+    }
+    let Some(target_str) = target.to_str() else {
+        return Err(BusinessError::Validation(
+            "snapshot path not valid utf-8".into(),
+        ));
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(source, flags)?;
+    conn.busy_timeout(Duration::from_millis(300))?;
+    let escaped = target_str.replace('\'', "''");
+    conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+    Ok(())
+}
+
 impl BusinessStore {
     /// Opens or creates the business db and migrates to `SCHEMA_VERSION`.
     /// WAL + FULL sync: every committed transaction survives a hard kill.
@@ -383,6 +425,23 @@ impl BusinessStore {
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Read-only query handle. Requires the database to already be at
+    /// `SCHEMA_VERSION`: it never creates the file, never migrates and never
+    /// writes PRAGMAs, so a query process can share the file with the single
+    /// writer without taking a write lock or perturbing WAL state.
+    pub fn open_read_only(file: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(file, flags)?;
+        conn.busy_timeout(Duration::from_millis(300))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != SCHEMA_VERSION {
+            return Err(BusinessError::Validation(format!(
+                "business db schema version {version} does not match supported {SCHEMA_VERSION}"
+            )));
+        }
+        Ok(Self { conn })
     }
 
     fn migrate(&self) -> Result<()> {
@@ -1546,6 +1605,25 @@ impl BusinessStore {
     }
 
     // ---- backup ----
+
+    /// Runs `PRAGMA wal_checkpoint(TRUNCATE)` and returns
+    /// `(busy, log_frames, checkpointed_frames)`.
+    ///
+    /// `busy != 0` means another connection still holds a read lock, so the WAL
+    /// could not be truncated and the `-wal` file must not be deleted: the
+    /// caller retries a bounded number of times and otherwise abandons the
+    /// swap instead of corrupting the database.
+    pub fn checkpoint_truncate(&self) -> Result<(i64, i64, i64)> {
+        let mut statement = self.conn.prepare("PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let row = statement.query_row([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        Ok(row)
+    }
 
     /// Consistent snapshot into `target_file` while the store stays usable
     /// (VACUUM INTO takes a shared read lock). Target must not exist.
@@ -2920,5 +2998,228 @@ mod tests {
             Err(error) => panic!("unexpected error kind: {error}"),
             Ok(()) => panic!("a non-UTF-8 backup path must be refused"),
         }
+    }
+
+    // ---- read-only open / consistent snapshot ----
+
+    #[test]
+    fn open_read_only_never_creates_a_missing_file() {
+        let dir = tmp_run_dir("ro-missing");
+        let file = dir.join("business.db");
+        assert!(BusinessStore::open_read_only(&file).is_err());
+        assert!(
+            !file.exists(),
+            "read-only open must never create the database"
+        );
+    }
+
+    #[test]
+    fn open_read_only_rejects_schema_mismatch_without_migrating() {
+        let dir = tmp_run_dir("ro-schema");
+
+        let behind = dir.join("behind.db");
+        {
+            let raw = Connection::open(&behind).unwrap();
+            raw.execute_batch("CREATE TABLE marker(x INTEGER); PRAGMA user_version = 5;")
+                .unwrap();
+        }
+        match BusinessStore::open_read_only(&behind) {
+            Err(BusinessError::Validation(message)) => {
+                assert!(
+                    message.contains("does not match"),
+                    "wrong rejection: {message}"
+                );
+            }
+            Err(error) => panic!("unexpected error kind: {error}"),
+            Ok(_) => panic!("an older schema must be refused by the query side"),
+        }
+        let version: i64 = {
+            let raw = Connection::open(&behind).unwrap();
+            raw.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(version, 5, "read-only open must not migrate");
+
+        let ahead = dir.join("ahead.db");
+        {
+            let raw = Connection::open(&ahead).unwrap();
+            raw.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        assert!(BusinessStore::open_read_only(&ahead).is_err());
+    }
+
+    #[test]
+    fn open_read_only_serves_queries_and_refuses_writes() {
+        let dir = tmp_run_dir("ro-serve");
+        let file = dir.join("business.db");
+        {
+            let writer = BusinessStore::open(&file).unwrap();
+            writer.add_source_root("D:/media", "media").unwrap();
+        }
+        let reader = BusinessStore::open_read_only(&file).unwrap();
+        let roots = reader.list_source_roots().unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, "D:/media");
+        assert!(
+            reader.add_source_root("D:/other", "other").is_err(),
+            "a read-only handle must refuse writes"
+        );
+    }
+
+    #[test]
+    fn snapshot_copies_committed_wal_data_into_a_fresh_target() {
+        let dir = tmp_run_dir("snapshot-wal");
+        let source = dir.join("business.db");
+        let writer = BusinessStore::open(&source).unwrap();
+        writer.add_source_root("D:/a", "a").unwrap();
+        writer.add_source_root("D:/b", "b").unwrap();
+        assert!(
+            dir.join("business.db-wal").exists(),
+            "writer keeps a live WAL"
+        );
+        let target = dir.join("snapshot.db");
+        snapshot_database_into(&source, &target).unwrap();
+        let copy = BusinessStore::open(&target).unwrap();
+        assert_eq!(copy.list_source_roots().unwrap().len(), 2);
+        drop(writer);
+    }
+
+    #[test]
+    fn snapshot_accepts_an_older_schema_and_preserves_its_version() {
+        let dir = tmp_run_dir("snapshot-old");
+        let source = dir.join("old.db");
+        {
+            let raw = Connection::open(&source).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE marker(x INTEGER); INSERT INTO marker VALUES(1); PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+        let target = dir.join("snapshot.db");
+        snapshot_database_into(&source, &target).unwrap();
+        let raw = Connection::open(&target).unwrap();
+        let version: i64 = raw
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            version, 5,
+            "the snapshot must preserve the source schema version"
+        );
+        let rows: i64 = raw
+            .query_row("SELECT count(*) FROM marker", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn snapshot_refuses_an_existing_target() {
+        let dir = tmp_run_dir("snapshot-exists");
+        let source = dir.join("business.db");
+        BusinessStore::open(&source).unwrap();
+        let target = dir.join("snapshot.db");
+        std::fs::write(&target, b"occupied").unwrap();
+        match snapshot_database_into(&source, &target) {
+            Err(BusinessError::Validation(message)) => {
+                assert_eq!(message, "snapshot target already exists");
+            }
+            Err(error) => panic!("unexpected error kind: {error}"),
+            Ok(()) => panic!("an existing target must be refused"),
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_a_non_database_source_without_leaving_a_target() {
+        let dir = tmp_run_dir("snapshot-garbage");
+        let source = dir.join("garbage.db");
+        std::fs::write(&source, b"this is not a sqlite database".repeat(100)).unwrap();
+        let target = dir.join("snapshot.db");
+        match snapshot_database_into(&source, &target) {
+            Err(BusinessError::Sqlite(_)) => {}
+            Err(error) => panic!("unexpected error kind: {error}"),
+            Ok(()) => panic!("a non-database source must fail"),
+        }
+        assert!(
+            !target.exists(),
+            "a failed snapshot must not leave a target file"
+        );
+    }
+
+    #[test]
+    fn snapshot_reports_a_missing_source() {
+        let dir = tmp_run_dir("snapshot-missing");
+        let target = dir.join("snapshot.db");
+        assert!(snapshot_database_into(&dir.join("absent.db"), &target).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn snapshot_escapes_a_single_quote_in_the_target_path() {
+        let dir = tmp_run_dir("snapshot-quote");
+        let source = dir.join("business.db");
+        BusinessStore::open(&source).unwrap();
+        let target = dir.join("snap 'quoted'.db");
+        snapshot_database_into(&source, &target).unwrap();
+        assert!(target.exists());
+        assert!(BusinessStore::open_read_only(&target).is_ok());
+    }
+
+    #[test]
+    fn checkpoint_truncate_empties_a_clean_wal() {
+        let dir = tmp_run_dir("checkpoint-clean");
+        let file = dir.join("business.db");
+        let writer = BusinessStore::open(&file).unwrap();
+        writer.add_source_root("D:/a", "a").unwrap();
+
+        // SQLite reports the counters after the checkpoint runs: a clean
+        // TRUNCATE returns (0, 0, 0). Callers act on `busy` only.
+        let (busy, _log, _checkpointed) = writer.checkpoint_truncate().unwrap();
+        assert_eq!(busy, 0, "no concurrent reader may report busy");
+        let wal = dir.join("business.db-wal");
+        assert_eq!(
+            std::fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0),
+            0,
+            "TRUNCATE must leave a zero-length -wal"
+        );
+    }
+
+    #[test]
+    fn checkpoint_truncate_reports_busy_while_a_reader_holds_a_snapshot() {
+        let dir = tmp_run_dir("checkpoint-busy");
+        let file = dir.join("business.db");
+        let writer = BusinessStore::open(&file).unwrap();
+        writer.add_source_root("D:/a", "a").unwrap();
+        // Keep the busy wait short so the assertion runs in milliseconds; the
+        // production handle uses the configured 5s timeout.
+        writer
+            .conn
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        writer.checkpoint_truncate().unwrap();
+        writer.add_source_root("D:/b", "b").unwrap();
+
+        let reader = BusinessStore::open_read_only(&file).unwrap();
+        reader.conn.execute_batch("BEGIN").unwrap();
+        let seen: i64 = reader
+            .conn
+            .query_row("SELECT count(*) FROM source_roots", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(seen, 2, "the reader snapshot must see both committed roots");
+
+        let (busy, _log, _checkpointed) = writer.checkpoint_truncate().unwrap();
+        assert_ne!(busy, 0, "a live read snapshot must block TRUNCATE");
+        let wal = dir.join("business.db-wal");
+        assert!(
+            std::fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0) > 0,
+            "a busy checkpoint must not truncate the WAL"
+        );
+
+        reader.conn.execute_batch("COMMIT").unwrap();
+        let (busy, _log, _checkpointed) = writer.checkpoint_truncate().unwrap();
+        assert_eq!(busy, 0, "after COMMIT the truncate succeeds");
+        assert_eq!(
+            std::fs::metadata(&wal).map(|meta| meta.len()).unwrap_or(0),
+            0
+        );
     }
 }

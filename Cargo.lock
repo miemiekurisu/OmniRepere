@@ -2198,6 +2198,7 @@ dependencies = [
  "ps-text",
  "ps-vectors",
  "quick-xml",
+ "rusqlite",
  "sha2",
  "thiserror 2.0.20",
  "tracing",

@@ -1622,6 +1622,17 @@ pub fn set_vlm_override(describer: Box<dyn ps_model::vlm::VlmDescriber + Send>) 
     }
 }
 
+/// Test wiring: drop an unconsumed stub so an artifact-gated early return in
+/// one test can never hand its fake engine to an unrelated test later in the
+/// same process (the slot is process-global and first-wins).
+#[cfg(test)]
+pub(crate) fn clear_vlm_override() {
+    VLM_OVERRIDE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+}
+
 /// Resolves one llama-server sizing lever read from the environment. Same lever
 /// style as `PS_L2_MODEL_DIR`: process resource sizing for one subprocess,
 /// deliberately not part of the persisted lane plane or the IPC protocol.
@@ -2065,12 +2076,108 @@ enum ReanalyzeTarget {
 /// KI-2026-11-16-06: bounded cache for the maintenance registry's view of
 /// business roots. IPC ListRoots stays uncached; only the 200 ms service
 /// tick reads this copy, and every business mutation invalidates it.
+/// Immutable, bounded view of the business root registry. A refresh swaps
+/// the whole `Arc`; hot paths clone the handle and never touch SQLite.
+#[derive(Clone, Debug)]
+struct RootSnapshot {
+    roots: Arc<Vec<RootInfo>>,
+    enabled: Arc<HashSet<u64>>,
+    paths: Arc<HashMap<String, u64>>,
+    path_by_id: Arc<HashMap<u64, String>>,
+    loaded_at_ms: u64,
+}
+
+impl RootSnapshot {
+    fn from_roots(roots: Vec<RootInfo>, loaded_at_ms: u64) -> Self {
+        let mut roots = roots;
+        roots.sort_by_key(|root| root.id);
+        let mut enabled = HashSet::with_capacity(roots.len());
+        let mut paths = HashMap::with_capacity(roots.len());
+        let mut path_by_id = HashMap::with_capacity(roots.len());
+        for root in &roots {
+            let Ok(id) = u64::try_from(root.id) else {
+                continue;
+            };
+            if root.enabled {
+                enabled.insert(id);
+            }
+            let normalized = ps_fs::lexical_normalize(Path::new(&root.path));
+            paths.insert(normalized.to_string_lossy().into_owned(), id);
+            path_by_id.insert(id, root.path.clone());
+        }
+        Self {
+            roots: Arc::new(roots),
+            enabled: Arc::new(enabled),
+            paths: Arc::new(paths),
+            path_by_id: Arc::new(path_by_id),
+            loaded_at_ms,
+        }
+    }
+}
+
 struct RootRegistryCache {
-    roots: Vec<RootInfo>,
-    loaded_at_ms: Option<u64>,
+    current: Option<Arc<RootSnapshot>>,
+    generation: u64,
+    /// Set only by a failed refresh, so a success never gates the next read.
+    last_failure_ms: Option<u64>,
+    last_error: Option<String>,
+    last_warn_ms: Option<u64>,
+    probe_fingerprint: Option<(u64, u64, u64, u64)>,
+    probe_at_ms: Option<u64>,
+    refreshing: bool,
+    invalidated: bool,
+}
+
+impl Default for RootRegistryCache {
+    fn default() -> Self {
+        Self {
+            current: None,
+            generation: 0,
+            last_failure_ms: None,
+            last_error: None,
+            last_warn_ms: None,
+            probe_fingerprint: None,
+            probe_at_ms: None,
+            refreshing: false,
+            invalidated: true,
+        }
+    }
 }
 
 const ROOT_REGISTRY_TTL_MS: u64 = 60_000;
+const ROOT_REGISTRY_PROBE_MS: u64 = 5_000;
+const ROOT_REGISTRY_RETRY_MS: u64 = 5_000;
+const ROOT_REGISTRY_WARN_MS: u64 = 2_500;
+
+/// The restore swap renames business.db over a file other processes may hold
+/// open. Windows surfaces that as sharing/lock violations; retry briefly
+/// instead of failing the whole restore on a transient handle.
+const RESTORE_RENAME_RETRIES: u32 = 10;
+const RESTORE_RENAME_BACKOFF_MS: u64 = 25;
+/// Bounded wait for the live WAL to fold back before the swap. A reader that
+/// keeps the WAL busy past this budget aborts the restore with the live DB
+/// intact rather than deleting a WAL that still holds commits.
+const RESTORE_CHECKPOINT_RETRIES: u32 = 8;
+const RESTORE_CHECKPOINT_BACKOFF_MS: u64 = 50;
+
+/// RAII reset for `Engine::restore_active`: every exit from the restore path,
+/// including a panic or an early return, must resume root-snapshot refreshes.
+struct RestoreActiveGuard<'a> {
+    engine: &'a Engine,
+}
+
+impl<'a> RestoreActiveGuard<'a> {
+    fn arm(engine: &'a Engine) -> Self {
+        engine.set_restore_active(true);
+        Self { engine }
+    }
+}
+
+impl Drop for RestoreActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.set_restore_active(false);
+    }
+}
 
 pub struct Engine {
     started: Instant,
@@ -2100,6 +2207,10 @@ pub struct Engine {
     root_maintenance: Mutex<()>,
     /// KI-2026-11-16-06: cached registry view; never used by IPC list.
     root_registry_cache: Mutex<RootRegistryCache>,
+    /// True while `restore_business` swaps the live DB. Root-snapshot
+    /// refreshes pause so a read cannot straddle the rename and cache a
+    /// half-swapped view.
+    restore_active: AtomicBool,
     paused: AtomicBool,
     /// Backend-owned hidden-file indexing policy shared by all roots.
     include_hidden: AtomicBool,
@@ -2544,6 +2655,26 @@ pub struct RootAttach {
     pub phase: AttachPhase,
     /// Completed attach dispatches (saturating).
     pub attempts: u32,
+}
+
+/// Bounded copy of one live indexer's status facts. `index_status` reads
+/// these under the registry lock and releases it before touching the state
+/// store, so the lock order stays registry -> state everywhere.
+#[derive(Clone, Copy)]
+struct IndexerStatusFacts {
+    needs_reconcile: bool,
+    indexed_files: u64,
+    expected_files: u64,
+    skipped_files: u64,
+    watcher_alive: bool,
+    permission_denied_skipped: u64,
+    hash_reuses: u64,
+    hash_computes: u64,
+    census_published: bool,
+    offline: bool,
+    offline_since_ms: u64,
+    pending_len: usize,
+    extract_errors: u64,
 }
 
 struct RootRuntime {
@@ -4511,10 +4642,8 @@ impl Engine {
             captions,
             indexers: Mutex::new(HashMap::new()),
             root_maintenance: Mutex::new(()),
-            root_registry_cache: Mutex::new(RootRegistryCache {
-                roots: Vec::new(),
-                loaded_at_ms: None,
-            }),
+            root_registry_cache: Mutex::new(RootRegistryCache::default()),
+            restore_active: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(include_hidden),
             l2: l2_gate,
@@ -5038,10 +5167,8 @@ impl Engine {
             },
             indexers: Mutex::new(HashMap::new()),
             root_maintenance: Mutex::new(()),
-            root_registry_cache: Mutex::new(RootRegistryCache {
-                roots: Vec::new(),
-                loaded_at_ms: None,
-            }),
+            root_registry_cache: Mutex::new(RootRegistryCache::default()),
+            restore_active: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             include_hidden: AtomicBool::new(false),
             l2: l2_gate,
@@ -6326,8 +6453,8 @@ impl Engine {
 
     /// Reloads the business truth into the search projection at startup.
     fn reload_notes(&self) -> Result<(), String> {
-        let store =
-            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+        let store = ps_business::BusinessStore::open_read_only(&self.business_path)
+            .map_err(|e| e.to_string())?;
         let mut obj_ops: Vec<IndexOp> = Vec::new();
         let mut content_ops: Vec<IndexOp> = Vec::new();
         // doc §25.3: file-attached notes project with their file path; the
@@ -8127,7 +8254,7 @@ impl Engine {
             if query_trace::enabled() {
                 query_trace::mark("backfill", &format!("rows={}", merged.len()));
             }
-            if let Ok(store) = ps_business::BusinessStore::open(&self.business_path) {
+            if let Ok(store) = ps_business::BusinessStore::open_read_only(&self.business_path) {
                 let notes = store.list_notes().unwrap_or_default();
                 let bookmarks = store.list_bookmarks().unwrap_or_default();
                 for (id, (_, name, path, _, _)) in merged.iter_mut() {
@@ -8334,9 +8461,7 @@ impl Engine {
                     indexed_meta_lookups += 1;
                     if indexed_meta_lookups <= SEARCH_HIT_INDEXED_META_LOOKUPS {
                         if root_paths.is_none() {
-                            root_paths = Some(Self::normalized_root_paths_for_metadata(
-                                &self.business_path,
-                            ));
+                            root_paths = Some(self.normalized_root_paths_for_metadata());
                         }
                         match Self::indexed_file_record(
                             self.state.as_ref(),
@@ -8377,20 +8502,16 @@ impl Engine {
             .collect()
     }
 
-    fn normalized_root_paths_for_metadata(business_path: &std::path::Path) -> HashMap<String, u64> {
-        let Ok(store) = ps_business::BusinessStore::open(business_path) else {
-            return HashMap::new();
-        };
-        store
-            .list_source_roots()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|root| {
-                let root_id = u64::try_from(root.id).ok()?;
-                let path = ps_fs::lexical_normalize(Path::new(&root.path));
-                Some((path.to_string_lossy().into_owned(), root_id))
-            })
-            .collect()
+    fn normalized_root_paths_for_metadata(&self) -> HashMap<String, u64> {
+        // Warm queries must not reopen business.db: the snapshot already holds
+        // the normalized path projection and the probe keeps it fresh.
+        match self.roots_for_registry(self.root_registry_now_ms()) {
+            Ok(snapshot) => snapshot.paths.as_ref().clone(),
+            Err(error) => {
+                tracing::debug!(error = %error, "root paths unavailable for hit metadata");
+                HashMap::new()
+            }
+        }
     }
 
     fn indexed_file_record(
@@ -9238,8 +9359,8 @@ impl Engine {
             }
         }
         if plan.has_notes || plan.in_any_collection {
-            let store =
-                ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
+            let store = ps_business::BusinessStore::open_read_only(&self.business_path)
+                .map_err(|e| e.to_string())?;
             if plan.has_notes {
                 plan.noted_paths = store
                     .noted_paths_limited(FILE_FILTER_SCAN_ROWS)
@@ -10454,10 +10575,11 @@ impl Engine {
     }
 
     /// Restores the business truth from a full-backup file: stale search
-    /// projections of the current rows are tombstoned, the backup file is
-    /// validated (open+migrate on the temp copy) before the atomic
-    /// copy→rename swap, then the boot projector rebuilds search/vector
-    /// views. Any failure before the rename leaves the live DB untouched.
+    /// projections of the current rows are tombstoned, the backup is
+    /// snapshotted through `VACUUM INTO` and validated on that copy, then the
+    /// atomic copy→rename swap runs and the boot projector rebuilds the
+    /// search/vector views. Any failure before the rename leaves the live DB
+    /// untouched; a failure during the rename leaves it checkpointed and whole.
     fn restore_business(&self, source: &Path) -> Result<String, String> {
         // Runs before `canonicalize`, which opens the file on Windows.
         self.refuse_cloud_path(source, "read")?;
@@ -10471,6 +10593,20 @@ impl Engine {
         if source_abs == self.business_path {
             return Err("restore source must differ from the live business.db".to_owned());
         }
+        let tmp = self.business_path.with_extension("db.restore-tmp");
+        if source_abs == tmp {
+            return Err("restore source must differ from the staging file".to_owned());
+        }
+        // A crash may leave a hot rollback journal next to the source. A
+        // read-only connection cannot roll it back, so every read (including
+        // `VACUUM INTO`) would fail with a misleading "readonly database"
+        // error; reject it up front with an actionable message.
+        Self::refuse_hot_journal(&source_abs)?;
+        // Pause root-snapshot refreshes for the entire swap so a reader cannot
+        // cache a view straddling the rename. The guard resets the flag on
+        // every exit path.
+        let _restore_active = RestoreActiveGuard::arm(self);
+
         // Enumerate current business rows so their projections can be removed
         // after the swap (rows absent from the backup must not linger). Note
         // object docs and their content segments live on different planes and
@@ -10507,26 +10643,44 @@ impl Engine {
                 vector_tombstones.push(setting_object_id(setting.id));
             }
         }
-        // Copy first, validate on the COPY: an invalid backup must fail with
-        // the live DB untouched. `BusinessStore::open` runs migration on the
-        // temp file only.
-        let tmp = self.business_path.with_extension("db.restore-tmp");
-        std::fs::copy(&source_abs, &tmp).map_err(|e| e.to_string())?;
-        if let Err(e) = ps_business::BusinessStore::open(&tmp)
-            .map(drop)
-            .map_err(|e| format!("restore source is not a valid business DB: {e}"))
-        {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+
+        // Snapshot through `VACUUM INTO` rather than a raw file copy: the copy
+        // would miss committed WAL frames and could catch a half-written page.
+        // The staging file lives in the data dir so the rename stays on one
+        // volume.
+        Self::remove_file_if_present(&tmp);
+        if let Err(error) = ps_business::snapshot_database_into(&source_abs, &tmp) {
+            Self::remove_file_if_present(&tmp);
+            return Err(Self::restore_snapshot_error(&source_abs, error));
         }
-        // Close the live connection (checkpointing WAL), then swap. The temp
-        // copy lives inside the data dir for an atomic same-volume rename.
-        for sidecar in ["-wal", "-shm", "-journal"] {
-            let mut side = self.business_path.clone().into_os_string();
-            side.push(sidecar);
-            let _ = std::fs::remove_file(PathBuf::from(side));
+        // Validate (and migrate) the COPY only, then fold its WAL back so the
+        // staged file is self-contained before the swap. An invalid or
+        // too-new backup fails here with the live DB untouched.
+        let validated = (|| -> Result<(), String> {
+            let store = ps_business::BusinessStore::open(&tmp)
+                .map_err(|e| format!("restore source is not a valid business DB: {e}"))?;
+            let (busy, _, _) = store
+                .checkpoint_truncate()
+                .map_err(|e| format!("restore staging checkpoint failed: {e}"))?;
+            if busy != 0 {
+                return Err(format!("restore staging WAL is busy ({busy})"));
+            }
+            Ok(())
+        })();
+        if let Err(error) = validated {
+            Self::remove_file_if_present(&tmp);
+            return Err(error);
         }
-        std::fs::rename(&tmp, &self.business_path).map_err(|e| e.to_string())?;
+        Self::remove_sidecars(&tmp);
+        // Fold the live WAL back into business.db and refuse the swap while a
+        // reader still holds it. Once the checkpoint reports a clean WAL the
+        // sidecars carry no committed data, so deleting them cannot lose one.
+        self.checkpoint_live_bounded()?;
+        Self::remove_sidecars(&self.business_path);
+        if let Err(error) = Self::rename_with_retry(&tmp, &self.business_path) {
+            Self::remove_file_if_present(&tmp);
+            return Err(error);
+        }
         // The live business file is now the snapshot: any cached root view is stale.
         self.invalidate_root_registry();
         apply_chunked(
@@ -10548,6 +10702,99 @@ impl Engine {
         }
         self.reload_notes()?;
         Ok(format!("business restored from {}", source_abs.display()))
+    }
+
+    fn refuse_hot_journal(path: &Path) -> Result<(), String> {
+        let mut journal = path.to_path_buf().into_os_string();
+        journal.push("-journal");
+        let journal = PathBuf::from(journal);
+        match std::fs::metadata(&journal) {
+            Ok(meta) if meta.len() > 0 => Err(format!(
+                "restore source has a pending rollback journal ({}); close the \
+                 program that last wrote it and retry",
+                journal.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    fn restore_snapshot_error(source: &Path, error: ps_business::BusinessError) -> String {
+        if error.is_readonly_rollback() {
+            format!(
+                "restore source could not be read as a snapshot (a pending \
+                 rollback journal or lock blocked the read-only handle; close \
+                 the program that wrote it and retry): {error}"
+            )
+        } else {
+            format!("restore snapshot from {} failed: {error}", source.display())
+        }
+    }
+
+    fn remove_file_if_present(path: &Path) {
+        for sidecar in ["", "-wal", "-shm", "-journal"] {
+            let mut target = path.to_path_buf().into_os_string();
+            target.push(sidecar);
+            let _ = std::fs::remove_file(PathBuf::from(target));
+        }
+    }
+
+    fn remove_sidecars(path: &Path) {
+        for sidecar in ["-wal", "-shm", "-journal"] {
+            let mut target = path.to_path_buf().into_os_string();
+            target.push(sidecar);
+            let _ = std::fs::remove_file(PathBuf::from(target));
+        }
+    }
+
+    fn checkpoint_live_bounded(&self) -> Result<(), String> {
+        let live = ps_business::BusinessStore::open(&self.business_path)
+            .map_err(|e| format!("live business open before swap: {e}"))?;
+        let mut attempt = 0_u32;
+        loop {
+            let (busy, _, _) = live
+                .checkpoint_truncate()
+                .map_err(|e| format!("live business checkpoint failed: {e}"))?;
+            if busy == 0 {
+                return Ok(());
+            }
+            attempt = attempt.saturating_add(1);
+            if attempt >= RESTORE_CHECKPOINT_RETRIES {
+                return Err(format!(
+                    "live business WAL still busy after {attempt} checkpoints; \
+                     another reader holds the database"
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(
+                RESTORE_CHECKPOINT_BACKOFF_MS,
+            ));
+        }
+    }
+
+    fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
+        let mut attempt = 0_u32;
+        loop {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    // Windows: ERROR_ACCESS_DENIED / SHARING_VIOLATION /
+                    // LOCK_VIOLATION mean another handle is briefly open.
+                    let retryable = cfg!(windows)
+                        && matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33));
+                    if retryable && attempt.saturating_add(1) < RESTORE_RENAME_RETRIES {
+                        attempt = attempt.saturating_add(1);
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            RESTORE_RENAME_BACKOFF_MS.saturating_mul(u64::from(attempt)),
+                        ));
+                        continue;
+                    }
+                    return Err(format!(
+                        "business.db swap failed ({} -> {}): {error}",
+                        from.display(),
+                        to.display()
+                    ));
+                }
+            }
+        }
     }
 
     fn add_root(&self, root: &str, label: &str) -> Result<i64, String> {
@@ -10893,7 +11140,7 @@ impl Engine {
                 &view,
                 &row.members,
                 hit.object_id,
-                enabled_roots.as_ref(),
+                enabled_roots.as_deref(),
             ) else {
                 let mut hit = hit;
                 hit.similar = view.similar(hit.object_id).unwrap_or(0);
@@ -10921,14 +11168,14 @@ impl Engine {
                         &view,
                         &row.members,
                         existing.object_id,
-                        enabled_roots.as_ref(),
+                        enabled_roots.as_deref(),
                     )
                     .is_some_and(|existing_member| {
-                        self.group_member_sort_key(&view, current_member, enabled_roots.as_ref())
+                        self.group_member_sort_key(&view, current_member, enabled_roots.as_deref())
                             < self.group_member_sort_key(
                                 &view,
                                 existing_member,
-                                enabled_roots.as_ref(),
+                                enabled_roots.as_deref(),
                             )
                     }),
                     std::cmp::Ordering::Less => false,
@@ -10992,7 +11239,7 @@ impl Engine {
                     &view,
                     row,
                     Some(current_object),
-                    enabled_roots.as_ref(),
+                    enabled_roots.as_deref(),
                 );
             }
         }
@@ -11028,16 +11275,18 @@ impl Engine {
         out
     }
 
-    fn enabled_root_ids(&self) -> Option<HashSet<u64>> {
-        let store = ps_business::BusinessStore::open(&self.business_path).ok()?;
-        let roots = store.list_source_roots().ok()?;
-        Some(
-            roots
-                .into_iter()
-                .filter(|root| root.enabled)
-                .filter_map(|root| u64::try_from(root.id).ok())
-                .collect(),
-        )
+    fn enabled_root_ids(&self) -> Option<Arc<HashSet<u64>>> {
+        // Filter-style contract: a failed required refresh must not turn a
+        // known disabled root into an enabled one. Prefer the last loaded
+        // snapshot; only a caller that has never seen a snapshot fails open
+        // (the fold treats every root as enabled rather than inventing a
+        // disabled set it cannot prove).
+        match self.roots_for_registry(self.root_registry_now_ms()) {
+            Ok(snapshot) => Some(Arc::clone(&snapshot.enabled)),
+            Err(_) => self
+                .cached_root_snapshot()
+                .map(|snapshot| Arc::clone(&snapshot.enabled)),
+        }
     }
 
     /// Canonical ordering for one content group: live enabled roots first,
@@ -11051,14 +11300,14 @@ impl Engine {
     ) -> Vec<(u64, u64, Vec<u8>)> {
         let enabled_roots = self.enabled_root_ids();
         let mut rows = self
-            .distinct_group_members(view, members, enabled_roots.as_ref())
+            .distinct_group_members(view, members, enabled_roots.as_deref())
             .into_iter()
             .filter_map(|(member_root, member_object)| {
                 let path = view.member_path(member_root, member_object)?;
                 let mtime_ms = view.member_mtime(member_root, member_object);
                 Some((
                     !enabled_roots
-                        .as_ref()
+                        .as_deref()
                         .is_some_and(|set| !set.contains(&member_root)),
                     mtime_ms.unwrap_or(u64::MAX),
                     member_object,
@@ -11127,7 +11376,7 @@ impl Engine {
         // `preview_state_row`. A root that does not own the object answers
         // from an immediate key lookup, so only the owning root scans.
         let roots = if root_id == 0 {
-            self.live_root_ids()
+            self.live_root_ids()?
         } else {
             vec![root_id]
         };
@@ -11609,7 +11858,7 @@ impl Engine {
         // own the object answers from an immediate key lookup, so only the
         // owning root scans.
         let roots = if root_id == 0 {
-            self.live_root_ids()
+            self.live_root_ids()?
         } else {
             vec![root_id]
         };
@@ -11788,38 +12037,205 @@ impl Engine {
     /// open SQLite and read the root table every 200 ms; a 60 s snapshot is
     /// sufficient because every in-process mutation invalidates it and the
     /// IPC list path still reads the live table.
-    fn roots_for_registry(&self, now_ms: u64) -> Result<Vec<RootInfo>, String> {
-        let mut cache = self
-            .root_registry_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let expired = match cache.loaded_at_ms {
-            Some(loaded) => now_ms.saturating_sub(loaded) >= ROOT_REGISTRY_TTL_MS,
-            None => true,
-        };
-        if !expired {
-            return Ok(cache.roots.clone());
+    /// Monotonic millisecond clock shared by every root-snapshot decision.
+    /// The service loop and the engine must not mix wall-clock and monotonic
+    /// bases: a backwards wall clock would otherwise look like a fresh cache.
+    pub(crate) fn root_registry_now_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn root_store_fingerprint(path: &Path) -> Option<(u64, u64, u64, u64)> {
+        fn stamp(file: &Path) -> Option<(u64, u64)> {
+            let meta = std::fs::metadata(file).ok()?;
+            let modified = meta.modified().ok()?;
+            let nanos = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos();
+            Some((meta.len(), u64::try_from(nanos).unwrap_or(u64::MAX)))
         }
-        let roots = self.list_roots()?;
-        cache.roots = roots.clone();
-        cache.loaded_at_ms = Some(now_ms);
-        Ok(roots)
+        let db = stamp(path)?;
+        let mut wal = path.to_path_buf().into_os_string();
+        wal.push("-wal");
+        let wal = stamp(&PathBuf::from(wal)).unwrap_or((0, 0));
+        Some((db.0, db.1, wal.0, wal.1))
     }
 
-    fn invalidate_root_registry(&self) {
+    fn truncate_registry_error(error: String) -> String {
+        const MAX_ERROR_CHARS: usize = 256;
+        if error.chars().count() <= MAX_ERROR_CHARS {
+            return error;
+        }
+        error.chars().take(MAX_ERROR_CHARS).collect()
+    }
+
+    /// Last loaded snapshot regardless of TTL or invalidation state.
+    /// Filter-style callers that may answer stale use it as a fall-back when a
+    /// required refresh fails; `None` means no snapshot has ever loaded.
+    fn cached_root_snapshot(&self) -> Option<Arc<RootSnapshot>> {
+        self.root_registry_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current
+            .clone()
+    }
+
+    /// Cached registry view for the 200 ms maintenance tick and the query hot
+    /// paths. `now_ms` must come from [`Self::root_registry_now_ms`] in
+    /// production; tests inject explicit values to hit TTL boundaries.
+    fn roots_for_registry(&self, now_ms: u64) -> Result<Arc<RootSnapshot>, String> {
+        let refresh_generation = {
+            let mut cache = self
+                .root_registry_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.refreshing {
+                return cache
+                    .current
+                    .clone()
+                    .ok_or_else(|| "root registry refresh in flight".to_owned());
+            }
+            if self.restore_active.load(Ordering::SeqCst) {
+                return cache
+                    .current
+                    .clone()
+                    .ok_or_else(|| "root registry paused for restore".to_owned());
+            }
+            let mut due = cache.current.is_none() || cache.invalidated;
+            if !due {
+                due = cache.current.as_ref().is_none_or(|snapshot| {
+                    now_ms.saturating_sub(snapshot.loaded_at_ms) >= ROOT_REGISTRY_TTL_MS
+                });
+            }
+            if !due
+                && cache
+                    .probe_at_ms
+                    .is_none_or(|at| now_ms.saturating_sub(at) >= ROOT_REGISTRY_PROBE_MS)
+            {
+                cache.probe_at_ms = Some(now_ms);
+                if let Some(fingerprint) = Self::root_store_fingerprint(&self.business_path) {
+                    if cache
+                        .probe_fingerprint
+                        .is_some_and(|previous| previous != fingerprint)
+                    {
+                        due = true;
+                    }
+                    cache.probe_fingerprint = Some(fingerprint);
+                }
+            }
+            if !due {
+                return cache
+                    .current
+                    .clone()
+                    .ok_or_else(|| "root registry snapshot missing".to_owned());
+            }
+            // Stale-while-revalidate: never reopen the store more than once
+            // per retry window after a failure. An explicit invalidation still
+            // answers Err rather than silently serving the old snapshot.
+            if cache
+                .last_failure_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) < ROOT_REGISTRY_RETRY_MS)
+            {
+                if cache.invalidated {
+                    return Err(cache
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "root registry refresh failed".to_owned()));
+                }
+                if let Some(current) = cache.current.clone() {
+                    return Ok(current);
+                }
+            }
+            cache.refreshing = true;
+            cache.generation
+        };
+        let read = self.list_roots_read_only();
         let mut cache = self
             .root_registry_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.loaded_at_ms = None;
+        cache.refreshing = false;
+        if cache.generation != refresh_generation {
+            return cache
+                .current
+                .clone()
+                .ok_or_else(|| "root registry invalidated during refresh".to_owned());
+        }
+        match read {
+            Ok(roots) => {
+                if roots.len() > ps_ipc::messages::MAX_ROOTS {
+                    let error = format!(
+                        "root registry {} exceeds MAX_ROOTS {}",
+                        roots.len(),
+                        ps_ipc::messages::MAX_ROOTS
+                    );
+                    cache.last_error = Some(Self::truncate_registry_error(error.clone()));
+                    cache.last_failure_ms = Some(now_ms);
+                    return Err(error);
+                }
+                let snapshot = Arc::new(RootSnapshot::from_roots(roots, now_ms));
+                cache.current = Some(Arc::clone(&snapshot));
+                cache.invalidated = false;
+                cache.last_error = None;
+                cache.last_failure_ms = None;
+                cache.probe_at_ms = Some(now_ms);
+                cache.probe_fingerprint = Self::root_store_fingerprint(&self.business_path);
+                Ok(snapshot)
+            }
+            Err(error) => {
+                cache.last_error = Some(Self::truncate_registry_error(error.clone()));
+                cache.last_failure_ms = Some(now_ms);
+                if cache
+                    .last_warn_ms
+                    .is_none_or(|at| now_ms.saturating_sub(at) >= ROOT_REGISTRY_WARN_MS)
+                {
+                    cache.last_warn_ms = Some(now_ms);
+                    tracing::warn!(error = %error, "root registry refresh failed");
+                }
+                if cache.invalidated {
+                    return Err(error);
+                }
+                cache.current.clone().ok_or(error)
+            }
+        }
     }
 
-    fn list_roots(&self) -> Result<Vec<RootInfo>, String> {
-        let store =
-            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
-        let roots = store
+    /// Explicit invalidation: the next reader must observe fresh truth, or an
+    /// error when the store cannot be read. The old snapshot is retained only
+    /// for filter-style callers that are allowed to answer stale.
+    pub(crate) fn invalidate_root_registry(&self) {
+        let mut cache = self
+            .root_registry_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.invalidated = true;
+        cache.last_failure_ms = None;
+        cache.probe_at_ms = None;
+    }
+
+    /// Cross-process invalidation hook (queryd after a forwarded root change).
+    pub fn invalidate_and_refresh_root_registry(&self) {
+        self.invalidate_root_registry();
+        let now = self.root_registry_now_ms();
+        if let Err(error) = self.roots_for_registry(now) {
+            tracing::warn!(error = %error, "root registry refresh after invalidation failed");
+        }
+    }
+
+    /// Pauses root-snapshot refreshes while the business DB is swapped.
+    /// Exposed so the query plane can pause its own mirror during a restore
+    /// it forwards to the ingest process.
+    pub fn set_restore_active(&self, active: bool) {
+        self.restore_active.store(active, Ordering::SeqCst);
+    }
+
+    fn list_roots_read_only(&self) -> Result<Vec<RootInfo>, String> {
+        let store = ps_business::BusinessStore::open_read_only(&self.business_path)
+            .map_err(|e| format!("business roots read: {e}"))?;
+        Ok(store
             .list_source_roots()
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("business roots read: {e}"))?
             .into_iter()
             .map(|root| RootInfo {
                 id: root.id,
@@ -11827,8 +12243,11 @@ impl Engine {
                 label: root.label,
                 enabled: root.enabled,
             })
-            .collect();
-        Ok(roots)
+            .collect())
+    }
+
+    fn list_roots(&self) -> Result<Vec<RootInfo>, String> {
+        self.list_roots_read_only()
     }
 
     fn index_status(&self) -> Result<IndexStatus, String> {
@@ -11847,13 +12266,65 @@ impl Engine {
         let heavy_in_flight = self.heavy_queue.as_ref().map_or(0, |queue| {
             u64::try_from(queue.in_flight_len()).unwrap_or(u64::MAX)
         });
-        let store =
-            ps_business::BusinessStore::open(&self.business_path).map_err(|e| e.to_string())?;
-        let registry = self
-            .indexers
-            .lock()
-            .map_err(|_| "indexer registry poisoned".to_string())?;
-        let mut roots = Vec::new();
+        // Census the business roots through a read-only connection, then copy
+        // the live indexer facts under the registry lock and release it before
+        // any state-store read. Holding `indexers` across `state_get_root`
+        // would invert the registry -> state order used by ingest paths
+        // (P2-04). The copy is bounded by MAX_ROOTS.
+        let roots_list = {
+            let store = ps_business::BusinessStore::open_read_only(&self.business_path)
+                .map_err(|e| e.to_string())?;
+            store.list_source_roots().map_err(|e| e.to_string())?
+        };
+        let facts: HashMap<u64, IndexerStatusFacts> = {
+            let registry = self
+                .indexers
+                .lock()
+                .map_err(|_| "indexer registry poisoned".to_string())?;
+            let mut facts = HashMap::with_capacity(registry.len().min(ps_ipc::messages::MAX_ROOTS));
+            for (root_id, runtime) in registry.iter() {
+                if facts.len() >= ps_ipc::messages::MAX_ROOTS {
+                    break;
+                }
+                let (offline, offline_since_ms) = match runtime.indexer.source_status() {
+                    crate::indexer::SourceStatus::Online => (false, 0),
+                    crate::indexer::SourceStatus::Offline { since_ms, .. } => (true, since_ms),
+                };
+                let (hash_reuses, hash_computes) = runtime.indexer.hash_reuse_stats();
+                facts.insert(
+                    *root_id,
+                    IndexerStatusFacts {
+                        needs_reconcile: runtime.indexer.needs_reconcile(),
+                        indexed_files: runtime.indexer.indexed_files(),
+                        expected_files: runtime.indexer.expected_files(),
+                        skipped_files: runtime.indexer.skipped_files(),
+                        watcher_alive: runtime.watcher.is_some(),
+                        permission_denied_skipped: runtime.indexer.permission_denied_skipped(),
+                        hash_reuses,
+                        hash_computes,
+                        census_published: runtime.indexer.census_published(),
+                        offline,
+                        offline_since_ms,
+                        pending_len: runtime.indexer.pending_len(),
+                        extract_errors: runtime.indexer.extract_errors(),
+                    },
+                );
+            }
+            facts
+        };
+        let pending_changes: usize = facts
+            .values()
+            .map(|fact| fact.pending_len)
+            .fold(0usize, usize::saturating_add);
+        // KI-DOC-OBS-1: session-wide extraction failures. This is a process
+        // counter, not a durable plane: it answers "did this run hit parse
+        // errors?" even when the durable row was already cleared or the
+        // failure was transient and a later retry succeeded.
+        let extract_errors_session = facts
+            .values()
+            .map(|fact| fact.extract_errors)
+            .fold(0u64, u64::saturating_add);
+        let mut roots = Vec::with_capacity(roots_list.len());
         // False while any enabled, reachable root has not published a complete
         // census yet. Roots are registered asynchronously, so the first frames
         // after a daemon start carry zero counters for roots that are still
@@ -11873,7 +12344,7 @@ impl Engine {
         // sweep never runs, so every root would read as a permanent backlog.
         let mut heavy_backfill_pending_roots = 0u64;
         let mut heavy_backfill_roots_total = 0u64;
-        for root in store.list_source_roots().map_err(|e| e.to_string())? {
+        for root in roots_list {
             let root_id_u = u64::try_from(root.id).unwrap_or(u64::MAX);
             let (
                 needs_reconcile,
@@ -11882,33 +12353,31 @@ impl Engine {
                 skipped_files,
                 watcher_alive,
                 permission_skipped,
-                hash_stats,
+                hash_reuses,
+                hash_computes,
                 census_published,
-            ) = match registry.get(&root_id_u) {
-                Some(runtime) => (
-                    runtime.indexer.needs_reconcile(),
-                    runtime.indexer.indexed_files(),
-                    runtime.indexer.expected_files(),
-                    runtime.indexer.skipped_files(),
-                    runtime.watcher.is_some(),
-                    runtime.indexer.permission_denied_skipped(),
-                    Some(runtime.indexer.hash_reuse_stats()),
-                    runtime.indexer.census_published(),
+                offline,
+                offline_since_ms,
+            ) = match facts.get(&root_id_u) {
+                Some(fact) => (
+                    fact.needs_reconcile,
+                    fact.indexed_files,
+                    fact.expected_files,
+                    fact.skipped_files,
+                    fact.watcher_alive,
+                    fact.permission_denied_skipped,
+                    fact.hash_reuses,
+                    fact.hash_computes,
+                    fact.census_published,
+                    fact.offline,
+                    fact.offline_since_ms,
                 ),
                 None => {
                     let flag = state::state_get_root(self.state.as_ref(), root_id_u)
                         .map_err(|e| e.to_string())?
                         .is_some_and(|flag| flag.needs_reconcile);
-                    (flag, 0, 0, 0, false, 0, None, false)
+                    (flag, 0, 0, 0, false, 0, 0, 0, false, false, 0)
                 }
-            };
-            let (hash_reuses, hash_computes) = hash_stats.unwrap_or((0, 0));
-            let (offline, offline_since_ms) = match registry.get(&root_id_u) {
-                Some(runtime) => match runtime.indexer.source_status() {
-                    crate::indexer::SourceStatus::Online => (false, 0),
-                    crate::indexer::SourceStatus::Offline { since_ms, .. } => (true, since_ms),
-                },
-                None => (false, 0),
             };
             if root.enabled && !offline && !census_published {
                 census_settled = false;
@@ -11952,18 +12421,6 @@ impl Engine {
                 skipped_files,
             });
         }
-        let pending_changes: usize = registry
-            .values()
-            .map(|runtime| runtime.indexer.pending_len())
-            .sum();
-        // KI-DOC-OBS-1: session-wide extraction failures. This is a process
-        // counter, not a durable plane: it answers "did this run hit parse
-        // errors?" even when the durable row was already cleared or the
-        // failure was transient and a later retry succeeded.
-        let extract_errors_session = registry
-            .values()
-            .map(|runtime| runtime.indexer.extract_errors())
-            .fold(0u64, u64::saturating_add);
         let object_docs = self
             .object
             .backend()
@@ -12453,7 +12910,19 @@ impl Engine {
                 .map(|row| row.map(|record| (root_id, record)))
                 .map_err(|e| format!("document state read: {e}"));
         }
-        for root in self.live_root_ids() {
+        // Preview is a read-only surface: an unreadable root list must degrade
+        // to "not indexed" (the pre-registry contract) instead of turning a
+        // keystroke preview into an IPC failure. Duplicate/similar lookups keep
+        // the strict `Err` because they must never scan zero roots and report
+        // "nothing found" as truth.
+        let roots = match self.live_root_ids() {
+            Ok(roots) => roots,
+            Err(e) => {
+                tracing::debug!(error = %e, "root list unreadable; preview degrades to NotIndexed");
+                return Ok(None);
+            }
+        };
+        for root in roots {
             match state::state_get(self.state.as_ref(), root, object_id) {
                 Ok(Some(record)) => return Ok(Some((root, record))),
                 Ok(None) => {}
@@ -12465,18 +12934,15 @@ impl Engine {
 
     /// Live root ids in deterministic order, for the bounded `root_id == 0`
     /// resolutions: preview state rows and duplicate lookups.
-    fn live_root_ids(&self) -> Vec<u64> {
-        let Ok(store) = ps_business::BusinessStore::open(&self.business_path) else {
-            return Vec::new();
-        };
-        let mut ids: Vec<u64> = store
-            .list_source_roots()
-            .unwrap_or_default()
-            .into_iter()
+    fn live_root_ids(&self) -> Result<Vec<u64>, String> {
+        // A missing snapshot is a real failure here: callers must not scan
+        // zero roots and report "nothing found" as if it were truth.
+        let snapshot = self.roots_for_registry(self.root_registry_now_ms())?;
+        Ok(snapshot
+            .roots
+            .iter()
             .filter_map(|root| u64::try_from(root.id).ok())
-            .collect();
-        ids.sort_unstable();
-        ids
+            .collect())
     }
 
     /// Physical path of one registered root, or `None` when the registry no
@@ -12484,13 +12950,11 @@ impl Engine {
     /// root degrades to the TextStore prefix instead of opening a path the
     /// index can no longer place.
     fn preview_root_path(&self, root_id: u64) -> Option<String> {
-        let store = ps_business::BusinessStore::open(&self.business_path).ok()?;
-        store
-            .list_source_roots()
+        self.roots_for_registry(self.root_registry_now_ms())
             .ok()?
-            .into_iter()
-            .find(|root| u64::try_from(root.id) == Ok(root_id))
-            .map(|root| root.path)
+            .path_by_id
+            .get(&root_id)
+            .cloned()
     }
 
     /// PR-2: bounded document body text for one selected row.
@@ -27608,10 +28072,10 @@ mod tests {
         assert!(allowed > 0);
     }
 
-    // ---- KI-2026-11-16-06: the maintenance registry reads a TTL snapshot.
+    // ---- KI-2026-11-16-06: the maintenance registry reads a bounded snapshot.
     // The 200 ms service tick used to reopen business.db on every pass; the
-    // cache must stay fresh across in-process mutations, honour the boundary
-    // exactly, and surface a broken store instead of a stale answer. --------
+    // cache is now a 60 s snapshot with a 5 s store-fingerprint probe, so an
+    // out-of-process mutation surfaces without a per-tick SQLite open. ------
 
     #[test]
     fn roots_for_registry_serves_a_snapshot_inside_the_ttl() {
@@ -27623,31 +28087,81 @@ mod tests {
             .expect("root added");
 
         let cold = engine.roots_for_registry(1_000).expect("cold read");
-        assert_eq!(cold.len(), 1, "cold read sees the live table: {cold:?}");
+        assert_eq!(
+            cold.roots.len(),
+            1,
+            "cold read sees the live table: {cold:?}"
+        );
 
-        // Out-of-process mutation (another daemon, the CLI, a restore): the
-        // in-process invalidation cannot see it, so the TTL is the freshness
-        // bound and both sides of the boundary must behave.
-        let store =
-            ps_business::BusinessStore::open(&engine.business_path).expect("business store");
-        let extra = tmp_dir("ps-engine", "registry-cache-ttl-extra");
-        std::fs::create_dir_all(&extra).expect("extra dir");
-        store
-            .add_source_root(&extra.to_string_lossy(), "second")
-            .expect("external root added");
-
+        // No store change: the 5 s probe fires inside the TTL but must reuse
+        // the snapshot verbatim because the fingerprint is unchanged.
         let cached = engine
             .roots_for_registry(1_000 + ROOT_REGISTRY_TTL_MS - 1)
             .expect("cached read");
-        assert_eq!(cached, cold, "TTL-1 must reuse the snapshot verbatim");
+        assert!(
+            Arc::ptr_eq(&cached, &cold),
+            "TTL-1 must reuse the snapshot verbatim"
+        );
 
+        // The TTL boundary itself expires the snapshot even when the store has
+        // not changed.
         let refreshed = engine
             .roots_for_registry(1_000 + ROOT_REGISTRY_TTL_MS)
             .expect("boundary read");
         assert_eq!(
-            refreshed.len(),
+            refreshed.roots.len(),
+            1,
+            "TTL boundary rebuilds the snapshot: {refreshed:?}"
+        );
+        assert!(
+            !Arc::ptr_eq(&refreshed, &cold),
+            "TTL boundary must produce a fresh snapshot"
+        );
+    }
+
+    #[test]
+    fn roots_for_registry_probe_sees_an_out_of_process_mutation() {
+        let engine = make_engine("registry-cache-probe");
+        let corpus = tmp_dir("ps-engine", "registry-cache-probe-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        engine
+            .add_root(&corpus.to_string_lossy(), "first")
+            .expect("root added");
+        let cold = engine.roots_for_registry(1_000).expect("cold read");
+        assert_eq!(cold.roots.len(), 1);
+
+        // Out-of-process mutation (another daemon, the CLI, a restore): the
+        // in-process invalidation cannot see it, so the 5 s fingerprint probe
+        // is the freshness bound for filter-style callers.
+        let store =
+            ps_business::BusinessStore::open(&engine.business_path).expect("business store");
+        let extra = tmp_dir("ps-engine", "registry-cache-probe-extra");
+        std::fs::create_dir_all(&extra).expect("extra dir");
+        store
+            .add_source_root(&extra.to_string_lossy(), "second")
+            .expect("external root added");
+        drop(store);
+
+        // Must not refresh before the probe window closes.
+        let cached = engine
+            .roots_for_registry(1_000 + ROOT_REGISTRY_PROBE_MS - 1)
+            .expect("cached read");
+        assert!(
+            Arc::ptr_eq(&cached, &cold),
+            "inside the probe window the snapshot must be reused"
+        );
+
+        let probed = engine
+            .roots_for_registry(1_000 + ROOT_REGISTRY_PROBE_MS)
+            .expect("probe read");
+        assert_eq!(
+            probed.roots.len(),
             2,
-            "TTL itself expires the snapshot: {refreshed:?}"
+            "the probe must rebuild after an out-of-process change: {probed:?}"
+        );
+        assert!(
+            !Arc::ptr_eq(&probed, &cold),
+            "the probe must produce a fresh snapshot"
         );
     }
 
@@ -27659,20 +28173,23 @@ mod tests {
         let root_id = engine
             .add_root(&corpus.to_string_lossy(), "mutable")
             .expect("root added");
-        assert_eq!(engine.roots_for_registry(0).expect("cold read").len(), 1);
+        assert_eq!(
+            engine.roots_for_registry(0).expect("cold read").roots.len(),
+            1
+        );
 
         // A real policy change invalidates: the toggle is visible at once.
         assert!(engine.set_root(root_id, false).expect("disable root"));
         let disabled = engine.roots_for_registry(0).expect("after disable");
-        assert_eq!(disabled.len(), 1);
+        assert_eq!(disabled.roots.len(), 1);
         assert!(
-            !disabled[0].enabled,
+            !disabled.roots[0].enabled,
             "the toggle must be visible at once: {disabled:?}"
         );
 
         // A toggle that matches no row changes nothing, so it must not throw
         // the snapshot away: an out-of-process mutation stays invisible until
-        // the TTL runs out.
+        // the probe or the TTL runs out.
         let store = ps_business::BusinessStore::open(&engine.business_path).expect("store");
         let extra = tmp_dir("ps-engine", "registry-cache-invalidate-extra");
         std::fs::create_dir_all(&extra).expect("extra dir");
@@ -27682,7 +28199,7 @@ mod tests {
         assert!(!engine.set_root(i64::MAX, false).expect("unknown root id"));
         let still_cached = engine.roots_for_registry(0).expect("cached after no-op");
         assert_eq!(
-            still_cached.len(),
+            still_cached.roots.len(),
             1,
             "a no-op toggle must keep the snapshot: {still_cached:?}"
         );
@@ -27691,11 +28208,11 @@ mod tests {
         assert!(engine.remove_root(root_id).expect("remove root"));
         let after_remove = engine.roots_for_registry(0).expect("after remove");
         assert_eq!(
-            after_remove.len(),
+            after_remove.roots.len(),
             1,
             "only the external root remains: {after_remove:?}"
         );
-        assert_eq!(after_remove[0].label, "outside");
+        assert_eq!(after_remove.roots[0].label, "outside");
     }
 
     #[test]
@@ -27706,7 +28223,10 @@ mod tests {
         engine
             .add_root(&corpus.to_string_lossy(), "live")
             .expect("root added");
-        assert_eq!(engine.roots_for_registry(0).expect("cold read").len(), 1);
+        assert_eq!(
+            engine.roots_for_registry(0).expect("cold read").roots.len(),
+            1
+        );
 
         // A backup that predates the live root: restoring it must drop the
         // cached view immediately, not after the TTL runs out.
@@ -27725,7 +28245,7 @@ mod tests {
             .expect("restore from an empty backup");
         let after = engine.roots_for_registry(0).expect("after restore");
         assert!(
-            after.is_empty(),
+            after.roots.is_empty(),
             "restore must invalidate the snapshot: {after:?}"
         );
     }
@@ -27738,7 +28258,10 @@ mod tests {
         engine
             .add_root(&corpus.to_string_lossy(), "error")
             .expect("root added");
-        assert_eq!(engine.roots_for_registry(0).expect("cold read").len(), 1);
+        assert_eq!(
+            engine.roots_for_registry(0).expect("cold read").roots.len(),
+            1
+        );
 
         // Force a reload, then make the store unopenable: the tick must see
         // the failure (and retry next pass), never a silently stale answer.
@@ -27749,6 +28272,379 @@ mod tests {
             .roots_for_registry(0)
             .expect_err("a poisoned store must surface as an error");
         assert!(!error.is_empty(), "the error must carry store context");
+    }
+
+    #[test]
+    fn enabled_root_ids_answers_stale_after_an_invalidated_refresh_failure() {
+        let engine = make_engine("registry-cache-enabled-swr");
+        let corpus = tmp_dir("ps-engine", "registry-cache-enabled-swr-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let kept = engine
+            .add_root(&corpus.to_string_lossy(), "kept")
+            .expect("root added");
+        let disabled_dir = tmp_dir("ps-engine", "registry-cache-enabled-swr-off");
+        std::fs::create_dir_all(&disabled_dir).expect("disabled dir");
+        let disabled = engine
+            .add_root(&disabled_dir.to_string_lossy(), "off")
+            .expect("root added");
+        assert!(engine.set_root(disabled, false).expect("disable root"));
+        let warm = engine.roots_for_registry(0).expect("warm read");
+        assert!(
+            warm.enabled
+                .contains(&u64::try_from(kept).expect("root id")),
+            "the warm snapshot must reflect the enabled root"
+        );
+        assert!(
+            !warm
+                .enabled
+                .contains(&u64::try_from(disabled).expect("root id"))
+        );
+
+        // An explicit invalidation demands fresh truth; when the store cannot
+        // be read, a filter-style caller may answer stale but must keep the
+        // disabled root out of the enabled set instead of failing open.
+        engine.invalidate_root_registry();
+        std::fs::remove_file(&engine.business_path).expect("remove business db");
+        std::fs::create_dir(&engine.business_path).expect("poison the business path");
+        let enabled = engine
+            .enabled_root_ids()
+            .expect("the last snapshot must still answer");
+        assert!(enabled.contains(&u64::try_from(kept).expect("root id")));
+        assert!(
+            !enabled.contains(&u64::try_from(disabled).expect("root id")),
+            "a known disabled root must not become enabled: {enabled:?}"
+        );
+    }
+
+    #[test]
+    fn enabled_root_ids_fails_open_only_without_any_snapshot() {
+        let engine = make_engine("registry-cache-enabled-cold");
+        assert!(
+            engine.cached_root_snapshot().is_none(),
+            "a fresh engine must not carry a snapshot"
+        );
+        engine.invalidate_root_registry();
+        std::fs::remove_file(&engine.business_path).expect("remove business db");
+        std::fs::create_dir(&engine.business_path).expect("poison the business path");
+        assert!(
+            engine.enabled_root_ids().is_none(),
+            "without a snapshot the fold must fail open"
+        );
+        assert!(
+            engine
+                .roots_for_registry(0)
+                .expect_err("strict callers still see the failure")
+                .contains("business"),
+            "the strict path must keep surfacing the store error"
+        );
+    }
+
+    #[test]
+    fn roots_for_registry_survives_a_concurrent_invalidation_storm() {
+        let engine = Arc::new(make_engine("registry-cache-storm"));
+        let corpus = tmp_dir("ps-engine", "registry-cache-storm-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        engine
+            .add_root(&corpus.to_string_lossy(), "storm")
+            .expect("root added");
+        assert_eq!(
+            engine.roots_for_registry(0).expect("warm read").roots.len(),
+            1
+        );
+
+        let mut handles = Vec::new();
+        for worker in 0..16_u32 {
+            let engine = Arc::clone(&engine);
+            handles.push(std::thread::spawn(move || {
+                let mut snapshots = 0_u32;
+                for step in 0..64_u32 {
+                    // Half the workers invalidate, so refreshes race with
+                    // mutations instead of all observing one warm snapshot.
+                    if worker % 2 == 0 && step % 16 == 0 {
+                        engine.invalidate_root_registry();
+                    }
+                    let now = engine.root_registry_now_ms();
+                    let snapshot = engine
+                        .roots_for_registry(now)
+                        .expect("the storm must keep answering with a snapshot");
+                    assert_eq!(snapshot.roots.len(), 1, "snapshot must stay bounded");
+                    snapshots = snapshots.saturating_add(1);
+                }
+                snapshots
+            }));
+        }
+        let mut total = 0_u64;
+        for handle in handles {
+            total += u64::from(handle.join().expect("worker must not panic"));
+        }
+        assert_eq!(total, 16 * 64, "every call must return a snapshot");
+        // Single-flight plus generation checks leave the cache usable after
+        // the storm: the final strict read must still succeed.
+        assert_eq!(
+            engine
+                .roots_for_registry(engine.root_registry_now_ms())
+                .expect("final read")
+                .roots
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn roots_for_registry_serves_stale_and_gates_a_failed_refresh() {
+        let engine = make_engine("registry-cache-swr-gate");
+        let corpus = tmp_dir("ps-engine", "registry-cache-swr-gate-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        engine
+            .add_root(&corpus.to_string_lossy(), "kept")
+            .expect("root added");
+        let warm = engine.roots_for_registry(0).expect("warm read");
+        assert_eq!(warm.roots.len(), 1);
+
+        // Poison the store WITHOUT invalidating, then cross the TTL so a
+        // refresh is attempted. SWR must answer the last good snapshot.
+        std::fs::remove_file(&engine.business_path).expect("remove business db");
+        std::fs::create_dir(&engine.business_path).expect("poison the business path");
+        let failed_at = ROOT_REGISTRY_TTL_MS;
+        let stale = engine.roots_for_registry(failed_at).expect("SWR answer");
+        assert!(
+            Arc::ptr_eq(&stale, &warm),
+            "SWR must reuse the last snapshot after a failed refresh"
+        );
+        // Inside the retry window the cache must not reopen the store again.
+        let gated = engine
+            .roots_for_registry(failed_at + ROOT_REGISTRY_RETRY_MS - 1)
+            .expect("gated answer");
+        assert!(
+            Arc::ptr_eq(&gated, &warm),
+            "the retry window must reuse the snapshot without reopening"
+        );
+        // At the retry boundary it tries again; the store is still poisoned,
+        // so it answers stale once more instead of failing a filter caller.
+        let retried = engine
+            .roots_for_registry(failed_at + ROOT_REGISTRY_RETRY_MS)
+            .expect("retry answer");
+        assert!(
+            Arc::ptr_eq(&retried, &warm),
+            "a retried failure must still answer stale when not invalidated"
+        );
+    }
+
+    #[test]
+    fn roots_for_registry_refuses_a_store_over_max_roots() {
+        let engine = make_engine("registry-cache-max-roots");
+        {
+            let store = ps_business::BusinessStore::open(&engine.business_path).expect("store");
+            for index in 0..=ps_ipc::messages::MAX_ROOTS {
+                store
+                    .add_source_root(&format!("D:/bulk/{index}"), "bulk")
+                    .expect("bulk root insert");
+            }
+        }
+        // Force the strict path to observe the oversized table.
+        engine.invalidate_root_registry();
+        let error = engine
+            .roots_for_registry(0)
+            .expect_err("an oversized root table must be refused");
+        assert!(
+            error.contains("MAX_ROOTS"),
+            "the error must name the cap: {error}"
+        );
+        assert!(
+            engine.cached_root_snapshot().is_none(),
+            "no oversized snapshot may be cached"
+        );
+    }
+
+    #[test]
+    fn warm_metadata_lookups_do_not_reopen_a_poisoned_store() {
+        let engine = make_engine("registry-cache-zero-open");
+        let corpus = tmp_dir("ps-engine", "registry-cache-zero-open-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let root_id = engine
+            .add_root(&corpus.to_string_lossy(), "warm")
+            .expect("root added");
+        let warm = engine
+            .roots_for_registry(engine.root_registry_now_ms())
+            .expect("warm read");
+        assert_eq!(warm.roots.len(), 1);
+
+        // Poison the DB after the snapshot is warm: both hot-path helpers must
+        // answer from the snapshot without opening the store at all.
+        std::fs::remove_file(&engine.business_path).expect("remove business db");
+        std::fs::create_dir(&engine.business_path).expect("poison the business path");
+
+        let paths = engine.normalized_root_paths_for_metadata();
+        assert_eq!(paths.len(), 1, "metadata paths must come from the snapshot");
+        let expected = ps_fs::lexical_normalize(&corpus)
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            paths.contains_key(&expected),
+            "snapshot paths must be normalized: {paths:?}"
+        );
+
+        let root_id_u = u64::try_from(root_id).expect("root id");
+        assert_eq!(
+            engine.preview_root_path(root_id_u).as_deref(),
+            Some(corpus.to_string_lossy().as_ref()),
+            "the preview path must come from the snapshot, not a reopened store"
+        );
+    }
+
+    #[test]
+    fn index_status_reports_every_root_including_disabled_ones() {
+        let engine = make_engine("index-status-all-roots");
+        let on_dir = tmp_dir("ps-engine", "index-status-all-roots-on");
+        std::fs::create_dir_all(&on_dir).expect("on dir");
+        let on_id = engine
+            .add_root(&on_dir.to_string_lossy(), "on")
+            .expect("on root");
+        let off_dir = tmp_dir("ps-engine", "index-status-all-roots-off");
+        std::fs::create_dir_all(&off_dir).expect("off dir");
+        let off_id = engine
+            .add_root(&off_dir.to_string_lossy(), "off")
+            .expect("off root");
+        assert!(engine.set_root(off_id, false).expect("disable root"));
+
+        let status = engine.index_status().expect("status");
+        let ids: Vec<i64> = status.roots.iter().map(|root| root.id).collect();
+        assert!(
+            ids.contains(&on_id),
+            "the enabled root must be reported: {ids:?}"
+        );
+        assert!(
+            ids.contains(&off_id),
+            "a disabled root must still be reported: {ids:?}"
+        );
+        let off = status
+            .roots
+            .iter()
+            .find(|root| root.id == off_id)
+            .expect("disabled root status");
+        assert!(!off.enabled, "the disabled flag must round-trip");
+        // Only the enabled root contributes to the backfill denominator.
+        assert_eq!(
+            status.sample_backfill_roots_total, 1,
+            "a disabled root must not be scheduled"
+        );
+    }
+
+    #[test]
+    fn restore_business_rejects_bad_sources_and_keeps_the_live_db_intact() {
+        let engine = make_engine("restore-reject-matrix");
+        let corpus = tmp_dir("ps-engine", "restore-reject-matrix-root");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        engine
+            .add_root(&corpus.to_string_lossy(), "live")
+            .expect("root added");
+        let assert_live_intact = || {
+            let store = ps_business::BusinessStore::open_read_only(&engine.business_path)
+                .expect("the live db must stay readable after a rejected restore");
+            assert_eq!(
+                store.list_source_roots().expect("live roots").len(),
+                1,
+                "a rejected restore must not touch the live roots"
+            );
+        };
+
+        // 1. A garbage file is not a database.
+        let garbage_dir = tmp_dir("ps-engine", "restore-reject-garbage");
+        std::fs::create_dir_all(&garbage_dir).expect("garbage dir");
+        let garbage = garbage_dir.join("business.db");
+        std::fs::write(&garbage, b"not a sqlite database".repeat(64)).expect("write garbage");
+        let error = engine
+            .restore_business(&garbage)
+            .expect_err("a non-database source must fail");
+        let lowered = error.to_lowercase();
+        assert!(
+            lowered.contains("database") || lowered.contains("snapshot"),
+            "the rejection should explain the failure: {error}"
+        );
+        assert_live_intact();
+
+        // 2. A backup from a newer schema must fail while the live db survives.
+        let newer_dir = tmp_dir("ps-engine", "restore-reject-newer");
+        std::fs::create_dir_all(&newer_dir).expect("newer dir");
+        let newer = newer_dir.join("business.db");
+        {
+            let store = ps_business::BusinessStore::open(&newer).expect("newer store");
+            store
+                .add_source_root("D:/from-backup", "backup")
+                .expect("backup root");
+        }
+        {
+            let raw = rusqlite::Connection::open(&newer).expect("raw newer");
+            raw.pragma_update(None, "user_version", ps_business::SCHEMA_VERSION + 1)
+                .expect("bump user_version");
+        }
+        let error = engine
+            .restore_business(&newer)
+            .expect_err("a newer schema must be refused");
+        assert!(
+            error.contains("newer") || error.contains("valid business DB"),
+            "the newer-schema rejection should explain the failure: {error}"
+        );
+        assert_live_intact();
+
+        // 3. A hot rollback journal must be refused before any read attempt.
+        let hot_dir = tmp_dir("ps-engine", "restore-reject-hot");
+        std::fs::create_dir_all(&hot_dir).expect("hot dir");
+        let hot = hot_dir.join("business.db");
+        {
+            let store = ps_business::BusinessStore::open(&hot).expect("hot store");
+            store
+                .add_source_root("D:/from-backup", "backup")
+                .expect("backup root");
+        }
+        let hot_abs = hot.canonicalize().expect("hot source canonicalizes");
+        let mut journal = hot_abs.into_os_string();
+        journal.push("-journal");
+        std::fs::write(PathBuf::from(journal), b"pending rollback").expect("write journal");
+        let error = engine
+            .restore_business(&hot)
+            .expect_err("a hot journal must be refused");
+        assert!(
+            error.contains("rollback journal"),
+            "the refusal must name the journal: {error}"
+        );
+        assert_live_intact();
+    }
+
+    #[test]
+    fn restore_business_swaps_in_a_valid_backup_and_keeps_a_readable_live_db() {
+        let engine = make_engine("restore-valid-swap");
+        let live_dir = tmp_dir("ps-engine", "restore-valid-swap-live");
+        std::fs::create_dir_all(&live_dir).expect("live dir");
+        engine
+            .add_root(&live_dir.to_string_lossy(), "live")
+            .expect("root added");
+
+        let backup_dir = tmp_dir("ps-engine", "restore-valid-swap-backup");
+        std::fs::create_dir_all(&backup_dir).expect("backup dir");
+        let backup = backup_dir.join("business.db");
+        {
+            let store = ps_business::BusinessStore::open(&backup).expect("backup store");
+            store
+                .add_source_root("D:/restored", "restored")
+                .expect("backup root");
+        }
+        engine
+            .restore_business(&backup)
+            .expect("a valid backup must restore");
+
+        // The live db now carries the backup rows and stays openable read-only.
+        let store = ps_business::BusinessStore::open_read_only(&engine.business_path)
+            .expect("the live db must be readable after a restore");
+        let roots = store.list_source_roots().expect("restored roots");
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].path, "D:/restored");
+        // The registry cache was invalidated to the restored truth.
+        let snapshot = engine
+            .roots_for_registry(engine.root_registry_now_ms())
+            .expect("post-restore snapshot");
+        assert_eq!(snapshot.roots.len(), 1);
+        assert_eq!(snapshot.roots[0].path, "D:/restored");
     }
 
     #[test]

@@ -43,6 +43,8 @@ libc = { workspace = true }
 ps-media = { workspace = true, features = ["test-support"] }
 proptest = "1"
 tracing-subscriber.workspace = true
+# RC restore matrix: mutate user_version to build a too-new backup fixture.
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

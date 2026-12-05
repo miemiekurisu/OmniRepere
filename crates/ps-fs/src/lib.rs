@@ -377,7 +377,7 @@ fn scan_walk_read_dir(
             // Hidden dirs AND files are skipped wholesale (privacy default);
             // event consumers apply the same rule so both stay consistent.
             let hidden =
-                file_name.starts_with('.') || (!limits.include_hidden && hidden_attribute(&path));
+                (file_name.starts_with('.') || hidden_attribute(&path)) && !limits.include_hidden;
             if hidden {
                 summary.files_skipped += 1;
                 continue;

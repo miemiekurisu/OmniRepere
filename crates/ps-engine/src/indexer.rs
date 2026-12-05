@@ -9936,6 +9936,17 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     timed_test!(l2_caption_lane_gates_flows_and_degrades, 180, {
         use crate::indexer::L2_CAPTION_MAX_BYTES;
 
+        // The slot is process-global and first-wins: every exit path (including
+        // the artifact-gated early returns below) must hand it back empty, or a
+        // later test in the same binary consumes this fake as a real engine.
+        struct VlmSlotGuard;
+        impl Drop for VlmSlotGuard {
+            fn drop(&mut self) {
+                crate::clear_vlm_override();
+            }
+        }
+        let _vlm_slot = VlmSlotGuard;
+
         let root = tmp_dir("l2-caption", "root");
         let frame = small_photo_frame();
 
