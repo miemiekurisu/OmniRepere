@@ -406,7 +406,20 @@ pub fn snapshot_database_into(source: &Path, target: &Path) -> Result<()> { ... 
 - 诊断修复只改变文案归因，不改变“文本平面缺失时 heavy worker 不创建”的行为（按设计）。
 - 视频相似阈值标定（12-01-02）、预览缓存可配（25-13）、解码上限（25-14/15）、采样计数（25-16）、
   analysis-lane 策略覆盖（30-01）继续按披露/延后处理。
-- 覆盖率门（24-02）维持 89.91% 行 / 83.34% 函数，等待用户豁免或棘轮补齐。
+- 覆盖率门（24-02）按**生产口径**实测 **86.00% 行**（23,130 / 26,894）、函数 52.69%，AGENTS §5.1
+  「零未覆盖行」判定 FAIL；棘轮地板 `min-lines 82` PASS。89.91% 是含 `#[cfg(test)]` 脚手架的原始
+  lcov 求和，不是发布门口径。等待用户豁免或棘轮补齐。
 
 ### 12.4 部署
 - 本轮产物未替换 staging 二进制；staging 四进程与索引保持不变。是否需要替换由用户确认。
+
+### 12.5 RC7 工具修复（2026-12-06）
+
+- **`cargo xtask coverage` 永久 exit 1（工具缺陷）**：测量命令对每个 `exclude-crate` 传 `--exclude`，
+  被排除 crate 在 lcov 中必然没有记录；`xtask/src/coverage.rs::audit` 却把「无记录」判成策略漂移，
+  导致门径在正确策略下也永远失败。修复为：被排除 crate 无记录是预期状态（不再记 violation），
+  §5.4 例外匹配不到插桩文件仍记 stale exception。
+- 回归：`audit_accepts_an_excluded_crate_that_the_measuring_command_skips` 新增；
+  `audit_reports_stale_exceptions_as_violations` 改写为只断言 stale exception。
+- `cargo test -p xtask`：69 passed / 0 failed；`coverage-audit --ratchet-only` exit 0，5 条误报消失。
+- 该修复只影响开发期度量工具，不进制品、不改索引/线格式 → **无需重索引**。

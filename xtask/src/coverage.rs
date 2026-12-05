@@ -742,8 +742,12 @@ pub fn audit(files: &[FileCov], policy: &Policy) -> Audit {
     worst.truncate(MAX_WORST_FILES);
     audit.worst = worst;
 
-    // Buckets are emitted in policy order; a bucket that collected no
-    // instrumented file is a policy drift violation.
+    // Buckets are emitted in policy order. An excluded crate is absent from
+    // the trace by construction: `cargo xtask coverage` passes `--exclude`
+    // for every `exclude-crate` entry, so "no records" is the expected
+    // state, not policy drift. Only a 5.4 exception that matches nothing is
+    // stale, because an exception names a path that should still be
+    // instrumented.
     let mut drift: Vec<String> = Vec::new();
     audit.excluded = policy
         .excluded_crates
@@ -753,12 +757,6 @@ pub fn audit(files: &[FileCov], policy: &Policy) -> Audit {
                 .get(entry.name.as_str())
                 .copied()
                 .unwrap_or_default();
-            if agg.files == 0 {
-                drift.push(format!(
-                    "policy excludes crate `{}` but the trace has no records for it (policy drift)",
-                    entry.name
-                ));
-            }
             Bucket {
                 label: entry.name.clone(),
                 reason: entry.reason.clone(),
@@ -1925,12 +1923,23 @@ mod tests {
     }
 
     #[test]
-    fn audit_reports_policy_drift_as_violations() {
+    fn audit_reports_stale_exceptions_as_violations() {
         let audit = audit(&[file("crates/ps-a/src/lib.rs", 4, 4)], &policy_text());
-        assert_eq!(audit.violations.len(), 2, "{:?}", audit.violations);
-        assert!(audit.violations[0].contains("ps-bench"));
-        assert!(audit.violations[1].contains("stale exception"));
+        assert_eq!(audit.violations.len(), 1, "{:?}", audit.violations);
+        assert!(audit.violations[0].contains("stale exception"));
         assert!(!audit.passed());
+    }
+
+    #[test]
+    fn audit_accepts_an_excluded_crate_that_the_measuring_command_skips() {
+        // `cargo xtask coverage` passes `--exclude` for every policy entry,
+        // so the trace legitimately has no records for them.
+        let policy = parse_policy("min-lines 82\nexclude-crate ps-bench benchmark harness\n")
+            .expect("valid policy");
+        let audit = audit(&[file("crates/ps-a/src/lib.rs", 4, 4)], &policy);
+        assert!(audit.violations.is_empty(), "{:?}", audit.violations);
+        assert_eq!(audit.excluded[0].label, "ps-bench");
+        assert_eq!(audit.excluded[0].agg.files, 0);
     }
 
     #[test]
