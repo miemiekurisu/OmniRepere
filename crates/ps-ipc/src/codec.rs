@@ -106,7 +106,15 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// v41: appends the trailing `IndexStatus.heavy_backfill_pending_roots` /
 /// `heavy_backfill_roots_total` pair so the heavy-lane backfill sweep is
 /// observable while it runs. Additive: a v40 peer ignores the tail.
-pub const PROTOCOL_MINOR: u16 = 41;
+/// v42: formalises the per-element trailing `RootStatus.hash_samples` /
+/// `hash_failures` pair. `RootStatus` lives inside `Vec<RootStatus>` and
+/// postcard is not self-describing, so appending fields there breaks every
+/// element after the first: the decoder reads the next root's id as the
+/// omitted counter. RC8 shipped this tail while still advertising minor 41
+/// (commit b863ffd), so a decoder must consume the pair for any peer at v41
+/// or newer; v42 only records the contract. Bumping the minor makes the
+/// bundled C++ GUI and the backend re-declare the shape together.
+pub const PROTOCOL_MINOR: u16 = 42;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -393,7 +401,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x29, 0x00, // protocol_minor = 41 (v41: heavy backfill pair), LE
+                0x2A, 0x00, // protocol_minor = 42 (v42: root hash counters), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

@@ -2095,7 +2095,18 @@ namespace omni::ipc
         if (reply.messageType != IndexInfoMessageType) {
             throw std::runtime_error{ "unexpected index-status response" };
         }
-        ByteReader reader{ reply.payload };
+        return DecodeIndexStatusPayload(reply.payload, reply.protocolMinor);
+    }
+
+    // Decodes the MSG_INDEX_STATUS payload on its own so the contract probe can
+    // drive the *real* decoder with byte-exact backend frames instead of only
+    // the Response::Error path every other row exercises.  Keeping the version
+    // gate inside here is what pins the per-root hash tail; see
+    // RootHashCountersMinor and the RC8 desync it repairs.
+    IndexStatus SearchClient::DecodeIndexStatusPayload(
+        std::vector<std::uint8_t> const& payload, std::uint16_t protocolMinor)
+    {
+        ByteReader reader{ payload };
         if (reader.Varint() != ResponseIndexInfo) {
             throw std::runtime_error{ "unexpected index-status payload" };
         }
@@ -2122,6 +2133,16 @@ namespace omni::ipc
             // leaves the defaults, which is exactly the documented fallback.
             root.expectedFiles = reader.Varint();
             root.skippedFiles = reader.Varint();
+            // Trailing v41 hash sample/failure pair.  This lives inside the
+            // RootStatus record, not at the end of the IndexStatus frame, so it
+            // cannot be probed with AtEnd(): omitting it makes the next root's
+            // id the first counter and the rest of the frame garbage.  Gate it
+            // on the floor so a genuine pre-v41 daemon (which never wrote the
+            // pair) still decodes; the released RC8 v41 daemon already did.
+            if (protocolMinor >= RootHashCountersMinor) {
+                root.hashSamples = reader.Varint();
+                root.hashFailures = reader.Varint();
+            }
             rootStatuses.push_back(std::move(root));
         }
         IndexStatus status;
@@ -2238,6 +2259,13 @@ namespace omni::ipc
         status.heavyBackfillPendingRoots = reader.Varint();
         status.heavyBackfillRootsTotal = reader.Varint();
         status.heavyBackfillKnown = true;
+        // Every field above mirrors the Rust struct in order, so a correct peer
+        // ends exactly here.  Anything left over means the per-record or
+        // trailing layout drifted on one side; refusing beats returning a
+        // status built from someone else's bytes.
+        if (!reader.AtEnd()) {
+            throw std::runtime_error{ "trailing IPC index-status data" };
+        }
         return status;
     }
 

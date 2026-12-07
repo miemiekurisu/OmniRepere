@@ -569,9 +569,22 @@ namespace omni::ipc::wire
     // spans / zero similar".
     // v41 appends the trailing heavy-lane backfill pair on `IndexStatus`; a
     // v40 daemon ends the frame before those bytes.
-    inline constexpr std::uint16_t ProtocolMinor = 41;
+    //
+    // v42 formalises the per-root `RootStatus.hash_samples` / `hash_failures`
+    // tail.  The RC8 build already appended those two u64 fields to *every*
+    // `RootStatus` element while still advertising minor 41 (postcard is not
+    // self-describing, so the second and later roots deserialised the next
+    // root's id as the omitted counter and the whole frame desynchronised).
+    // Because that binary is already in the field, decoders must consume the
+    // tail for every peer at v41 or newer, not only at v42.
+    inline constexpr std::uint16_t ProtocolMinor = 42;
     inline constexpr std::uint16_t ModelLaneEnabledMinor = 38;
     inline constexpr std::uint16_t TextSpanEvidenceMinor = 40;
+
+    // First minor whose `RootStatus` carries the trailing hash sample/failure
+    // pair.  Gate the per-root tail on this floor: the released RC8 v41 daemon
+    // already sent it, and a pre-RC8 v40 daemon did not.
+    inline constexpr std::uint16_t RootHashCountersMinor = 41;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not

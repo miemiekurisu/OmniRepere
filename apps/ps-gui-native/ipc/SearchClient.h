@@ -180,6 +180,13 @@ namespace omni::ipc
         // progress line falls back to `indexed + pending`.
         std::uint64_t expectedFiles{};
         std::uint64_t skippedFiles{};
+        // Additive v41 fields (ADR-IPC-WIRE-003): the session-cumulative head/
+        // tail sample count and the hash attempts that failed to read.  These
+        // are trailing fields of every RootStatus, so they must be consumed
+        // inside the per-root loop at v41+; leaving them unread desynchronises
+        // the next root's id (see RootHashCountersMinor).
+        std::uint64_t hashSamples{};
+        std::uint64_t hashFailures{};
     };
 
     struct IndexStatus
@@ -520,6 +527,11 @@ namespace omni::ipc
 
         std::vector<RootInfo> ListRoots();
     IndexStatus GetIndexStatus();
+    // Test seam: decode an MSG_INDEX_STATUS payload with the production field
+    // order and version gates.  The contract probe drives this with real
+    // backend frames so a one-sided wire change fails here, not at runtime.
+    static IndexStatus DecodeIndexStatusPayload(
+        std::vector<std::uint8_t> const& payload, std::uint16_t protocolMinor);
     std::vector<std::wstring> GetExcludeDirs();
         std::wstring GetSetting(std::wstring const& key);
         std::wstring PutSetting(std::wstring const& key, std::wstring const& value);

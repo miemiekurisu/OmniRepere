@@ -1132,6 +1132,70 @@ fn requests_text() -> String {
     out
 }
 
+/// A representative `RootStatus` whose trailing hash counters differ per root,
+/// so a decoder that forgets to consume them reads the next root's id as the
+/// sample count and the whole `Vec<RootStatus>` desynchronises.
+fn golden_root_status(id: i64, path: &str, hash_samples: u64, hash_failures: u64) -> RootStatus {
+    RootStatus {
+        id,
+        path: path.into(),
+        enabled: true,
+        needs_reconcile: false,
+        indexed_files: 1_200,
+        watcher_alive: true,
+        permission_denied_skipped: 0,
+        hash_reuses: 40,
+        hash_computes: 77,
+        offline: false,
+        offline_since_ms: 0,
+        expected_files: 2_000,
+        skipped_files: 13,
+        hash_samples,
+        hash_failures,
+    }
+}
+
+/// `name|payload_hex`, one byte-exact MSG_INDEX_STATUS payload per line.
+///
+/// These are *responses*, produced by the real `postcard` serializer and the real
+/// `Response::IndexInfo` model, so the C++ decoder can be driven with backend
+/// bytes rather than a hand-transcribed guess.  `index_status_multi_root` is the
+/// regression for the RC8 desync: two roots whose trailing hash pairs must be
+/// consumed before the second root starts.
+fn responses_text() -> String {
+    let empty = IndexStatus::default();
+    let single = IndexStatus {
+        roots: vec![golden_root_status(1, "z:\\", 7, 2)],
+        ..IndexStatus::default()
+    };
+    let multi = IndexStatus {
+        roots: vec![
+            golden_root_status(1, "z:\\", 7, 2),
+            golden_root_status(2, "w:\\downloads\\complete\\", 13, 0),
+        ],
+        ..IndexStatus::default()
+    };
+    let mut out = String::from(
+        "# Backend MSG_INDEX_STATUS payload goldens for the GUI contract probe.\n\
+         # name|payload_hex\n\
+         # Regenerate: PS_IPC_GOLDEN=write cargo test -p ps-ipc --test wire_golden\n",
+    );
+    for (name, status) in [
+        ("index_status_empty", empty),
+        ("index_status_single_root", single),
+        ("index_status_multi_root", multi),
+    ] {
+        let payload = postcard::to_allocvec(&Response::IndexInfo { status })
+            .expect("index status response serializes");
+        out.push_str(&format!("{name}|{}\n", hex(&payload)));
+    }
+    out
+}
+
+#[test]
+fn golden_response_payloads_match_encoder() {
+    sync(&fixture("responses.txt"), &responses_text());
+}
 #[test]
 fn golden_constants_match_backend_protocol() {
     sync(&fixture("constants.txt"), &constants_text());

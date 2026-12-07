@@ -9251,6 +9251,7 @@ namespace omni::diagnostics
 
         constexpr wchar_t const* ConstantsName = L"constants.txt";
         constexpr wchar_t const* RequestsName = L"requests.txt";
+        constexpr wchar_t const* ResponsesName = L"responses.txt";
         constexpr wchar_t const* EndpointPrefix = L"\\\\.\\pipe\\omnirepere-contract-";
         constexpr wchar_t const* EndpointVariable = L"PS_GUI_ENDPOINT";
         constexpr wchar_t const* FixtureDirectoryVariable = L"PS_GUI_FIXTURE_DIR";
@@ -10807,9 +10808,137 @@ namespace omni::diagnostics
         }
     }
 
-    // Case `protocol`: the GUI's view of the wire, checked against the backend's own truth.
-    void RunProtocolContract()
+    // The IndexStatus *response* payloads are produced by the backend's own
+    // postcard serializer (responses.txt), so this drives the production
+    // decoder with bytes no one transcribed by hand.  Every row in
+    // requests.txt answers with Response::Error, which is exactly why RC8's
+    // added RootStatus tail escaped: a per-record field change cannot be
+    // caught by a probe that never decodes a real record.  The multi-root
+    // payload is the regression -- root two only lands correctly if root
+    // one's trailing hash pair was consumed.
+    void CheckIndexStatusResponses(std::wstring const& root)
     {
+        auto const body = protocol::ReadTextFile(root + L"\\" + protocol::ResponsesName);
+        Check(body.has_value(), L"protocol.responses_fixture_is_readable",
+            L"path=" + root + L"\\" + protocol::ResponsesName);
+        if (!body) {
+            return;
+        }
+
+        std::map<std::wstring, std::vector<std::uint8_t>> payloads;
+        unsigned malformed = 0;
+        for (std::wstring const& raw : protocol::SplitLines(*body)) {
+            std::wstring const line = protocol::Trim(raw);
+            if (line.empty() || line[0] == L'#') {
+                continue;
+            }
+            std::vector<std::wstring> const columns = protocol::Split(line, L'|');
+            if (columns.size() != 2u) {
+                ++malformed;
+                continue;
+            }
+            std::wstring const name = protocol::Trim(columns[0]);
+            auto const bytes = protocol::HexBytes(protocol::Trim(columns[1]));
+            if (name.empty() || !bytes || bytes->empty()) {
+                ++malformed;
+                continue;
+            }
+            payloads[name] = *bytes;
+        }
+        Check(malformed == 0u, L"protocol.responses_fixture_is_well_formed",
+            L"malformed=" + std::to_wstring(malformed));
+        Check(payloads.count(L"index_status_empty") != 0u
+            && payloads.count(L"index_status_single_root") != 0u
+            && payloads.count(L"index_status_multi_root") != 0u,
+            L"protocol.responses_fixture_covers_the_index_status_shapes",
+            L"rows=" + std::to_wstring(payloads.size()));
+        if (payloads.count(L"index_status_empty") == 0u
+            || payloads.count(L"index_status_single_root") == 0u
+            || payloads.count(L"index_status_multi_root") == 0u) {
+            return;
+        }
+
+        auto const decode = [&payloads](wchar_t const* name, std::uint16_t minor)
+            -> std::optional<omni::ipc::IndexStatus>
+        {
+            try {
+                return omni::ipc::SearchClient::DecodeIndexStatusPayload(
+                    payloads.at(name), minor);
+            }
+            catch (std::exception const&) {
+                return std::nullopt;
+            }
+        };
+
+        auto const empty = decode(L"index_status_empty", protocol::wire::ProtocolMinor);
+        Check(empty.has_value() && empty->roots.empty(),
+            L"protocol.index_status_empty_has_no_roots",
+            empty ? std::wstring{ L"decoded" } : std::wstring{ L"refused" });
+        auto const single = decode(L"index_status_single_root",
+            protocol::wire::ProtocolMinor);
+        Check(single.has_value() && single->roots.size() == 1u,
+            L"protocol.index_status_single_root_decodes",
+            single ? L"roots=" + std::to_wstring(single->roots.size())
+                : std::wstring{ L"refused" });
+        if (single && single->roots.size() == 1u) {
+            omni::ipc::IndexRootStatus const& first = single->roots[0];
+            Check(first.id == 1 && first.path == L"z:\\",
+                L"protocol.index_status_single_root_identity_is_intact",
+                L"id=" + std::to_wstring(first.id) + L" path=" + first.path);
+            Check(first.indexedFiles == 1200u && first.expectedFiles == 2000u
+                && first.skippedFiles == 13u,
+                L"protocol.index_status_single_root_census_is_intact",
+                L"indexed=" + std::to_wstring(first.indexedFiles) + L" expected="
+                + std::to_wstring(first.expectedFiles) + L" skipped="
+                + std::to_wstring(first.skippedFiles));
+            Check(first.hashSamples == 7u && first.hashFailures == 2u,
+                L"protocol.index_status_single_root_hash_pair_is_read",
+                L"samples=" + std::to_wstring(first.hashSamples) + L" failures="
+                + std::to_wstring(first.hashFailures));
+        }
+
+        // RC8 regression: two roots with distinct trailing pairs.  If root
+        // one's pair is skipped, the second root's id is read as its sample
+        // count and every field after it is garbage, so the second root's
+        // identity and both pairs have to be checked -- "did not throw" is
+        // not enough.
+        auto const multi = decode(L"index_status_multi_root",
+            protocol::wire::ProtocolMinor);
+        Check(multi.has_value() && multi->roots.size() == 2u,
+            L"protocol.index_status_multi_root_decodes",
+            multi ? L"roots=" + std::to_wstring(multi->roots.size())
+                : std::wstring{ L"refused" });
+        if (multi && multi->roots.size() == 2u) {
+            omni::ipc::IndexRootStatus const& second = multi->roots[1];
+            Check(second.id == 2 && second.path == L"w:\\downloads\\complete\\",
+                L"protocol.index_status_multi_root_second_root_is_intact",
+                L"id=" + std::to_wstring(second.id) + L" path=" + second.path);
+            Check(multi->roots[0].hashSamples == 7u
+                && multi->roots[0].hashFailures == 2u
+                && second.hashSamples == 13u && second.hashFailures == 0u,
+                L"protocol.index_status_multi_root_hash_pairs_do_not_desynchronise",
+                L"first=" + std::to_wstring(multi->roots[0].hashSamples) + L"/"
+                + std::to_wstring(multi->roots[0].hashFailures) + L" second="
+                + std::to_wstring(second.hashSamples) + L"/"
+                + std::to_wstring(second.hashFailures));
+        }
+
+        // The gate is worth pinning both ways: the released RC8 daemon already
+        // wrote the pair at v41, so v41 must decode; a pre-RC8 v40 frame,
+        // which never wrote it, must not be fed the new per-root field order.
+        auto const at41 = decode(L"index_status_multi_root", 41u);
+        Check(at41.has_value() && at41->roots.size() == 2u,
+            L"protocol.index_status_v41_daemon_still_decodes",
+            at41 ? L"roots=" + std::to_wstring(at41->roots.size())
+                : std::wstring{ L"refused" });
+        auto const at40 = decode(L"index_status_multi_root", 40u);
+        Check(!at40.has_value(), L"protocol.index_status_v40_daemon_is_not_misread",
+            at40 ? L"roots=" + std::to_wstring(at40->roots.size())
+                : std::wstring{ L"refused" });
+    }
+
+    // Case `protocol`: the GUI's view of the wire, checked against the backend's own truth.
+    void RunProtocolContract() {
         std::wstring const root = protocol::FixturesRoot();
         Check(!root.empty(), L"protocol.fixture_directory_was_found", L"hops=8");
         if (root.empty()) {
@@ -10946,6 +11075,7 @@ namespace omni::diagnostics
         Check(driven.size() == handlers.size(), L"protocol.every_driver_has_a_row",
             L"driven=" + std::to_wstring(driven.size()) + L" drivers="
             + std::to_wstring(handlers.size()));
+        CheckIndexStatusResponses(root);
         SetEnvironmentVariableW(protocol::EndpointVariable, nullptr);
     }
 
