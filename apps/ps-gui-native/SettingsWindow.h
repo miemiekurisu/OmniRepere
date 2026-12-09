@@ -1,6 +1,8 @@
 #pragma once
 #include "SettingsWindow.g.h"
+#include "insights/ModelDownload.h"
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -111,6 +113,13 @@ namespace winrt::OmniRepere::implementation
 
     struct SettingsWindow : SettingsWindowT<SettingsWindow>
     {
+        // ContentDialog answers collapsed to the three actions the model prompts use.
+        enum class ModelDialogChoice
+        {
+            Primary,
+            Secondary,
+            Close,
+        };
         SettingsWindow();
         ~SettingsWindow();
 
@@ -219,6 +228,20 @@ namespace winrt::OmniRepere::implementation
         // retry.  The mirror box holds a site address rather than a template, so it is
         // resolved here for instant feedback and resolved again by the worker.
         void SubmitModelDownloadForIds(std::vector<std::wstring> ids);
+        // Feature packs: one analysis feature is a set of files (OCR det+rec+cls+dict,
+        // CLIP vision+tokenizer+text+projection, VLM weights+projection, ASR VAD+model+
+        // vocabulary).  The pack button submits exactly the members that are neither
+        // installed nor already in flight.  A single artifact row routes through its
+        // pack too, so a deliberate manual install still tells the user which feature
+        // it belongs to and whether that feature is currently switched off.
+        void SubmitModelDownloadPack(std::wstring packId);
+        // Single artifact row action: the same dependency prompt as its pack, then the
+        // one id the user asked for.
+        void SubmitModelArtifactDownload(std::wstring id);
+        // Lane policy write without touching the caption prompt: enabling a feature
+        // from a download prompt must not silently rewrite the wording box.
+        void SubmitSetAnalysisLanesPolicy(bool l2, bool l2Clip, bool videoFrames,
+            std::uint64_t videoAsrSeconds, bool concepts, bool idleOnly);
         // Mirror box availability follows the selected site and the busy flag together;
         // the selection handler and SetBusy both call this so neither can undo the other.
         void RefreshMirrorBoxAvailability();
@@ -248,6 +271,26 @@ namespace winrt::OmniRepere::implementation
         // leave a stale button behind.
         void RenderDownloadRows(std::vector<omni::ipc::ModelDownloadRow> const& rows,
             std::wstring const& failure);
+        // Feature-pack strip above the per-artifact rows: one button per pack, showing
+        // ready/total and byte progress.  Rebuilt with the rows so both views agree.
+        void RenderModelPacks(std::vector<omni::insights::ModelDownloadRow> const& rows);
+        std::vector<omni::insights::ModelDownloadRow> DownloadViewSnapshot();
+        // True when the pack's feature is currently switched on.  bge/ocr are core
+        // retrieval lanes without a switch, so they always count as on.
+        bool PackFeatureEnabled(std::wstring const& packId);
+        // Applies the lane write that turns the pack's feature on (and the master
+        // switch when needed).  Never touches the caption prompt.
+        void EnablePackFeature(std::wstring const& packId);
+        // Asks, before a download that belongs to a switched-off feature, whether to
+        // enable that feature as well.  Primary = enable + download, Secondary =
+        // download only, Close = cancel.
+        void PromptDownloadWithFeature(std::wstring const& packId,
+            std::vector<std::wstring> ids);
+        // One attached ContentDialog at a time, posted back through the dispatcher so
+        // no XAML object is touched off the UI thread.
+        void ShowModelDialog(std::wstring title, std::wstring body, std::wstring primary,
+            std::wstring secondary, std::wstring close,
+            std::function<void(ModelDialogChoice)> done);
         // Builds the official-download buttons once at construction.  Buttons are created here
         // rather than in XAML so the catalog stays a plain array LogicProbe can reason about and
         // the page does not carry eleven hand-maintained blocks.

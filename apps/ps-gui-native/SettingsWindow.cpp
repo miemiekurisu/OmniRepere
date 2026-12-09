@@ -146,9 +146,12 @@ namespace winrt::OmniRepere::implementation
             bool invokeSelectAll = true;
             bool l2 = false;
             bool l2Clip = false;
-            bool videoFrames = true;
-            std::uint64_t videoAsrSeconds = omni::insights::DefaultVideoAsrSeconds;
-            bool concepts = true;
+            // KI-2026-12-09-01: a fresh install runs no heavy analysis.  The shipped
+            // defaults in ps-config and ps-engine are off too, so this struct must not
+            // reintroduce "on" through a default-initialised action.
+            bool videoFrames = false;
+            std::uint64_t videoAsrSeconds = 0;
+            bool concepts = false;
             // KI-2026-11-14-01: rides on the same panel commit as the lanes.
             bool idleOnly = false;
             // Requirement B: the caption prompt rides on the same click as the lanes, because
@@ -875,6 +878,23 @@ namespace winrt::OmniRepere::implementation
         std::wstring downloadMirror;
         std::wstring downloadFailure;
         bool downloadActive = false;
+        // KI-2026-12-09-01: installing files is not the same as opening a
+        // lane.  The downloader only writes bytes; every model lane is opened
+        // when the daemon process starts.  The worker flips this flag when a
+        // batch begins and clears it on the settle that performs the one
+        // automatic restart, so a finished download never needs a manual
+        // "重启服务" click to make the status lamps turn green.
+        bool downloadBatchActive = false;
+        // Last good lane answer (UI thread).  Dependency prompts and the pack
+        // headers read it to say whether a feature is currently switched off.
+        std::vector<omni::ipc::ModelLane> modelLanes;
+        // Last painted rows in the panel's own type (UI thread), so prompts can
+        // decide which pack members are missing without another round-trip.
+        std::vector<insights::ModelDownloadRow> downloadView;
+        // One model dialog at a time: a second ShowAsync while another is up
+        // throws, and the person would be answering a dialog they cannot see.
+        bool modelDialogInFlight = false;
+        Microsoft::UI::Xaml::Controls::ContentDialog modelDialog{ nullptr };
 
         ~Implementation()
         {
@@ -965,7 +985,7 @@ namespace winrt::OmniRepere::implementation
                 L"ModelDownloadSourceCombo", L"ModelDownloadMirrorBox",
                 L"ModelDownloadMirrorHintText", L"ModelDownloadOverallProgressBar",
                 L"ModelDownloadAllButton", L"ModelDownloadRefreshButton",
-                L"ModelDownloadSummaryText", L"ModelDownloadPanel"
+                L"ModelDownloadSummaryText", L"ModelPackPanel", L"ModelDownloadPanel"
             };
             if (auto content = Content().try_as<Microsoft::UI::Xaml::FrameworkElement>()) {
                 for (const auto* name : controlNames) {
@@ -1867,6 +1887,8 @@ namespace winrt::OmniRepere::implementation
                                 std::wstring{ insights::DownloadSourceKey(*source) }, mirror,
                                 failure)) {
                             status = L"下载任务已开始；可关闭窗口，后台会继续。";
+                            std::lock_guard lock{ implementation->mutex };
+                            implementation->downloadBatchActive = true;
                         }
                         else {
                             isError = true;
@@ -1906,15 +1928,82 @@ namespace winrt::OmniRepere::implementation
                         std::vector<omni::ipc::ModelDownloadRow> rows =
                             client.QueryModelDownloadStatus(failure);
                         downloadFailure = failure;
+                        bool restartNow = false;
                         if (failure.empty()) {
+                            // Settle detection reads the wire rows on the worker before the
+                            // renderer repaints: a batch is "done" when nothing is queued,
+                            // downloading or verifying and at least one file landed.
+                            bool anyActive = false;
+                            bool anyDone = false;
+                            for (auto const& row : rows) {
+                                switch (row.state) {
+                                case omni::ipc::ModelDownloadState::Queued:
+                                case omni::ipc::ModelDownloadState::Downloading:
+                                case omni::ipc::ModelDownloadState::Verifying:
+                                    anyActive = true;
+                                    break;
+                                case omni::ipc::ModelDownloadState::Done:
+                                    anyDone = true;
+                                    break;
+                                default:
+                                    break;
+                                }
+                            }
+                            {
+                                std::lock_guard lock{ implementation->mutex };
+                                const bool wasActive = implementation->downloadBatchActive;
+                                if (anyActive) {
+                                    implementation->downloadBatchActive = true;
+                                }
+                                else {
+                                    restartNow = wasActive && anyDone;
+                                    implementation->downloadBatchActive = false;
+                                }
+                            }
                             downloadRows = std::move(rows);
+                            if (restartNow) {
+                                // Exactly one adoption per batch.  The same supervisor gate a
+                                // manual restart uses stops the old process, starts a new one and
+                                // waits for it, so the fresh process opens the lanes this one
+                                // never saw.  Nothing here is fired per file.
+                                std::wstring restartFailure;
+                                if (omni::gui::RestartBackgroundService(client, restartFailure)) {
+                                    std::wstring laneFailure;
+                                    std::vector<omni::ipc::ModelLane> lanes =
+                                        client.QueryModelStatus(laneFailure);
+                                    if (laneFailure.empty()) {
+                                        modelLanes = std::move(lanes);
+                                    }
+                                    std::wstring statusFailure;
+                                    std::vector<omni::ipc::ModelDownloadRow> refreshed =
+                                        client.QueryModelDownloadStatus(statusFailure);
+                                    if (statusFailure.empty()) {
+                                        downloadRows = std::move(refreshed);
+                                        downloadFailure.clear();
+                                    }
+                                    ServiceSnapshot snapshot;
+                                    ProbeService(client, snapshot);
+                                    probe = std::move(snapshot);
+                                    status = L"模型下载完成，后台索引服务已自动重启，模型状态已刷新。";
+                                    isError = false;
+                                }
+                                else {
+                                    isError = true;
+                                    status = L"模型下载完成，但自动重启失败："
+                                        + (restartFailure.empty() ? L"服务没有应答。" : restartFailure)
+                                        + L" 请在服务栏手动重启。";
+                                }
+                            }
+                            // A quiet probe belongs to the timer, not the user, so it must not
+                            // replace whatever the action line is currently saying.
+                            else if (!action.downloadQuiet) {
+                                status = L"下载状态已刷新。";
+                                isError = false;
+                            }
                         }
-                        // A quiet probe belongs to the timer, not the user, so it must not
-                        // replace whatever the action line is currently saying.
-                        if (!action.downloadQuiet) {
-                            status = failure.empty()
-                                ? L"下载状态已刷新。" : L"读取下载状态失败。";
-                            isError = !failure.empty();
+                        else if (!action.downloadQuiet) {
+                            status = L"读取下载状态失败。";
+                            isError = true;
                         }
                         break;
                     }
@@ -2452,9 +2541,74 @@ namespace winrt::OmniRepere::implementation
             RenderStatus(L"视频 ASR 秒数必须是 0 到 3600 的整数。", true);
             return;
         }
-        SubmitSetAnalysisLanes(AnalysisLlmToggle().IsOn(), AnalysisClipToggle().IsOn(),
-            AnalysisVideoFramesToggle().IsOn(), *seconds, AnalysisConceptsToggle().IsOn(),
-            AnalysisIdleOnlyToggle().IsOn(),
+        const bool l2 = AnalysisLlmToggle().IsOn();
+        const bool l2Clip = AnalysisClipToggle().IsOn();
+        const bool videoFrames = AnalysisVideoFramesToggle().IsOn();
+        const bool concepts = AnalysisConceptsToggle().IsOn();
+        const bool idleOnly = AnalysisIdleOnlyToggle().IsOn();
+        // Feature -> pack dependency.  A lane that is on but whose pack is not installed
+        // would run red forever; the prompt offers the download in the same click, while
+        // still letting the user save now and install later.  Packs already downloading
+        // are not named again.
+        std::vector<std::wstring> requiredPacks;
+        if (videoFrames) {
+            // Keyframe analysis pushes sampled frames through the photo OCR lane; without
+            // the OCR pack the videos are sampled and then yield no searchable text.
+            requiredPacks.emplace_back(L"pack_ocr");
+        }
+        if (l2) {
+            requiredPacks.emplace_back(L"pack_vlm");
+        }
+        if (l2Clip) {
+            requiredPacks.emplace_back(L"pack_clip");
+        }
+        if (concepts) {
+            requiredPacks.emplace_back(L"pack_det");
+        }
+        if (*seconds != 0) {
+            requiredPacks.emplace_back(L"pack_asr");
+        }
+        const std::vector<insights::ModelDownloadRow> rows = DownloadViewSnapshot();
+        std::wstring missingText;
+        std::vector<std::wstring> missingIds;
+        for (std::wstring const& packId : requiredPacks) {
+            const insights::ModelPack* pack = insights::FindPack(packId);
+            if (pack == nullptr) {
+                continue;
+            }
+            const insights::PackStatus status = insights::SummarisePack(*pack, rows);
+            if (status.complete || status.active) {
+                continue;
+            }
+            std::vector<std::wstring> ids = insights::PackMissingIds(*pack, rows);
+            if (ids.empty()) {
+                continue;
+            }
+            missingText += L"\n· " + std::wstring{ pack->display } + L"（"
+                + std::to_wstring(ids.size()) + L" 个文件）";
+            missingIds.insert(missingIds.end(), ids.begin(), ids.end());
+        }
+        if (!missingIds.empty()) {
+            const winrt::weak_ref<SettingsWindow> weak = get_weak();
+            ShowModelDialog(L"缺少分析模型",
+                L"已开启的分析功能还缺少模型：" + missingText
+                    + L"\n下载功能包后才会产生分析结果。是否现在下载？",
+                L"保存并下载功能包", L"", L"仅保存，稍后下载",
+                [weak, l2, l2Clip, videoFrames, seconds, concepts, idleOnly, prompt,
+                    missingIds](ModelDialogChoice choice) {
+                    auto window = weak.get();
+                    if (!window) {
+                        return;
+                    }
+                    window->SubmitSetAnalysisLanes(l2, l2Clip, videoFrames, *seconds,
+                        concepts, idleOnly, prompt);
+                    if (choice == ModelDialogChoice::Primary) {
+                        window->SubmitModelDownloadForIds(missingIds);
+                    }
+                });
+            return;
+        }
+        SubmitSetAnalysisLanes(l2, l2Clip, videoFrames, *seconds, concepts, idleOnly,
             std::move(prompt));
     }
 
@@ -2627,6 +2781,184 @@ namespace winrt::OmniRepere::implementation
         // persists is what the box will show on the next open.
         SubmitModelDownloadStart(std::move(missing),
             std::wstring{ insights::DownloadSourceKey(*source) }, std::wstring{ typed });
+    }
+
+    void SettingsWindow::SubmitModelDownloadPack(std::wstring packId)
+    {
+        if (!implementation) {
+            return;
+        }
+        const insights::ModelPack* pack = insights::FindPack(packId);
+        if (pack == nullptr) {
+            RenderStatus(L"未知功能包，已拒绝。", true);
+            return;
+        }
+        const std::vector<insights::ModelDownloadRow> rows = DownloadViewSnapshot();
+        const insights::PackStatus status = insights::SummarisePack(*pack, rows);
+        if (status.complete) {
+            RenderStatus(L"该功能包已就绪，无需重复下载。", false);
+            return;
+        }
+        if (status.active) {
+            RenderStatus(L"该功能包正在下载，请查看上方进度条。", false);
+            return;
+        }
+        std::vector<std::wstring> missing = insights::PackMissingIds(*pack, rows);
+        if (missing.empty()) {
+            RenderStatus(L"该功能包当前没有可提交的缺失文件。", false);
+            return;
+        }
+        if (!PackFeatureEnabled(packId)) {
+            PromptDownloadWithFeature(packId, std::move(missing));
+            return;
+        }
+        SubmitModelDownloadForIds(std::move(missing));
+    }
+
+    void SettingsWindow::SubmitModelArtifactDownload(std::wstring id)
+    {
+        if (!implementation) {
+            return;
+        }
+        if (insights::FindDownloadArtifact(id) == nullptr) {
+            RenderStatus(L"该模型不在下载清单中，已拒绝。", true);
+            return;
+        }
+        const std::vector<insights::ModelDownloadRow> rows = DownloadViewSnapshot();
+        if (insights::ModelDownloadRow const* row = insights::FindDownloadRow(rows, id)) {
+            if (row->state == insights::DownloadState::Done) {
+                RenderStatus(L"该模型已就绪，无需重复下载。", false);
+                return;
+            }
+            if (insights::IsDownloadActive(row->state)) {
+                RenderStatus(L"该模型正在下载，请查看上方进度条。", false);
+                return;
+            }
+        }
+        const insights::ModelPack* pack = insights::PackForArtifact(id);
+        if (pack != nullptr && !PackFeatureEnabled(pack->id)) {
+            PromptDownloadWithFeature(std::wstring{ pack->id }, { id });
+            return;
+        }
+        SubmitModelDownloadForIds({ id });
+    }
+
+    void SettingsWindow::PromptDownloadWithFeature(std::wstring const& packId,
+        std::vector<std::wstring> ids)
+    {
+        const insights::ModelPack* pack = insights::FindPack(packId);
+        if (pack == nullptr || ids.empty()) {
+            return;
+        }
+        std::wstring body = std::wstring{ L"「" } + pack->display
+            + L"」对应的分析功能当前关闭；只下载模型不会产生分析结果。";
+        if (std::wstring_view{ pack->lane } == L"asr") {
+            body += L"\n同时开启会把视频 ASR 秒数设为 600（可在「高级」页调整）。";
+        }
+        body += L"\n是否同时开启该分析功能并下载？";
+        const winrt::weak_ref<SettingsWindow> weak = get_weak();
+        ShowModelDialog(L"分析功能未开启", std::move(body), L"同时开启并下载",
+            L"仅下载模型", L"取消",
+            [weak, packId, ids](ModelDialogChoice choice) {
+                auto window = weak.get();
+                if (!window) {
+                    return;
+                }
+                if (choice == ModelDialogChoice::Primary) {
+                    window->EnablePackFeature(packId);
+                }
+                if (choice != ModelDialogChoice::Close) {
+                    window->SubmitModelDownloadForIds(ids);
+                }
+            });
+    }
+
+    void SettingsWindow::ShowModelDialog(std::wstring title, std::wstring body,
+        std::wstring primary, std::wstring secondary, std::wstring close,
+        std::function<void(ModelDialogChoice)> done)
+    {
+        if (!implementation) {
+            return;
+        }
+        // One dialog at a time: ShowAsync throws when another is up, and the person
+        // would be answering something they cannot see.
+        if (implementation->modelDialogInFlight) {
+            RenderStatus(L"已有模型对话框在进行，请先处理它。", true);
+            return;
+        }
+        auto root = Content().try_as<Microsoft::UI::Xaml::FrameworkElement>();
+        if (!root) {
+            RenderStatus(L"无法显示模型对话框。", true);
+            return;
+        }
+        const auto xamlRoot = root.XamlRoot();
+        if (!xamlRoot) {
+            RenderStatus(L"无法显示模型对话框。", true);
+            return;
+        }
+        Microsoft::UI::Xaml::Controls::ContentDialog dialog;
+        dialog.XamlRoot(xamlRoot);
+        dialog.Title(winrt::box_value(winrt::hstring{ title }));
+        auto text = Microsoft::UI::Xaml::Controls::TextBlock();
+        text.Text(winrt::hstring{ body });
+        text.TextWrapping(Microsoft::UI::Xaml::TextWrapping::Wrap);
+        auto scroller = Microsoft::UI::Xaml::Controls::ScrollViewer();
+        scroller.Content(text);
+        scroller.VerticalScrollBarVisibility(
+            Microsoft::UI::Xaml::Controls::ScrollBarVisibility::Auto);
+        scroller.HorizontalScrollBarVisibility(
+            Microsoft::UI::Xaml::Controls::ScrollBarVisibility::Disabled);
+        scroller.MaxHeight(280);
+        dialog.Content(scroller);
+        dialog.PrimaryButtonText(winrt::hstring{ primary });
+        if (!secondary.empty()) {
+            dialog.SecondaryButtonText(winrt::hstring{ secondary });
+        }
+        dialog.CloseButtonText(winrt::hstring{ close });
+        // Downloads are not destructive and the dialog should not act on Enter.
+        dialog.DefaultButton(Microsoft::UI::Xaml::Controls::ContentDialogButton::Close);
+        implementation->modelDialog = dialog;
+        implementation->modelDialogInFlight = true;
+        try {
+            const auto operation = dialog.ShowAsync();
+            operation.Completed([weak = get_weak(), done](
+                auto const& sender,
+                winrt::Windows::Foundation::AsyncStatus status) {
+                Microsoft::UI::Xaml::Controls::ContentDialogResult result =
+                    Microsoft::UI::Xaml::Controls::ContentDialogResult::None;
+                if (status == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                    result = sender.GetResults();
+                }
+                ModelDialogChoice choice = ModelDialogChoice::Close;
+                if (result == Microsoft::UI::Xaml::Controls::ContentDialogResult::Primary) {
+                    choice = ModelDialogChoice::Primary;
+                }
+                else if (result
+                    == Microsoft::UI::Xaml::Controls::ContentDialogResult::Secondary) {
+                    choice = ModelDialogChoice::Secondary;
+                }
+                if (auto window = weak.get()) {
+                    EnqueueGuarded(window->implementation->dispatcher, "settings.modelDialog",
+                        [weak, choice, done] {
+                            if (auto inner = weak.get()) {
+                                if (!inner->implementation) {
+                                    return;
+                                }
+                                inner->implementation->modelDialogInFlight = false;
+                                inner->implementation->modelDialog = nullptr;
+                                if (done) {
+                                    done(choice);
+                                }
+                            }
+                        });
+                }
+            });
+        }
+        catch (...) {
+            implementation->modelDialogInFlight = false;
+            implementation->modelDialog = nullptr;
+            RenderStatus(L"无法显示模型对话框。", true);
+        }
     }
 
     void SettingsWindow::OnModelDownloadAllClick(
@@ -3131,6 +3463,24 @@ namespace winrt::OmniRepere::implementation
         SettingsSubmitHelper::Submit(*this, std::move(action), L"正在应用高级分析设置…");
     }
 
+    void SettingsWindow::SubmitSetAnalysisLanesPolicy(bool l2, bool l2Clip,
+        bool videoFrames, std::uint64_t videoAsrSeconds, bool concepts, bool idleOnly)
+    {
+        if (videoAsrSeconds > insights::MaximumVideoAsrSeconds) {
+            return;
+        }
+        PendingAction action;
+        action.kind = ActionKind::SetAnalysisLanes;
+        action.l2 = l2;
+        action.l2Clip = l2Clip;
+        action.videoFrames = videoFrames;
+        action.videoAsrSeconds = videoAsrSeconds;
+        action.concepts = concepts;
+        action.idleOnly = idleOnly;
+        // captionPrompt stays nullopt: enabling a lane must not rewrite the wording row.
+        SettingsSubmitHelper::Submit(*this, std::move(action), L"正在开启所选分析功能…");
+    }
+
     void SettingsWindow::SubmitSetCaptionPrompt(std::wstring captionPrompt)
     {
         PendingAction action;
@@ -3570,6 +3920,11 @@ namespace winrt::OmniRepere::implementation
                 winrt::hstring{ L"后台没有回答模型状态：" + failure });
             return;
         }
+        // Dependency prompts and pack headers read the last good answer on the UI
+        // thread; a failed query keeps the previous truth instead of blanking it.
+        if (implementation) {
+            implementation->modelLanes = lanes;
+        }
         auto nameFor = [](std::wstring const& key) -> std::wstring {
             if (key == L"bge") return L"文本向量";
             if (key == L"ocr") return L"OCR";
@@ -3743,7 +4098,7 @@ namespace winrt::OmniRepere::implementation
                 again.Click([weak, id](winrt::Windows::Foundation::IInspectable const&,
                     Microsoft::UI::Xaml::RoutedEventArgs const&) {
                     if (auto window = weak.get()) {
-                        window->SubmitModelDownloadForIds({ id });
+                        window->SubmitModelArtifactDownload(id);
                     }
                 });
                 actions.Children().Append(again);
@@ -3788,6 +4143,155 @@ namespace winrt::OmniRepere::implementation
         if (implementation) {
             std::lock_guard lock{ implementation->mutex };
             implementation->downloadActive = active;
+            implementation->downloadView = view;
+        }
+        RenderModelPacks(view);
+    }
+
+    std::vector<insights::ModelDownloadRow> SettingsWindow::DownloadViewSnapshot()
+    {
+        if (!implementation) {
+            return {};
+        }
+        std::lock_guard lock{ implementation->mutex };
+        return implementation->downloadView;
+    }
+
+    bool SettingsWindow::PackFeatureEnabled(std::wstring const& packId)
+    {
+        const insights::ModelPack* pack = insights::FindPack(packId);
+        if (pack == nullptr) {
+            return true;
+        }
+        // bge and ocr are the core retrieval lanes: there is no switch to turn them
+        // off, so a download for them never needs a "also enable" prompt.
+        const std::wstring_view lane{ pack->lane };
+        if (lane == L"bge" || lane == L"ocr") {
+            return true;
+        }
+        auto master = AnalysisMasterToggle();
+        if (!master || !master.IsOn()) {
+            return false;
+        }
+        if (lane == L"vlm") {
+            auto toggle = AnalysisLlmToggle();
+            return toggle && toggle.IsOn();
+        }
+        if (lane == L"clip") {
+            auto toggle = AnalysisClipToggle();
+            return toggle && toggle.IsOn();
+        }
+        if (lane == L"det") {
+            auto toggle = AnalysisConceptsToggle();
+            return toggle && toggle.IsOn();
+        }
+        if (lane == L"asr") {
+            auto box = AnalysisAsrBox();
+            if (!box) {
+                return false;
+            }
+            const std::optional<std::uint64_t> seconds =
+                insights::ParseVideoAsrSeconds(std::wstring{ box.Text().c_str() });
+            return seconds.has_value() && *seconds != 0;
+        }
+        return true;
+    }
+
+    void SettingsWindow::EnablePackFeature(std::wstring const& packId)
+    {
+        const insights::ModelPack* pack = insights::FindPack(packId);
+        if (pack == nullptr || !implementation) {
+            return;
+        }
+        bool l2 = AnalysisLlmToggle() && AnalysisLlmToggle().IsOn();
+        bool l2Clip = AnalysisClipToggle() && AnalysisClipToggle().IsOn();
+        bool videoFrames = AnalysisVideoFramesToggle() && AnalysisVideoFramesToggle().IsOn();
+        const std::optional<std::uint64_t> parsed =
+            AnalysisAsrBox()
+                ? insights::ParseVideoAsrSeconds(std::wstring{ AnalysisAsrBox().Text().c_str() })
+                : std::nullopt;
+        std::uint64_t seconds = parsed.value_or(0);
+        bool concepts = AnalysisConceptsToggle() && AnalysisConceptsToggle().IsOn();
+        const std::wstring_view lane{ pack->lane };
+        if (lane == L"vlm") {
+            l2 = true;
+        }
+        else if (lane == L"clip") {
+            l2Clip = true;
+        }
+        else if (lane == L"det") {
+            concepts = true;
+        }
+        else if (lane == L"asr") {
+            // ASR's on value is a duration; 600 s is the shipped default window and the
+            // dialog says so before the user agrees.
+            seconds = insights::DefaultVideoAsrSeconds;
+            if (auto box = AnalysisAsrBox()) {
+                box.Text(winrt::hstring{ std::to_wstring(seconds) });
+            }
+        }
+        if (auto master = AnalysisMasterToggle()) {
+            master.IsOn(true);
+        }
+        SubmitSetAnalysisLanesPolicy(l2, l2Clip, videoFrames, seconds, concepts,
+            AnalysisIdleOnlyToggle() && AnalysisIdleOnlyToggle().IsOn());
+    }
+
+    void SettingsWindow::RenderModelPacks(std::vector<insights::ModelDownloadRow> const& rows)
+    {
+        if (ModelPackPanel() == nullptr) {
+            return;
+        }
+        auto panel = ModelPackPanel();
+        panel.Children().Clear();
+        const winrt::weak_ref<SettingsWindow> weak = get_weak();
+        for (std::size_t index = 0; index < insights::ModelPackCount; ++index) {
+            insights::ModelPack const& pack = insights::ModelDownloadPacks[index];
+            const insights::PackStatus status = insights::SummarisePack(pack, rows);
+            auto line = Microsoft::UI::Xaml::Controls::Grid();
+            constexpr Microsoft::UI::Xaml::GridUnitType units[]{
+                Microsoft::UI::Xaml::GridUnitType::Star,
+                Microsoft::UI::Xaml::GridUnitType::Pixel,
+                Microsoft::UI::Xaml::GridUnitType::Auto,
+            };
+            constexpr double widths[]{ 1.0, 170.0, 0.0 };
+            for (std::size_t column = 0; column < std::size(units); ++column) {
+                auto definition = Microsoft::UI::Xaml::Controls::ColumnDefinition();
+                definition.Width(Microsoft::UI::Xaml::GridLength{ widths[column], units[column] });
+                line.ColumnDefinitions().Append(definition);
+            }
+            auto title = Microsoft::UI::Xaml::Controls::TextBlock();
+            title.Text(winrt::hstring{ insights::FormatPackTitle(pack, rows) });
+            title.VerticalAlignment(Microsoft::UI::Xaml::VerticalAlignment::Center);
+            title.TextWrapping(Microsoft::UI::Xaml::TextWrapping::Wrap);
+            title.TextTrimming(Microsoft::UI::Xaml::TextTrimming::CharacterEllipsis);
+            title.MaxLines(2);
+            line.Children().Append(title);
+
+            auto bar = Microsoft::UI::Xaml::Controls::ProgressBar();
+            bar.Minimum(0.0);
+            bar.Maximum(100.0);
+            bar.Width(170.0);
+            bar.Height(14.0);
+            bar.VerticalAlignment(Microsoft::UI::Xaml::VerticalAlignment::Center);
+            bar.Value(static_cast<double>(insights::PackProgressPermille(pack, rows)) / 10.0);
+            Microsoft::UI::Xaml::Controls::Grid::SetColumn(bar, 1);
+            line.Children().Append(bar);
+
+            auto button = Microsoft::UI::Xaml::Controls::Button();
+            button.Content(winrt::box_value(winrt::hstring{
+                insights::FormatPackButtonLabel(pack, rows) }));
+            button.IsEnabled(!status.active && !status.complete);
+            Microsoft::UI::Xaml::Controls::Grid::SetColumn(button, 2);
+            const std::wstring packId{ pack.id };
+            button.Click([weak, packId](winrt::Windows::Foundation::IInspectable const&,
+                Microsoft::UI::Xaml::RoutedEventArgs const&) {
+                if (auto window = weak.get()) {
+                    window->SubmitModelDownloadPack(packId);
+                }
+            });
+            line.Children().Append(button);
+            panel.Children().Append(line);
         }
     }
 
@@ -4234,6 +4738,9 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"ModelDownloadPanel") {
             ModelDownloadPanel(target.as<Microsoft::UI::Xaml::Controls::StackPanel>());
+        }
+        else if (name == L"ModelPackPanel") {
+            ModelPackPanel(target.as<Microsoft::UI::Xaml::Controls::StackPanel>());
         }
         _contentLoaded = true;
     }

@@ -749,4 +749,295 @@ namespace omni::insights
         }
         return ModelDownloadAllLabel;
     }
+
+    // ---- feature packs -------------------------------------------------
+    //
+    // One analysis feature is rarely one file.  OCR needs detection +
+    // recognition + direction + dictionary; CLIP needs both towers, the
+    // tokenizer and the projection layer; VLM needs the language weights and
+    // the vision projection; ASR needs VAD + model + vocabulary.  Downloading
+    // a member on its own leaves the runtime unable to open the lane, so the
+    // panel offers a pack button that submits the whole set.  A single
+    // artifact row keeps its own download action for a deliberate manual
+    // install.
+    struct ModelPackEntry
+    {
+        wchar_t const* id;
+    };
+
+    struct ModelPack
+    {
+        // Stable key used by LogicProbe and dialog routing.
+        wchar_t const* id;
+        // Matches omni::ipc::ModelLane.name so prompts can read lane enabledness.
+        wchar_t const* lane;
+        // Panel heading.
+        wchar_t const* display;
+        // Settings-lane wording used inside dependency prompts.
+        wchar_t const* feature;
+        ModelPackEntry const* members;
+        std::size_t memberCount;
+    };
+
+    inline constexpr ModelPackEntry PackBgeMembers[] = {
+        { L"bge_model" },
+        { L"bge_tokenizer" },
+    };
+    inline constexpr ModelPackEntry PackOcrMembers[] = {
+        { L"ocr_det" },
+        { L"ocr_rec" },
+        { L"ocr_cls" },
+        { L"ocr_dict" },
+    };
+    inline constexpr ModelPackEntry PackDetMembers[] = {
+        { L"picodet" },
+    };
+    inline constexpr ModelPackEntry PackClipMembers[] = {
+        { L"clip_vision" },
+        { L"clip_tokenizer" },
+        { L"clip_text" },
+        { L"clip_text_dense" },
+    };
+    inline constexpr ModelPackEntry PackVlmMembers[] = {
+        { L"vlm_q4" },
+        { L"vlm_mmproj" },
+    };
+    inline constexpr ModelPackEntry PackAsrMembers[] = {
+        { L"silero" },
+        { L"dolphin_model" },
+        { L"dolphin_tokens" },
+    };
+
+    // Ordered like the artifact catalog so the panel does not reshuffle
+    // between releases.
+    inline constexpr ModelPack ModelDownloadPacks[] = {
+        { L"pack_bge", L"bge", L"文本向量（多语言）", L"文本语义检索",
+            PackBgeMembers, 2 },
+        { L"pack_ocr", L"ocr", L"OCR 文字识别", L"OCR 文字识别",
+            PackOcrMembers, 4 },
+        { L"pack_det", L"det", L"图像概念识别", L"概念库写入",
+            PackDetMembers, 1 },
+        { L"pack_clip", L"clip", L"CLIP 图像语义", L"CLIP 视觉语义分析",
+            PackClipMembers, 4 },
+        { L"pack_vlm", L"vlm", L"图片/视频描述（VLM）", L"媒体 LLM/VLM 深度语义",
+            PackVlmMembers, 2 },
+        { L"pack_asr", L"asr", L"语音识别（ASR）", L"视频语音识别",
+            PackAsrMembers, 3 },
+    };
+
+    inline constexpr std::size_t ModelPackCount =
+        sizeof(ModelDownloadPacks) / sizeof(ModelDownloadPacks[0]);
+
+    inline constexpr ModelPack const* FindPack(std::wstring_view id) noexcept
+    {
+        for (std::size_t index = 0; index < ModelPackCount; ++index) {
+            if (id == ModelDownloadPacks[index].id) {
+                return &ModelDownloadPacks[index];
+            }
+        }
+        return nullptr;
+    }
+
+    inline constexpr ModelPack const* PackForArtifact(std::wstring_view artifactId) noexcept
+    {
+        for (std::size_t packIndex = 0; packIndex < ModelPackCount; ++packIndex) {
+            const ModelPack& pack = ModelDownloadPacks[packIndex];
+            for (std::size_t member = 0; member < pack.memberCount; ++member) {
+                if (artifactId == pack.members[member].id) {
+                    return &pack;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    inline std::vector<std::wstring> PackMemberIds(ModelPack const& pack)
+    {
+        std::vector<std::wstring> ids;
+        ids.reserve(pack.memberCount);
+        for (std::size_t member = 0; member < pack.memberCount; ++member) {
+            ids.emplace_back(pack.members[member].id);
+        }
+        return ids;
+    }
+
+    inline bool PackContains(ModelPack const& pack, std::wstring_view artifactId) noexcept
+    {
+        for (std::size_t member = 0; member < pack.memberCount; ++member) {
+            if (artifactId == pack.members[member].id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    inline std::uint64_t PackExpectedBytes(ModelPack const& pack) noexcept
+    {
+        std::uint64_t bytes = 0;
+        for (std::size_t member = 0; member < pack.memberCount; ++member) {
+            if (ModelDownloadArtifact const* artifact =
+                    FindDownloadArtifact(pack.members[member].id);
+                artifact != nullptr)
+            {
+                bytes = SaturatingAdd(bytes, artifact->expectedBytes);
+            }
+        }
+        return bytes;
+    }
+
+    inline ModelDownloadRow const* FindDownloadRow(
+        std::vector<ModelDownloadRow> const& rows, std::wstring_view id) noexcept
+    {
+        for (ModelDownloadRow const& row : rows) {
+            if (row.id == id) {
+                return &row;
+            }
+        }
+        return nullptr;
+    }
+
+    struct PackStatus
+    {
+        std::size_t ready{};
+        std::size_t total{};
+        std::uint64_t missingBytes{};
+        bool active{};
+        bool complete{};
+    };
+
+    inline PackStatus SummarisePack(ModelPack const& pack,
+        std::vector<ModelDownloadRow> const& rows) noexcept
+    {
+        PackStatus status;
+        status.total = pack.memberCount;
+        for (std::size_t member = 0; member < pack.memberCount; ++member) {
+            ModelDownloadRow const* row = FindDownloadRow(rows, pack.members[member].id);
+            if (row != nullptr && row->state == DownloadState::Done) {
+                ++status.ready;
+                continue;
+            }
+            if (row != nullptr && IsDownloadActive(row->state)) {
+                status.active = true;
+            }
+            if (ModelDownloadArtifact const* artifact =
+                    FindDownloadArtifact(pack.members[member].id);
+                artifact != nullptr)
+            {
+                status.missingBytes = SaturatingAdd(status.missingBytes,
+                    artifact->expectedBytes);
+            }
+        }
+        status.complete = status.total != 0 && status.ready == status.total;
+        return status;
+    }
+
+    // Members a fresh download must still fetch.  A member already in an
+    // active state is excluded: it is coming, and naming it again would queue
+    // the same file twice.
+    inline std::vector<std::wstring> PackMissingIds(ModelPack const& pack,
+        std::vector<ModelDownloadRow> const& rows)
+    {
+        std::vector<std::wstring> missing;
+        missing.reserve(pack.memberCount);
+        for (std::size_t member = 0; member < pack.memberCount; ++member) {
+            ModelDownloadRow const* row = FindDownloadRow(rows, pack.members[member].id);
+            if (row != nullptr
+                && (row->state == DownloadState::Done || IsDownloadActive(row->state))) {
+                continue;
+            }
+            missing.emplace_back(pack.members[member].id);
+        }
+        return missing;
+    }
+
+    inline std::uint32_t PackProgressPermille(ModelPack const& pack,
+        std::vector<ModelDownloadRow> const& rows) noexcept
+    {
+        std::uint64_t done = 0;
+        std::uint64_t total = 0;
+        for (std::size_t member = 0; member < pack.memberCount; ++member) {
+            ModelDownloadArtifact const* artifact =
+                FindDownloadArtifact(pack.members[member].id);
+            if (artifact == nullptr || artifact->expectedBytes == 0) {
+                continue;
+            }
+            total = SaturatingAdd(total, artifact->expectedBytes);
+            ModelDownloadRow const* row = FindDownloadRow(rows, pack.members[member].id);
+            if (row == nullptr) {
+                continue;
+            }
+            const std::uint64_t part = row->state == DownloadState::Done
+                ? artifact->expectedBytes
+                : (row->done > artifact->expectedBytes ? artifact->expectedBytes : row->done);
+            done = SaturatingAdd(done, part);
+        }
+        return ProgressPermille(done, total);
+    }
+
+    inline std::wstring FormatPackTitle(ModelPack const& pack,
+        std::vector<ModelDownloadRow> const& rows)
+    {
+        const PackStatus status = SummarisePack(pack, rows);
+        std::wstring text{ pack.display };
+        text += L" · 已就绪 " + std::to_wstring(status.ready) + L"/"
+            + std::to_wstring(status.total);
+        if (status.active && !status.complete) {
+            text += L" · 下载中 " + std::to_wstring(PackProgressPermille(pack, rows) / 10)
+                + L"%";
+        }
+        return text;
+    }
+
+    // Pack button.  The label states what pressing it will do now: fetch the
+    // whole set with its file count and size, report in-flight progress, or
+    // confirm the set is complete.
+    inline std::wstring FormatPackButtonLabel(ModelPack const& pack,
+        std::vector<ModelDownloadRow> const& rows)
+    {
+        const PackStatus status = SummarisePack(pack, rows);
+        if (status.complete) {
+            return L"功能包已就绪";
+        }
+        if (status.active) {
+            return L"下载中 " + std::to_wstring(PackProgressPermille(pack, rows) / 10) + L"%";
+        }
+        const std::size_t missing = PackMissingIds(pack, rows).size();
+        return L"下载功能包（" + std::to_wstring(missing) + L" 个文件 · "
+            + FormatBytes(status.missingBytes) + L"）";
+    }
+
+    // ---- batch completion ----------------------------------------------
+    struct DownloadBatchSnapshot
+    {
+        bool active{};
+        bool anyDone{};
+        bool anyFailed{};
+    };
+
+    inline DownloadBatchSnapshot SnapshotDownloadBatch(
+        std::vector<ModelDownloadRow> const& rows) noexcept
+    {
+        DownloadBatchSnapshot snapshot;
+        for (ModelDownloadRow const& row : rows) {
+            if (IsDownloadActive(row.state)) {
+                snapshot.active = true;
+            }
+            else if (row.state == DownloadState::Done) {
+                snapshot.anyDone = true;
+            }
+            else if (row.state == DownloadState::Failed) {
+                snapshot.anyFailed = true;
+            }
+        }
+        return snapshot;
+    }
+
+    // A batch that was observed running and has now settled with at least one
+    // installed artifact needs exactly one daemon restart: the downloader only
+    // writes files, while model lanes are opened when the process starts.
+    inline bool ShouldRestartAfterDownloadBatch(bool previouslyActive,
+        DownloadBatchSnapshot const& snapshot) noexcept
+    {
+        return previouslyActive && !snapshot.active && snapshot.anyDone;
+    }
 }

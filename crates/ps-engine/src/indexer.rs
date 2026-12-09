@@ -713,15 +713,14 @@ impl Default for IndexerConfig {
             // 4B-1 subtitle-first video evidence (doc §72): on by
             // default; the embedded half self-gates on ffmpeg presence.
             subtitle_index: true,
-            // 4B-2 keyframe photo-pipeline sample (doc §72): on by
-            // default; self-gates on live models + ffmpeg presence.
-            video_frames: true,
-            // 4B-4 video-track ASR head budget (doc §72): 10 min by
-            // default; 0 disables the route.
-            video_asr_seconds: ps_media::track::TRACK_MAX_SECONDS_DEFAULT,
-            // 70A §5.1 concept ledger: passive bookkeeping default on
-            // (the engine still gates on handing in an open store).
-            concepts: true,
+            // KI-2026-12-09-01: every optional analysis lane starts off.
+            // Video keyframe sampling (doc §72) is heavy I/O + model work,
+            // the ASR head budget (doc §72) costs a decoder pass per video,
+            // and the concept ledger (70A §5.1) is opt-in too.  The settings
+            // panel is the single place that turns them on.
+            video_frames: false,
+            video_asr_seconds: 0,
+            concepts: false,
             // B6: legacy synchronous video keyframe lane stays the default;
             // the engine flips this when a shared heavy queue is live.
             video_heavy_async: false,
@@ -7090,6 +7089,22 @@ mod tests {
         )
     }
 
+    /// `make_indexer` with the 4B-2 keyframe lane engaged. Every optional
+    /// analysis lane defaults off (KI-2026-12-09-01), so the video-keyframe
+    /// tests that assert on pHash/identity evidence must opt in explicitly.
+    fn make_video_indexer(name: &str, root: &Path) -> Indexer<ObjBackend, ContentBackend> {
+        make_indexer_with(
+            name,
+            root,
+            IndexerConfig {
+                debounce_quiet: std::time::Duration::from_millis(50),
+                debounce_max: std::time::Duration::from_millis(200),
+                video_frames: true,
+                ..IndexerConfig::default()
+            },
+        )
+    }
+
     #[test]
     fn photo_decode_policy_refusal_classification_covers_every_variant() {
         assert!(photo_decode_is_policy_refusal(
@@ -7255,6 +7270,11 @@ mod tests {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
                 speech_index,
+                // Optional analysis lanes default off (KI-2026-12-09-01).
+                // The speech-enabled helper opts into the video-track head
+                // budget so demux→VAD→ASR tests exercise the real route;
+                // audio files never consult this knob.
+                video_asr_seconds: if speech_index { 600 } else { 0 },
                 ..IndexerConfig::default()
             },
             None,
@@ -8078,7 +8098,7 @@ mod tests {
     timed_test!(analysis_lanes_hot_set_roundtrips_and_clamps_asr, 30, {
         let root = tmp_dir("analysis-lane-hot", "root");
         let indexer = make_indexer_with("analysis-lane-hot", &root, IndexerConfig::default());
-        assert_eq!(indexer.analysis_lanes(), (false, false, true, 600, true));
+        assert_eq!(indexer.analysis_lanes(), (false, false, false, 0, false));
 
         assert!(indexer.set_analysis_lanes(true, false, false, 3_601, false));
         assert_eq!(indexer.analysis_lanes(), (true, false, false, 3_600, false));
@@ -12121,7 +12141,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         // metadata-only terminal, never a panic).
         let root = tmp_dir("frames-off", "root");
         write_file(&root, "video.mkv", vec![0u8; 64]);
-        let indexer = make_indexer("frames-off", &root);
+        let indexer = make_video_indexer("frames-off", &root);
         indexer.reconcile().expect("reconcile");
         let obj = path_object_id(&root.join("video.mkv"));
         let record = indexer.state_record(obj).expect("record").unwrap();
@@ -12215,7 +12235,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             "scene mux: {}",
             String::from_utf8_lossy(&mux.stderr)
         );
-        let indexer = make_indexer("vphash", &dir);
+        let indexer = make_video_indexer("vphash", &dir);
         indexer.reconcile().expect("reconcile");
         let identity = identity_of(&indexer, &mp4).expect("identity row");
         let tail = identity.video.expect("video tail (ffprobe + keyframes)");
@@ -14106,7 +14126,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                 return;
             }
             let root = tmp_dir("kmid-long", "root");
-            let indexer = make_indexer_with("kmid-long", &root, IndexerConfig::default());
+            let indexer = make_video_indexer("kmid-long", &root);
             let mp4 = mux_synth_video_gop(&root, "mid", 6, 250);
             let frames = indexer
                 .video_keyframe_sample("mp4", &mp4)
@@ -14136,7 +14156,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             return;
         }
         let root = tmp_dir("kmid-short", "root");
-        let indexer = make_indexer_with("kmid-short", &root, IndexerConfig::default());
+        let indexer = make_video_indexer("kmid-short", &root);
         // All-keyframe 1s clip: the head window alone yields the full cap.
         let mp4 = mux_synth_video_gop(&root, "short", 1, 1);
         let frames = indexer
@@ -14198,6 +14218,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
+                video_frames: true,
                 video_heavy_async: true,
                 heavy: Some(queue.clone()),
                 ..IndexerConfig::default()
@@ -14274,6 +14295,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
+                video_frames: true,
                 video_heavy_async: true,
                 heavy: Some(queue.clone()),
                 ..IndexerConfig::default()
@@ -14387,6 +14409,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         let queue = Arc::new(crate::heavy::HeavyQueue::new(8));
         // L1 concept plane is live in `plane` (PicoDet); flip the lanes on.
         indexer.config.l1 = true;
+        indexer.config.video_frames = true;
         indexer.config.video_heavy_async = true;
         indexer.config.heavy = Some(queue.clone());
         let indexer = Arc::new(indexer);
@@ -14713,7 +14736,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     #[test]
     fn video_heavy_rescan_boundary_returns_ok_without_artifacts() {
         let root = tmp_dir("vheavy-edge", "root");
-        let indexer = make_indexer("vheavy-edge", &root);
+        let indexer = make_video_indexer("vheavy-edge", &root);
 
         // Vanished between enqueue and drain: stat resolves nothing → inert
         // Ok, never a panic or a phantom index write.
@@ -14791,6 +14814,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             IndexerConfig {
                 debounce_quiet: std::time::Duration::from_millis(50),
                 debounce_max: std::time::Duration::from_millis(200),
+                video_frames: true,
                 video_heavy_async: true,
                 heavy: Some(queue.clone()),
                 ..IndexerConfig::default()

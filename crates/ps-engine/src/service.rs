@@ -1375,6 +1375,9 @@ mod tests {
         let mut config = make_config(WatchMode::PollWith(Duration::from_millis(20)));
         config.indexer.l2 = true;
         config.indexer.l2_clip = true;
+        // Every optional analysis lane defaults off (KI-2026-12-09-01);
+        // this test pins the config→policy bridge, so opt in explicitly.
+        config.indexer.video_frames = true;
         config.indexer.video_asr_seconds = 61;
         config.indexer.concepts = false;
         let mut service = IndexService::start_with(Arc::clone(&engine), config);

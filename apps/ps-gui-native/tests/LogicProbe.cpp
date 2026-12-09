@@ -15016,6 +15016,124 @@ namespace omni::diagnostics
             L"modeldownload.button_permille_pins_overreported_bytes");
         CheckEq(md::FormatDownloadButtonLabel(pinnedRows), L"\u4e0b\u8f7d\u4e2d 100%",
             L"modeldownload.button_label_stays_in_range_on_bad_input");
+
+        // ---- feature packs -------------------------------------------------
+        // A lane is opened by a whole set of files, so the panel must offer the set,
+        // not six unrelated download buttons the user has to assemble by hand.
+        CheckCount(md::ModelPackCount, 6u, L"modeldownload.pack_count");
+        std::set<std::wstring> packIds;
+        std::uint64_t catalogBytes = 0;
+        for (std::size_t index = 0; index < md::ModelDownloadArtifactCount; ++index) {
+            catalogBytes += md::ModelDownloadArtifacts[index].expectedBytes;
+        }
+        std::uint64_t packBytes = 0;
+        for (std::size_t index = 0; index < md::ModelPackCount; ++index) {
+            const md::ModelPack& pack = md::ModelDownloadPacks[index];
+            Check(pack.id != nullptr && pack.id[0] != L'\0'
+                    && pack.lane != nullptr && pack.lane[0] != L'\0'
+                    && pack.display != nullptr && pack.display[0] != L'\0'
+                    && pack.feature != nullptr && pack.feature[0] != L'\0',
+                L"modeldownload.pack_text_present", L"index=" + std::to_wstring(index));
+            Check(md::FindPack(pack.id) == &pack, L"modeldownload.pack_find_is_unique",
+                L"id=" + std::wstring{ pack.id });
+            packIds.insert(pack.id);
+            packBytes += md::PackExpectedBytes(pack);
+            for (std::size_t member = 0; member < pack.memberCount; ++member) {
+                Check(md::PackContains(pack, pack.members[member].id),
+                    L"modeldownload.pack_contains_member");
+            }
+        }
+        CheckCount(packIds.size(), md::ModelPackCount, L"modeldownload.pack_ids_distinct");
+        Check(md::FindPack(L"") == nullptr, L"modeldownload.pack_find_empty_missing");
+        Check(md::FindPack(L"PACK_BGE") == nullptr,
+            L"modeldownload.pack_find_is_case_sensitive");
+        Check(packBytes == catalogBytes,
+            L"modeldownload.pack_bytes_cover_catalog_without_overlap",
+            L"packs=" + std::to_wstring(packBytes) + L" catalog="
+                + std::to_wstring(catalogBytes));
+        // Every artifact belongs to exactly one pack; an artifact in two packs would be
+        // queued twice by a two-pack download and one in none would never be offered.
+        for (std::size_t index = 0; index < md::ModelDownloadArtifactCount; ++index) {
+            const std::wstring id{ md::ModelDownloadArtifacts[index].id };
+            Check(md::PackForArtifact(id) != nullptr,
+                L"modeldownload.pack_covers_every_artifact", L"id=" + id);
+            std::size_t owners = 0;
+            for (std::size_t packIndex = 0; packIndex < md::ModelPackCount; ++packIndex) {
+                if (md::PackContains(md::ModelDownloadPacks[packIndex], id)) {
+                    ++owners;
+                }
+            }
+            Check(owners == 1u, L"modeldownload.pack_artifact_has_one_owner", L"id=" + id);
+        }
+
+        const md::ModelPack* bgePack = md::FindPack(L"pack_bge");
+        Check(bgePack != nullptr, L"modeldownload.pack_bge_exists");
+        if (bgePack != nullptr) {
+            std::vector<md::ModelDownloadRow> packRows;
+            CheckCount(md::PackMissingIds(*bgePack, packRows).size(), 2u,
+                L"modeldownload.pack_missing_counts_absent_members");
+            md::ModelDownloadRow doneRow;
+            doneRow.id = L"bge_model";
+            doneRow.state = md::DownloadState::Done;
+            md::ModelDownloadRow activeRow;
+            activeRow.id = L"bge_tokenizer";
+            activeRow.state = md::DownloadState::Downloading;
+            packRows.push_back(doneRow);
+            packRows.push_back(activeRow);
+            CheckCount(md::PackMissingIds(*bgePack, packRows).size(), 0u,
+                L"modeldownload.pack_missing_skips_done_and_active");
+            const md::PackStatus partial = md::SummarisePack(*bgePack, packRows);
+            CheckCount(partial.ready, 1u, L"modeldownload.pack_status_ready");
+            Check(partial.total == 2u && partial.active && !partial.complete,
+                L"modeldownload.pack_status_active_not_complete");
+            Check(md::PackProgressPermille(*bgePack, packRows) > 0u,
+                L"modeldownload.pack_progress_counts_done_bytes");
+            Check(md::FormatPackButtonLabel(*bgePack, packRows).find(L"\u4e0b\u8f7d\u4e2d")
+                    == 0,
+                L"modeldownload.pack_button_reports_progress");
+            Check(md::FormatPackTitle(*bgePack, packRows).find(L"\u5df2\u5c31\u7eea 1/2")
+                    != std::wstring::npos,
+                L"modeldownload.pack_title_reports_ready_ratio");
+
+            packRows[1].state = md::DownloadState::Done;
+            const md::PackStatus complete = md::SummarisePack(*bgePack, packRows);
+            Check(complete.complete && complete.ready == 2u,
+                L"modeldownload.pack_status_complete");
+            CheckEq(md::FormatPackButtonLabel(*bgePack, packRows),
+                L"\u529f\u80fd\u5305\u5df2\u5c31\u7eea",
+                L"modeldownload.pack_button_complete_label");
+        }
+
+        // Batch settle: exactly one daemon restart after an observed batch lands.
+        md::DownloadBatchSnapshot snapshot;
+        snapshot.active = false;
+        snapshot.anyDone = false;
+        Check(!md::ShouldRestartAfterDownloadBatch(false, snapshot),
+            L"modeldownload.restart_requires_observed_batch");
+        snapshot.anyDone = true;
+        Check(!md::ShouldRestartAfterDownloadBatch(false, snapshot),
+            L"modeldownload.restart_without_previous_active");
+        Check(md::ShouldRestartAfterDownloadBatch(true, snapshot),
+            L"modeldownload.restart_after_settle_with_install");
+        snapshot.active = true;
+        Check(!md::ShouldRestartAfterDownloadBatch(true, snapshot),
+            L"modeldownload.restart_waits_for_settle");
+        snapshot.active = false;
+        snapshot.anyDone = false;
+        Check(!md::ShouldRestartAfterDownloadBatch(true, snapshot),
+            L"modeldownload.restart_needs_one_installed_file");
+        std::vector<md::ModelDownloadRow> settleRows;
+        md::ModelDownloadRow settleQueued;
+        settleQueued.id = L"sherpa";
+        settleQueued.state = md::DownloadState::Queued;
+        md::ModelDownloadRow settleFailed;
+        settleFailed.id = L"dolphin_model";
+        settleFailed.state = md::DownloadState::Failed;
+        settleRows.push_back(settleQueued);
+        settleRows.push_back(settleFailed);
+        const md::DownloadBatchSnapshot live = md::SnapshotDownloadBatch(settleRows);
+        Check(live.active && live.anyFailed && !live.anyDone,
+            L"modeldownload.batch_snapshot_reads_every_state");
     }
     void RunModelLaneSummary()
     {

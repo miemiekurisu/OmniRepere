@@ -4037,25 +4037,18 @@ pub const MAX_VIDEO_ASR_SECONDS: u64 = ps_media::track::TRACK_MAX_SECONDS_CEILIN
 /// resource-heavy ones, video frames/ASR govern media extraction, and the
 /// concept lane controls concept-store writes. Only `video_asr_seconds`
 /// carries a value; 0 means "no ASR" and the rest are booleans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// KI-2026-12-09-01: the derived default is "everything off" (false, false,
+/// false, 0, false).  A fresh install indexes light evidence only; every
+/// opt-in lane stays off until the operator switches it on in Settings, so
+/// first run never spends CPU/RAM on heavy work the user did not ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AnalysisLanes {
     pub l2: bool,
     pub l2_clip: bool,
     pub video_frames: bool,
     pub video_asr_seconds: u64,
     pub concepts: bool,
-}
-
-impl Default for AnalysisLanes {
-    fn default() -> Self {
-        Self {
-            l2: false,
-            l2_clip: false,
-            video_frames: true,
-            video_asr_seconds: ps_media::track::TRACK_MAX_SECONDS_DEFAULT,
-            concepts: true,
-        }
-    }
 }
 
 impl AnalysisLanes {
@@ -4833,7 +4826,11 @@ impl Engine {
         } else if !artifacts_present {
             Some("重型模型工件缺失")
         } else if !worker_present {
-            Some("后台服务未启用")
+            // Artifacts are on disk but this process opened its planes before
+            // they arrived, so the worker never spawned.  Name the real state:
+            // a restart adopts them (the GUI restarts automatically after a
+            // download batch finishes).
+            Some("后台分析线程未启动（重启服务后生效）")
         } else {
             None
         }
@@ -5210,9 +5207,12 @@ impl Engine {
             include_hidden: AtomicBool::new(false),
             l2: l2_gate,
             l2_clip: l2_clip_gate,
-            video_frames: AtomicBool::new(true),
-            video_asr_seconds: AtomicU64::new(ps_media::track::TRACK_MAX_SECONDS_DEFAULT),
-            concept_lane: AtomicBool::new(true),
+            // KI-2026-12-09-01: the read-only mirror reports the same all-off
+            // default as an ingest engine.  A fresh install must not advertise
+            // heavy lanes it never opened.
+            video_frames: AtomicBool::new(false),
+            video_asr_seconds: AtomicU64::new(0),
+            concept_lane: AtomicBool::new(false),
             // Read-only plane: it never runs indexing, so it does not need
             // to load the persisted prompt.
             caption_prompt: default_caption_prompt(),
@@ -17711,7 +17711,7 @@ mod tests {
         );
         assert_eq!(
             Engine::heavy_lane_block_reason(false, true, true, true),
-            Some("后台服务未启用")
+            Some("后台分析线程未启动（重启服务后生效）")
         );
         assert_eq!(
             Engine::heavy_lane_block_reason(true, true, true, true),

@@ -286,9 +286,13 @@ impl Default for IndexConfig {
             reconcile_cadence_secs: 3_600,
             l2: false,
             l2_clip: false,
-            video_frames: true,
-            video_asr_seconds: 600,
-            concepts: true,
+            // KI-2026-12-09-01: optional analysis lanes are opt-in.  The
+            // seed below only fills keys the user never saved, so a fresh
+            // install must not start video keyframes, ASR, or the concept
+            // ledger on its own.
+            video_frames: false,
+            video_asr_seconds: 0,
+            concepts: false,
             idle_only: false,
             idle_probe_interval_secs: DEFAULT_IDLE_PROBE_INTERVAL_SECS,
             priority: DEFAULT_INDEX_PRIORITY,
@@ -738,8 +742,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_video_frames_flag_defaults_on_and_off() {
-        assert!(defaults().index.video_frames, "video frames default on");
+    fn parse_video_frames_flag_defaults_off_and_on() {
+        assert!(!defaults().index.video_frames, "video frames default off");
         let cfg = Config::parse("[index]\nvideo_frames = false\n").unwrap();
         assert!(!cfg.index.video_frames);
         let cfg = Config::parse("[index]\nvideo_frames = true\n").unwrap();
@@ -747,8 +751,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_concepts_flag_defaults_on_and_off() {
-        assert!(defaults().index.concepts, "concept store default on");
+    fn parse_concepts_flag_defaults_off_and_on() {
+        assert!(!defaults().index.concepts, "concept store default off");
         let cfg = Config::parse("[index]\nconcepts = false\n").unwrap();
         assert!(!cfg.index.concepts);
         let cfg = Config::parse("[index]\nconcepts = true\n").unwrap();
@@ -757,7 +761,7 @@ mod tests {
 
     #[test]
     fn parse_video_asr_seconds_defaults_caps_and_off() {
-        assert_eq!(defaults().index.video_asr_seconds, 600);
+        assert_eq!(defaults().index.video_asr_seconds, 0);
         let cfg = Config::parse("[index]\nvideo_asr_seconds = 30\n").unwrap();
         assert_eq!(cfg.index.video_asr_seconds, 30);
         let cfg = Config::parse("[index]\nvideo_asr_seconds = 0\n").unwrap();
