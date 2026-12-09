@@ -771,6 +771,11 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     pub(crate) config: IndexerConfig,
     pending: Mutex<Pending>,
     reconcile_requested: AtomicBool,
+    /// One-shot exclude-policy sweep. Set when a saved rule must be applied
+    /// to rows that were already indexed; unlike the census-gated reconcile,
+    /// this proof comes from the live rule itself, so it removes rows even
+    /// when a later scan is truncated, denied, or parked offline.
+    excluded_purge_pending: AtomicBool,
     indexed_files: AtomicU64,
     /// Honest scan denominator for this root: `files_visited + files_skipped`
     /// from the most recent complete census. Zero when the census was
@@ -997,6 +1002,16 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let debounce_quiet = config
             .debounce_quiet
             .clamp(MIN_DEBOUNCE_QUIET, MAX_DEBOUNCE_QUIET);
+        // A launch that already holds user rules runs one sweep on the first
+        // maintenance tick: rows can survive a crash between the durable
+        // policy write and the in-memory purge. Costs one identity-plane scan
+        // per launch, bounded by DIFF_CHUNK_ROWS and far cheaper than the
+        // tree walk the startup reconcile already performs.
+        let excluded_purge_pending = !config
+            .exclusions
+            .read()
+            .map(|live| live.rules().is_empty())
+            .unwrap_or(false);
         Self {
             root_id,
             root_path,
@@ -1061,6 +1076,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             },
             pending: Mutex::new(Pending::default()),
             reconcile_requested: AtomicBool::new(false),
+            excluded_purge_pending: AtomicBool::new(excluded_purge_pending),
             indexed_files: AtomicU64::new(0),
             expected_files: AtomicU64::new(0),
             census_published: AtomicBool::new(false),
@@ -1376,6 +1392,110 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// Marks a full reconciliation for the next maintenance pass.
     pub fn mark_needs_reconcile(&self) {
         self.reconcile_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Arms the deterministic exclude sweep. The engine calls this whenever
+    /// the saved user rule list changes, so the removal does not depend on a
+    /// later census being complete (KI-2026-12-10-01).
+    pub fn mark_excluded_purge(&self) {
+        self.excluded_purge_pending.store(true, Ordering::SeqCst);
+    }
+
+    /// Removes every indexed row whose identity path is covered by the live
+    /// exclude policy.
+    ///
+    /// Reconcile can only tombstone unvisited rows when its scan is complete:
+    /// a truncated cap, one permission-denied subtree, or an offline source
+    /// makes "not scanned" unprovable. A user exclude rule is a different
+    /// kind of proof - the path is excluded by definition - so saving a rule
+    /// must delete already-indexed files even when no clean census is
+    /// available. Identity rows carry the OS path projection, which lets this
+    /// sweep test the rule without walking the excluded tree or touching the
+    /// filesystem.
+    ///
+    /// Bounded: identity rows stream in `DIFF_CHUNK_ROWS` batches and removals
+    /// apply in `ingest_chunk_ops` chunks through `apply_removes`.
+    pub fn purge_excluded(&self) -> Result<u64, String> {
+        let exclusions = self
+            .exclusions
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if exclusions.rules().is_empty() {
+            return Ok(0);
+        }
+        // Iterate the authoritative per-root file rows, not the identity
+        // plane: a quick scan registers file rows before the identity plane
+        // is filled, and those rows still sit in the object index.
+        let mut scan = ChunkedScan::new(self.state.as_ref(), self.root_id, DIFF_CHUNK_ROWS)
+            .map_err(|e| format!("engine state: {e}"))?;
+        let mut removed = 0u64;
+        let mut removes: Vec<PlanRemove> = Vec::new();
+        while let Some((object_id, record)) =
+            scan.next_row().map_err(|e| format!("engine state: {e}"))?
+        {
+            if self.maintenance_cancelled() {
+                return Err(CANCELLED_PASS.to_string());
+            }
+            let path = self.row_path(object_id)?;
+            let Some(path) = path else {
+                continue;
+            };
+            if !exclusions.is_excluded(&path) {
+                continue;
+            }
+            removes.push(PlanRemove {
+                object_id,
+                seg_count: record.seg_count,
+            });
+            if removes.len() >= DIFF_CHUNK_ROWS {
+                self.apply_removes(&removes, true)?;
+                removed = removed.saturating_add(u64::try_from(removes.len()).unwrap_or(u64::MAX));
+                removes.clear();
+            }
+        }
+        if !removes.is_empty() {
+            self.apply_removes(&removes, true)?;
+            removed = removed.saturating_add(u64::try_from(removes.len()).unwrap_or(u64::MAX));
+        }
+        if removed > 0 {
+            let current = self.indexed_files.load(Ordering::Relaxed);
+            self.indexed_files
+                .store(current.saturating_sub(removed), Ordering::Relaxed);
+            tracing::info!(
+                root = self.root_id,
+                removed,
+                "exclude purge removed newly excluded rows"
+            );
+        }
+        Ok(removed)
+    }
+
+    /// Path projection for one tracked object. Identity rows are the normal
+    /// source; quick-scan/legacy rows may predate them, so the object doc's
+    /// stored Path field is the fallback. Returns None only when neither
+    /// plane knows the object (nothing to match against).
+    fn row_path(&self, object_id: u64) -> Result<Option<PathBuf>, String> {
+        match crate::identity::identity_get(self.state.as_ref(), self.root_id, object_id) {
+            Ok(Some(identity)) => Ok(Some(
+                crate::identity::identity_path(&identity).to_path_buf(),
+            )),
+            Ok(None) => match self.object_backend.get(ObjectId(object_id)) {
+                Ok(Some(doc)) => Ok(doc
+                    .fields
+                    .get(&LexicalField::Path)
+                    .map(|path| PathBuf::from(path.as_str()))),
+                Ok(None) => Ok(None),
+                Err(e) => Err(format!("object index: {e}")),
+            },
+            Err(e) => Err(format!("engine state: {e}")),
+        }
+    }
+
+    /// Test-only visibility for the engine-arm assertion.
+    #[cfg(test)]
+    pub(crate) fn excluded_purge_armed(&self) -> bool {
+        self.excluded_purge_pending.load(Ordering::SeqCst)
     }
 
     /// Announces that this root is going away. Any in-flight maintenance pass
@@ -1928,9 +2048,25 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if self.maintenance_cancelled() {
             return Err(CANCELLED_PASS.to_string());
         }
+        // Run the deterministic exclude sweep first. Reconcile below might be
+        // incomplete (truncated cap / denied subtree / offline source) and
+        // skip removals entirely; the saved rule must still delete rows.
+        let purged = if self.excluded_purge_pending.swap(false, Ordering::SeqCst) {
+            match self.purge_excluded() {
+                Ok(removed) => removed,
+                Err(e) => {
+                    self.excluded_purge_pending.store(true, Ordering::SeqCst);
+                    return Err(e);
+                }
+            }
+        } else {
+            0
+        };
         if self.needs_reconcile() {
             let report = self.reconcile()?;
-            return Ok(report.upserted + report.deleted);
+            return Ok(purged
+                .saturating_add(report.upserted)
+                .saturating_add(report.deleted));
         }
         let now = std::time::Instant::now();
         let drained: Vec<(PathBuf, PendingKind)> = {
@@ -1956,7 +2092,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 .collect()
         };
         if drained.is_empty() {
-            return Ok(0);
+            return Ok(purged);
         }
         let mut upserts: Vec<PlanUpsert> = Vec::new();
         let mut removes: Vec<PlanRemove> = Vec::new();
@@ -1994,7 +2130,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if expected_now < indexed_new {
             self.expected_files.store(indexed_new, Ordering::Relaxed);
         }
-        Ok(upsert_count + remove_count)
+        Ok(purged
+            .saturating_add(upsert_count)
+            .saturating_add(remove_count))
     }
 
     /// Backfills the v2 head/tail sample for oversized rows written by an
@@ -2295,8 +2433,33 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         upserts: &mut Vec<PlanUpsert>,
         removes: &mut Vec<PlanRemove>,
     ) -> Result<(), String> {
+        // The exclude policy is a hard rule at the apply boundary, not only at
+        // the scan/watcher edge. A Touch queued before the rule was saved must
+        // never resurrect a row that the purge already deleted, otherwise a
+        // truncated or offline census could strand the file indefinitely
+        // (KI-2026-12-10-01). Clone the policy so no lock is held per row.
+        let exclusions = self
+            .exclusions
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
         for (path, kind) in drained {
             let object_id = path_object_id(&path);
+            if kind == PendingKind::Touch && exclusions.is_excluded(&path) {
+                // Discard the queued upsert; if a row survives from before the
+                // rule took effect, remove it so the excluded path leaves the
+                // index instead of being re-inserted.
+                let old = self
+                    .state_record(object_id)
+                    .map_err(|e| format!("engine state: {e}"))?;
+                if let Some(old) = old {
+                    removes.push(PlanRemove {
+                        object_id,
+                        seg_count: old.seg_count,
+                    });
+                }
+                continue;
+            }
             match kind {
                 PendingKind::Gone => {
                     let old = self
@@ -8027,6 +8190,95 @@ mod tests {
         assert_eq!(indexer.indexed_files(), 2);
         assert_eq!(state_file_count(&indexer), 2);
         assert_eq!(object_query(&indexer, "secret", 10).len(), 1);
+    });
+
+    timed_test!(exclude_purge_removes_rows_without_a_complete_census, 30, {
+        let root = tmp_dir("exclude-purge", "root");
+        let excluded = root.join("skip");
+        std::fs::create_dir_all(&excluded).unwrap();
+        std::fs::create_dir_all(root.join("skip2")).unwrap();
+        write_file(&excluded, "secret.txt", "secret excluded text");
+        write_file(&root.join("skip2"), "kept.txt", "kept sibling text");
+        write_file(&root, "visible.txt", "visible text");
+        let indexer = make_indexer("exclude-purge", &root);
+
+        indexer.reconcile().expect("baseline reconcile succeeds");
+        assert_eq!(indexer.indexed_files(), 3);
+        assert_eq!(object_query(&indexer, "secret", 10).len(), 1);
+
+        *indexer.exclusions.write().expect("exclude policy lock") = Arc::new(Exclusions::new(
+            [excluded.display().to_string()],
+            cfg!(windows),
+        ));
+        // Deliberately no mark_needs_reconcile: the saved rule alone must be
+        // enough to delete rows, so a truncated or denied census cannot strand
+        // excluded files in the search results.
+        indexer.mark_excluded_purge();
+        indexer.process_pending().expect("purge pass succeeds");
+
+        assert_eq!(indexer.indexed_files(), 2);
+        assert_eq!(state_file_count(&indexer), 2);
+        assert!(object_query(&indexer, "secret", 10).is_empty());
+        assert_eq!(
+            object_query(&indexer, "kept", 10).len(),
+            1,
+            "a sibling sharing the rule prefix must survive the purge"
+        );
+        assert_eq!(object_query(&indexer, "visible", 10).len(), 1);
+        assert!(!indexer.excluded_purge_armed());
+
+        // Removing the rule re-indexes the subtree on the next complete scan.
+        *indexer.exclusions.write().expect("exclude policy lock") = Arc::new(Exclusions::default());
+        indexer.mark_needs_reconcile();
+        indexer.reconcile().expect("restore reconcile succeeds");
+        assert_eq!(indexer.indexed_files(), 3);
+        assert_eq!(object_query(&indexer, "secret", 10).len(), 1);
+    });
+
+    timed_test!(exclude_purge_without_rules_is_a_noop, 30, {
+        let root = tmp_dir("exclude-purge-empty", "root");
+        write_file(&root, "a.txt", "alpha");
+        let indexer = make_indexer("exclude-purge-empty", &root);
+        indexer.reconcile().expect("baseline");
+        assert_eq!(indexer.purge_excluded().expect("no rules"), 0);
+        assert_eq!(indexer.indexed_files(), 1);
+    });
+
+    timed_test!(exclude_purge_drops_a_stale_pending_touch, 30, {
+        let root = tmp_dir("exclude-purge-stale", "root");
+        let excluded = root.join("skip");
+        std::fs::create_dir_all(&excluded).unwrap();
+        write_file(&excluded, "secret.txt", "secret excluded text");
+        write_file(&root, "visible.txt", "visible text");
+        let indexer = make_indexer("exclude-purge-stale", &root);
+        indexer.reconcile().expect("baseline reconcile");
+        assert_eq!(indexer.indexed_files(), 2);
+        assert_eq!(object_query(&indexer, "secret", 10).len(), 1);
+
+        // A watcher Touch queued before the rule was saved. The purge deletes
+        // the state row first, so without the hard-rule filter the drain would
+        // see old=None and re-insert the excluded file.
+        let secret = excluded.join("secret.txt");
+        indexer.enqueue(&[(secret, PendingKind::Touch)]);
+        wait_quiet();
+
+        *indexer.exclusions.write().expect("exclude policy lock") = Arc::new(Exclusions::new(
+            [excluded.display().to_string()],
+            cfg!(windows),
+        ));
+        indexer.mark_excluded_purge();
+        indexer.process_pending().expect("purge + drain pass");
+        assert!(
+            indexer.drain_pending_for_test().is_empty(),
+            "the stale touch must be consumed, not retried forever"
+        );
+
+        assert!(
+            object_query(&indexer, "secret", 10).is_empty(),
+            "an excluded path must not be resurrected by a queued touch"
+        );
+        assert_eq!(indexer.indexed_files(), 1);
+        assert_eq!(object_query(&indexer, "visible", 10).len(), 1);
     });
 
     fn assert_fresh_indexer_accessors(indexer: &Indexer<ObjBackend, ContentBackend>, root: &Path) {

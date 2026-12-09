@@ -15346,7 +15346,12 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(registry
             .values()
-            .map(|runtime| runtime.indexer.mark_needs_reconcile())
+            .map(|runtime| {
+                runtime.indexer.mark_needs_reconcile();
+                // Census-gated reconcile may never be able to tombstone on a
+                // denied/truncated root; the deterministic sweep always can.
+                runtime.indexer.mark_excluded_purge();
+            })
             .count())
     }
 
@@ -28820,6 +28825,76 @@ mod tests {
             "the status surface reports the canonical rule the matcher applies"
         );
     }
+
+    timed_test!(
+        saving_exclude_dirs_purges_a_live_root_without_a_census,
+        60,
+        {
+            let engine = Arc::new(make_engine("exclude-arm-purge"));
+            let corpus = tmp_dir("ps-engine", "exclude-arm-purge-corpus");
+            let excluded = corpus.join("skip");
+            std::fs::create_dir_all(&excluded).expect("exclude dir");
+            std::fs::write(excluded.join("alpha.txt"), b"alpha body").expect("excluded file");
+            std::fs::write(corpus.join("keep.txt"), b"keep body").expect("kept file");
+
+            let scan = engine.handle(Request::ScanRoot {
+                root: corpus.to_string_lossy().into_owned(),
+            });
+            assert!(matches!(scan, Response::ScanDone { .. }), "{scan:?}");
+
+            let _service = service::IndexService::start(Arc::clone(&engine));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+            let indexer = loop {
+                if let Some((_, indexer)) = engine
+                    .runtime_snapshot()
+                    .expect("snapshot")
+                    .into_iter()
+                    .next()
+                {
+                    break indexer;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "root indexer never registered"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+
+            let changed = engine
+                .set_exclusions(&[excluded.to_string_lossy().into_owned()])
+                .expect("rule persists");
+            assert_eq!(changed, 1, "the live root is armed exactly once");
+
+            // Drive the pass the maintenance tick owns. No reconcile census runs
+            // here, and the quick scan's rows carry no identity plane yet, so this
+            // proves both the arm and the object-doc path fallback.
+            loop {
+                if let Some(_gate) = indexer.try_maintenance_gate() {
+                    indexer.process_pending().expect("purge pass");
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "maintenance gate never became available"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+
+            let hits = expect_hits(engine.handle(Request::Search {
+                query: "alpha".into(),
+                top_k: 10,
+            }));
+            assert!(
+                hits.is_empty(),
+                "an excluded file must not stay searchable: {hits:?}"
+            );
+            let kept = expect_hits(engine.handle(Request::Search {
+                query: "keep".into(),
+                top_k: 10,
+            }));
+            assert_eq!(kept.len(), 1, "the sibling file must survive: {kept:?}");
+        }
+    );
 
     #[test]
     fn client_named_reads_refuse_a_cloud_sync_path_before_opening_it() {
