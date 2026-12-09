@@ -327,16 +327,16 @@ endpoint_name = "personal-searchd.sock"
 data_dir = "data"
 
 [index]
-# VLM caption (l2) stays off by default: it is the heavy generative lane and a
-# fresh install must not spend CPU on background captions before the user asks.
-# CLIP image vectors (l2_clip) are on: they are what make "find the dog in my
-# photos" work at all, and they are a bounded per-image encode, not a generative
-# job.  Both remain user-switchable in Settings > Advanced analysis.
+# Every heavy analysis lane is opt-in: a fresh install must not spend CPU on
+# captions, CLIP image vectors, video frames/ASR, or concept detection before
+# the user asks for them.  The installer still ships Q4 defaults, and each lane
+# is switched on from Settings > Advanced analysis (with its model dependency
+# checked and downloaded as one package).
 l2 = false
-l2_clip = true
-video_frames = true
-video_asr_seconds = 600
-concepts = true
+l2_clip = false
+video_frames = false
+video_asr_seconds = 0
+concepts = false
 watch = "journal"
 poll_interval_secs = 300
 

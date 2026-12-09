@@ -352,9 +352,9 @@ data_dir = "$($dataDir -replace '\\', '/')"
 [index]
 $(if ($AdvancedAnalysis) { 'l2 = true' } else { 'l2 = false' })
 $(if ($AdvancedAnalysis) { 'l2_clip = true' } else { 'l2_clip = false' })
-video_frames = true
-video_asr_seconds = 600
-concepts = true
+$(if ($AdvancedAnalysis) { 'video_frames = true' } else { 'video_frames = false' })
+$(if ($AdvancedAnalysis) { 'video_asr_seconds = 600' } else { 'video_asr_seconds = 0' })
+$(if ($AdvancedAnalysis) { 'concepts = true' } else { 'concepts = false' })
 watch = "$Watch"
 poll_interval_secs = 300
 
