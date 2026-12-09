@@ -356,7 +356,7 @@ function New-Manifest {
         [Parameter(Mandatory)][string]$ManifestPath,
         [Parameter(Mandatory)][string]$Variant
     )
-    $files = Get-ChildItem -LiteralPath $RootDir -Recurse -File -Force | Sort-Object FullName
+    $files = @(Get-ChildItem -LiteralPath $RootDir -Recurse -File -Force | Sort-Object FullName)
     $totalBytes = ($files | Measure-Object -Sum Length).Sum
     if ($null -eq $totalBytes) {
         $totalBytes = 0
@@ -803,12 +803,23 @@ else {
         $modelsName = "OmniRepere-$Version-models"
         $modelsRoot = Join-Path $OutRoot $modelsName
         $modelsDir = New-ModelsTree -PackageRoot $modelsRoot
-        Emit-PackageResult -Variant 'models' -PackageName $modelsName -RootDir $modelsDir -RepoRootDir $modelsDir -ContentsAtRoot $true
-        # The pack duplicates the shared model store on disk.  Once the archive
-        # and manifest exist the unpacked copy is disposable, so a repeat
-        # packaging run does not accumulate another 1.3 GB under _tmp.
-        [System.IO.Directory]::Delete($modelsDir, $true)
-        $results[-1]['root_dir_removed'] = $true
+        # The beta application pack intentionally ships no weights; a staging
+        # tree with an empty models/ store must still package the application
+        # archive instead of failing on an empty manifest.
+        $modelFiles = @(Get-ChildItem -LiteralPath $modelsDir -Recurse -File -Force |
+            Where-Object { $_.Name -ne 'MODELS-README.txt' })
+        if ($modelFiles.Count -eq 0) {
+            Write-Host 'models pack skipped: no model files staged (application-only build)'
+            [System.IO.Directory]::Delete($modelsDir, $true)
+        }
+        else {
+            Emit-PackageResult -Variant 'models' -PackageName $modelsName -RootDir $modelsDir -RepoRootDir $modelsDir -ContentsAtRoot $true
+            # The pack duplicates the shared model store on disk.  Once the archive
+            # and manifest exist the unpacked copy is disposable, so a repeat
+            # packaging run does not accumulate another 1.3 GB under _tmp.
+            [System.IO.Directory]::Delete($modelsDir, $true)
+            $results[-1]['root_dir_removed'] = $true
+        }
     }
 }
 

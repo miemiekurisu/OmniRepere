@@ -2,9 +2,9 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格，版本号遵循 SemVer。
 
-## [1.1.0-beta] - 2026-11-18
+## [1.1.0-beta] - 2026-12-09
 
-首个公开 beta。Windows x64，交付提供单 zip 整包与应用包 + 模型包两种形态：整包约 1166 MiB（1.22 GB），应用包约 115.8 MiB（121 MB），模型包约 1050 MiB（1.10 GB）。
+首个公开 beta（UAT 构建）。Windows x64，交付应用包 `OmniRepere-1.1.0-beta-win64.zip`（约 117 MiB）；模型不含在应用包内，由「设置 → 模型与推理」下载，也可另行提供离线模型包。
 
 ### 新增
 
@@ -19,8 +19,8 @@
 - 设置页“模型”tab：Hugging Face 镜像端点、按能力下载、断点续传与 SHA-256 校验。
 - 轻/重索引分阶段进度展示；诊断信息折叠面板。
 - 高级设置：分析开关、提示词配置、“只在空闲时索引”。
-- 交付拆包：默认产出 OmniRepere-<ver>-win64.zip（应用，无 models/）与 OmniRepere-<ver>-models-win64.zip（模型，解压到 exe 同目录即得 models/），各带逐文件 SHA-256 manifest；模型更新不再强制重下二进制，二进制更新不再重下 1 GB 权重。
-- 单 zip 整包：应用、`runtime/`、`config.toml` 与精选模型（16 个文件）一次解压即用，无需安装器或额外配置。
+- 交付拆包：应用包 OmniRepere-<ver>-win64.zip 不含 models/，模型通过应用内下载或离线模型包补齐；各归档带逐文件 SHA-256 manifest。
+- 模型下载页内置 ModelScope / Hugging Face 基础地址，可自定义镜像 URL，单模型下载按钮显示进度。
 
 ### 修复
 
@@ -32,6 +32,9 @@
 - 自包含运行：随包分发 MSVC C/C++ 运行库（VC++ 2015-2022 x64，Microsoft 可分发代码并附声明），干净 Windows 无需预装即可启动。
 - 模型包只含零售权重：剔除退役 bge-small-zh-v1.5、测试夹具（test_wavs、sample1.jpg）与 bench 用 llama.cpp CLI，整包不再夹带非零售载荷。
 - 未启用（按配置关闭）的模型车道被显示为「工件缺失」，现区分「未启用 / 未就绪」（wire minor 38）。
+- 文本语义检索切换为 multilingual-e5-small（100 语言，384 维；切换需重建文本向量索引）。
+- 重复/相似文件合并为单一列表：相同优先、相似加标记；单击展开、右侧三角收起；“点击加载更多”展开剩余条目。
+- 视频关键帧改为头部 4 帧 + 正中 4 帧双窗口采样（最多 8 帧）；旧索引中的视频需重索引后生效。
 
 ### 已知问题
 
