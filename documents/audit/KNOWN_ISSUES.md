@@ -116,7 +116,7 @@
 | KI-2026-11-26-01 | 查询侧 CLIP 文本塔契约断裂：staging `text_tower.onnx` 输出 `last_hidden_state`，代码读取 `text_embeds` → 每次查询 panic 且固定撞 2 s deadline | P0 | 已修复（2026-11-26，提交 `434ad8e`：支持 `last_hidden_state` + 外置 `text_dense`，缺失输出返回 `ClipError::MissingOutput` 不 panic） |
 | KI-2026-11-30-01 | analysis-lane 持久化策略优先于 config seed：既有 data 目录上改 config 的 l2=false 不生效 | P2 | 已记录（待产品决策） |
 | KI-2026-11-30-02 | queryd 空闲常驻约 512–532 MiB：一次性装载后部分归还、无上行斜率（观察项） | P3 | 已记录（观察） |
-| KI-2026-12-01-01 | 视频抽帧注释声称 uniformly-sampled，实际取解码顺序前 8 个关键帧；长 GOP/片头黑场只覆盖开头 | P2 | 注释已修复（2026-12-06，模块文档改为"解码序前 N 个关键帧"并指向本条）；分段均匀采样按既定计划延后，列入 Known Limitations |
+| KI-2026-12-01-01 | 视频抽帧注释声称 uniformly-sampled，实际取解码顺序前 8 个关键帧；长 GOP/片头黑场只覆盖开头 | P2 | 已部分修复（2026-12-09：头部 4 帧 + 正中 4 帧双窗口采样，帧数仍 ≤8、无 schema 变更；完整按 PTS 均匀采样仍延后）。旧索引需重索引/重扫视频才生效 |
 | KI-2026-12-01-02 | 视频相似判定复用文本 SIMHASH_HAMMING_MAX=6，未按视频标定；无序 best-pair 对黑场/片头易假阳性 | P2 | 已记录（待修） |
 | KI-2026-12-02-01 | 干净 Windows 无 VC++ 2015-2022 运行库时，制品 exe（含 llama.dll）无法启动 | P1 | 已修复（2026-12-02，随包分发 MSVC CRT） |
 
@@ -6315,12 +6315,28 @@ warn: image vector plane deadline: timeout: lexical query exceeded 2000ms deadli
 
 ---
 
-## KI-2026-12-01-01 — 视频抽帧注释声称均匀采样，实际按解码顺序取前 8 个关键帧（P2，注释已修复，采样延后）
+## KI-2026-12-01-01 — 视频抽帧注释声称均匀采样，实际按解码顺序取前 8 个关键帧（P2，双窗口已实现，完整均匀采样延后）
 
 **发现**：2026-12-01，回答「视频关键帧抽取细节」时核对代码。
 
 **2026-12-06 更新**：模块注释已改为诚实描述（"first N keyframes in decode order"，并显式指向本条）；
 抽帧行为未改，分段均匀采样仍按既定计划延后，发布说明以 Known Limitations 披露。
+
+**2026-12-09 更新（双窗口采样）**：用户实测反馈"相似视频只有前后一段判定有问题，缺少中段对比"。
+已实现头部 + 正中双窗口，并接入视频身份 pHash 与 VLM 描述两条 lane：
+
+1. `ps_media::frames::keyframes_at(video, n, Some(start_ms))` 用 pre-input `-ss` 定位窗口；
+   正中窗口**不**使用 `-skip_frame nokey`，否则单关键帧的粗 GOP 视频会返回空窗口。
+2. 头部窗口固定 `VIDEO_FRAME_HEAD=4`，正中窗口 `VIDEO_FRAME_MID=4`，合并去重后硬上限
+   `VIDEO_FRAMES_MAX=8`（`merge_mid_window`，字节级去重并重编号）。
+3. 正中偏移 = `duration_ms / 2`，时长 < `VIDEO_MID_MIN_DURATION_MS=2000` 的短视频跳过，
+   避免仅重复头部帧；探测失败/无时长/无 ffprobe 后端时静默降级为头部样本。
+4. 接线：非延迟 light pass 在头部 bundle 后追加；延迟 heavy pass 由 `video_heavy_rescan`
+   追加（light pass 抽取成本不变）；fallback 采样已含正中窗口，不会二次 seek。
+5. 未改 tail 存储格式（`VIDEO_PHASHES_MAX=8` 不变），不需要迁移/重索引结构；
+   但既有索引中的视频 pHash 是旧头部样本，需重索引或触发 heavy 重扫才体现中段证据。
+
+完整 PTS 均匀采样（多窗口 / 时间轴对齐）仍按既定计划延后，列入 Known Limitations。
 
 **现象**：`crates/ps-media/src/frames.rs:2` 的模块注释写 `uniformly-sampled keyframes`，但 `crates/ps-media/src/pipeline.rs:283` 实际传入 ffmpeg `-skip_frame nokey -frames:v 8`，即按解码顺序取前 8 个关键帧，并非按时间轴均匀采样。`FrameJpeg.index` 也明确为 decode order, not pts（`frames.rs:32-33`）。
 

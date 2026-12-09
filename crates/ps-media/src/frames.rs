@@ -4,10 +4,15 @@
 //! the `image2pipe` stream by JPEG markers mid-read, and hand decoded RGB
 //! frames to the photo pipeline callers.
 //!
-//! Sampling is the first N keyframes in decode order, not a uniform sweep
-//! over the timeline: a long GOP or a long black/logo lead-in only covers
-//! the opening of the clip. Segment-wise uniform sampling is a tracked
-//! limitation (`KI-2026-12-01-01`) rather than a property of this lane.
+//! The head sample is the first N keyframes in decode order, not a uniform
+//! sweep: a long GOP or a long black/logo lead-in only covers the opening
+//! of the clip. Video identity pairs that head sample with a second,
+//! bounded MID-CLIP window (`keyframes_at`): a pre-input seek to the middle
+//! of the clip, decoding ordinary frames from the GOP that contains the
+//! offset. The mid pass deliberately does NOT use `-skip_frame nokey` —
+//! coarse-GOP clips would otherwise hand back an empty window. Full
+//! segment-wise uniform sampling remains a tracked limitation
+//! (`KI-2026-12-01-01`).
 //!
 //! Bounds everywhere: frame count, per-frame bytes, total stream bytes,
 //! wall clock — the child is killed the moment any bound trips. Absent
@@ -20,6 +25,17 @@ use std::time::{Duration, Instant};
 
 /// Output frames per keyed video (doc §72 v1 cap).
 pub const VIDEO_FRAMES_MAX: usize = 8;
+
+/// Frames taken from the opening window (decode order from the head).
+pub const VIDEO_FRAME_HEAD: usize = 4;
+
+/// Frames taken from the mid-clip window (one bounded seek pass).
+pub const VIDEO_FRAME_MID: usize = 4;
+
+/// Clips shorter than this skip the mid window: a seek near the head would
+/// just re-sample frames the head window already covered, burning a pass
+/// for no new evidence.
+pub const VIDEO_MID_MIN_DURATION_MS: u64 = 2_000;
 
 /// Stream cap across the whole extraction; tripping kills the child.
 pub const FRAMES_OUTPUT_CAP: usize = 4 * 1024 * 1024;
@@ -116,14 +132,40 @@ impl FfmpegFrames {
 
     /// Streams `max_frames` bounded-size JPEGs sampled from keyframes.
     pub fn keyframes(&self, video: &Path, max_frames: usize) -> Result<Vec<FrameJpeg>, FrameError> {
+        self.keyframes_at(video, max_frames, None)
+    }
+
+    /// Same bounded frame stream, optionally starting at `start_ms`.
+    ///
+    /// The seek is a *pre-input* `-ss` (the ffmpeg pattern for container
+    /// seeking): it seeks to the nearest keyframe before the offset and
+    /// discards up to it, so the output starts at the GOP containing the
+    /// offset. A seek pass does NOT set `-skip_frame nokey`: on a coarse-GOP
+    /// clip (one keyframe at the head) that filter would return no frames at
+    /// all, silently emptying the mid window. The millisecond offset is
+    /// rendered as `sec.mmm` with integer arithmetic so no float rounding
+    /// can shift the window.
+    pub fn keyframes_at(
+        &self,
+        video: &Path,
+        max_frames: usize,
+        start_ms: Option<u64>,
+    ) -> Result<Vec<FrameJpeg>, FrameError> {
         let max_frames = max_frames.clamp(1, VIDEO_FRAMES_MAX);
         let video = crate::subtitle::lexically_normalized(video);
         let deadline = Instant::now() + self.wall;
         let mut cmd = Command::new(&self.binary);
-        // `-skip_frame nokey` is a DECODER option: it must precede
-        // `-i` (ffmpeg 8 rejects it on the output side outright;
-        // older versions only applied it there by leniency).
-        cmd.args(["-v", "error", "-skip_frame", "nokey", "-i"])
+        cmd.args(["-v", "error"]);
+        if let Some(start_ms) = start_ms {
+            cmd.arg("-ss").arg(seek_arg(start_ms));
+        } else {
+            // Head window: keyframes are the cheap, representative sample.
+            // `-skip_frame nokey` is a DECODER option, so it must precede
+            // `-i` (ffmpeg 8 rejects it on the output side outright; older
+            // versions only applied it there by leniency).
+            cmd.args(["-skip_frame", "nokey"]);
+        }
+        cmd.arg("-i")
             .arg(&video)
             .args([
                 "-map",
@@ -196,28 +238,60 @@ impl FfmpegFrames {
                 }
             }
         }
-        if tripped.is_none() {
-            // Normal exits: cap-trip (child still running) and EOF. The
-            // child's exit code only distinguishes a clean early-EOF; a
-            // broken container surfaces through exit status.
-            let _ = child.kill();
-        } else {
-            let _ = child.kill();
-        }
+        // Both exits (cap-trip with the child still running, and EOF) reap
+        // the child unconditionally; wait below only releases the OS
+        // process handle and does not classify the payload.
+        let _ = child.kill();
         let wait = child.wait();
         if let Some(err) = tripped {
             return Err(err);
         }
         if frames.is_empty() {
-            // No frames at all: only acceptable when ffmpeg rejected the
-            // container (or the video stream genuinely has no keyframes).
-            return match wait {
-                Ok(status) if !status.success() => Err(FrameError::Unreadable),
-                _ => Err(FrameError::Unreadable),
-            };
+            // No frames at all: ffmpeg rejected the container, or the
+            // stream genuinely has no keyframes. Either way the caller
+            // gets a structured error, never an empty success.
+            let _ = wait;
+            return Err(FrameError::Unreadable);
         }
         Ok(frames)
     }
+}
+
+/// `sec.mmm` from milliseconds, integer-only (`1500` -> `1.500`).
+fn seek_arg(start_ms: u64) -> String {
+    let secs = start_ms / 1_000;
+    let millis = start_ms % 1_000;
+    format!("{secs}.{millis:03}")
+}
+
+/// Mid-clip seek offset for a clip of `duration_ms`, or `None` when the
+/// clip is too short to have a distinguishable middle. Integer-only:
+/// `duration_ms / 2` cannot overflow and never depends on float rounding.
+pub fn mid_offset_ms(duration_ms: u64) -> Option<u64> {
+    (duration_ms >= VIDEO_MID_MIN_DURATION_MS).then_some(duration_ms / 2)
+}
+
+/// Concatenates the head and mid windows into one densely indexed frame
+/// list: head frames keep their order, mid frames follow, byte-identical
+/// duplicates are dropped (a seek can land back on a head keyframe on
+/// clips with coarse GOPs), and the result is capped at `VIDEO_FRAMES_MAX`.
+pub fn merge_mid_window(head: Vec<FrameJpeg>, mid: Vec<FrameJpeg>) -> Vec<FrameJpeg> {
+    let mut merged: Vec<FrameJpeg> =
+        Vec::with_capacity(head.len().saturating_add(mid.len()).min(VIDEO_FRAMES_MAX));
+    for frame in head.into_iter().chain(mid) {
+        if merged.len() >= VIDEO_FRAMES_MAX {
+            break;
+        }
+        if merged.iter().any(|kept| kept.jpeg == frame.jpeg) {
+            continue;
+        }
+        let index = merged.len();
+        merged.push(FrameJpeg {
+            index,
+            jpeg: frame.jpeg,
+        });
+    }
+    merged
 }
 
 /// Splits the next complete JPEG out of the tail buffer: finds the SOI
@@ -287,6 +361,209 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seek_arg_is_integer_millisecond_rendering() {
+        assert_eq!(seek_arg(0), "0.000");
+        assert_eq!(seek_arg(999), "0.999");
+        assert_eq!(seek_arg(1_000), "1.000");
+        assert_eq!(seek_arg(1_500), "1.500");
+        assert_eq!(seek_arg(61_500), "61.500");
+        assert_eq!(seek_arg(3_600_000), "3600.000");
+        assert_eq!(
+            seek_arg(u64::MAX),
+            format!("{}.{:03}", u64::MAX / 1_000, u64::MAX % 1_000)
+        );
+    }
+
+    #[test]
+    fn mid_offset_skips_short_clips_and_halves_long_ones() {
+        assert_eq!(mid_offset_ms(0), None);
+        assert_eq!(mid_offset_ms(1), None);
+        assert_eq!(mid_offset_ms(1_999), None);
+        assert_eq!(mid_offset_ms(2_000), Some(1_000));
+        assert_eq!(mid_offset_ms(2_001), Some(1_000));
+        assert_eq!(mid_offset_ms(60_000), Some(30_000));
+        assert_eq!(mid_offset_ms(u64::MAX), Some(u64::MAX / 2));
+    }
+
+    fn frame_of(tag: u8) -> FrameJpeg {
+        FrameJpeg {
+            index: usize::MAX,
+            jpeg: vec![tag],
+        }
+    }
+
+    #[test]
+    fn merge_mid_window_appends_and_renumbers() {
+        let head = vec![frame_of(1), frame_of(2), frame_of(3), frame_of(4)];
+        let mid = vec![frame_of(5), frame_of(6), frame_of(7), frame_of(8)];
+        let merged = merge_mid_window(head, mid);
+        assert_eq!(merged.len(), 8);
+        for (expected, frame) in merged.iter().enumerate() {
+            assert_eq!(frame.index, expected);
+            assert_eq!(frame.jpeg, vec![(expected + 1) as u8]);
+        }
+    }
+
+    #[test]
+    fn merge_mid_window_drops_byte_identical_duplicates() {
+        let head = vec![frame_of(1), frame_of(2), frame_of(3), frame_of(4)];
+        let mid = vec![frame_of(2), frame_of(3), frame_of(5), frame_of(6)];
+        let merged = merge_mid_window(head, mid);
+        assert_eq!(merged.len(), 6);
+        let tags: Vec<u8> = merged.iter().map(|f| f.jpeg[0]).collect();
+        assert_eq!(tags, vec![1, 2, 3, 4, 5, 6]);
+        for (expected, frame) in merged.iter().enumerate() {
+            assert_eq!(frame.index, expected);
+        }
+    }
+
+    #[test]
+    fn merge_mid_window_empty_mid_keeps_head_and_caps_at_max() {
+        let head: Vec<FrameJpeg> = (1..=4u8).map(frame_of).collect();
+        assert_eq!(merge_mid_window(head.clone(), Vec::new()).len(), 4);
+
+        let over: Vec<FrameJpeg> = (1..=12u8).map(frame_of).collect();
+        let merged = merge_mid_window(over.clone(), over);
+        assert_eq!(merged.len(), VIDEO_FRAMES_MAX, "hard frame cap holds");
+        for (expected, frame) in merged.iter().enumerate() {
+            assert_eq!(frame.index, expected);
+        }
+    }
+
+    fn mux_testsrc(backend: &FfmpegFrames, dir: &Path, name: &str) -> Option<PathBuf> {
+        mux_testsrc_with_gop(backend, dir, name, 1)
+    }
+
+    fn mux_testsrc_with_gop(
+        backend: &FfmpegFrames,
+        dir: &Path,
+        name: &str,
+        gop: u32,
+    ) -> Option<PathBuf> {
+        let mp4 = dir.join(name);
+        let gop = gop.to_string();
+        let out = Command::new(backend.binary())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=4:size=64x64:rate=5",
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-g",
+                &gop,
+                "-keyint_min",
+                &gop,
+                "-sc_threshold",
+                "0",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&mp4)
+            .stdin(Stdio::null())
+            .output()
+            .expect("ffmpeg spawn");
+        out.status.success().then_some(mp4)
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let run_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        // Repo-root `_tmp` only: the crate dir is `crates/ps-media`, so
+        // the repo root is two levels up. Everything under `_tmp` must be
+        // deletable and regenerable.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("_tmp")
+            .join("tests")
+            .join("ps-media")
+            .join(format!("{tag}-{run_id}"));
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// The mid-window seek must land on later, different frames: the whole
+    /// point of `keyframes_at` is that head-only sampling missed them.
+    #[test]
+    fn keyframes_at_mid_window_seeks_past_the_opening() {
+        let Some(backend) = FfmpegFrames::discover() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let dir = scratch_dir("frames-at");
+        let Some(mp4) = mux_testsrc(&backend, &dir, "mid.mp4") else {
+            eprintln!("skip: testsrc mux unavailable");
+            return;
+        };
+        let head = backend.keyframes_at(&mp4, 4, None).expect("head window");
+        assert!(!head.is_empty() && head.len() <= 4);
+        let mid = backend
+            .with_wall(Duration::from_secs(10))
+            .keyframes_at(&mp4, 4, Some(2_000))
+            .expect("mid window");
+        assert!(!mid.is_empty() && mid.len() <= 4, "mid window has frames");
+        for (expected, frame) in mid.iter().enumerate() {
+            assert_eq!(frame.index, expected, "frames index densely");
+            let decoded = decode_rgb_frame(&frame.jpeg, 16_320_000, 8_192).expect("decodes rgb");
+            assert!(decoded.width() > 0 && decoded.height() <= 512);
+        }
+        assert_ne!(head[0].jpeg, mid[0].jpeg, "seek must shift the window");
+    }
+
+    /// Coarse-GOP clips carry a single keyframe at the head. The head pass
+    /// (keyframe-only) therefore sees one frame, but the mid pass must still
+    /// produce frames: it decodes the GOP containing the offset instead of
+    /// filtering for keyframes.
+    #[test]
+    fn mid_window_covers_coarse_gop_clips() {
+        let Some(backend) = FfmpegFrames::discover() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let dir = scratch_dir("frames-at-gop");
+        let Some(mp4) = mux_testsrc_with_gop(&backend, &dir, "coarse.mp4", 250) else {
+            eprintln!("skip: testsrc mux unavailable");
+            return;
+        };
+        let head = backend.keyframes(&mp4, 4).expect("head window");
+        assert_eq!(head.len(), 1, "single-keyframe clip yields one head frame");
+        let mid = backend
+            .with_wall(Duration::from_secs(10))
+            .keyframes_at(&mp4, 4, Some(2_000))
+            .expect("mid window on a coarse-GOP clip");
+        assert!(!mid.is_empty(), "mid pass must not depend on keyframes");
+        assert_ne!(head[0].jpeg, mid[0].jpeg, "mid frames are new evidence");
+    }
+
+    /// Zero offset keeps the head window; an offset past EOF is structured.
+    #[test]
+    fn keyframes_at_zero_and_past_end_are_structured() {
+        let Some(backend) = FfmpegFrames::discover() else {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        };
+        let dir = scratch_dir("frames-at-edge");
+        let Some(mp4) = mux_testsrc(&backend, &dir, "edge.mp4") else {
+            eprintln!("skip: testsrc mux unavailable");
+            return;
+        };
+        let zero = backend.keyframes_at(&mp4, 2, Some(0)).expect("zero seek");
+        assert!(!zero.is_empty());
+        let past = backend
+            .with_wall(Duration::from_secs(10))
+            .keyframes_at(&mp4, 2, Some(60_000));
+        assert_eq!(past, Err(FrameError::Unreadable), "past EOF is structured");
+    }
+
+    #[test]
     fn pop_jpeg_split_concatenated_markers_only() {
         // Two concatenated frames with junk tails: split emits both
         let mut a = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0xFF, 0xD9];
@@ -336,19 +613,7 @@ mod tests {
             return;
         };
         // smallest viable container: 2s 32x32 testsrc mp4
-        let dir = {
-            let run_id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos();
-            let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("_tmp")
-                .join("tests")
-                .join("ps-media")
-                .join(format!("frames-{run_id}"));
-            std::fs::create_dir_all(&base).unwrap();
-            base
-        };
+        let dir = scratch_dir("frames");
         let mp4 = dir.join("tiny.mp4");
         let mux = Command::new(backend.binary())
             .args([

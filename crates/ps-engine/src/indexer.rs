@@ -2632,13 +2632,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
             return Ok(());
         }
-        // Handoff first: the deferred light pass already sampled these
-        // keyframes from its single ffmpeg bundle, so the worker must not
-        // spawn a second extraction. Only a legacy/absent handoff falls back
-        // to its own bounded sample.
-        let keyframes = self
-            .take_video_keyframes(object_id)
-            .or_else(|| self.video_keyframe_sample(&ext, path));
+        // Handoff first: the deferred light pass already sampled the HEAD
+        // window from its single ffmpeg bundle, so the worker must not
+        // spawn a second head extraction. The mid-clip window is appended
+        // here (heavy lane) rather than in the light pass, so a deferred
+        // light pass keeps its ORIGINAL extraction cost. Only a
+        // legacy/absent handoff falls back to a full bounded sample, which
+        // already includes the mid window.
+        let keyframes = match self.take_video_keyframes(object_id) {
+            Some(head) => Some(self.add_mid_window(path, head)),
+            None => self.video_keyframe_sample(&ext, path),
+        };
         if let Some(frames) = keyframes.as_ref() {
             self.store_video_cover(object_id, frames);
         }
@@ -2838,7 +2842,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         let want_audio =
             self.config.speech_index && self.speech.is_some() && self.video_track_binary.is_some();
         let max_frames = if want_frames {
-            ps_media::frames::VIDEO_FRAMES_MAX
+            // Head window only: the mid-clip window is appended by
+            // `add_mid_window`, which caps the combined result at
+            // `VIDEO_FRAMES_MAX`. Requesting the full cap here would leave
+            // the merge with no room and silently drop every mid frame.
+            ps_media::frames::VIDEO_FRAME_HEAD
         } else {
             0
         };
@@ -4428,9 +4436,10 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 // 4B-3: ONE bounded keyframe sample feeds BOTH the visual
                 // text lane (L1/L2 concepts — engaged only with those
                 // models live) and the identity pHash tail. A deferred light
-                // pass hands the sample to the worker instead of decoding
-                // again; only a bundle-less pass falls back to a second
-                // ffmpeg invocation.
+                // pass hands the HEAD sample to the worker instead of
+                // decoding again (the worker appends the mid-clip window, so
+                // the light pass keeps its original cost); only a bundle-less
+                // pass falls back to a second bounded ffmpeg invocation.
                 let keyframes = if heavy_deferred {
                     if let Some(frames) = bundle.as_mut().and_then(|bundle| bundle.keyframes.take())
                     {
@@ -4447,10 +4456,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                     None
                 } else {
-                    let frames = bundle
-                        .as_mut()
-                        .and_then(|bundle| bundle.keyframes.take())
-                        .or_else(|| self.video_keyframe_sample(&ext, &plan.path));
+                    let frames = match bundle.as_mut().and_then(|bundle| bundle.keyframes.take()) {
+                        // The bundle asked for the HEAD window only; append
+                        // the mid-clip window before the pHash/caption lanes
+                        // consume it. Fallback already includes the mid
+                        // window, so it must not be merged twice.
+                        Some(head) => Some(self.add_mid_window(&plan.path, head)),
+                        None => self.video_keyframe_sample(&ext, &plan.path),
+                    };
                     match frames.as_ref() {
                         Some(frames) if !frames.is_empty() => {
                             self.store_video_cover(plan.object_id, frames);
@@ -5710,6 +5723,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// structurally degraded run (extraction failure), `None` = lane
     /// disengaged (caller falls through). Failure paths count into
     /// `frame_errors` exactly like the pre-refactor lane.
+    ///
+    /// The sample is the HEAD window (first `VIDEO_FRAME_HEAD` keyframes)
+    /// followed by one bounded mid-clip window (see `add_mid_window`), so
+    /// identity pHash and the caption lane see the middle of long clips,
+    /// not just the opening GOP. Still bounded at `VIDEO_FRAMES_MAX`.
     fn video_keyframe_sample(
         &self,
         ext: &str,
@@ -5719,12 +5737,68 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             return None;
         }
         let backend = self.frames_backend.as_ref()?;
-        match backend.keyframes(path, ps_media::frames::VIDEO_FRAMES_MAX) {
-            Ok(frames) => Some(frames),
+        match backend.keyframes(path, ps_media::frames::VIDEO_FRAME_HEAD) {
+            Ok(head) => Some(self.add_mid_window(path, head)),
             Err(e) => {
                 self.frame_errors.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(path = %path.display(), error = %e, "keyframe extract degraded");
                 Some(Vec::new())
+            }
+        }
+    }
+
+    /// Appends one bounded mid-clip window to a head sample so pHash
+    /// identity (near-duplicate video pairing) and the VLM caption lane see
+    /// the middle of a clip, not only its opening. Bounded by design: one
+    /// ffprobe, one seek extraction of `VIDEO_FRAME_MID` frames, and a merge
+    /// hard-capped at `VIDEO_FRAMES_MAX`.
+    ///
+    /// Degrades to the head sample untouched when:
+    /// - the head is empty (nothing to pair the mid frames with),
+    /// - the video probe backend is absent (caller disabled
+    ///   `video_metadata`; the mid window cannot be located without a
+    ///   duration — capability absence, NOT a lane fault),
+    /// - the probe fails or reports no duration,
+    /// - the clip is shorter than `VIDEO_MID_MIN_DURATION_MS` (its middle
+    ///   would just re-sample the head window),
+    /// - the mid extraction itself fails (counted in `frame_errors`).
+    fn add_mid_window(
+        &self,
+        path: &Path,
+        head: Vec<ps_media::frames::FrameJpeg>,
+    ) -> Vec<ps_media::frames::FrameJpeg> {
+        if head.is_empty() {
+            return head;
+        }
+        let (Some(probe_backend), Some(frames_backend)) =
+            (self.video_backend.as_ref(), self.frames_backend.as_ref())
+        else {
+            return head;
+        };
+        let duration_ms = match ps_media::video::MediaBackend::probe(probe_backend, path) {
+            Ok(probe) => probe.duration_ms,
+            Err(e) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %e,
+                    "mid-window probe degraded"
+                );
+                return head;
+            }
+        };
+        let Some(start_ms) = duration_ms.and_then(ps_media::frames::mid_offset_ms) else {
+            return head;
+        };
+        match frames_backend.keyframes_at(path, ps_media::frames::VIDEO_FRAME_MID, Some(start_ms)) {
+            Ok(mid) => ps_media::frames::merge_mid_window(head, mid),
+            Err(e) => {
+                self.frame_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %e,
+                    "mid-window extract degraded"
+                );
+                head
             }
         }
     }
@@ -7571,18 +7645,31 @@ mod tests {
     /// (testsrc pattern — deterministic, no network, no artifacts). The
     /// caller adds a `.<stem>.srt` sidecar next to it for the subtitle lane.
     fn mux_synth_video(root: &Path, stem: &str) -> PathBuf {
+        mux_synth_video_gop(root, stem, 1, 1)
+    }
+
+    /// Mid-window fixtures: explicit duration + GOP. `gop == 1` puts a
+    /// keyframe on every frame; a large GOP (`250`) leaves a single
+    /// keyframe at the head, which is exactly the case a head-only sample
+    /// cannot cover.
+    fn mux_synth_video_gop(root: &Path, stem: &str, secs: u32, gop: u32) -> PathBuf {
         let binary = ps_media::track::discover_binary().expect("ffmpeg present");
         let mp4 = root.join(format!("{stem}.mp4"));
+        let gop = gop.to_string();
+        let spec = format!("testsrc=duration={secs}:size=64x64:rate=5");
         let mux = std::process::Command::new(&binary)
+            .args(["-v", "error", "-f", "lavfi", "-i", spec.as_str()])
             .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=duration=1:size=64x64:rate=5",
+                "-c:v",
+                "libx264",
+                "-g",
+                gop.as_str(),
+                "-keyint_min",
+                gop.as_str(),
+                "-sc_threshold",
+                "0",
+                "-y",
             ])
-            .args(["-c:v", "libx264", "-y"])
             .arg(&mp4)
             .stdin(std::process::Stdio::null())
             .output()
@@ -14005,6 +14092,96 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         crate::identity::identity_get(indexer.state.as_ref(), indexer.root_id(), object_id)
             .expect("identity read")
             .unwrap_or_else(|| panic!("identity row missing for object {object_id}"))
+    }
+
+    // Mid-window wiring: a long coarse-GOP clip (one keyframe at the head)
+    // must hand the pHash/caption lanes frames from the middle, not just
+    // the opening frame. Bounded: head window + at most `VIDEO_FRAME_MID`.
+    timed_test!(
+        video_keyframe_sample_appends_mid_window_for_long_clips,
+        60,
+        {
+            if ps_media::track::discover_binary().is_none() {
+                eprintln!("skip: ffmpeg absent");
+                return;
+            }
+            let root = tmp_dir("kmid-long", "root");
+            let indexer = make_indexer_with("kmid-long", &root, IndexerConfig::default());
+            let mp4 = mux_synth_video_gop(&root, "mid", 6, 250);
+            let frames = indexer
+                .video_keyframe_sample("mp4", &mp4)
+                .expect("keyframe lane engaged");
+            assert!(
+                frames.len() > 1,
+                "a coarse-GOP head-only sample is one frame; the mid window must add evidence, got {}",
+                frames.len()
+            );
+            assert!(frames.len() <= ps_media::frames::VIDEO_FRAMES_MAX);
+            for (expected, frame) in frames.iter().enumerate() {
+                assert_eq!(frame.index, expected, "frames index densely after merge");
+            }
+            assert_eq!(
+                indexer.frame_errors(),
+                0,
+                "mid window on a valid clip is clean"
+            );
+        }
+    );
+
+    // A clip shorter than `VIDEO_MID_MIN_DURATION_MS` must not pay for a
+    // probe/seek pass: the sample stays exactly the HEAD window.
+    timed_test!(video_keyframe_sample_keeps_head_only_for_short_clips, 60, {
+        if ps_media::track::discover_binary().is_none() {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        }
+        let root = tmp_dir("kmid-short", "root");
+        let indexer = make_indexer_with("kmid-short", &root, IndexerConfig::default());
+        // All-keyframe 1s clip: the head window alone yields the full cap.
+        let mp4 = mux_synth_video_gop(&root, "short", 1, 1);
+        let frames = indexer
+            .video_keyframe_sample("mp4", &mp4)
+            .expect("keyframe lane engaged");
+        assert_eq!(frames.len(), ps_media::frames::VIDEO_FRAME_HEAD);
+        assert_eq!(indexer.frame_errors(), 0);
+    });
+
+    /// Without the ffprobe backend the mid window cannot be located: the
+    /// head sample is returned untouched and no lane fault is charged
+    /// (capability absence, not a decode failure).
+    #[test]
+    fn add_mid_window_keeps_head_when_probe_backend_absent() {
+        let root = tmp_dir("kmid-noprobe", "root");
+        let indexer = make_indexer_with(
+            "kmid-noprobe",
+            &root,
+            IndexerConfig {
+                video_metadata: false,
+                ..IndexerConfig::default()
+            },
+        );
+        let head = vec![ps_media::frames::FrameJpeg {
+            index: 0,
+            jpeg: vec![1, 2, 3],
+        }];
+        let out = indexer.add_mid_window(&root.join("nonexistent.mp4"), head.clone());
+        assert_eq!(out, head, "head sample is returned untouched");
+        assert_eq!(
+            indexer.frame_errors(),
+            0,
+            "capability absence is not a fault"
+        );
+    }
+
+    /// An empty head has nothing to pair mid frames with; the helper must
+    /// return early instead of spending a probe/seek pass.
+    #[test]
+    fn add_mid_window_empty_head_is_noop() {
+        let root = tmp_dir("kmid-empty", "root");
+        let indexer = make_indexer_with("kmid-empty", &root, IndexerConfig::default());
+        let out = indexer.add_mid_window(&root.join("nonexistent.mp4"), Vec::new());
+        assert!(out.is_empty());
+        assert_eq!(indexer.frame_errors(), 0);
     }
 
     #[test]
