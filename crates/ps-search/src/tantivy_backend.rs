@@ -2135,6 +2135,33 @@ impl TantivyBackend {
         })
     }
 
+    /// Test-only constructor over a caller-supplied RAM index, used to run
+    /// the same query corpus against a legacy schema (ngram positions
+    /// present) and the current compact schema.
+    #[cfg(test)]
+    fn from_ram_index(index: Index, holder: SchemaHolder) -> LexicalResult<Self> {
+        register_tokenizers(&index);
+        let mut writer = index
+            .writer_with_num_threads(WRITER_THREADS, WRITER_BUDGET * WRITER_THREADS)
+            .map_err(engine_error)?;
+        configure_merge_policy(&mut writer);
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .map_err(engine_error)?;
+        Ok(Self {
+            schema: holder,
+            index,
+            writer: Some(Mutex::new(writer)),
+            reader,
+            generation: AtomicU64::new(1),
+            poisoned: AtomicBool::new(false),
+            dir: PathBuf::new(),
+            merge_meter: Mutex::new(crate::merge_meter::MergeMeter::new()),
+        })
+    }
+
     /// Cross-process read mirror (ADR-EXEC-002): opens the index WITHOUT a
     /// writer — no meta.lock contention with the ingest process. Search
     /// and get already reload the reader per call, so snapshots follow the
@@ -2854,6 +2881,127 @@ mod schema_guard_tests {
                 Some(IndexRecordOption::WithFreqsAndPositions),
                 "ocr keeps positions for phrase queries"
             );
+        }
+    }
+
+    /// The record-option change must be invisible to retrieval: run the same
+    /// corpus and query ladder against a legacy index (positions present)
+    /// and the current compact schema, then compare hit sets, matched
+    /// fields and scores.
+    #[test]
+    fn ngram_position_option_does_not_change_search_results() {
+        let (legacy_schema, legacy_holder) =
+            build_schema_with_ngram_option(IndexRecordOption::WithFreqsAndPositions);
+        let legacy =
+            TantivyBackend::from_ram_index(Index::create_in_ram(legacy_schema), legacy_holder)
+                .unwrap();
+        let current = TantivyBackend::open_in_memory().unwrap();
+
+        let fields = |items: &[(LexicalField, &str)]| {
+            items
+                .iter()
+                .map(|(field, text)| (*field, (*text).to_string()))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let docs = [
+            SearchDoc {
+                object_id: ObjectId(1),
+                parent_object_id: None,
+                fields: fields(&[
+                    (LexicalField::Name, "holiday-photo-2024.jpg"),
+                    (
+                        LexicalField::Path,
+                        "E:/Pictures/2024/holiday-photo-2024.jpg",
+                    ),
+                    (LexicalField::Extension, "jpg"),
+                    (LexicalField::Body, "beach sunset with family"),
+                ]),
+            },
+            SearchDoc {
+                object_id: ObjectId(2),
+                parent_object_id: None,
+                fields: fields(&[
+                    (LexicalField::Name, "annual-report.docx"),
+                    (LexicalField::Path, "E:/Documents/work/annual-report.docx"),
+                    (LexicalField::Extension, "docx"),
+                    (LexicalField::Body, "annual quarterly report draft"),
+                ]),
+            },
+            SearchDoc {
+                object_id: ObjectId(3),
+                parent_object_id: None,
+                fields: fields(&[
+                    (LexicalField::Name, "假期照片.png"),
+                    (LexicalField::Path, "E:/Pictures/假期照片.png"),
+                    (LexicalField::Extension, "png"),
+                    (LexicalField::Body, "海边 日落 家庭"),
+                ]),
+            },
+            SearchDoc {
+                object_id: ObjectId(4),
+                parent_object_id: None,
+                fields: fields(&[
+                    (LexicalField::Name, "cat-and-dog.jpg"),
+                    (LexicalField::Path, "E:/Pictures/pets/cat-and-dog.jpg"),
+                    (LexicalField::Extension, "jpg"),
+                    (LexicalField::Body, "猫 和 狗 在 花园"),
+                ]),
+            },
+            SearchDoc {
+                object_id: ObjectId(5),
+                parent_object_id: None,
+                fields: fields(&[
+                    (LexicalField::Name, "vacationphotography-notes.txt"),
+                    (
+                        LexicalField::Path,
+                        "E:/Documents/vacationphotography-notes.txt",
+                    ),
+                    (LexicalField::Extension, "txt"),
+                    (LexicalField::Body, "travel notes"),
+                ]),
+            },
+        ];
+        let ops: Vec<IndexOp> = docs.iter().cloned().map(IndexOp::Upsert).collect();
+        legacy.apply_batch(&ops).unwrap();
+        current.apply_batch(&ops).unwrap();
+
+        for (query, and_terms) in [
+            ("holiday", false),
+            ("photo2024", false),
+            ("vacationphotography", false),
+            ("假期照片", false),
+            ("猫", false),
+            ("annual report", true),
+            ("Pictures", false),
+            ("report annual", false),
+        ] {
+            let request = LexicalRequest {
+                query: query.to_string(),
+                top_k: 20,
+                and_terms,
+                ..Default::default()
+            };
+            let legacy_hits = legacy.search(&request).unwrap().hits;
+            let current_hits = current.search(&request).unwrap().hits;
+            let ids =
+                |hits: &[LexicalHit]| hits.iter().map(|hit| hit.object_id.0).collect::<Vec<_>>();
+            assert_eq!(
+                ids(&legacy_hits),
+                ids(&current_hits),
+                "match set/order changed for {query:?}"
+            );
+            for (before, after) in legacy_hits.iter().zip(current_hits.iter()) {
+                assert_eq!(
+                    before.matched, after.matched,
+                    "matched fields changed for {query:?}"
+                );
+                assert!(
+                    (before.score - after.score).abs() <= 1e-9,
+                    "score changed for {query:?}: {} vs {}",
+                    before.score,
+                    after.score
+                );
+            }
         }
     }
 
