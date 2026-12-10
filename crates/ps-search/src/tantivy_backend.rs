@@ -2,7 +2,7 @@
 //!
 //! Field layout (authority doc §20.2):
 //! - `name`/`path`: simple word tokenizer (phrase-capable), stored
-//! - `name_n`/`path_n`: ngram(1..=8) tokenizer (prefix/substring-capable)
+//! - `name_n`/`path_n`: ngram(2..=8) tokenizer (prefix/substring-capable)
 //! - `extension`: raw single-term filter field, stored
 //! - `body`: simple word tokenizer, index-only (large text lives in TextStore)
 //!
@@ -527,12 +527,25 @@ struct SchemaHolder {
 }
 
 fn build_schema() -> (Schema, SchemaHolder) {
+    build_schema_with_ngram_option(IndexRecordOption::WithFreqs)
+}
+
+/// Schema factory parameterised on the n-gram record option so a regression
+/// test can materialise a pre-optimisation on-disk index (`WithFreqsAndPositions`)
+/// and prove it still opens with the current build.
+fn build_schema_with_ngram_option(ngram_option: IndexRecordOption) -> (Schema, SchemaHolder) {
     let word_indexing = TextFieldIndexing::default()
         .set_tokenizer("ps_simple")
         .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+    // N-gram fields are only ever matched by whole-term TermQuery/ConstScore
+    // clauses; the folded tokenizer puts every gram at position 0, so phrase
+    // positions carry no usable information. WithFreqs keeps BM25 term
+    // frequencies and fieldnorms intact (ranking unchanged) while dropping
+    // the per-position postings - measured at ~47 MiB on the 31k-file
+    // content index.
     let ngram_indexing = TextFieldIndexing::default()
         .set_tokenizer("ps_ngram")
-        .set_index_option(IndexRecordOption::WithFreqsAndPositions);
+        .set_index_option(ngram_option);
     let raw_indexing = TextFieldIndexing::default()
         .set_tokenizer("raw")
         .set_index_option(IndexRecordOption::Basic);
@@ -2317,7 +2330,23 @@ impl SearchBackend for TantivyBackend {
         let (schema, mut holder) = build_schema();
         let directory = tantivy::directory::MmapDirectory::open(dir)
             .map_err(|e| open_failure_error(tantivy::TantivyError::OpenDirectoryError(e)))?;
-        let index = Index::open_or_create(directory, schema).map_err(open_failure_error)?;
+        // `Index::open_or_create` compares the WHOLE schema (including each
+        // field's index record option) and refuses to open when it differs.
+        // That is too strict for backward compatibility: an index built
+        // before n-gram positions were dropped stores
+        // `WithFreqsAndPositions` on `name_n`/`path_n`, while this build's
+        // schema declares `WithFreqs`. Tantivy keeps the on-disk schema as
+        // the authority for the writer, and the field SLOTS are identical,
+        // so opening the existing index and letting `ensure_schema_matches`
+        // validate slots/names (below) keeps old roots serving without a
+        // forced reindex; only freshly created indexes get the compact
+        // option. Query-side clauses for n-gram fields are whole-term
+        // queries with `WithFreqs`, valid in both layouts.
+        let index = if fresh {
+            Index::open_or_create(directory, schema).map_err(open_failure_error)?
+        } else {
+            Index::open(directory).map_err(open_failure_error)?
+        };
         ensure_schema_matches(&index.schema(), &mut holder)?;
 
         register_tokenizers(&index);
@@ -2787,6 +2816,45 @@ mod schema_guard_tests {
             holder.ocr.is_some(),
             "guard keeps the ocr slot on new schema"
         );
+    }
+
+    /// N-gram fields must not pay for positions: every folded gram sits at
+    /// position 0 and the query side only issues whole-term queries, so
+    /// `WithFreqsAndPositions` would store unusable position data.
+    /// Phrase-capable word fields keep positions (phrase_query uses them).
+    #[test]
+    fn ngram_fields_index_freqs_only() {
+        let (ours, holder) = build_schema();
+        for (label, field) in [("name_n", holder.name_n), ("path_n", holder.path_n)] {
+            assert_eq!(
+                ours.get_field_entry(field)
+                    .field_type()
+                    .index_record_option(),
+                Some(IndexRecordOption::WithFreqs),
+                "{label} stores no positions"
+            );
+        }
+        for (label, field) in [
+            ("name", holder.name),
+            ("path", holder.path),
+            ("body", holder.body),
+            ("section", holder.section),
+        ] {
+            assert_eq!(
+                ours.get_field_entry(field)
+                    .field_type()
+                    .index_record_option(),
+                Some(IndexRecordOption::WithFreqsAndPositions),
+                "{label} keeps positions for phrase queries"
+            );
+        }
+        if let Some(ocr) = holder.ocr {
+            assert_eq!(
+                ours.get_field_entry(ocr).field_type().index_record_option(),
+                Some(IndexRecordOption::WithFreqsAndPositions),
+                "ocr keeps positions for phrase queries"
+            );
+        }
     }
 
     /// A pre-OCR index (no `ocr` slot) opens gracefully: the guard resolves
@@ -3504,6 +3572,49 @@ mod codec_and_tokenizer_tests {
         drop(backend);
         let stamped = std::fs::read_to_string(codec_marker_path(&dir)).unwrap();
         assert_eq!(stamped.trim(), CODEC_VERSION);
+    }
+
+    /// Backward compatibility: an index written before the n-gram position
+    /// optimisation stores `WithFreqsAndPositions` on `name_n`/`path_n`.
+    /// The current build declares `WithFreqs`, and `Index::open_or_create`
+    /// compares the full schema, so the open path must bypass that equality
+    /// check for existing roots. This test materialises the old schema and
+    /// proves the index keeps serving without a forced reindex.
+    #[test]
+    fn pre_optimisation_ngram_position_index_opens_without_reindex() {
+        let dir = scratch("legacy-ngram-positions");
+        let (legacy_schema, legacy_holder) =
+            build_schema_with_ngram_option(IndexRecordOption::WithFreqsAndPositions);
+        let index = tantivy::Index::create_in_dir(&dir, legacy_schema).unwrap();
+        register_tokenizers(&index);
+        let mut writer = index.writer_with_num_threads(1, 15 * 1024 * 1024).unwrap();
+        let mut fields = std::collections::HashMap::new();
+        fields.insert(LexicalField::Name, "holiday-photo.jpg".to_string());
+        fields.insert(
+            LexicalField::Path,
+            "E:/Pictures/holiday-photo.jpg".to_string(),
+        );
+        fields.insert(LexicalField::Extension, "jpg".to_string());
+        fields.insert(LexicalField::Body, "beach sunset".to_string());
+        writer
+            .add_document(build_document(
+                &legacy_holder,
+                &SearchDoc {
+                    object_id: ObjectId(1),
+                    parent_object_id: None,
+                    fields,
+                },
+            ))
+            .unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        drop(index);
+        write_codec_marker(&dir).unwrap();
+
+        let backend = TantivyBackend::open(&dir).expect("legacy index opens without reindex");
+        let docs = backend.get_many(&[ObjectId(1)]).unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].fields[&LexicalField::Name], "holiday-photo.jpg");
     }
 
     #[test]
