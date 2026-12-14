@@ -215,6 +215,7 @@ pub(crate) fn emit_under_root(
         truncated: false,
         permission_denied: 0,
         files_skipped: 0,
+        files_excluded: 0,
     };
     // The root itself is always visited first in the portable walk.
     summary.dirs_visited = 1;
@@ -264,6 +265,7 @@ pub(crate) fn emit_under_root(
         let path = build_path(root, &names, &record.name);
         if limits.exclusions.is_excluded(&path) {
             summary.files_skipped += 1;
+            summary.files_excluded += 1;
             continue;
         }
         let meta = match fetch_meta(&path) {
@@ -744,6 +746,8 @@ mod tests {
             &mut visitor,
         );
         assert_eq!(summary.files_visited, 1);
+        assert_eq!(summary.files_skipped, 1);
+        assert_eq!(summary.files_excluded, 1);
         assert_eq!(visitor.files[0].file_name, "y.txt");
     }
 

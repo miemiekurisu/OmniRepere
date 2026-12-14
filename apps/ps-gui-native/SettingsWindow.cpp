@@ -310,6 +310,17 @@ namespace winrt::OmniRepere::implementation
                 + std::to_wstring(static_cast<unsigned long long>(status.excludeDirs.size())) + L" 项");
             AppendDiagnosticsLine(text, L"扫描位置: "
                 + std::to_wstring(static_cast<unsigned long long>(status.roots.size())) + L" 个");
+            std::vector<std::wstring> diagnosticRootPaths;
+            std::vector<std::uint64_t> diagnosticExcluded;
+            diagnosticRootPaths.reserve(status.roots.size());
+            diagnosticExcluded.reserve(status.roots.size());
+            for (omni::ipc::IndexRootStatus const& root : status.roots) {
+                diagnosticRootPaths.push_back(root.path);
+                diagnosticExcluded.push_back(root.excludedFiles);
+            }
+            AppendDiagnosticsLine(text, L"排除规则跳过: "
+                + std::to_wstring(insights::SumUniqueRootCounts(
+                    diagnosticRootPaths, diagnosticExcluded)) + L" 项");
             const std::size_t shownRoots = status.roots.size() < MaxDiagnosticsRootLines
                 ? status.roots.size() : MaxDiagnosticsRootLines;
             for (std::size_t index = 0; index < shownRoots; ++index) {
@@ -322,6 +333,7 @@ namespace winrt::OmniRepere::implementation
                 line += root.watcherAlive ? L" | 监听中" : L" | 监听未运行";
                 line += root.offline ? L" | 离线" : L"";
                 line += L" | 无权限跳过 " + std::to_wstring(root.permissionDeniedSkipped);
+                line += L" | 排除规则跳过 " + std::to_wstring(root.excludedFiles);
                 AppendDiagnosticsLine(text, line);
             }
             if (status.roots.size() > shownRoots) {

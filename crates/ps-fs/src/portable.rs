@@ -67,8 +67,11 @@ pub(crate) fn scan_walk(
         truncated: false,
         permission_denied: 0,
         files_skipped: 0,
+        files_excluded: 0,
     };
     if limits.exclusions.is_excluded(root) {
+        summary.files_skipped += 1;
+        summary.files_excluded += 1;
         return Ok(summary);
     }
     // Explicit stack: no unbounded recursion; depth capped by max_depth.
@@ -124,6 +127,7 @@ pub(crate) fn scan_walk(
             }
             if limits.exclusions.is_excluded(&entry.path) {
                 summary.files_skipped += 1;
+                summary.files_excluded += 1;
                 continue;
             }
             if entry.is_dir {
@@ -684,6 +688,8 @@ mod tests {
         let mut collector = Collector::default();
         let summary = scan_walk(&root, &limits, &mut collector).unwrap();
         assert_eq!(summary.files_visited, 1);
+        assert_eq!(summary.files_skipped, 1);
+        assert_eq!(summary.files_excluded, 1);
         assert_eq!(collector.files, vec!["keep.txt".to_owned()]);
     }
 

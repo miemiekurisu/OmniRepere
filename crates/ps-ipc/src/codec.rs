@@ -114,7 +114,10 @@ pub const PROTOCOL_MAJOR: u16 = 0;
 /// (commit b863ffd), so a decoder must consume the pair for any peer at v41
 /// or newer; v42 only records the contract. Bumping the minor makes the
 /// bundled C++ GUI and the backend re-declare the shape together.
-pub const PROTOCOL_MINOR: u16 = 42;
+/// v43: adds `RootStatus.excluded_files`, the exclude-policy subset of the
+/// census skip count, as the final field of every root record. A v43 decoder
+/// reads v42 records without it; the strict v42 decoder refuses the extra tail.
+pub const PROTOCOL_MINOR: u16 = 43;
 
 const SIZE_PREFIX_LEN: usize = 4;
 const SIZE_MAJOR_MINOR: usize = 4;
@@ -401,7 +404,7 @@ mod tests {
             vec![
                 b'P', b'S', b'I', b'P', // magic
                 0x00, 0x00, // protocol_major = 0, little-endian
-                0x2A, 0x00, // protocol_minor = 42 (v42: root hash counters), LE
+                0x2B, 0x00, // protocol_minor = 43 (v43: excluded files), LE
                 0x01, 0x00, // message_type = 1 (PING), little-endian
                 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // request_id, LE
                 0x02, 0x00, 0x00, 0x00, // payload_length = 2, LE

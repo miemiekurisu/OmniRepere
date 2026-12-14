@@ -2143,6 +2143,11 @@ namespace omni::ipc
                 root.hashSamples = reader.Varint();
                 root.hashFailures = reader.Varint();
             }
+            // Additive v43 exclude-rule skip subset, appended after the v41
+            // hash pair so a v42 decoder can ignore it as a trailing field.
+            if (protocolMinor >= RootExcludedFilesMinor) {
+                root.excludedFiles = reader.Varint();
+            }
             rootStatuses.push_back(std::move(root));
         }
         IndexStatus status;

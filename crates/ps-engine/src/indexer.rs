@@ -787,6 +787,10 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// (hidden/dot names, symlinks/reparse points, exclusion rules, mid-scan
     /// races). Display-only; unrelated to `permission_denied` OS denials.
     skipped_files: AtomicU64,
+    /// Subset of `skipped_files` removed by an exclude rule. Kept separate so
+    /// the status page can distinguish a deliberate policy prune from hidden
+    /// files, symlinks, and permission errors.
+    excluded_files: AtomicU64,
     /// Set before a root is unregistered or the daemon shuts down. Long
     /// maintenance passes check it at every file / chunk boundary, abort
     /// before applying a partial census, and re-arm the reconcile flag. A
@@ -1081,6 +1085,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             expected_files: AtomicU64::new(0),
             census_published: AtomicBool::new(false),
             skipped_files: AtomicU64::new(0),
+            excluded_files: AtomicU64::new(0),
             maintenance_cancel: AtomicBool::new(false),
             extract_errors: AtomicU64::new(0),
             hash_reuses: AtomicU64::new(0),
@@ -1186,6 +1191,11 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// lands). Portable-walker only: the USN fast path reports 0.
     pub fn skipped_files(&self) -> u64 {
         self.skipped_files.load(Ordering::Relaxed)
+    }
+
+    /// Entries the last complete census pruned because of an exclude rule.
+    pub fn excluded_files(&self) -> u64 {
+        self.excluded_files.load(Ordering::Relaxed)
     }
 
     /// Sets hidden-file indexing and reports whether policy changed. The
@@ -1674,6 +1684,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         self.expected_files.store(0, Ordering::Relaxed);
         self.census_published.store(false, Ordering::Relaxed);
         self.skipped_files.store(0, Ordering::Relaxed);
+        self.excluded_files.store(0, Ordering::Relaxed);
         if let Err(e) = state_set_root(
             self.state.as_ref(),
             self.root_id,
@@ -1808,6 +1819,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         // truncated, denied, or never reached the root.
         let mut expected_files: u64 = 0;
         let mut skipped_files: u64 = 0;
+        let mut excluded_files: u64 = 0;
         let mut scan_io_failure = false;
         // True only when the root directory itself was reached and
         // enumerated (a real empty scan).
@@ -1838,6 +1850,15 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     permission_denied = summary.permission_denied;
                     expected_files = summary.files_visited.saturating_add(summary.files_skipped);
                     skipped_files = summary.files_skipped;
+                    excluded_files = summary.files_excluded;
+                    if excluded_files > 0 {
+                        tracing::info!(
+                            root = self.root_id,
+                            excluded = excluded_files,
+                            path = %self.root_path.display(),
+                            "census pruned entries covered by exclude rules"
+                        );
+                    }
                     if permission_denied > 0 {
                         self.permission_denied
                             .fetch_add(permission_denied, Ordering::Relaxed);
@@ -1956,6 +1977,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 u64::try_from(rows.len().saturating_sub(upsert_total)).unwrap_or(u64::MAX);
             self.expected_files.store(expected_files, Ordering::Relaxed);
             self.skipped_files.store(skipped_files, Ordering::Relaxed);
+            self.excluded_files.store(excluded_files, Ordering::Relaxed);
             self.indexed_files.store(already_done, Ordering::Relaxed);
             // The denominator is honest from this point on, even while the
             // extraction pass is still filling `indexed_files`.
@@ -1984,6 +2006,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             // bump by newly proven files, mirroring indexed_files.
             self.expected_files.store(expected_files, Ordering::Relaxed);
             self.skipped_files.store(skipped_files, Ordering::Relaxed);
+            self.excluded_files.store(excluded_files, Ordering::Relaxed);
         } else {
             tracing::warn!(
                 root = self.root_id,
@@ -7999,6 +8022,30 @@ mod tests {
             );
         }
     );
+
+    timed_test!(reconcile_reports_exclude_rule_skips_separately, 30, {
+        let root = tmp_dir("census-excluded", "root");
+        write_file(&root, "visible.txt", "visible text");
+        let excluded = root.join("skip");
+        std::fs::create_dir_all(&excluded).expect("excluded dir");
+        write_file(&excluded, "secret.txt", "secret excluded text");
+        let config = IndexerConfig {
+            debounce_quiet: std::time::Duration::from_millis(50),
+            debounce_max: std::time::Duration::from_millis(200),
+            exclusions: Arc::new(RwLock::new(Arc::new(Exclusions::new(
+                [excluded.display().to_string()],
+                cfg!(windows),
+            )))),
+            ..IndexerConfig::default()
+        };
+        let indexer = make_indexer_with("census-excluded", &root, config);
+
+        indexer.reconcile().expect("reconcile succeeds");
+        assert_eq!(indexer.indexed_files(), 1);
+        assert_eq!(indexer.skipped_files(), 1);
+        assert_eq!(indexer.excluded_files(), 1);
+        assert_eq!(indexer.expected_files(), 2);
+    });
 
     timed_test!(census_publication_tracks_reconcile_and_purge, 30, {
         let root = tmp_dir("census-published", "root");

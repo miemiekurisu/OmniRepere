@@ -10895,6 +10895,9 @@ namespace omni::diagnostics
                 L"protocol.index_status_single_root_hash_pair_is_read",
                 L"samples=" + std::to_wstring(first.hashSamples) + L" failures="
                 + std::to_wstring(first.hashFailures));
+            Check(first.excludedFiles == 5u,
+                L"protocol.index_status_single_root_excluded_subset_is_read",
+                L"excluded=" + std::to_wstring(first.excludedFiles));
         }
 
         // RC8 regression: two roots with distinct trailing pairs.  If root
@@ -10921,17 +10924,29 @@ namespace omni::diagnostics
                 + std::to_wstring(multi->roots[0].hashFailures) + L" second="
                 + std::to_wstring(second.hashSamples) + L"/"
                 + std::to_wstring(second.hashFailures));
+            Check(multi->roots[0].excludedFiles == 5u
+                && second.excludedFiles == 3u,
+                L"protocol.index_status_multi_root_excluded_subsets_are_read",
+                L"first=" + std::to_wstring(multi->roots[0].excludedFiles)
+                + L" second=" + std::to_wstring(second.excludedFiles));
         }
 
         // The gate is worth pinning both ways: the released RC8 daemon already
         // wrote the pair at v41, so v41 must decode; a pre-RC8 v40 frame,
         // which never wrote it, must not be fed the new per-root field order.
-        auto const at41 = decode(L"index_status_multi_root", 41u);
+        // A real v42 daemon payload (without the v43 root tail) must still
+        // decode; the v43 fixture above must not be used to pretend otherwise.
+        auto const at42 = decode(L"index_status_v42_multi_root", 42u);
+        Check(at42.has_value() && at42->roots.size() == 2u,
+            L"protocol.index_status_v42_daemon_still_decodes",
+            at42 ? L"roots=" + std::to_wstring(at42->roots.size())
+                : std::wstring{ L"refused" });
+        auto const at41 = decode(L"index_status_v42_multi_root", 41u);
         Check(at41.has_value() && at41->roots.size() == 2u,
             L"protocol.index_status_v41_daemon_still_decodes",
             at41 ? L"roots=" + std::to_wstring(at41->roots.size())
                 : std::wstring{ L"refused" });
-        auto const at40 = decode(L"index_status_multi_root", 40u);
+        auto const at40 = decode(L"index_status_v42_multi_root", 40u);
         Check(!at40.has_value(), L"protocol.index_status_v40_daemon_is_not_misread",
             at40 ? L"roots=" + std::to_wstring(at40->roots.size())
                 : std::wstring{ L"refused" });

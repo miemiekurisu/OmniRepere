@@ -187,6 +187,9 @@ namespace omni::ipc
         // the next root's id (see RootHashCountersMinor).
         std::uint64_t hashSamples{};
         std::uint64_t hashFailures{};
+        // Additive v43 field: the subset of `skippedFiles` pruned by exclude
+        // rules.  It is the final field of every RootStatus record.
+        std::uint64_t excludedFiles{};
     };
 
     struct IndexStatus

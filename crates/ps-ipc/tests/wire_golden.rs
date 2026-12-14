@@ -33,6 +33,7 @@ use ps_ipc::codec::{
 // Glob rather than a list: the catalog names the router constant of every request it
 // pins, and `messages.rs` defines 98 of them.
 use ps_ipc::messages::*;
+use serde::Serialize;
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1135,8 +1136,104 @@ fn requests_text() -> String {
 /// A representative `RootStatus` whose trailing hash counters differ per root,
 /// so a decoder that forgets to consume them reads the next root's id as the
 /// sample count and the whole `Vec<RootStatus>` desynchronises.
-fn golden_root_status(id: i64, path: &str, hash_samples: u64, hash_failures: u64) -> RootStatus {
+fn golden_root_status(
+    id: i64,
+    path: &str,
+    hash_samples: u64,
+    hash_failures: u64,
+    excluded_files: u64,
+) -> RootStatus {
     RootStatus {
+        id,
+        path: path.into(),
+        enabled: true,
+        needs_reconcile: false,
+        indexed_files: 1_200,
+        watcher_alive: true,
+        permission_denied_skipped: 0,
+        hash_reuses: 40,
+        hash_computes: 77,
+        offline: false,
+        offline_since_ms: 0,
+        expected_files: 2_000,
+        skipped_files: 13,
+        excluded_files,
+        hash_samples,
+        hash_failures,
+    }
+}
+
+/// Byte-compatible pre-v43 RootStatus.  Kept as a test-only mirror so the
+/// `index_status_v42_multi_root` fixture exercises a real v42 daemon payload;
+/// a v43 decoder must stop before the new excluded-files tail.
+#[derive(Serialize)]
+struct LegacyRootStatusV42 {
+    id: i64,
+    path: String,
+    enabled: bool,
+    needs_reconcile: bool,
+    indexed_files: u64,
+    watcher_alive: bool,
+    permission_denied_skipped: u64,
+    hash_reuses: u64,
+    hash_computes: u64,
+    offline: bool,
+    offline_since_ms: u64,
+    expected_files: u64,
+    skipped_files: u64,
+    hash_samples: u64,
+    hash_failures: u64,
+}
+
+/// Byte-compatible pre-v43 IndexStatus with the same trailing groups the C++
+/// decoder consumes.  Only the root records differ from v43.
+#[derive(Serialize)]
+struct LegacyIndexStatusV42 {
+    roots: Vec<LegacyRootStatusV42>,
+    object_docs: u64,
+    content_docs: u64,
+    pending_changes: u64,
+    paused: bool,
+    heavy_pending: u64,
+    object_generation: u64,
+    content_generation: u64,
+    include_hidden: bool,
+    exclude_dirs: Vec<String>,
+    index_mode: IndexMode,
+    on_battery: Option<bool>,
+    user_uninterruptible: Option<bool>,
+    l2: bool,
+    l2_clip: bool,
+    video_frames: bool,
+    video_asr_seconds: u64,
+    concepts: bool,
+    heavy_pending_saturated: bool,
+    heavy_in_flight: u64,
+    heavy_enabled: bool,
+    heavy_done: u64,
+    heavy_done_saturated: bool,
+    census_settled: bool,
+    parse_failures: u64,
+    parse_failures_saturated: bool,
+    extract_errors_session: u64,
+    idle_only: bool,
+    idle_wait: bool,
+    cpu_busy_percent: Option<u8>,
+    idle_probe_interval_secs: u64,
+    heavy_dropped_oldest: u64,
+    sample_backfill_pending_roots: u64,
+    sample_backfill_roots_total: u64,
+    heavy_backfill_pending_roots: u64,
+    heavy_backfill_roots_total: u64,
+}
+
+fn legacy_root_status(
+    id: i64,
+    path: &str,
+    hash_samples: u64,
+    hash_failures: u64,
+) -> LegacyRootStatusV42 {
+    LegacyRootStatusV42 {
         id,
         path: path.into(),
         enabled: true,
@@ -1165,15 +1262,56 @@ fn golden_root_status(id: i64, path: &str, hash_samples: u64, hash_failures: u64
 fn responses_text() -> String {
     let empty = IndexStatus::default();
     let single = IndexStatus {
-        roots: vec![golden_root_status(1, "z:\\", 7, 2)],
+        roots: vec![golden_root_status(1, "z:\\", 7, 2, 5)],
         ..IndexStatus::default()
     };
     let multi = IndexStatus {
         roots: vec![
-            golden_root_status(1, "z:\\", 7, 2),
-            golden_root_status(2, "w:\\downloads\\complete\\", 13, 0),
+            golden_root_status(1, "z:\\", 7, 2, 5),
+            golden_root_status(2, "w:\\downloads\\complete\\", 13, 0, 3),
         ],
         ..IndexStatus::default()
+    };
+    let multi_v42 = LegacyIndexStatusV42 {
+        roots: vec![
+            legacy_root_status(1, "z:\\", 7, 2),
+            legacy_root_status(2, "w:\\downloads\\complete\\", 13, 0),
+        ],
+        object_docs: 0,
+        content_docs: 0,
+        pending_changes: 0,
+        paused: false,
+        heavy_pending: 0,
+        object_generation: 0,
+        content_generation: 0,
+        include_hidden: false,
+        exclude_dirs: Vec::new(),
+        index_mode: IndexMode::Auto,
+        on_battery: None,
+        user_uninterruptible: None,
+        l2: false,
+        l2_clip: false,
+        video_frames: false,
+        video_asr_seconds: 0,
+        concepts: false,
+        heavy_pending_saturated: false,
+        heavy_in_flight: 0,
+        heavy_enabled: true,
+        heavy_done: 0,
+        heavy_done_saturated: false,
+        census_settled: false,
+        parse_failures: 0,
+        parse_failures_saturated: false,
+        extract_errors_session: 0,
+        idle_only: false,
+        idle_wait: false,
+        cpu_busy_percent: None,
+        idle_probe_interval_secs: 300,
+        heavy_dropped_oldest: 0,
+        sample_backfill_pending_roots: 0,
+        sample_backfill_roots_total: 0,
+        heavy_backfill_pending_roots: 0,
+        heavy_backfill_roots_total: 0,
     };
     let mut out = String::from(
         "# Backend MSG_INDEX_STATUS payload goldens for the GUI contract probe.\n\
@@ -1189,6 +1327,26 @@ fn responses_text() -> String {
             .expect("index status response serializes");
         out.push_str(&format!("{name}|{}\n", hex(&payload)));
     }
+    // A v42 daemon has no excluded-files field.  Reuse the real response
+    // variant prefix, then append the legacy status bytes, so this fixture
+    // cannot drift from the production enum discriminant.
+    let empty_response = postcard::to_allocvec(&Response::IndexInfo {
+        status: IndexStatus::default(),
+    })
+    .expect("empty index response serializes");
+    let empty_status =
+        postcard::to_allocvec(&IndexStatus::default()).expect("empty index status serializes");
+    let prefix_len = empty_response
+        .len()
+        .checked_sub(empty_status.len())
+        .expect("response prefix precedes status");
+    let legacy_status = postcard::to_allocvec(&multi_v42).expect("legacy index status serializes");
+    let mut legacy_payload = empty_response[..prefix_len].to_vec();
+    legacy_payload.extend_from_slice(&legacy_status);
+    out.push_str(&format!(
+        "index_status_v42_multi_root|{}\n",
+        hex(&legacy_payload)
+    ));
     out
 }
 

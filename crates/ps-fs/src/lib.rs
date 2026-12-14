@@ -115,6 +115,10 @@ pub struct ScanSummary {
     /// Callers use `files_visited + files_skipped` as the honest scan
     /// denominator (Settings "共 N 个文件" total).
     pub files_skipped: u64,
+    /// Subset of `files_skipped` caused by an exclude rule. Kept separate so
+    /// the status line can say "excluded" instead of blaming hidden files or
+    /// permission errors for a deliberate policy prune.
+    pub files_excluded: u64,
 }
 
 /// True when `err` is an OS-level access denial (not sharing violations /
@@ -334,8 +338,11 @@ fn scan_walk_read_dir(
         truncated: false,
         permission_denied: 0,
         files_skipped: 0,
+        files_excluded: 0,
     };
     if limits.exclusions.is_excluded(root) {
+        summary.files_skipped += 1;
+        summary.files_excluded += 1;
         return Ok(summary);
     }
     // Explicit stack: no unbounded recursion; depth capped by max_depth.
@@ -384,6 +391,7 @@ fn scan_walk_read_dir(
             }
             if limits.exclusions.is_excluded(&entry.path) {
                 summary.files_skipped += 1;
+                summary.files_excluded += 1;
                 continue;
             }
             if file_type.is_dir() {
@@ -628,6 +636,8 @@ mod tests {
         };
         let summary = scan_tree(&root, &limits, &mut visitor).unwrap();
         assert_eq!(summary.files_visited, 1);
+        assert_eq!(summary.files_skipped, 1);
+        assert_eq!(summary.files_excluded, 1);
         assert_eq!(visitor.files, vec!["visible.txt".to_string()]);
     }
 

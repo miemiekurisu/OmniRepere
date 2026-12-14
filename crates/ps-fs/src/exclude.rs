@@ -15,7 +15,8 @@
 //! lossy conversion ever happens (AGENTS.md S34: never key identity off a
 //! lossy string).
 
-use std::path::{Component, Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Maximum number of live rules (mirrors `settings::MAX_EXCLUDE_DIRS`).
 pub const MAX_RULES: usize = 64;
@@ -38,7 +39,16 @@ pub struct Exclusions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
     display: PathBuf,
-    parts: Vec<Vec<u16>>,
+    /// One component key per equivalent spelling. The first entry is the
+    /// canonical display path; Windows adds drive/UNC aliases so a rule saved
+    /// in either spelling still covers the same physical location.
+    keys: Vec<Vec<Vec<u16>>>,
+}
+
+impl Rule {
+    fn covers(&self, parts: &[Vec<u16>]) -> bool {
+        self.keys.iter().any(|key| is_prefix(key, parts))
+    }
 }
 
 impl Exclusions {
@@ -82,6 +92,18 @@ impl Exclusions {
         I: IntoIterator<Item = S>,
         S: AsRef<Path>,
     {
+        // A drive can map a sub-directory of a share, so the table is built
+        // once per policy construction and reused for every rule. This is a
+        // cold path: settings saves and startup only.
+        let mapped = mapped_drives();
+        Self::collect_rules_with(raw, case_insensitive, &mapped)
+    }
+
+    fn collect_rules_with<I, S>(raw: I, case_insensitive: bool, mapped: &[MappedDrive]) -> Vec<Rule>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<Path>,
+    {
         let mut rules: Vec<Rule> = Vec::new();
         for entry in raw {
             if rules.len() >= MAX_RULES {
@@ -97,10 +119,15 @@ impl Exclusions {
             // return an absolute path, so `parts` always holds at least the
             // root component - a rule can therefore never match "everything".
             let display = canonical(text);
-            let parts = parts_of(&display, case_insensitive);
-            let dup = rules.iter().any(|kept| kept.parts == parts);
+            let keys = rule_keys(&display, case_insensitive, mapped);
+            // A drive and its UNC target can be typed as two rules for the same
+            // physical directory.  Any shared component key means the same
+            // coverage, not only the first (display) spelling.
+            let dup = rules
+                .iter()
+                .any(|kept| kept.keys.iter().any(|key| keys.contains(key)));
             if !dup {
-                rules.push(Rule { display, parts });
+                rules.push(Rule { display, keys });
             }
         }
         rules
@@ -120,9 +147,7 @@ impl Exclusions {
     /// Index of the first rule that covers `path` (S26 shows the owning rule).
     pub fn matching(&self, path: &Path) -> Option<usize> {
         let parts = self.matching_parts(path);
-        self.rules
-            .iter()
-            .position(|rule| is_prefix(&rule.parts, &parts))
+        self.rules.iter().position(|rule| rule.covers(&parts))
     }
 
     /// Component keys for a live path without touching the filesystem.
@@ -143,11 +168,8 @@ impl Exclusions {
     /// Component keys are built once so the two-layer check stays one pass.
     pub fn is_excluded(&self, path: &Path) -> bool {
         let parts = self.matching_parts(path);
-        self.rules.iter().any(|rule| is_prefix(&rule.parts, &parts))
-            || self
-                .pinned
-                .iter()
-                .any(|rule| is_prefix(&rule.parts, &parts))
+        self.rules.iter().any(|rule| rule.covers(&parts))
+            || self.pinned.iter().any(|rule| rule.covers(&parts))
     }
 
     /// True when a pinned (system-held) rule covers `path`, regardless of the
@@ -156,9 +178,7 @@ impl Exclusions {
     #[must_use]
     pub fn is_pinned(&self, path: &Path) -> bool {
         let parts = self.matching_parts(path);
-        self.pinned
-            .iter()
-            .any(|rule| is_prefix(&rule.parts, &parts))
+        self.pinned.iter().any(|rule| rule.covers(&parts))
     }
 
     /// The canonical path of the first pinned rule covering `path`.
@@ -173,7 +193,7 @@ impl Exclusions {
         let parts = self.matching_parts(path);
         self.pinned
             .iter()
-            .find(|rule| is_prefix(&rule.parts, &parts))
+            .find(|rule| rule.covers(&parts))
             .map(|rule| rule.display.clone())
     }
 
@@ -187,7 +207,7 @@ impl Exclusions {
         let parts = parts_of(&canonical(path), self.case_insensitive);
         self.pinned
             .iter()
-            .find(|rule| is_prefix(&rule.parts, &parts))
+            .find(|rule| rule.covers(&parts))
             .map(|rule| rule.display.clone())
     }
 
@@ -204,9 +224,9 @@ impl Exclusions {
     /// True when `rule` lives inside (or at) `root` - S26 "排除目录可显示命中
     /// 上级扫描根关系".
     pub fn rule_under_root(&self, rule: &Path, root: &Path) -> bool {
-        let rule_parts = parts_of(&canonical(rule), self.case_insensitive);
+        let rule_keys = rule_keys(&canonical(rule), self.case_insensitive, &mapped_drives());
         let root_parts = parts_of(&canonical(root), self.case_insensitive);
-        is_prefix(&root_parts, &rule_parts)
+        rule_keys.iter().any(|key| is_prefix(&root_parts, key))
     }
 }
 
@@ -379,16 +399,284 @@ pub fn normalize(text: &std::ffi::OsStr, case_insensitive: bool) -> Vec<u16> {
     for unit in &mut units {
         if *unit == b'/' as u16 {
             *unit = b'\\' as u16;
-        } else if case_insensitive {
+        }
+    }
+    if case_insensitive {
+        #[cfg(windows)]
+        fold_utf16_lower(&mut units);
+        #[cfg(not(windows))]
+        for unit in &mut units {
             *unit = fold_ascii_lower(*unit);
         }
     }
     units
 }
 
+/// Unicode-aware lowercase folding for UTF-16 path components. NTFS compares
+/// names case-insensitively over the whole Unicode range, not just ASCII, so a
+/// Cyrillic or accented rule must fold the same way the filesystem does.
+///
+/// Unpaired surrogates are preserved verbatim: Windows paths are UTF-16 and a
+/// component is not required to be well-formed Unicode. Folding expands only
+/// when a code point has a multi-code-point lowercase mapping (for example
+/// `U+0130`); the output is still a deterministic component key.
+#[cfg(windows)]
+fn fold_utf16_lower(units: &mut Vec<u16>) {
+    if !units.iter().any(|unit| unit_needs_lower(*unit)) {
+        return;
+    }
+    let mut folded = Vec::with_capacity(units.len());
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
+        if is_high_surrogate(unit) {
+            if let Some(low) = units
+                .get(index + 1)
+                .copied()
+                .filter(|next| is_low_surrogate(*next))
+            {
+                let scalar =
+                    0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+                if let Some(ch) = char::from_u32(scalar) {
+                    push_lower(&mut folded, ch);
+                    index += 2;
+                    continue;
+                }
+            }
+            folded.push(unit);
+            index += 1;
+            continue;
+        }
+        if is_low_surrogate(unit) {
+            folded.push(unit);
+            index += 1;
+            continue;
+        }
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            push_lower(&mut folded, ch);
+        } else {
+            folded.push(unit);
+        }
+        index += 1;
+    }
+    *units = folded;
+}
+
+#[cfg(windows)]
+fn unit_needs_lower(unit: u16) -> bool {
+    if is_high_surrogate(unit) || is_low_surrogate(unit) {
+        return true;
+    }
+    char::from_u32(u32::from(unit)).is_some_and(char_needs_lower)
+}
+
+#[cfg(windows)]
+fn char_needs_lower(ch: char) -> bool {
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(single), None) => single != ch,
+        _ => true,
+    }
+}
+
+#[cfg(windows)]
+fn push_lower(out: &mut Vec<u16>, ch: char) {
+    let mut buffer = [0u16; 2];
+    for lower in ch.to_lowercase() {
+        out.extend_from_slice(lower.encode_utf16(&mut buffer));
+    }
+}
+
+#[cfg(windows)]
+fn is_high_surrogate(unit: u16) -> bool {
+    (0xD800..=0xDBFF).contains(&unit)
+}
+
+#[cfg(windows)]
+fn is_low_surrogate(unit: u16) -> bool {
+    (0xDC00..=0xDFFF).contains(&unit)
+}
+
 /// `needle` is a component-wise prefix of `hay` (equal counts as covered).
 fn is_prefix(needle: &[Vec<u16>], hay: &[Vec<u16>]) -> bool {
     needle.len() <= hay.len() && needle.iter().zip(hay.iter()).all(|(a, b)| a == b)
+}
+
+/// One mapped network drive: a local drive letter and the UNC target it
+/// stands for. The target may be a sub-directory of a share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MappedDrive {
+    letter: u16,
+    target: PathBuf,
+}
+
+/// Builds every component key a rule must match under. The primary key is the
+/// canonical path; on Windows a mapped drive also gets its UNC spelling (and a
+/// UNC rule gets the matching drive spelling) so a rule saved by either side
+/// covers the same physical location.
+fn rule_keys(path: &Path, case_insensitive: bool, mapped: &[MappedDrive]) -> Vec<Vec<Vec<u16>>> {
+    let mut keys = vec![parts_of(path, case_insensitive)];
+    if let Some((letter, rest)) = disk_rest(path) {
+        if let Some(mapping) = mapped
+            .iter()
+            .find(|entry| upper_drive(entry.letter) == upper_drive(letter))
+        {
+            let mut alias = mapping.target.clone();
+            for name in &rest {
+                alias.push(name);
+            }
+            push_unique_key(&mut keys, parts_of(&alias, case_insensitive));
+        }
+        return keys;
+    }
+    if !is_unc_path(path) {
+        return keys;
+    }
+    let components: Vec<Component<'_>> = path.components().collect();
+    let mut best: Option<(&MappedDrive, usize)> = None;
+    for mapping in mapped {
+        let target = parts_of(&mapping.target, case_insensitive);
+        if !is_prefix(&target, &keys[0]) {
+            continue;
+        }
+        if best.is_none_or(|(_, length)| target.len() > length) {
+            best = Some((mapping, target.len()));
+        }
+    }
+    if let Some((mapping, consumed)) = best {
+        let Some(letter) = char::from_u32(u32::from(mapping.letter)) else {
+            return keys;
+        };
+        let mut alias = PathBuf::from(format!("{letter}:\\"));
+        for component in components.iter().skip(consumed) {
+            if let Component::Normal(name) = component {
+                alias.push(name);
+            }
+        }
+        push_unique_key(&mut keys, parts_of(&alias, case_insensitive));
+    }
+    keys
+}
+
+fn push_unique_key(keys: &mut Vec<Vec<Vec<u16>>>, key: Vec<Vec<u16>>) {
+    if !keys.contains(&key) {
+        keys.push(key);
+    }
+}
+
+fn upper_drive(letter: u16) -> u16 {
+    if (u16::from(b'a')..=u16::from(b'z')).contains(&letter) {
+        letter - (u16::from(b'a') - u16::from(b'A'))
+    } else {
+        letter
+    }
+}
+
+/// Drive letter plus the components below its root. `None` for UNC, unix and
+/// text that is not a drive-qualified absolute path.
+fn disk_rest(path: &Path) -> Option<(u16, Vec<OsString>)> {
+    let mut components = path.components();
+    let letter = match components.next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => u16::from(letter),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut rest: Vec<OsString> = Vec::new();
+    for component in components {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                rest.pop();
+            }
+            Component::Normal(name) => rest.push(name.to_os_string()),
+            Component::Prefix(_) => return None,
+        }
+    }
+    Some((letter, rest))
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+    )
+}
+
+#[cfg(not(windows))]
+fn mapped_drives() -> Vec<MappedDrive> {
+    Vec::new()
+}
+
+/// Enumerates remote drive mappings once per policy construction. Only remote
+/// drives are queried, so a local-only machine never touches the network
+/// provider.
+#[cfg(windows)]
+fn mapped_drives() -> Vec<MappedDrive> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+    // SAFETY: GetLogicalDrives takes no arguments and only returns a bitmask.
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    if mask == 0 {
+        return out;
+    }
+    for offset in 0..26u32 {
+        if mask & (1 << offset) == 0 {
+            continue;
+        }
+        let Some(letter) = char::from_u32(u32::from(b'A') + offset) else {
+            continue;
+        };
+        let root = [letter as u16, ':' as u16, '\\' as u16, 0];
+        // SAFETY: `root` is a NUL-terminated UTF-16 drive root that outlives
+        // the call; GetDriveTypeW only reads it.
+        let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+        if kind != DRIVE_REMOTE {
+            continue;
+        }
+        if let Some(target) = unc_for_drive(letter) {
+            let target = PathBuf::from(target);
+            if target.is_absolute() {
+                out.push(MappedDrive {
+                    letter: letter as u16,
+                    target,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `WNetGetConnectionW` for one drive. Returns the UNC target without a
+/// trailing separator; a local or disconnected drive returns `None`.
+#[cfg(windows)]
+fn unc_for_drive(letter: char) -> Option<String> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    const MAX_UNC_UNITS: u32 = 32_767;
+    let local = [letter as u16, ':' as u16, 0];
+    let mut capacity: u32 = 512;
+    loop {
+        let mut buffer = vec![0u16; usize::try_from(capacity).ok()?];
+        let mut written = capacity;
+        // SAFETY: `local` is NUL-terminated, `buffer` has `capacity` writable
+        // UTF-16 units, and `written` points at a valid length.
+        let status =
+            unsafe { WNetGetConnectionW(local.as_ptr(), buffer.as_mut_ptr(), &mut written) };
+        if status == NO_ERROR {
+            let length = usize::try_from(written.min(capacity)).ok()?;
+            let text = String::from_utf16(&buffer[..length]).ok()?;
+            let trimmed = text.trim_end_matches(['\0', '\\', '/']);
+            return trimmed.starts_with(r"\\").then(|| trimmed.to_owned());
+        }
+        if status != ERROR_MORE_DATA || written <= capacity || written > MAX_UNC_UNITS {
+            return None;
+        }
+        capacity = written;
+    }
 }
 
 #[cfg(windows)]
@@ -691,8 +979,95 @@ mod tests {
             normalize(OsStr::new("Work"), false)
         );
         assert!(normalize(OsStr::new(""), false).is_empty());
-        // Non-ASCII units pass the fold untouched.
+        // Non-ASCII units without a case mapping pass the fold untouched.
         assert_eq!(normalize(OsStr::new("\u{4e2d}"), true).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_folds_non_ascii_case_on_windows() {
+        assert_eq!(
+            normalize(OsStr::new(r"D:\ÄÖÜ\ПРИВЕТ\ΣΟΦΙΑ"), true),
+            normalize(OsStr::new(r"D:\äöü\привет\σοφια"), true)
+        );
+        assert_ne!(
+            normalize(OsStr::new(r"D:\Ä"), true),
+            normalize(OsStr::new(r"D:\Ä"), false)
+        );
+        // A multi-code-point lowercase mapping must key the same as its
+        // already-decomposed spelling.
+        assert_eq!(
+            normalize(OsStr::new("\u{0130}"), true),
+            normalize(OsStr::new("i\u{0307}"), true)
+        );
+        // Windows paths are UTF-16; an unpaired surrogate is preserved.
+        let units = [0xD800u16];
+        assert_eq!(normalize(&from_wide(&units), true), units);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rule_keys_cover_both_drive_and_unc_spellings() {
+        let mapped = vec![MappedDrive {
+            letter: u16::from(b'W'),
+            target: PathBuf::from(r"\\192.168.2.29\share"),
+        }];
+        // A UNC rule covers the drive path the scanner actually sees.
+        let unc_rule = rule_keys(
+            Path::new(r"\\192.168.2.29\share\downloads\complete\other\526"),
+            true,
+            &mapped,
+        );
+        let drive_path = parts_of(Path::new(r"W:\downloads\complete\other\526\a.jpg"), true);
+        assert!(unc_rule.iter().any(|key| is_prefix(key, &drive_path)));
+        // Component boundaries still hold: 5260 is a different directory.
+        let sibling = parts_of(Path::new(r"W:\downloads\complete\other\5260\a.jpg"), true);
+        assert!(!unc_rule.iter().any(|key| is_prefix(key, &sibling)));
+        // The reverse spelling works too.
+        let drive_rule = rule_keys(Path::new(r"W:\downloads\complete\other\526"), true, &mapped);
+        let unc_path = parts_of(
+            Path::new(r"\\192.168.2.29\share\downloads\complete\other\526\a.jpg"),
+            true,
+        );
+        assert!(drive_rule.iter().any(|key| is_prefix(key, &unc_path)));
+        // Drive letters fold like any other component.
+        let lower_rule = rule_keys(Path::new(r"w:\downloads"), true, &mapped);
+        let upper_path = parts_of(Path::new(r"W:\downloads\a.jpg"), true);
+        assert!(lower_rule.iter().any(|key| is_prefix(key, &upper_path)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rule_keys_honour_a_subdirectory_mapping() {
+        let mapped = vec![MappedDrive {
+            letter: u16::from(b'X'),
+            target: PathBuf::from(r"\\nas\share\roms"),
+        }];
+        let unc_rule = rule_keys(Path::new(r"\\nas\share\roms\game\a.iso"), true, &mapped);
+        let drive = parts_of(Path::new(r"X:\game\a.iso"), true);
+        assert!(unc_rule.iter().any(|key| is_prefix(key, &drive)));
+        // X: maps the roms subtree, not the whole share.
+        let outside = parts_of(Path::new(r"X:\other\a.iso"), true);
+        assert!(!unc_rule.iter().any(|key| is_prefix(key, &outside)));
+        // A drive with no mapping keeps exactly one key.
+        let unmapped = rule_keys(Path::new(r"Y:\work"), true, &mapped);
+        assert_eq!(unmapped.len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn collect_rules_deduplicates_drive_and_unc_aliases() {
+        let mapped = vec![MappedDrive {
+            letter: u16::from(b'Q'),
+            target: PathBuf::from(r"\\nas\share\roms"),
+        }];
+        let rules = Exclusions::collect_rules_with(
+            [Path::new(r"Q:\game"), Path::new(r"\\nas\share\roms\game")],
+            true,
+            &mapped,
+        );
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].keys.len(), 2);
     }
 
     #[test]

@@ -2666,6 +2666,7 @@ struct IndexerStatusFacts {
     indexed_files: u64,
     expected_files: u64,
     skipped_files: u64,
+    excluded_files: u64,
     watcher_alive: bool,
     permission_denied_skipped: u64,
     hash_reuses: u64,
@@ -12336,6 +12337,7 @@ impl Engine {
                         indexed_files: runtime.indexer.indexed_files(),
                         expected_files: runtime.indexer.expected_files(),
                         skipped_files: runtime.indexer.skipped_files(),
+                        excluded_files: runtime.indexer.excluded_files(),
                         watcher_alive: runtime.watcher.is_some(),
                         permission_denied_skipped: runtime.indexer.permission_denied_skipped(),
                         hash_reuses,
@@ -12391,6 +12393,7 @@ impl Engine {
                 indexed_files,
                 expected_files,
                 skipped_files,
+                excluded_files,
                 watcher_alive,
                 permission_skipped,
                 hash_reuses,
@@ -12406,6 +12409,7 @@ impl Engine {
                     fact.indexed_files,
                     fact.expected_files,
                     fact.skipped_files,
+                    fact.excluded_files,
                     fact.watcher_alive,
                     fact.permission_denied_skipped,
                     fact.hash_reuses,
@@ -12420,7 +12424,7 @@ impl Engine {
                     let flag = state::state_get_root(self.state.as_ref(), root_id_u)
                         .map_err(|e| e.to_string())?
                         .is_some_and(|flag| flag.needs_reconcile);
-                    (flag, 0, 0, 0, false, 0, 0, 0, 0, 0, false, false, 0)
+                    (flag, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, false, false, 0)
                 }
             };
             if root.enabled && !offline && !census_published {
@@ -12465,6 +12469,7 @@ impl Engine {
                 offline_since_ms,
                 expected_files,
                 skipped_files,
+                excluded_files,
             });
         }
         let object_docs = self

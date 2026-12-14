@@ -763,6 +763,13 @@ pub struct RootStatus {
     /// (ADR-IPC-WIRE-003).
     #[serde(default)]
     pub hash_failures: u64,
+    /// Entries in `skipped_files` pruned by an exclude rule. The Settings
+    /// diagnostics line reports this separately so a deliberate policy prune
+    /// is not mistaken for hidden files or permission errors. Appended after
+    /// the v41 hash pair; a v43 decoder gates it on PROTOCOL_MINOR 43 so a v42
+    /// daemon's shorter RootStatus still decodes.
+    #[serde(default)]
+    pub excluded_files: u64,
 }
 
 /// Older daemons cannot report [`IndexStatus::heavy_enabled`]; absence must
@@ -3957,6 +3964,7 @@ mod tests {
             offline_since_ms: 1_234,
             expected_files: 4,
             skipped_files: 1,
+            excluded_files: 1,
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<RootStatus>(&bytes).unwrap(), status);
@@ -4796,6 +4804,7 @@ mod tests {
                     offline_since_ms: 0,
                     expected_files: 0,
                     skipped_files: 0,
+                    excluded_files: 0,
                 }],
                 object_docs: 99,
                 content_docs: 300,
@@ -4858,6 +4867,7 @@ mod tests {
                 offline_since_ms: 0,
                 expected_files: 0,
                 skipped_files: 0,
+                excluded_files: 0,
             }],
             object_docs: 1,
             content_docs: 2,
