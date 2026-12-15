@@ -19,6 +19,7 @@
 #include "ipc/SearchClient.h"
 #include "platform/ShellCapabilities.h"
 #include "platform/NetworkPath.h"
+#include "platform/StartupRegistration.h"
 #include "SettingsWindow.g.cpp"
 #include <array>
 #include <chrono>
@@ -143,7 +144,7 @@ namespace winrt::OmniRepere::implementation
             bool previewRemember = true;
             int previewHoverDelayIndex = 1;
             bool blurHide = true;
-            bool invokeSelectAll = true;
+            bool invokeSelectAll = omni::insights::DefaultInvokeSelectAll;
             bool l2 = false;
             bool l2Clip = false;
             // KI-2026-12-09-01: a fresh install runs no heavy analysis.  The shipped
@@ -973,6 +974,7 @@ namespace winrt::OmniRepere::implementation
                 L"RootList", L"ToggleRootButton", L"RemoveRootButton", L"ReconcileRootButton",
                 L"RescanRootButton", L"ExcludeBox", L"SaveExcludesButton", L"BrowseExcludeButton",
                 L"HotkeyBox", L"SaveHotkeyButton", L"ResetHotkeyButton", L"TerminalCombo",
+                L"StartWithWindowsToggle", L"StartupRegistrationStatusText",
                 L"FuzzySearchToggle", L"SemanticSearchToggle",
                 L"IndexModeCombo", L"IncludeHiddenToggle", L"BrowseRootButton",
                 L"ThemeCombo", L"DensityCombo",
@@ -1208,7 +1210,8 @@ namespace winrt::OmniRepere::implementation
                         blurHide = insights::ToggleFromSetting(
                             client.GetSetting(BlurHideSetting), true);
                         invokeSelectAll = insights::ToggleFromSetting(
-                            client.GetSetting(InvokeSelectAllSetting), false);
+                            client.GetSetting(InvokeSelectAllSetting),
+                            insights::DefaultInvokeSelectAll);
                         l2 = indexStatus.l2;
                         l2Clip = indexStatus.l2Clip;
                         videoFrames = indexStatus.videoFrames;
@@ -1397,7 +1400,8 @@ namespace winrt::OmniRepere::implementation
                         blurHide = insights::ToggleFromSetting(
                             client.GetSetting(BlurHideSetting), true);
                         invokeSelectAll = insights::ToggleFromSetting(
-                            client.GetSetting(InvokeSelectAllSetting), false);
+                            client.GetSetting(InvokeSelectAllSetting),
+                            insights::DefaultInvokeSelectAll);
                         // A stored delay of 800 ms reads back as 800 while the picker said 1000, so
                         // the delay is compared against what the picker asked for, not the raw echo.
                         const bool preferencesMatch = *terminal == action.terminal
@@ -1460,10 +1464,22 @@ namespace winrt::OmniRepere::implementation
                         }
                         client.PutSetting(L"gui.theme", insights::ThemeSettingValue(*theme));
                         client.PutSetting(L"gui.density", insights::DensitySettingValue(*density));
-                        themeIndex = action.themeIndex;
-                        densityIndex = action.densityIndex;
+                        //  Appearance is daemon-owned like every other preference, so the answer is
+                        //  the row that was read back, not the index the combo happened to show.
+                        //  A refused write must paint the stored value and say so.
+                        themeIndex = insights::ThemeIndexOf(insights::ThemeFromSetting(
+                            client.GetSetting(L"gui.theme")));
+                        densityIndex = insights::DensityIndexOf(insights::DensityFromSetting(
+                            client.GetSetting(L"gui.density")));
                         raisePreferencesChanged = true;
-                        status = L"外观已保存";
+                        if (*themeIndex != action.themeIndex
+                            || *densityIndex != action.densityIndex) {
+                            isError = true;
+                            status = L"后台没有完全接受外观设置，已回读当前设置。";
+                        }
+                        else {
+                            status = L"外观已保存";
+                        }
                         break;
                     }
                     case ActionKind::SetIncludeHidden:
@@ -2346,6 +2362,10 @@ namespace winrt::OmniRepere::implementation
 
     void SettingsWindow::BeginLoad()
     {
+        //  The startup row is local to this user and does not depend on the daemon, so it is read
+        //  synchronously before the queued Load.  A missing daemon must not leave this switch
+        //  greyed out or showing a stale value from the previous open.
+        RefreshStartupRegistrationState();
         SubmitLoad();
     }
 
@@ -2491,16 +2511,96 @@ namespace winrt::OmniRepere::implementation
         }
     }
 
+    void SettingsWindow::OnStartWithWindowsToggled(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation || implementation->renderingPreferences) {
+            return;
+        }
+        const bool enabled = StartWithWindowsToggle().IsOn();
+        std::wstring failure;
+        if (!omni::platform::startup::SetStartupRegistration(enabled, failure)) {
+            //  The toggle is a view of the registry, not of a daemon setting.  A failed write leaves
+            //  the registry unchanged, so repaint from the real row instead of leaving the switch
+            //  claiming a state that Windows will not honour at the next login.
+            RefreshStartupRegistrationState();
+            RenderStatus((enabled ? L"无法注册随 Windows 登录启动：" : L"无法取消随 Windows 登录启动：")
+                + failure, true);
+            return;
+        }
+        RefreshStartupRegistrationState();
+        RenderStatus(enabled ? L"已注册随 Windows 登录启动。" : L"已取消随 Windows 登录启动。",
+            false);
+    }
+
+    void SettingsWindow::RefreshStartupRegistrationState()
+    {
+        if (!implementation) {
+            return;
+        }
+        omni::platform::startup::StartupRegistrationSnapshot snapshot;
+        std::wstring failure;
+        const bool queried = omni::platform::startup::QueryStartupRegistration(snapshot, failure);
+        RenderingGuard const rendering{ implementation->renderingPreferences };
+        StartWithWindowsToggle().IsOn(snapshot.registered);
+        if (!queried) {
+            StartupRegistrationStatusText().Text(winrt::hstring{
+                L"无法读取启动项：" + failure });
+            return;
+        }
+        std::wstring text;
+        if (!snapshot.registered) {
+            text = L"未注册。登录 Windows 时不会自动启动。";
+        }
+        else if (snapshot.matchesCurrentExecutable) {
+            text = L"已注册：登录 Windows 时会尝试启动当前程序。";
+        }
+        else {
+            std::wstring command = snapshot.command;
+            if (command.size() > 180u) {
+                command.resize(177u);
+                command += L"\u2026";
+            }
+            text = L"已注册，但指向其他位置：";
+            text += command;
+            text += L"。打开开关会改为当前程序。";
+        }
+        StartupRegistrationStatusText().Text(winrt::hstring{ text });
+    }
+
     void SettingsWindow::OnClearHistoryClick(winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
-        SubmitClearHistory();
+        const winrt::weak_ref<SettingsWindow> weak = get_weak();
+        ShowModelDialog(L"清空本地历史",
+            L"这会删除本机保存的全部历史记录，且无法恢复。",
+            L"清空", L"", L"取消",
+            [weak](ModelDialogChoice choice) {
+                if (choice != ModelDialogChoice::Primary) {
+                    return;
+                }
+                if (auto window = weak.get()) {
+                    window->SubmitClearHistory();
+                }
+            });
     }
 
     void SettingsWindow::OnClearPreviewCacheClick(winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
-        SubmitClearPreviewCache();
+        const winrt::weak_ref<SettingsWindow> weak = get_weak();
+        ShowModelDialog(L"清理 Preview cache",
+            L"清理后预览图会在下次查看时重新生成，首次打开可能稍慢。",
+            L"清理", L"", L"取消",
+            [weak](ModelDialogChoice choice) {
+                if (choice != ModelDialogChoice::Primary) {
+                    return;
+                }
+                if (auto window = weak.get()) {
+                    window->SubmitClearPreviewCache();
+                }
+            });
     }
 
     void SettingsWindow::OnDiagnosticsClick(winrt::Windows::Foundation::IInspectable const&,
@@ -2512,7 +2612,18 @@ namespace winrt::OmniRepere::implementation
     void SettingsWindow::OnRebuildIndexClick(winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
-        SubmitRebuildIndex();
+        const winrt::weak_ref<SettingsWindow> weak = get_weak();
+        ShowModelDialog(L"重建索引",
+            L"重建会清空当前索引并重新扫描全部启用的目录，可能持续很久；搜索在此期间可能不完整。",
+            L"重建索引", L"", L"取消",
+            [weak](ModelDialogChoice choice) {
+                if (choice != ModelDialogChoice::Primary) {
+                    return;
+                }
+                if (auto window = weak.get()) {
+                    window->SubmitRebuildIndex();
+                }
+            });
     }
 
     void SettingsWindow::OnSaveAnalysisLanesClick(winrt::Windows::Foundation::IInspectable const&,
@@ -2895,17 +3006,17 @@ namespace winrt::OmniRepere::implementation
         // One dialog at a time: ShowAsync throws when another is up, and the person
         // would be answering something they cannot see.
         if (implementation->modelDialogInFlight) {
-            RenderStatus(L"已有模型对话框在进行，请先处理它。", true);
+            RenderStatus(L"已有对话框在进行，请先处理它。", true);
             return;
         }
         auto root = Content().try_as<Microsoft::UI::Xaml::FrameworkElement>();
         if (!root) {
-            RenderStatus(L"无法显示模型对话框。", true);
+            RenderStatus(L"无法显示对话框。", true);
             return;
         }
         const auto xamlRoot = root.XamlRoot();
         if (!xamlRoot) {
-            RenderStatus(L"无法显示模型对话框。", true);
+            RenderStatus(L"无法显示对话框。", true);
             return;
         }
         Microsoft::UI::Xaml::Controls::ContentDialog dialog;
@@ -2969,7 +3080,7 @@ namespace winrt::OmniRepere::implementation
         catch (...) {
             implementation->modelDialogInFlight = false;
             implementation->modelDialog = nullptr;
-            RenderStatus(L"无法显示模型对话框。", true);
+            RenderStatus(L"无法显示对话框。", true);
         }
     }
 
@@ -4394,6 +4505,20 @@ namespace winrt::OmniRepere::implementation
         SaveHotkeyButton().IsEnabled(!busy);
         ResetHotkeyButton().IsEnabled(!busy);
         SavePreferencesButton().IsEnabled(!busy);
+        TerminalCombo().IsEnabled(!busy);
+        ThemeCombo().IsEnabled(!busy);
+        DensityCombo().IsEnabled(!busy);
+        PreviewDefaultToggle().IsEnabled(!busy);
+        PreviewRememberToggle().IsEnabled(!busy);
+        PreviewHoverDelayCombo().IsEnabled(!busy);
+        BlurHideToggle().IsEnabled(!busy);
+        InvokeSelectAllToggle().IsEnabled(!busy);
+        FuzzySearchToggle().IsEnabled(!busy);
+        SemanticSearchToggle().IsEnabled(!busy);
+        ReducedMotionToggle().IsEnabled(!busy);
+        HistoryToggle().IsEnabled(!busy);
+        HistoryRetentionCombo().IsEnabled(!busy);
+        ClearHistoryButton().IsEnabled(!busy);
         IndexModeCombo().IsEnabled(!busy);
         IncludeHiddenToggle().IsEnabled(!busy);
         GlobalIndexButton().IsEnabled(!busy);
@@ -4568,6 +4693,14 @@ namespace winrt::OmniRepere::implementation
         }
         else if (name == L"ReducedMotionToggle") {
             ReducedMotionToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
+        }
+        else if (name == L"StartWithWindowsToggle") {
+            StartWithWindowsToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());
+            StartWithWindowsToggle().Toggled(
+                { self, &SettingsWindow::OnStartWithWindowsToggled });
+        }
+        else if (name == L"StartupRegistrationStatusText") {
+            StartupRegistrationStatusText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
         }
         else if (name == L"FuzzySearchToggle") {
             FuzzySearchToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());

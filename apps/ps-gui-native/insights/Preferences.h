@@ -13,6 +13,11 @@ namespace omni::insights
     // A hostile setting is bounded before it is inspected.  Values beyond this are not user choices.
     inline constexpr std::size_t MaxPreferenceSettingChars = 32;
 
+    // Guide 2.2/10.1: a fresh profile keeps the last query and selects it, so the first character
+    // replaces it.  The XAML default, the pending action, the settings read-back and the launcher
+    // all use this one value; an absent row must not mean two different behaviours.
+    inline constexpr bool DefaultInvokeSelectAll = true;
+
     // gui.duplicate_hover_delay owns the effective behaviour; gui.duplicate_hover_expand is the legacy
     // switch kept as a fallback.  Values are milliseconds, and the UI may only offer bounded choices.
     inline constexpr std::uint32_t DefaultHoverDelayMs = 1000;

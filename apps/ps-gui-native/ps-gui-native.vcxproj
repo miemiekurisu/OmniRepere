@@ -96,7 +96,7 @@
 
     </ClCompile>
 
-    <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>%(AdditionalDependencies);Comctl32.lib;Dwmapi.lib;Gdi32.lib;Imm32.lib;Shcore.lib;Shell32.lib;Shlwapi.lib;ole32.lib;windowscodecs.lib;Mpr.lib</AdditionalDependencies></Link>
+    <Link><SubSystem>Windows</SubSystem><AdditionalDependencies>%(AdditionalDependencies);Advapi32.lib;Comctl32.lib;Dwmapi.lib;Gdi32.lib;Imm32.lib;Shcore.lib;Shell32.lib;Shlwapi.lib;ole32.lib;windowscodecs.lib;Mpr.lib</AdditionalDependencies></Link>
 
   </ItemDefinitionGroup>
 
@@ -150,7 +150,7 @@
     <ClCompile Include="platform\ShellCapabilities.cpp" />
     <ClCompile Include="platform\NativeResultMenu.cpp" />
 
-    <ClCompile Include="platform\MonitorDpi.cpp" /><ClCompile Include="platform\NetworkPath.cpp" /><ClCompile Include="platform\ShellIcons.cpp" />
+    <ClCompile Include="platform\MonitorDpi.cpp" /><ClCompile Include="platform\NetworkPath.cpp" /><ClCompile Include="platform\StartupRegistration.cpp" /><ClCompile Include="platform\ShellIcons.cpp" />
 
     <ClCompile Include="tests\ShellProbe.cpp" />
 
@@ -186,6 +186,7 @@
 
     <ClInclude Include="BackgroundService.h" />
     <ClInclude Include="StagingEnvironment.h" />
+    <ClInclude Include="platform\StartupRegistration.h" />
     <ClInclude Include="insights\SearchMatchHighlight.h" />
     <ClInclude Include="insights\VlmRuntimeSettings.h" />
     <Midl Include="MainWindow.idl" />

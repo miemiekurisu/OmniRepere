@@ -43,6 +43,7 @@
 #include "ipc/WireFormat.h"
 #include "platform/MonitorDpi.h"
 #include "platform/NetworkPath.h"
+#include "platform/StartupRegistration.h"
 
 #include <algorithm>
 #include <array>
@@ -134,6 +135,10 @@ namespace
 
     void TestPreferencesLogic()
     {
+        Check(insights::DefaultInvokeSelectAll,
+            L"preferences.invoke_select_all_default_keeps_query");
+        Check(insights::ToggleFromSetting(L"", insights::DefaultInvokeSelectAll),
+            L"preferences.invoke_select_all_unset_keeps_query");
         CheckCount(insights::DefaultHoverDelayMs, 1000u, L"preferences.hover_delay_default");
         CheckCount(insights::MinimumHoverDelayMs, 500u, L"preferences.hover_delay_minimum");
         CheckCount(insights::MaximumHoverDelayMs, 3000u, L"preferences.hover_delay_maximum");
@@ -3721,6 +3726,139 @@ namespace
         auto const* blankSection = FindSection(blank, L"\x76f8\x540c\x5185\x5bb9");
         Check(blankSection != nullptr && blankSection->items.empty(),
             L"related.pathless_hit_is_dropped");
+    }
+
+    void RunStartupRegistration()
+    {
+        namespace startup = omni::platform::startup;
+        std::wstring command;
+        std::wstring failure;
+
+        Check(startup::BuildStartupCommand(
+            LR"(C:\Program Files\OmniRepere\OmniRepere.exe)", command, failure),
+            L"startup.absolute_path_builds");
+        CheckEq(command, LR"("C:\Program Files\OmniRepere\OmniRepere.exe" --autostart)",
+            L"startup.absolute_path_is_quoted_with_switch");
+        Check(failure.empty(), L"startup.absolute_path_has_no_failure");
+
+        Check(startup::BuildStartupCommand(
+            L"C:\\\u5DE5\u5177 \u76EE\u5F55\\\u5965\u7C73\u641C\u7D22.exe", command, failure),
+            L"startup.unicode_path_builds");
+        Check(command.find(L"\u5965\u7C73\u641C\u7D22.exe") != std::wstring::npos,
+            L"startup.unicode_path_is_preserved");
+
+        Check(startup::BuildStartupCommand(
+            LR"(\\server\share\OmniRepere.exe)", command, failure),
+            L"startup.unc_path_builds");
+        Check(startup::BuildStartupCommand(
+            L"C:/Tools/OmniRepere.exe", command, failure),
+            L"startup.forward_slash_path_builds");
+
+        command = L"sentinel";
+        Check(!startup::BuildStartupCommand(L"", command, failure),
+            L"startup.empty_path_rejected");
+        Check(command.empty(), L"startup.failed_build_clears_command");
+
+        auto const rejects = [](std::wstring_view path, wchar_t const* rejectedLabel,
+            wchar_t const* clearedLabel, wchar_t const* reasonLabel)
+        {
+            std::wstring rejected;
+            std::wstring reason;
+            Check(!startup::BuildStartupCommand(path, rejected, reason), rejectedLabel);
+            Check(rejected.empty(), clearedLabel);
+            Check(!reason.empty(), reasonLabel);
+        };
+        rejects(L"OmniRepere.exe", L"startup.relative_path_rejected",
+            L"startup.relative_path_clears_command", L"startup.relative_path_has_reason");
+        rejects(L"C:OmniRepere.exe", L"startup.drive_relative_path_rejected",
+            L"startup.drive_relative_clears_command", L"startup.drive_relative_has_reason");
+        rejects(L"\\OmniRepere.exe", L"startup.root_relative_path_rejected",
+            L"startup.root_relative_clears_command", L"startup.root_relative_has_reason");
+        rejects(L"\\\\?\\C:\\Tools\\OmniRepere.exe", L"startup.device_path_rejected",
+            L"startup.device_path_clears_command", L"startup.device_path_has_reason");
+        rejects(L"C:\\Tools\\", L"startup.trailing_separator_rejected",
+            L"startup.trailing_separator_clears_command",
+            L"startup.trailing_separator_has_reason");
+        rejects(L"C:\\Tools\\Omni\"Repere.exe", L"startup.quote_rejected",
+            L"startup.quote_clears_command", L"startup.quote_has_reason");
+        rejects(L"C:\\Tools\\Omni\tRepere.exe", L"startup.control_character_rejected",
+            L"startup.control_character_clears_command",
+            L"startup.control_character_has_reason");
+        rejects(L"C:\\Tools\\Omni\x7fRepere.exe", L"startup.delete_character_rejected",
+            L"startup.delete_character_clears_command",
+            L"startup.delete_character_has_reason");
+        std::wstring embeddedNul = L"C:\\Tools\\Omni";
+        embeddedNul.push_back(L'\0');
+        embeddedNul.append(L"Repere.exe");
+        rejects(embeddedNul, L"startup.nul_rejected",
+            L"startup.nul_clears_command", L"startup.nul_has_reason");
+
+        const std::wstring underLimit = L"C:\\" + std::wstring(238u, L'a') + L".exe";
+        Check(startup::BuildStartupCommand(underLimit, command, failure),
+            L"startup.path_below_limit_builds");
+        CheckCount(command.size(), 259u, L"startup.command_below_limit_is_259");
+        const std::wstring atLimit = L"C:\\" + std::wstring(239u, L'a') + L".exe";
+        Check(startup::BuildStartupCommand(atLimit, command, failure),
+            L"startup.path_at_limit_builds");
+        CheckCount(command.size(), 260u, L"startup.command_at_limit_is_260");
+        const std::wstring overLimit = L"C:\\" + std::wstring(240u, L'a') + L".exe";
+        Check(!startup::BuildStartupCommand(overLimit, command, failure),
+            L"startup.path_above_limit_rejected");
+        Check(command.empty(), L"startup.path_above_limit_clears_command");
+
+        bool exists = true;
+        std::wstring stored;
+        failure.clear();
+        Check(!startup::QueryStartupValue(L"", exists, stored, failure),
+            L"startup.empty_value_name_rejected");
+        const std::wstring longName(129u, L'n');
+        Check(!startup::DeleteStartupValue(longName, failure),
+            L"startup.long_value_name_rejected");
+        Check(!startup::WriteStartupValue(L"bad\\name", L"command", failure),
+            L"startup.separator_value_name_rejected");
+
+        //  The real registry is exercised through a unique value name.  The production value name
+        //  is never touched by the probe: this machine may have the application registered.
+        const std::wstring tempName = L"OmniRepere.Tests."
+            + std::to_wstring(GetCurrentProcessId()) + L"."
+            + std::to_wstring(GetTickCount64());
+        Check(startup::DeleteStartupValue(tempName, failure),
+            L"startup.registry_cleanup_before");
+        Check(startup::QueryStartupValue(tempName, exists, stored, failure),
+            L"startup.registry_absent_query_succeeds");
+        Check(!exists, L"startup.registry_absent_reports_missing");
+
+        const std::wstring first = L"\"C:\\Tools\\OmniRepere.exe\" --autostart";
+        Check(startup::WriteStartupValue(tempName, first, failure),
+            L"startup.registry_write_succeeds");
+        Check(startup::QueryStartupValue(tempName, exists, stored, failure),
+            L"startup.registry_read_after_write_succeeds");
+        Check(exists, L"startup.registry_read_reports_present");
+        CheckEq(stored, first, L"startup.registry_round_trip");
+
+        const std::wstring second = L"\"C:\\Tools\\Other.exe\" --autostart";
+        Check(startup::WriteStartupValue(tempName, second, failure),
+            L"startup.registry_overwrite_succeeds");
+        Check(startup::QueryStartupValue(tempName, exists, stored, failure),
+            L"startup.registry_read_after_overwrite_succeeds");
+        CheckEq(stored, second, L"startup.registry_overwrite_round_trip");
+
+        Check(!startup::WriteStartupValue(tempName, L"", failure),
+            L"startup.registry_empty_command_rejected");
+        const std::wstring longCommand(261u, L'x');
+        Check(!startup::WriteStartupValue(tempName, longCommand, failure),
+            L"startup.registry_long_command_rejected");
+        Check(!startup::WriteStartupValue(tempName,
+            L"\"C:\\Tools\\OmniRepere.exe\"\n--autostart", failure),
+            L"startup.registry_newline_rejected");
+
+        Check(startup::DeleteStartupValue(tempName, failure),
+            L"startup.registry_delete_succeeds");
+        Check(startup::QueryStartupValue(tempName, exists, stored, failure),
+            L"startup.registry_query_after_delete_succeeds");
+        Check(!exists, L"startup.registry_delete_removes_value");
+        Check(startup::DeleteStartupValue(tempName, failure),
+            L"startup.registry_delete_missing_is_success");
     }
 
     void RunQuickLook()
@@ -15087,13 +15225,13 @@ namespace omni::diagnostics
             std::vector<md::ModelDownloadRow> packRows;
             CheckCount(md::PackMissingIds(*bgePack, packRows).size(), 2u,
                 L"modeldownload.pack_missing_counts_absent_members");
-            md::ModelDownloadRow doneRow;
-            doneRow.id = L"bge_model";
-            doneRow.state = md::DownloadState::Done;
+            md::ModelDownloadRow packDoneRow;
+            packDoneRow.id = L"bge_model";
+            packDoneRow.state = md::DownloadState::Done;
             md::ModelDownloadRow activeRow;
             activeRow.id = L"bge_tokenizer";
             activeRow.state = md::DownloadState::Downloading;
-            packRows.push_back(doneRow);
+            packRows.push_back(packDoneRow);
             packRows.push_back(activeRow);
             CheckCount(md::PackMissingIds(*bgePack, packRows).size(), 0u,
                 L"modeldownload.pack_missing_skips_done_and_active");
@@ -15574,6 +15712,7 @@ namespace omni::diagnostics
         matched = run(L"info", RunInfo) || matched;
         matched = run(L"pathpresentation", RunPathPresentation) || matched;
         matched = run(L"networkpath", RunNetworkPath) || matched;
+        matched = run(L"startup", RunStartupRegistration) || matched;
         matched = run(L"related", RunRelated) || matched;
         matched = run(L"quicklook", RunQuickLook) || matched;
         matched = run(L"quicklook_overlay", RunQuickLookOverlay) || matched;
@@ -15638,6 +15777,7 @@ namespace omni::diagnostics
             RunInfo();
             RunPathPresentation();
             RunNetworkPath();
+            RunStartupRegistration();
             RunRelated();
             RunQuickLook();
             RunQuickLookOverlay();

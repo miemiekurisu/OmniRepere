@@ -144,6 +144,7 @@ namespace winrt::OmniRepere::implementation
         void OnGlobalIndexClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnHistoryToggleToggled(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnHistoryRetentionChanged(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Controls::SelectionChangedEventArgs const&);
+        void OnStartWithWindowsToggled(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnClearHistoryClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnClearPreviewCacheClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnDiagnosticsClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -260,6 +261,7 @@ namespace winrt::OmniRepere::implementation
         std::int64_t SelectedRootId();
         void RenderRoots(std::vector<omni::ipc::RootInfo> const& roots);
         void RenderStatus(std::wstring const& status, bool isError);
+        void RefreshStartupRegistrationState();
         void RenderServiceState(ServiceSnapshot const& snapshot);
         // Paints the six lanes (bge / ocr / det / clip / vlm / asr) from one answer.  An empty
         // vector with a non-empty failure renders the failure sentence instead of six zeros,

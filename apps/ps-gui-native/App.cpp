@@ -34,6 +34,24 @@ namespace
     // BackgroundService.cpp, so this flag only bounds the automatic path.
     std::atomic<bool> g_autoStartAttempted{ false };
 
+    bool HasCommandLineArgument(wchar_t const* expected)
+    {
+        int argumentCount = 0;
+        LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
+        if (arguments == nullptr) {
+            return false;
+        }
+        bool found = false;
+        for (int index = 1; index < argumentCount; ++index) {
+            if (wcscmp(arguments[index], expected) == 0) {
+                found = true;
+                break;
+            }
+        }
+        LocalFree(arguments);
+        return found;
+    }
+
     void OnInstanceActivated(winrt::Windows::Foundation::IInspectable const&,
         AppActivationArguments const&)
     {
@@ -82,13 +100,16 @@ namespace winrt::OmniRepere::implementation
         }
 
         bool openSettings = false;
+        bool autoStart = false;
         int argumentCount = 0;
         LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
         if (arguments != nullptr) {
             for (int index = 1; index < argumentCount; ++index) {
                 if (wcscmp(arguments[index], L"--settings") == 0) {
                     openSettings = true;
-                    break;
+                }
+                else if (wcscmp(arguments[index], L"--autostart") == 0) {
+                    autoStart = true;
                 }
             }
             LocalFree(arguments);
@@ -96,7 +117,13 @@ namespace winrt::OmniRepere::implementation
 
         auto mainWindow = winrt::make_self<implementation::MainWindow>();
         window = mainWindow.as<Microsoft::UI::Xaml::Window>();
-        mainWindow->Activate();
+        //  A login launch must not steal focus from the desktop.  The window is created hidden by
+        //  its constructor, so skipping Activate leaves the tray, hotkey and daemon auto-start in
+        //  place without a visible surface.  A manual launch keeps the original show-then-hide
+        //  behaviour so first paint and window creation happen through the normal path.
+        if (!autoStart) {
+            mainWindow->Activate();
+        }
         mainWindow->HideLauncher();
         // Preferences are daemon-owned state.  Load them before registering the global
         // hotkey so a persisted chord is authoritative from process startup, not only
@@ -194,10 +221,18 @@ int APIENTRY wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     // probe run must not leave a dump behind, so it is installed after the probes have returned.
     omni::diag::InstallProcessGuard();
 
+    const bool autoStartLaunch = HasCommandLineArgument(L"--autostart");
     g_redirectEvent = CreateEventW(nullptr, FALSE, FALSE, RedirectEventName);
     auto activatedArgs = AppInstance::GetCurrent().GetActivatedEventArgs();
     auto instance = AppInstance::FindOrRegisterForKey(InstanceKey);
     if (!instance.IsCurrent()) {
+        //  A login launch that races an already running instance must exit silently.  Redirecting
+        //  would pop the launcher at login, which is the one behaviour --autostart exists to avoid.
+        if (autoStartLaunch) {
+            CloseHandle(g_redirectEvent);
+            g_redirectEvent = nullptr;
+            return 0;
+        }
         // The redirect crosses into the primary instance.  An unbounded wait here wedges this
         // process forever whenever that instance is wedged or already dying, so the wait is
         // capped: a later launch gives up and exits instead of lingering without a window.

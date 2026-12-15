@@ -154,6 +154,30 @@
                 <ScrollViewer>
                     <StackPanel Spacing="18">
                         <StackPanel>
+                            <TextBlock Text="启动" FontWeight="SemiBold" />
+                            <TextBlock
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="登录 Windows 后自动在后台启动，不弹出搜索框。开关立即生效，只写入当前用户的启动项（HKCU），不需要管理员权限。"
+                                TextWrapping="Wrap" />
+                            <ToggleSwitch
+                                x:Name="StartWithWindowsToggle"
+                                AutomationProperties.AutomationId="StartWithWindowsToggle"
+                                Margin="0,8,0,0"
+                                Header="随 Windows 登录启动"
+                                OnContent="开"
+                                OffContent="关"
+                                IsOn="False" />
+                            <TextBlock
+                                x:Name="StartupRegistrationStatusText"
+                                AutomationProperties.AutomationId="StartupRegistrationStatusText"
+                                Margin="0,4,0,0"
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="正在读取启动项…"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                        <StackPanel>
                             <TextBlock Text="全局热键" FontWeight="SemiBold" />
                             <TextBlock
                                 Text="点击输入框后按下组合键；保存写入后台并立即应用，冲突时恢复原热键。"
