@@ -71,7 +71,7 @@ namespace winrt::OmniRepere::implementation
         // click, the tray menu item -- or the epoch when a caller has no honest moment to offer.  The
         // diagnostics show line is dated from it and reports -1 rather than inventing a start.
         void ShowLauncher(std::chrono::steady_clock::time_point invokedAt = {});
-        // Guide 2.6/9.2: the tray's "open full search" enters the same surface already in the S4
+        // Guide 2.6/9.2: the tray's expanded browsing entry enters the same surface already in the S4
         // expanded browsing mode, so Esc may hide it directly instead of folding into a compact
         // state the user never asked for.
         void ShowLauncherExpanded(std::chrono::steady_clock::time_point invokedAt = {});

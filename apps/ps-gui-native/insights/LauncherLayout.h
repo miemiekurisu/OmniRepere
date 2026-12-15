@@ -48,7 +48,7 @@ namespace omni::insights::launcher
     inline constexpr int kCompactRowHeightDp = 46;
     // Guide 3.2 "about 7-8 visible results"; the rest scrolls.
     inline constexpr int kVisibleRows = 7;
-    // Guide 2.6 S4: "open full search" is this same surface with more rows and a larger scroll
+    // Guide 2.6 S4: expanded browsing is this same surface with more rows and a larger scroll
     // capacity -- a viewport change, explicitly not a second window, so extra rows are the only
     // difference between the two browsing modes.
     inline constexpr int kExpandedVisibleRows = 16;

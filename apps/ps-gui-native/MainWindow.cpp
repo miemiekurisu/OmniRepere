@@ -465,7 +465,7 @@ namespace winrt::OmniRepere::implementation
         constexpr int TraySettings = 0x9004;
         constexpr int TrayExit = 0x9003;
         constexpr int TrayToggleIndexing = 0x9006;
-        // Guide 9.2: the tray's "open full search" enters S4 on the same surface, so it needs its own
+        // Guide 9.2: the tray's expanded browsing entry enters S4 on the same surface, so it needs its own
         // command id rather than a second ShowLauncher with a flag argument.
         constexpr int TrayExpanded = 0x9007;
         // Guide v1.4.2 3.2 is the size authority and 3.1 the anchor authority, so every launcher
@@ -2237,7 +2237,7 @@ namespace winrt::OmniRepere::implementation
         // The operation keeps it alive, but this reference is the one cleared from the UI thread
         // when the answer lands, so a launcher closed mid-dialog releases it exactly once.
         Microsoft::UI::Xaml::Controls::ContentDialog duplicateConfirmDialog{ nullptr };
-        // The tray's "open full search" is a request for the next ShowLauncher rather than a write
+        // The tray's expanded browsing entry is a request for the next ShowLauncher rather than a write
         // to expandedBrowse, because ShowLauncher owns the reset that makes a fresh invoke compact.
         bool openExpandedRequested{};
         // The pill brush captured from the XAML before the first shape switch, so switching back never
@@ -13683,7 +13683,7 @@ namespace winrt::OmniRepere::implementation
         implementation->revealTimer.Start();
     }
 
-    // Guide 9.2: the tray's "open full search" enters S4 on this same surface.  A surface that is
+    // Guide 9.2: the tray's expanded browsing entry enters S4 on this same surface.  A surface that is
     // already on screen changes mode -- the user can see the compact state, so Esc may fold into it;
     // a hidden one is placed directly in the expanded state, where Esc hides (guide 2.6).
     void MainWindow::ShowLauncherExpanded(std::chrono::steady_clock::time_point invokedAt)
@@ -13923,7 +13923,7 @@ namespace winrt::OmniRepere::implementation
         // 84: the tray is the only control surface available while the launcher is hidden.
         AppendMenuW(menu, MF_STRING, TrayShow, L"搜索");
         // Guide 9.2: the expanded browsing mode is reachable from the tray as well as by Ctrl+Enter.
-        AppendMenuW(menu, MF_STRING, TrayExpanded, L"打开完整搜索");
+        AppendMenuW(menu, MF_STRING, TrayExpanded, L"扩展浏览");
         AppendMenuW(menu, MF_STRING, TraySettings, L"设置");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, TrayToggleIndexing, paused ? L"继续索引" : L"暂停索引");

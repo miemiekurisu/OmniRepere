@@ -77,7 +77,7 @@ S3 ResultsWithRightPreview    ← 同一 SearchSurface 横向扩展，右栏出�
    │ 取消预览
    └──────────────→ S2
 
-S2/S3 ─「打开完整搜索」/ 扩展指令 → S4 ResultsExpanded
+S2/S3 ─「扩展浏览」/ 扩展指令 → S4 ResultsExpanded
 S4 仍保留完全相同的 SearchBox + Tabs + 纯列表 + 可选右栏。
 任意可见状态 ─ Esc（无上层弹窗）/ 失焦策略 / 热键 → TrayResident
 ```
@@ -369,7 +369,7 @@ fn on_geometry_tick(&mut self, now: Instant) {
 
 ### 2.6 S4：扩展搜索（原 Full Search）
 
-- “打开完整搜索”只能令当前 `SearchSurface` **进入更大结果浏览模式**：显示更多纯列表行，内部滚动容量扩大；仍是无传统标题栏、无独立外壳的同一窗口。
+- “扩展浏览”只能令当前 `SearchSurface` **进入更大结果浏览模式**：显示更多纯列表行，内部滚动容量扩大；仍是无传统标题栏、无独立外壳的同一窗口。
 - 输入框始终位于顶部；其外观、输入逻辑、六个类型 Tab 与右对齐预览开关都不变。
 - 高级检索能力可通过显式命令或低频设置接入已有后端，但本界面**不常驻**独立左侧筛选列、分组图库、排序菜单或“Advanced Search”字样。
 - 扩展与紧凑间切换时保留 query、类别、勾选的预览、选中 `result_id`、展开的手动重复组和合理的列表滚动锚点。
@@ -619,7 +619,7 @@ Windows 上逻辑菜单固定为：
 | 托盘主激活/左键 | 展示或收起同一个 SearchSurface 的紧凑态 |
 | 托盘右键 | 打开托盘菜单 |
 | 搜索 | 唤起 S0 或用户上次查询准备状态 |
-| 打开完整搜索 | 同一 SearchSurface 进入 S4 扩展浏览状态 |
+| 扩展浏览 | 同一 SearchSurface 进入 S4 扩展浏览状态 |
 | 设置 | 打开 Settings 独立普通配置窗，不改变搜索行为定义 |
 | 暂停/恢复索引 | 调用 daemon API，显示已确认状态 |
 | 退出 OmniRepere GUI | 关闭 GUI，后台服务继续运行 |

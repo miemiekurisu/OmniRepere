@@ -316,7 +316,14 @@
                                 Click="OnGlobalIndexClick"
                                 Margin="0,10,0,0" />
                         </StackPanel>
-                        <StackPanel>
+                        <!--
+                            Local history stays compiled and connected while MainWindow does not yet
+                            own a HistoryStore or a revisit surface.  Hiding the group is deliberate:
+                            a visible switch that neither records nor displays anything is worse than
+                            an absent feature.  Keep the named controls so the settings read-back and
+                            its probes remain valid until the history surface lands.
+                        -->
+                        <StackPanel Visibility="Collapsed">
                             <TextBlock Text="本地历史" FontWeight="SemiBold" />
                             <TextBlock
                                 Margin="0,6,0,0"
@@ -350,6 +357,14 @@
                                 Content="清空本地历史"
                                 Click="OnClearHistoryClick"
                                 Margin="0,10,0,0" />
+                        </StackPanel>
+                        <StackPanel>
+                            <TextBlock Text="预览缓存" FontWeight="SemiBold" />
+                            <TextBlock
+                                Margin="0,6,0,0"
+                                TextWrapping="Wrap"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Text="清理后预览图会在下次查看时重新生成，首次打开可能稍慢。" />
                             <Button
                                 x:Name="ClearPreviewCacheButton"
                                 AutomationProperties.AutomationId="ClearPreviewCacheButton"
