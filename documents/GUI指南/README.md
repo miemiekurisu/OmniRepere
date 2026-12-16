@@ -9,6 +9,7 @@
 - `OmniRepere_GUI_Interaction_Guide_v1.4.2.md`：完整统一交互规范（替代 v1.4.1），新增 2.4.2–2.4.7 修复章节及 T30–T42。
 - `Animation_Flicker_Fix_Checklist.md`：一页实施与排障清单，优先用于代码审查。
 - `screenshots/01_...png` 到 `screenshots/08_...png`：保留此前确认的 8 张 UI 设计图，图片内容没有重新设计。
+- `settings/README.md`：设置页六个页签与底部状态栏的逐项图解，含脱敏截图。
 - `SCREENSHOT_INDEX.jpg`：效果图总览。
 - `SHA256SUMS.txt`：各文件 SHA-256，用于完整性校验。
 - `Presentation_Layer_Gap_Assessment_v1.md`：展现层逐项差距评估与实施后状态，从属于 `documents/audit/documents/OmniRepere_GUI_唯一权威设计文档_v1.4.md`，记录每条判定的实测证据与已作废方案，不是第二设计权威。

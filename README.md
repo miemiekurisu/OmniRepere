@@ -94,6 +94,8 @@ OmniRepere\
 
 ## 使用说明
 
+设置页的逐项截图与说明见 [设置页图解](documents/GUI指南/settings/README.md)。
+
 ### 唤起与托盘
 
 - 默认全局热键 **Alt+2**，可在「设置 → 快捷键」中修改。
