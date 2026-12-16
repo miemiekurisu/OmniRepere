@@ -41,6 +41,8 @@ OmniRepere\
 
 程序自包含：MSVC C/C++ 运行库随包分发（声明见包内 `LICENSE-MSVC-Redistributable.txt`），无需预装 Visual C++ 运行库。索引、模型与运行时数据都保存在解压目录内（仅“随 Windows 登录启动”会写入当前用户的注册表项）。
 
+**FFmpeg 例外**：发布包不包含 FFmpeg / FFprobe。仅文件名、路径和全文搜索不需要 FFmpeg；视频信息、关键帧、内封字幕和视频音轨 ASR 需要你自行下载 Windows 构建，并把 `ffmpeg.exe`、`ffprobe.exe` 所在目录加入 `PATH`。详见 [FFmpeg 外部依赖](#ffmpeg-外部依赖)。
+
 ### 2. 首次启动
 
 双击 `OmniRepere.exe`。GUI 会在同一目录自动拉起后台服务，首次启动会创建 `data\`。托盘图标出现即表示程序已驻留；默认热键 **Alt+2** 唤起搜索浮层。
@@ -76,6 +78,8 @@ OmniRepere\
 2. 按功能包下载（推荐），或在下方逐个模型单独下载。按钮本身就是进度条，支持断点续传与 SHA-256 校验。
 3. 下载批次结束后后台索引服务会自动重启，模型状态随即刷新，无需手动重启。
 
+模型下载不包含 FFmpeg / FFprobe。需要视频或音频分析时，还需自行安装 FFmpeg，见 [FFmpeg 外部依赖](#ffmpeg-外部依赖)。
+
 再到「设置 → 高级」打开“启用高级分析（总开关）”，按需打开具体通道。全新安装默认关闭全部重分析通道，不启用任何后台深度任务。
 
 ## 应用组成与数据位置
@@ -87,7 +91,7 @@ OmniRepere\
 | `personal-indexd.exe` | 索引与重型分析 authority（扫描、解析、OCR、向量、VLM、ASR） |
 | `personal-queryd.exe` | 查询 authority（词法 / 向量 / 融合 / 去重平面） |
 | `ps.exe` | CLI：`index-status`、`doctor`、`models`、`search` 等诊断与测量 |
-| `runtime\` | 随包分发的推理运行时（llama.cpp、sherpa-onnx、onnxruntime） |
+| `runtime\` | 随包分发的推理运行时（llama.cpp、sherpa-onnx、onnxruntime）；不含 FFmpeg / FFprobe |
 | `models\` | 模型文件，全部位于解压目录内 |
 | `data\` | 索引、状态库、日志、预览缓存、封面、字幕 / 分段等 |
 | `config.toml` | 配置文件（也可用 `PS_CONFIG` 指向其他路径） |
@@ -98,7 +102,7 @@ OmniRepere\
 
 设置页的逐项截图与说明见下文；完整版见 [设置页图解](documents/GUI指南/settings/README.md)。
 
-设置页导航：[扫描位置](#扫描位置) · [排除位置](#排除位置) · [偏好](#偏好) · [快捷键](#快捷键) · [高级](#高级分析) · [模型与推理](#模型与推理) · [底部状态栏](#底部状态栏)
+设置页导航：[扫描位置](#扫描位置) · [排除位置](#排除位置) · [偏好](#偏好) · [快捷键](#快捷键) · [高级](#高级分析) · [模型与推理](#模型与推理) · [FFmpeg 外部依赖](#ffmpeg-外部依赖) · [底部状态栏](#底部状态栏)
 
 ### 唤起与托盘
 
@@ -243,6 +247,7 @@ OmniRepere\
 
 - **视频抽帧**：每个视频最多 8 帧（前段 4 帧 + 中段 4 帧），宽 512 px，JPEG 单帧 ≤512 KB，整段输出 ≤4 MB；短视频不取中段。
 - **视频语音识别时长**可配置（0 表示关闭，上限 3600 秒）；默认关闭。
+- 视频关键帧、内封字幕和视频音轨 ASR 依赖外部 FFmpeg / FFprobe；缺失时这些能力会跳过，其他索引不受影响。
 - **诊断输出（日志）**默认折叠；展开后可查看后台状态行，收起时宽度不变。
 
 设置只影响之后索引的文件。要让已有文件重新分析，请对相应扫描位置执行“重建”，或对整个索引执行重建。
@@ -255,6 +260,7 @@ OmniRepere\
 - 打开某个分析功能时，如果缺少对应模型，界面会提示并可直接下载；下载某个模型时也会提示它对应的分析功能。
 - **llama.cpp 随程序打包**，不需要单独下载；默认推理参数为 4 线程、8192 上下文、48 个生成 token、384 px 输入长边，空闲 60 秒后卸载。
 - 模型文件全部位于 `models\`，不会写到解压目录之外。
+- 模型下载不包含 FFmpeg / FFprobe；它们是独立外部依赖，见 [FFmpeg 外部依赖](#ffmpeg-外部依赖)。
 
 ![llama-server 参数](documents/GUI指南/settings/screenshots/06_models_runtime.png)
 
@@ -279,6 +285,25 @@ OmniRepere\
 ![模型状态](documents/GUI指南/settings/screenshots/08_model_status.png)
 
 ![六通道实时状态](documents/GUI指南/settings/screenshots/10_six_channel_status.png)
+
+### FFmpeg 外部依赖
+
+OmniRepere 不随发布包分发 FFmpeg / FFprobe。它们用于读取视频容器信息、抽取视频关键帧、读取内封字幕，以及抽取视频音轨供 ASR 转写。
+
+安装步骤：
+
+1. 从 [FFmpeg 官方下载页](https://ffmpeg.org/download.html) 选择可信的 Windows 构建，确保压缩包内同时包含 `ffmpeg.exe` 和 `ffprobe.exe`。
+2. 解压到固定目录，例如 `D:\Tools\ffmpeg`。
+3. 把这两个文件所在目录（通常是 `bin\`）加入当前用户的 `PATH`。
+4. 打开新的终端，分别运行 `ffmpeg -version` 和 `ffprobe -version`，确认都能正常输出。
+5. 完全退出 OmniRepere 后重新启动，让新进程继承更新后的 `PATH`；如果仍未识别，注销并重新登录 Windows。
+
+说明：
+
+- 仅使用文件名、路径和全文搜索时，不需要 FFmpeg。
+- 缺少 FFmpeg / FFprobe 时，视频信息、关键帧、内封字幕和视频音轨 ASR 会降级或跳过；其余索引和搜索继续工作。
+- 模型下载页只管理模型，不包含 FFmpeg；把 FFmpeg 放进 `models\` 不会被识别。
+- 请遵守所下载 FFmpeg 构建的许可证；优先选择标注 LGPL 的 Windows 构建。
 
 ### 底部状态栏
 
