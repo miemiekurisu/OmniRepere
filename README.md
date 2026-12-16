@@ -8,6 +8,8 @@ OmniRepere（仓库名 Personal Search Engine）是本地优先的个人全媒�
 
 设计目标是“低负担的常驻搜索”：查询快，CPU / RAM / I/O 有界，重分析按需启用、空闲即卸载。索引、向量与模型推理全部在本机完成，不上传文件内容与查询。
 
+[功能概览](#功能概览) · [快速开始](#快速开始) · [使用指南](#使用指南) · [性能公示](#性能公示) · [配置与数据](#配置与数据) · [构建与测试](#构建与测试)
+
 ## 功能概览
 
 - **文件名 / 路径检索**：前缀、子串、多词 AND、OR、排除词、短语与分组，毫秒级返回。
@@ -92,9 +94,11 @@ OmniRepere\
 
 进程之间通过命名管道 IPC 通信。GUI 不持有业务 authority；由 GUI 拉起的后台服务会随 GUI 退出而停止。如果 GUI 附着到已经在运行的外部服务，退出时托盘会明确显示“后台服务继续运行”。
 
-## 使用说明
+## 使用指南
 
-设置页的逐项截图与说明见 [设置页图解](documents/GUI指南/settings/README.md)。
+设置页的逐项截图与说明见下文；完整版见 [设置页图解](documents/GUI指南/settings/README.md)。
+
+设置页导航：[扫描位置](#扫描位置) · [排除位置](#排除位置) · [偏好](#偏好) · [快捷键](#快捷键) · [高级](#高级分析) · [模型与推理](#模型与推理) · [底部状态栏](#底部状态栏)
 
 ### 唤起与托盘
 
@@ -138,6 +142,8 @@ OmniRepere\
 
 ### 快捷键
 
+![快捷键设置](documents/GUI指南/settings/screenshots/04_shortcuts.png)
+
 | 快捷键 | 作用 |
 |---|---|
 | 全局热键（默认 Alt+2） | 唤起 / 收起搜索浮层 |
@@ -178,6 +184,8 @@ OmniRepere\
 
 ### 扫描位置
 
+![扫描位置设置](documents/GUI指南/settings/screenshots/01_scan_locations.png)
+
 - 支持本地磁盘、移动硬盘、映射盘与 UNC 网络共享；映射盘按驱动器字母显示（如 `Z:\Library`），不暴露服务器地址。
 - 每个根目录的状态包含：已索引文件数、普查期望数、跳过数、是否离线。
 - 根目录操作：
@@ -189,12 +197,16 @@ OmniRepere\
 
 ### 排除位置
 
+![排除位置设置](documents/GUI指南/settings/screenshots/02_exclude_locations.png)
+
 - 每行一个绝对目录路径，最多 **64 条**，保存后持久化到引擎状态库。
 - 排除规则是**硬规则**：优先于扫描位置；保存后后台会逐步收敛，并把已经索引的该目录记录清除（不删除原文件）。
 - 修改盘符映射时会同步保存别名，避免换机器后规则失效。
 - OneDrive 等云同步位置始终排除，避免把占位文件当成真实内容。
 
 ### 偏好
+
+![偏好设置](documents/GUI指南/settings/screenshots/03_preferences.png)
 
 - **随 Windows 登录启动**：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `OmniReperePersonalSearch`，命令带 `--autostart`；关闭开关会删除该值。
 - **预览栏默认启用**、**记忆上次的预览选择**、**悬停刷新预览延迟**。
@@ -203,6 +215,8 @@ OmniRepere\
 - 本地搜索历史在当前 Beta 中未启用（相关入口已隐藏）；关闭浮层不会保留上一次查询，第二次唤起从空查询开始。
 
 ### 高级分析
+
+![高级分析设置](documents/GUI指南/settings/screenshots/05_advanced_analysis.png)
 
 “高级分析（重资源）”页包含总开关与逐项通道：
 
@@ -225,6 +239,8 @@ OmniRepere\
 为搜索索引客观描述画面：先写可辨认的主体与动作，再补充最有区分度的2–4项细节，如环境、数量、颜色、外观、服饰、物品、背景或位置关系。用描述紧凑具体，不允许空泛概括；看不清的略过，不猜测、不转写文字、不加前缀。
 ```
 
+![分析提示词与诊断](documents/GUI指南/settings/screenshots/05b_advanced_prompt_diagnostics.png)
+
 - **视频抽帧**：每个视频最多 8 帧（前段 4 帧 + 中段 4 帧），宽 512 px，JPEG 单帧 ≤512 KB，整段输出 ≤4 MB；短视频不取中段。
 - **视频语音识别时长**可配置（0 表示关闭，上限 3600 秒）；默认关闭。
 - **诊断输出（日志）**默认折叠；展开后可查看后台状态行，收起时宽度不变。
@@ -239,6 +255,8 @@ OmniRepere\
 - 打开某个分析功能时，如果缺少对应模型，界面会提示并可直接下载；下载某个模型时也会提示它对应的分析功能。
 - **llama.cpp 随程序打包**，不需要单独下载；默认推理参数为 4 线程、8192 上下文、48 个生成 token、384 px 输入长边，空闲 60 秒后卸载。
 - 模型文件全部位于 `models\`，不会写到解压目录之外。
+
+![llama-server 参数](documents/GUI指南/settings/screenshots/06_models_runtime.png)
 
 | 功能包 | 模型 | 体积 |
 |---|---|---|
@@ -255,6 +273,22 @@ OmniRepere\
 - VLM 默认使用 **Q4_K_M** 语言权重；视觉投影默认下载 F16（约 195.5 MB）。如果本地已有 Q8_0 投影（约 108 MB），运行时会接受它作为等价工件，但应用内不再提供 Q8 语言模型下载。
 - 全部六个功能包合计约 1,422 MB。模型不随发布包分发，首次使用需自行下载。
 - 模型 SHA-256 与许可证见 `MODEL_BOM.json` 和 `THIRD_PARTY.md`。
+
+![模型下载](documents/GUI指南/settings/screenshots/07_models_download.png)
+
+![模型状态](documents/GUI指南/settings/screenshots/08_model_status.png)
+
+![六通道实时状态](documents/GUI指南/settings/screenshots/10_six_channel_status.png)
+
+### 底部状态栏
+
+![底部状态栏](documents/GUI指南/settings/screenshots/09_status_bar.png)
+
+- 服务连接灯：绿灯表示查询后端已连接；红灯表示后台索引服务未连接。
+- 轻任务显示总文件数、已索引数和跳过数；重任务显示已完成数 / 总数。两条进度相互独立。
+- “重启服务”用于后台仍在运行但未连接的情况；“关闭服务 / 启动服务”按当前连接状态切换。
+
+更多设置项说明见 [设置页图解](documents/GUI指南/settings/README.md)。
 
 ### 随 Windows 登录启动
 
