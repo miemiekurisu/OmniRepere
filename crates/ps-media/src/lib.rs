@@ -6,5 +6,6 @@ pub mod frames;
 pub mod photo;
 pub mod pipeline;
 pub mod subtitle;
+pub mod tools;
 pub mod track;
 pub mod video;

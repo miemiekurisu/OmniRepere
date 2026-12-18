@@ -681,6 +681,52 @@
                                         Click="OnSaveAnalysisPromptClick" />
                                 </StackPanel>
                             </Grid>
+                            <Border
+                                Background="#14808080"
+                                BorderBrush="#33808080"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="12">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="外部依赖（第三方工具）" FontWeight="SemiBold" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Ellipse
+                                            x:Name="MediaToolsDot"
+                                            AutomationProperties.AutomationId="MediaToolsDot"
+                                            Width="10"
+                                            Height="10"
+                                            VerticalAlignment="Center"
+                                            Fill="#FF8A93A3" />
+                                        <TextBlock
+                                            x:Name="MediaToolsStatusText"
+                                            AutomationProperties.AutomationId="MediaToolsStatusText"
+                                            Text="正在读取 FFmpeg 状态…"
+                                            TextWrapping="Wrap"
+                                            VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock
+                                        TextWrapping="Wrap"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                        Text="视频信息、视频关键帧、内封字幕与视频音轨 ASR 需要 FFmpeg 和 FFprobe。请把 ffmpeg.exe 与 ffprobe.exe 直接放进程序目录下的 tpa\ 文件夹（只识别这一层，不扫描子目录），或让它们在系统 PATH 中。缺失只影响视频相关能力，不影响文件名、路径与全文搜索。" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button
+                                            x:Name="MediaToolsDownloadButton"
+                                            AutomationProperties.AutomationId="MediaToolsDownloadButton"
+                                            Content="下载 FFmpeg"
+                                            Click="OnMediaToolsDownloadClick" />
+                                        <Button
+                                            x:Name="MediaToolsOpenFolderButton"
+                                            AutomationProperties.AutomationId="MediaToolsOpenFolderButton"
+                                            Content="打开 tpa 目录"
+                                            Click="OnMediaToolsOpenFolderClick" />
+                                        <Button
+                                            x:Name="MediaToolsRecheckButton"
+                                            AutomationProperties.AutomationId="MediaToolsRecheckButton"
+                                            Content="重新检测"
+                                            Click="OnMediaToolsRecheckClick" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
                             <TextBlock Text="高级 / 诊断" FontWeight="SemiBold" />
                             <TextBlock
                                 TextWrapping="Wrap"

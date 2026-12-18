@@ -88,6 +88,15 @@ namespace winrt::OmniRepere::implementation
         std::uint64_t sampleBackfillPendingRoots = 0;
         std::uint64_t sampleBackfillRootsTotal = 0;
 
+        // v44 media-tool discovery.  `known` is false against a daemon that
+        // could not answer; the Settings card then says "未报告" instead of
+        // painting a missing FFmpeg red.
+        bool mediaToolsKnown = false;
+        bool ffmpegAvailable = false;
+        bool ffprobeAvailable = false;
+        std::wstring ffmpegPath;
+        std::wstring ffprobePath;
+
         bool paused = false;
 
         // False when IndexStatus could not be read at all.  The progress line then says
@@ -165,6 +174,9 @@ namespace winrt::OmniRepere::implementation
         void OnAnalysisMasterToggled(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceControlClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnServiceRestartClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnMediaToolsDownloadClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnMediaToolsOpenFolderClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnMediaToolsRecheckClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void BeginLoad();
         winrt::event_token PreferencesChanged(winrt::Windows::Foundation::EventHandler<winrt::Windows::Foundation::IInspectable> const& handler);
         void PreferencesChanged(winrt::event_token const& token) noexcept;
@@ -261,6 +273,9 @@ namespace winrt::OmniRepere::implementation
         std::int64_t SelectedRootId();
         void RenderRoots(std::vector<omni::ipc::RootInfo> const& roots);
         void RenderStatus(std::wstring const& status, bool isError);
+        // Paints the FFmpeg/FFprobe card from the same snapshot that drives the
+        // service lamp, so the two can never describe different probes.
+        void RenderMediaToolsState(ServiceSnapshot const& snapshot);
         void RefreshStartupRegistrationState();
         void RenderServiceState(ServiceSnapshot const& snapshot);
         // Paints the six lanes (bge / ocr / det / clip / vlm / asr) from one answer.  An empty

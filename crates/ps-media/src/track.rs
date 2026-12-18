@@ -51,25 +51,10 @@ impl std::fmt::Display for TrackError {
 
 impl std::error::Error for TrackError {}
 
-/// Discovers the ffmpeg binary for track extraction (same probe family
-/// as the frame subtitle extractors; callers store it once).
+/// Discovers the ffmpeg binary for track extraction through
+/// [`crate::tools::discover_ffmpeg`] (callers store it once).
 pub fn discover_binary() -> Option<PathBuf> {
-    const NAMES: &[&str] = if cfg!(windows) {
-        &["ffmpeg.exe", "ffmpeg"]
-    } else {
-        &["ffmpeg"]
-    };
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            for name in NAMES {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+    crate::tools::discover_ffmpeg()
 }
 
 /// Decoded bounded audio track: mono f32 at [`TRACK_SAMPLE_RATE`].

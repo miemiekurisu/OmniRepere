@@ -194,6 +194,10 @@ if (Test-Path -LiteralPath $out) {
         # `data` holds the index, databases and logs.  Rebuilding binaries and
         # assets must never discard the user's index, so it survives staging.
         if ($child.Name -eq 'data') { continue }
+        # `tpa` is the user-owned FFmpeg/FFprobe drop folder.  A rebuild must
+        # never delete tools the operator placed there, and the package step
+        # excludes it from release archives.
+        if ($child.Name -eq 'tpa') { continue }
         if ($PreserveStagedAssets -and $child.Name -in @('models', 'runtime')) { continue }
         if ($child.Name -in $aliasNames) { continue }
         Remove-StagingEntry -Path $child.FullName
@@ -201,6 +205,22 @@ if (Test-Path -LiteralPath $out) {
 }
 else {
     New-Item -ItemType Directory -Force -Path $out | Out-Null
+}
+
+# A fresh staging tree gets the drop-folder explanation, never a binary: the
+# release does not redistribute FFmpeg.  An existing README is left alone so a
+# rebuild cannot overwrite the operator's notes.
+$tpaDir = Join-Path $out 'tpa'
+if (-not (Test-Path -LiteralPath $tpaDir)) {
+    New-Item -ItemType Directory -Force -Path $tpaDir | Out-Null
+}
+$tpaReadme = Join-Path $tpaDir 'README.txt'
+if (-not (Test-Path -LiteralPath $tpaReadme)) {
+    Set-Content -LiteralPath $tpaReadme -Encoding utf8 -Value @'
+将 ffmpeg.exe 和 ffprobe.exe 直接放在此目录即可。
+只识别这一层，不需要 bin 子目录。
+不需要视频分析时可以删除其中的程序，不影响文件名、路径和全文搜索。
+'@
 }
 
 # Copy the payload file by file so a file the running daemon holds open is
@@ -436,11 +456,12 @@ function Get-StagingRegularFiles {
 }
 
 # The manifest describes the application payload only.  `data` is the live
-# index and `models`/`runtime` are multi-gigabyte asset stores, so hashing them
-# would make one staging run cost minutes and produce a manifest that is not a
-# release artifact.  Each asset directory is recorded separately below.
+# index, `models`/`runtime` are multi-gigabyte asset stores, and `tpa` is the
+# operator's private FFmpeg drop folder, so hashing them would make one
+# staging run cost minutes and produce a manifest that is not a release
+# artifact.  Each asset directory is recorded separately below.
 $manifestRoots = Get-ChildItem -LiteralPath $out -Force |
-    Where-Object { $_.Name -notin @('data', 'models', 'runtime') -and
+    Where-Object { $_.Name -notin @('data', 'models', 'runtime', 'tpa') -and
         -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) }
 $files = @($manifestRoots | ForEach-Object {
     if ($_.PSIsContainer) { Get-StagingRegularFiles -Root $_.FullName } else { $_ }

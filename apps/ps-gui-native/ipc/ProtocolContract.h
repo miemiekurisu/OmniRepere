@@ -581,7 +581,11 @@ namespace omni::ipc::wire
     // pair.  It is the final field of every RootStatus record, so a v43 decoder
     // must consume it inside the per-root loop after the hash counters; a v42
     // daemon omits it and is decoded with a zero count.
-    inline constexpr std::uint16_t ProtocolMinor = 43;
+    // v44 appends the `IndexStatus` media-tool tail (FFmpeg/FFprobe discovery):
+    // two availability bytes and two optional display paths.  A v43 daemon ends
+    // the frame before it, so decoders gate on `MediaToolsMinor` and leave
+    // `mediaToolsKnown` false rather than reporting "not found".
+    inline constexpr std::uint16_t ProtocolMinor = 44;
     inline constexpr std::uint16_t ModelLaneEnabledMinor = 38;
     inline constexpr std::uint16_t TextSpanEvidenceMinor = 40;
 
@@ -594,6 +598,11 @@ namespace omni::ipc::wire
     // to exclude rules.  Gate it separately from ProtocolMinor so a later bump
     // does not retrofit the field onto an older daemon.
     inline constexpr std::uint16_t RootExcludedFilesMinor = 43;
+
+    // First minor whose `IndexStatus` carries the trailing FFmpeg/FFprobe
+    // discovery pair.  Gated separately from ProtocolMinor so a later bump
+    // does not retrofit the tail onto a v43 daemon that never wrote it.
+    inline constexpr std::uint16_t MediaToolsMinor = 44;
 
     // v30 is the first minor that appends MatchEvidence.section.  Decoders gate
     // on this floor rather than on ProtocolMinor so a later bump does not

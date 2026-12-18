@@ -77,8 +77,10 @@ if (-not (Test-Path -LiteralPath $modelsSource)) {
 # shipping them puts a stale build record and a duplicate GUI executable in
 # the release, and the stale record makes support diagnostics lie about which
 # commit the user is running.
+# `tpa` is the user-owned FFmpeg/FFprobe drop folder created by staging; the
+# release never redistributes FFmpeg, so the whole directory stays out.
 $skipNames = @('data', 'staging.env', 'staging-env.ps1', 'manifest.json',
-    'OmniRepereNoHeap.exe', 'OmniRepereNoHeap.pri')
+    'OmniRepereNoHeap.exe', 'OmniRepereNoHeap.pri', 'tpa')
 $skipPatterns = @('*.pdb', '*.ilk', '*.exp', '*.lib', '*.log', '*.dmp')
 
 # Size ceilings for the application archive.  The application tree is a fixed
@@ -425,8 +427,12 @@ function Assert-ZipLayout {
     }
     $hasModels = @($names | Where-Object { $_ -match '(^|/)models/' }).Count -gt 0
     $hasData = @($names | Where-Object { $_ -match '(^|/)data/' }).Count -gt 0
+    $hasTpa = @($names | Where-Object { $_ -match '(^|/)tpa/' }).Count -gt 0
     if ($hasData) {
         throw "archive must never carry a user index (data/): $ZipPath"
+    }
+    if ($hasTpa) {
+        throw "archive must never carry the user-owned tpa/ directory: $ZipPath"
     }
     switch ($Variant) {
         'application' {
@@ -716,6 +722,14 @@ function Assert-PackageSelfCheck {
         Assert-ZipLayout -ZipPath $appData -Variant 'application'
     }
 
+    $appTpa = Join-Path $dir 'app-with-tpa.zip'
+    New-CheckZip -Path $appTpa -Entries @(
+        'OmniRepere/OmniRepere.exe::x',
+        'OmniRepere\tpa\ffmpeg.exe::x')
+    Expect-GuardThrow -Because 'archive carrying the user-owned tpa/ directory' -Action {
+        Assert-ZipLayout -ZipPath $appTpa -Variant 'application'
+    }
+
     $models = Join-Path $dir 'models-good.zip'
     New-CheckZip -Path $models -Entries @(
         'models\clip\text_tower.onnx::x',
@@ -742,7 +756,7 @@ function Assert-PackageSelfCheck {
     }
 
     [System.IO.Directory]::Delete($dir, $true)
-    Write-Host 'package selftest: 8 checks passed'
+    Write-Host 'package selftest: 9 checks passed'
 }
 
 if ($SelfCheck) {

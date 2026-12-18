@@ -817,9 +817,12 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     last_reconcile: Mutex<std::time::Instant>,
     /// Reused BLAKE3 scratch (one allocation across the whole apply pass).
     hash_buf: std::sync::Mutex<Vec<u8>>,
-    /// Batch 2E: ffprobe backend discovered once at construction; `None`
-    /// means this system lacks it and video rows degrade video-free.
-    video_backend: Option<ps_media::video::FfprobeBackend>,
+    /// Batch 2E: ffprobe backend. Discovered at construction and re-armed
+    /// from the engine's cached tool snapshot on the status path, so an
+    /// ffprobe dropped into `tpa` after daemon start works without a
+    /// restart. `None` means this system lacks it and video rows degrade
+    /// video-free.
+    video_backend: RwLock<Option<ps_media::video::FfprobeBackend>>,
     /// Shared model plane (photo OCR +向量 projection); `None` keeps the
     /// pre-3D behavior (photos stay metadata-only, zero grab of models).
     models: Option<Arc<crate::ModelPlane>>,
@@ -890,9 +893,9 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// 3F L2 fault counter: VLM describe failures degrade the caption
     /// lane of one photo (OCR/L1 lanes unaffected).
     l2_errors: AtomicU64,
-    /// 4B-1 embedded subtitle extractor, discovered once at construction
-    /// (`None` = unreachable embedded lane; sidecars never needed it).
-    subtitle_backend: Option<ps_media::subtitle::FfmpegSubtitleBackend>,
+    /// 4B-1 embedded subtitle extractor, refreshed with the other media
+    /// tools (`None` = unreachable embedded lane; sidecars never needed it).
+    subtitle_backend: RwLock<Option<ps_media::subtitle::FfmpegSubtitleBackend>>,
     /// 4B-1 fault counter (sidecar budget/unreadable + embedded failures).
     subtitle_errors: AtomicU64,
     /// 4B-2 fault counter (extract/decode/deadline degrades).
@@ -904,12 +907,13 @@ pub struct Indexer<OB: SearchBackend, CB: SearchBackend> {
     /// them. Deliberate deferral, never a lane fault: the plan (or the heavy
     /// visual rewrite) stays uncommitted and a later pass retries it.
     frame_resource_deferred: AtomicU64,
-    /// 4B-2 bounded keyframe extractor, discovered once at construction
-    /// (`None` = lane unavailable; videos degrade subtitle/facts-only).
-    frames_backend: Option<ps_media::frames::FfmpegFrames>,
+    /// 4B-2 bounded keyframe extractor, refreshed with the other media
+    /// tools (`None` = lane unavailable; videos degrade subtitle/facts-only).
+    frames_backend: RwLock<Option<ps_media::frames::FfmpegFrames>>,
     /// 4B-4 video audio-track ASR: the ffmpeg binary used for bounded
-    /// track demux (`None` = videos keep metadata-only speech route).
-    video_track_binary: Option<PathBuf>,
+    /// track demux, refreshed with the other media tools (`None` = videos
+    /// keep metadata-only speech route).
+    video_track_binary: RwLock<Option<PathBuf>>,
     /// Batch 3E speech lane (VAD + Dolphin-CTC); `None` keeps audio files
     /// metadata-only with zero session cost (artifacts absent or gated).
     speech: Option<Arc<crate::SpeechPlane>>,
@@ -1095,18 +1099,18 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             permission_denied: AtomicU64::new(0),
             last_reconcile: Mutex::new(std::time::Instant::now()),
             hash_buf: std::sync::Mutex::new(Vec::new()),
-            video_backend: if config.video_metadata {
+            video_backend: RwLock::new(if config.video_metadata {
                 ps_media::video::FfprobeBackend::discover()
             } else {
                 None
-            },
+            }),
             // 4B-1: dynamic ffmpeg extractor for embedded subtitle tracks
             // (stream copy, capped stdout); absent keeps videos sidecar-only.
-            subtitle_backend: if config.subtitle_index {
+            subtitle_backend: RwLock::new(if config.subtitle_index {
                 ps_media::subtitle::FfmpegSubtitleBackend::discover()
             } else {
                 None
-            },
+            }),
             models,
             heavy_plane: Mutex::new(None),
             upsert_lock: Mutex::new(()),
@@ -1132,20 +1136,21 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             clip_errors: AtomicU64::new(0),
             l2_errors: AtomicU64::new(0),
             subtitle_errors: AtomicU64::new(0),
-            // Dynamic ffmpeg backends are discovered once; the atomic lane
-            // switches below stay the runtime authority so an off-to-on
-            // toggle does not require rebuilding every root indexer.
-            frames_backend: ps_media::frames::FfmpegFrames::discover(),
+            // Dynamic ffmpeg backends are discovered here and re-armed by
+            // `refresh_media_tools`; the atomic lane switches below stay the
+            // runtime authority so an off-to-on toggle does not require
+            // rebuilding every root indexer.
+            frames_backend: RwLock::new(ps_media::frames::FfmpegFrames::discover()),
             frame_errors: AtomicU64::new(0),
             frame_skips: AtomicU64::new(0),
             frame_resource_deferred: AtomicU64::new(0),
             // 4B-4: binary for bounded video-track decodes; a shared
             // discovery with the other ffmpeg lanes keeps cold cost low.
-            video_track_binary: if config.speech_index {
+            video_track_binary: RwLock::new(if config.speech_index {
                 ps_media::track::discover_binary()
             } else {
                 None
-            },
+            }),
             l2: AtomicBool::new(config.l2),
             l2_clip: AtomicBool::new(config.l2_clip),
             video_frames: AtomicBool::new(config.video_frames),
@@ -1237,6 +1242,88 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             self.video_asr_seconds.load(Ordering::SeqCst),
             self.concept_lane.load(Ordering::SeqCst),
         )
+    }
+
+    /// Clones an optional media backend out of its refreshable slot.
+    /// Backends are a path plus a wall budget; cloning keeps the read guard
+    /// short so a status-path refresh never waits behind a child process.
+    fn media_backend<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
+        slot.read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replaces one backend slot when the discovered path changed.
+    /// Returns true only for the `None -> Some` transition, i.e. a
+    /// capability that just became usable (the caller may arm follow-up
+    /// work for it).
+    fn swap_media_backend<T>(
+        slot: &RwLock<Option<T>>,
+        next: Option<T>,
+        path_of: impl Fn(&T) -> &Path,
+    ) -> bool {
+        let mut guard = slot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let same = match (guard.as_ref(), next.as_ref()) {
+            (None, None) => true,
+            (Some(current), Some(next)) => path_of(current) == path_of(next),
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        let armed = guard.is_none() && next.is_some();
+        *guard = next;
+        armed
+    }
+
+    /// Re-discovers the optional FFmpeg/FFprobe backends from the engine's
+    /// bounded tool snapshot. The status path calls this about once a second,
+    /// so binaries dropped into `tpa` after daemon start become usable
+    /// without a restart. Returns true when a previously missing capability
+    /// became available.
+    pub fn refresh_media_tools(&self, tools: &ps_media::tools::MediaTools) -> bool {
+        let mut armed = false;
+        if self.config.video_metadata {
+            armed |= Self::swap_media_backend(
+                &self.video_backend,
+                tools
+                    .ffprobe
+                    .clone()
+                    .map(ps_media::video::FfprobeBackend::new),
+                ps_media::video::FfprobeBackend::binary,
+            );
+        }
+        if self.config.subtitle_index {
+            armed |= Self::swap_media_backend(
+                &self.subtitle_backend,
+                tools
+                    .ffmpeg
+                    .clone()
+                    .map(ps_media::subtitle::FfmpegSubtitleBackend::new),
+                ps_media::subtitle::FfmpegSubtitleBackend::binary,
+            );
+        }
+        // The keyframe lane was discovered unconditionally at construction
+        // (the runtime `video_frames` atomic is the on/off switch), so this
+        // slot follows discovery unconditionally too.
+        armed |= Self::swap_media_backend(
+            &self.frames_backend,
+            tools
+                .ffmpeg
+                .clone()
+                .map(ps_media::frames::FfmpegFrames::new),
+            ps_media::frames::FfmpegFrames::binary,
+        );
+        if self.config.speech_index {
+            armed |= Self::swap_media_backend(
+                &self.video_track_binary,
+                tools.ffmpeg.clone(),
+                PathBuf::as_path,
+            );
+        }
+        armed
     }
 
     /// Snapshot of the live L2 caption prompt. The lock is released before
@@ -3016,16 +3103,19 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if !ps_media::video::is_video_ext(&ext) {
             return None;
         }
-        let want_frames = self.video_frames.load(Ordering::SeqCst) && self.frames_backend.is_some();
+        let frames_backend = Self::media_backend(&self.frames_backend);
+        let subtitle_backend = Self::media_backend(&self.subtitle_backend);
+        let track_binary = Self::media_backend(&self.video_track_binary);
+        let want_frames = self.video_frames.load(Ordering::SeqCst) && frames_backend.is_some();
         // A sidecar `.srt` wins downstream regardless, so asking ffmpeg for
         // the embedded lane anyway is pure risk: against a container with no
         // subtitle stream the whole command is rejected and the keyframe and
         // audio lanes are lost with it.
         let want_subtitles = self.config.subtitle_index
-            && self.subtitle_backend.is_some()
+            && subtitle_backend.is_some()
             && !sidecar_subtitle_exists(path);
         let want_audio =
-            self.config.speech_index && self.speech.is_some() && self.video_track_binary.is_some();
+            self.config.speech_index && self.speech.is_some() && track_binary.is_some();
         let max_frames = if want_frames {
             // Head window only: the mid-clip window is appended by
             // `add_mid_window`, which caps the combined result at
@@ -3043,13 +3133,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if max_frames == 0 && max_audio_seconds == 0 && !want_subtitles {
             return None;
         }
-        let binary = self
-            .frames_backend
+        let binary = frames_backend
             .as_ref()
             .map(|backend| backend.binary().to_path_buf())
-            .or_else(|| self.video_track_binary.clone())
+            .or_else(|| track_binary.clone())
             .or_else(|| {
-                self.subtitle_backend
+                subtitle_backend
                     .as_ref()
                     .map(|backend| backend.binary().to_path_buf())
             })?;
@@ -3145,7 +3234,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 if let Some(bundle) = bundle.filter(|bundle| bundle.subtitle_engaged) {
                     bundle.cues.clone().unwrap_or_default()
                 } else {
-                    let backend = self.subtitle_backend.as_ref()?;
+                    let backend = Self::media_backend(&self.subtitle_backend)?;
                     match backend.embedded_cues(path) {
                         Ok(cues) => cues,
                         Err(e) => {
@@ -3752,7 +3841,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                 }
             }
         }
-        if let Some(backend) = &self.video_backend {
+        if let Some(backend) = Self::media_backend(&self.video_backend) {
             let ext = path_extension(&plan.path);
             if ps_media::video::is_video_ext(&ext) {
                 let video = match self.meta_cache.get(meta_key) {
@@ -3781,7 +3870,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                     }
                     _ => {
                         let decoded =
-                            match ps_media::video::MediaBackend::probe(backend, &plan.path) {
+                            match ps_media::video::MediaBackend::probe(&backend, &plan.path) {
                                 Ok(probe) => Some(crate::identity::TailVideo {
                                     duration_ms: probe.duration_ms,
                                     width: probe.width,
@@ -5834,8 +5923,8 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             if secs == 0 {
                 return None;
             }
-            let binary = self.video_track_binary.as_ref()?;
-            match ps_media::track::audio_track_f32(path, binary, 0, secs) {
+            let binary = Self::media_backend(&self.video_track_binary)?;
+            match ps_media::track::audio_track_f32(path, &binary, 0, secs) {
                 Ok(track) => track.samples,
                 Err(e) => {
                     fail("track", e.to_string());
@@ -5921,7 +6010,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if !self.video_frames.load(Ordering::SeqCst) || !ps_media::video::is_video_ext(ext) {
             return None;
         }
-        let backend = self.frames_backend.as_ref()?;
+        let backend = Self::media_backend(&self.frames_backend)?;
         match backend.keyframes(path, ps_media::frames::VIDEO_FRAME_HEAD) {
             Ok(head) => Some(self.add_mid_window(path, head)),
             Err(e) => {
@@ -5955,12 +6044,13 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         if head.is_empty() {
             return head;
         }
-        let (Some(probe_backend), Some(frames_backend)) =
-            (self.video_backend.as_ref(), self.frames_backend.as_ref())
-        else {
+        let (Some(probe_backend), Some(frames_backend)) = (
+            Self::media_backend(&self.video_backend),
+            Self::media_backend(&self.frames_backend),
+        ) else {
             return head;
         };
-        let duration_ms = match ps_media::video::MediaBackend::probe(probe_backend, path) {
+        let duration_ms = match ps_media::video::MediaBackend::probe(&probe_backend, path) {
             Ok(probe) => probe.duration_ms,
             Err(e) => {
                 tracing::debug!(
@@ -8388,9 +8478,21 @@ mod tests {
         assert_eq!(indexer.config.ocr_min_line_conf, 0.0);
         assert_eq!(indexer.config.l1_min_score, 0.0);
         assert_eq!(indexer.config.video_asr_seconds, 0);
-        assert!(indexer.video_backend.is_none());
-        assert!(indexer.subtitle_backend.is_none());
-        assert!(indexer.video_track_binary.is_none());
+        assert!(indexer.video_backend.read().expect("video slot").is_none());
+        assert!(
+            indexer
+                .subtitle_backend
+                .read()
+                .expect("subtitle slot")
+                .is_none()
+        );
+        assert!(
+            indexer
+                .video_track_binary
+                .read()
+                .expect("track slot")
+                .is_none()
+        );
         assert_fresh_indexer_accessors(&indexer, &root);
     });
 
@@ -8402,6 +8504,78 @@ mod tests {
         assert!(indexer.set_analysis_lanes(true, false, false, 3_601, false));
         assert_eq!(indexer.analysis_lanes(), (true, false, false, 3_600, false));
         assert!(!indexer.set_analysis_lanes(true, false, false, 3_600, false));
+    });
+
+    timed_test!(media_tool_refresh_arms_backends_without_restart, 30, {
+        let root = tmp_dir("media-tool-refresh", "root");
+        let indexer = make_indexer_with("media-tool-refresh", &root, IndexerConfig::default());
+        // Pin every slot to the pre-install state: the host may already
+        // carry ffmpeg on PATH, and this test is about the transition.
+        *indexer.video_backend.write().expect("video slot") = None;
+        *indexer.subtitle_backend.write().expect("subtitle slot") = None;
+        *indexer.frames_backend.write().expect("frames slot") = None;
+        *indexer.video_track_binary.write().expect("track slot") = None;
+
+        let ffmpeg = PathBuf::from("C:/OmniRepere/tpa/ffmpeg.exe");
+        let ffprobe = PathBuf::from("C:/OmniRepere/tpa/ffprobe.exe");
+        let tools = ps_media::tools::MediaTools {
+            ffmpeg: Some(ffmpeg.clone()),
+            ffprobe: Some(ffprobe.clone()),
+        };
+
+        assert!(
+            indexer.refresh_media_tools(&tools),
+            "first discovery must arm"
+        );
+        assert!(
+            !indexer.refresh_media_tools(&tools),
+            "an identical discovery is a no-op"
+        );
+        assert_eq!(
+            indexer
+                .video_backend
+                .read()
+                .expect("video slot")
+                .as_ref()
+                .map(|backend| backend.binary().to_path_buf()),
+            Some(ffprobe)
+        );
+        assert_eq!(
+            indexer
+                .frames_backend
+                .read()
+                .expect("frames slot")
+                .as_ref()
+                .map(|backend| backend.binary().to_path_buf()),
+            Some(ffmpeg.clone())
+        );
+        assert_eq!(
+            indexer
+                .subtitle_backend
+                .read()
+                .expect("subtitle slot")
+                .as_ref()
+                .map(|backend| backend.binary().to_path_buf()),
+            Some(ffmpeg.clone())
+        );
+        assert_eq!(
+            *indexer.video_track_binary.read().expect("track slot"),
+            Some(ffmpeg)
+        );
+
+        // A moved binary updates the slots in place; it is not a new
+        // capability, and a vanished ffprobe disarms the probe lane.
+        let moved = PathBuf::from("D:/tools/ffmpeg.exe");
+        let moved_tools = ps_media::tools::MediaTools {
+            ffmpeg: Some(moved.clone()),
+            ffprobe: None,
+        };
+        assert!(!indexer.refresh_media_tools(&moved_tools));
+        assert!(indexer.video_backend.read().expect("video slot").is_none());
+        assert_eq!(
+            *indexer.video_track_binary.read().expect("track slot"),
+            Some(moved)
+        );
     });
 
     timed_test!(indexer_constructor_clamps_oversized_high_config, 30, {

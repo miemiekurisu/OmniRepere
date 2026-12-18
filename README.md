@@ -34,6 +34,7 @@ OmniRepere\
   personal-queryd.exe       查询服务
   ps.exe                    命令行诊断工具
   runtime\                  llama.cpp、sherpa-onnx、onnxruntime
+  tpa\                      可选第三方工具：ffmpeg.exe、ffprobe.exe
   models\                   模型（首次为空，按需下载）
   data\                     索引、状态、日志、预览缓存（首次启动自动创建）
   config.toml               配置
@@ -41,7 +42,7 @@ OmniRepere\
 
 程序自包含：MSVC C/C++ 运行库随包分发（声明见包内 `LICENSE-MSVC-Redistributable.txt`），无需预装 Visual C++ 运行库。索引、模型与运行时数据都保存在解压目录内（仅“随 Windows 登录启动”会写入当前用户的注册表项）。
 
-**FFmpeg 例外**：发布包不包含 FFmpeg / FFprobe。仅文件名、路径和全文搜索不需要 FFmpeg；视频信息、关键帧、内封字幕和视频音轨 ASR 需要你自行下载 Windows 构建，并把 `ffmpeg.exe`、`ffprobe.exe` 所在目录加入 `PATH`。详见 [FFmpeg 外部依赖](#ffmpeg-外部依赖)。
+**FFmpeg 例外**：发布包不包含 FFmpeg / FFprobe。仅文件名、路径和全文搜索不需要 FFmpeg；视频信息、关键帧、内封字幕和视频音轨 ASR 需要你自行下载 Windows 构建，并把 `ffmpeg.exe`、`ffprobe.exe` 直接放进程序目录下的 `tpa\`（推荐），或让它们位于系统 `PATH`。详见 [FFmpeg 外部依赖](#ffmpeg-外部依赖)。
 
 ### 2. 首次启动
 
@@ -92,6 +93,7 @@ OmniRepere\
 | `personal-queryd.exe` | 查询 authority（词法 / 向量 / 融合 / 去重平面） |
 | `ps.exe` | CLI：`index-status`、`doctor`、`models`、`search` 等诊断与测量 |
 | `runtime\` | 随包分发的推理运行时（llama.cpp、sherpa-onnx、onnxruntime）；不含 FFmpeg / FFprobe |
+| `tpa\` | 可选的第三方工具目录，只放 `ffmpeg.exe` 与 `ffprobe.exe`；只识别这一层，不扫描子目录 |
 | `models\` | 模型文件，全部位于解压目录内 |
 | `data\` | 索引、状态库、日志、预览缓存、封面、字幕 / 分段等 |
 | `config.toml` | 配置文件（也可用 `PS_CONFIG` 指向其他路径） |
@@ -293,16 +295,18 @@ OmniRepere 不随发布包分发 FFmpeg / FFprobe。它们用于读取视频容�
 安装步骤：
 
 1. 从 [FFmpeg 官方下载页](https://ffmpeg.org/download.html) 选择可信的 Windows 构建，确保压缩包内同时包含 `ffmpeg.exe` 和 `ffprobe.exe`。
-2. 解压到固定目录，例如 `D:\Tools\ffmpeg`。
-3. 把这两个文件所在目录（通常是 `bin\`）加入当前用户的 `PATH`。
-4. 打开新的终端，分别运行 `ffmpeg -version` 和 `ffprobe -version`，确认都能正常输出。
-5. 完全退出 OmniRepere 后重新启动，让新进程继承更新后的 `PATH`；如果仍未识别，注销并重新登录 Windows。
+2. 在 OmniRepere 程序目录下新建 `tpa\` 文件夹，把 `ffmpeg.exe` 和 `ffprobe.exe` 直接放进去（只识别这一层，不需要 `bin\` 子目录，也不会递归扫描）。
+3. 回到「设置 → 高级 → 外部依赖（第三方工具）」点击“重新检测”，或打开“打开 tpa 目录”确认文件位置。后台最多约 10 秒重新探测一次，运行中的索引服务会自动启用视频分析通道，不需要重启应用。
+4. 如果不想使用 `tpa\`，也可以把这两个文件所在目录加入系统 `PATH`，然后重启应用。
+5. 打开终端分别运行 `ffmpeg -version` 和 `ffprobe -version`，确认构建可以正常执行。
 
 说明：
 
 - 仅使用文件名、路径和全文搜索时，不需要 FFmpeg。
+- `tpa\` 中新增或移除工具后，运行中的索引服务会在下一次探测时自动跟进；只有通过系统 `PATH` 提供工具时才需要重启应用，因为运行中的进程不会重新继承环境变量。
 - 缺少 FFmpeg / FFprobe 时，视频信息、关键帧、内封字幕和视频音轨 ASR 会降级或跳过；其余索引和搜索继续工作。
 - 模型下载页只管理模型，不包含 FFmpeg；把 FFmpeg 放进 `models\` 不会被识别。
+- 高级调试可用环境变量 `PS_FFMPEG` / `PS_FFPROBE` 指向具体可执行文件或所在目录；普通用户不需要设置。
 - 请遵守所下载 FFmpeg 构建的许可证；优先选择标注 LGPL 的 Windows 构建。
 
 ### 底部状态栏

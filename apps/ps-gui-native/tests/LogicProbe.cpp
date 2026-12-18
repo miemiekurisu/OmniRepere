@@ -10987,23 +10987,28 @@ namespace omni::diagnostics
             L"malformed=" + std::to_wstring(malformed));
         Check(payloads.count(L"index_status_empty") != 0u
             && payloads.count(L"index_status_single_root") != 0u
-            && payloads.count(L"index_status_multi_root") != 0u,
+            && payloads.count(L"index_status_multi_root") != 0u
+            && payloads.count(L"index_status_v43_multi_root") != 0u,
             L"protocol.responses_fixture_covers_the_index_status_shapes",
             L"rows=" + std::to_wstring(payloads.size()));
         if (payloads.count(L"index_status_empty") == 0u
             || payloads.count(L"index_status_single_root") == 0u
-            || payloads.count(L"index_status_multi_root") == 0u) {
+            || payloads.count(L"index_status_multi_root") == 0u
+            || payloads.count(L"index_status_v43_multi_root") == 0u) {
             return;
         }
 
-        auto const decode = [&payloads](wchar_t const* name, std::uint16_t minor)
+        std::wstring decodeError;
+        auto const decode = [&payloads, &decodeError](wchar_t const* name, std::uint16_t minor)
             -> std::optional<omni::ipc::IndexStatus>
         {
+            decodeError.clear();
             try {
                 return omni::ipc::SearchClient::DecodeIndexStatusPayload(
                     payloads.at(name), minor);
             }
-            catch (std::exception const&) {
+            catch (std::exception const& error) {
+                decodeError = protocol::Wide(error.what());
                 return std::nullopt;
             }
         };
@@ -11011,7 +11016,14 @@ namespace omni::diagnostics
         auto const empty = decode(L"index_status_empty", protocol::wire::ProtocolMinor);
         Check(empty.has_value() && empty->roots.empty(),
             L"protocol.index_status_empty_has_no_roots",
-            empty ? std::wstring{ L"decoded" } : std::wstring{ L"refused" });
+            empty ? std::wstring{ L"decoded" } : std::wstring{ L"refused: " } + decodeError);
+        Check(empty.has_value() && !empty->mediaToolsKnown
+                && !empty->ffmpegAvailable && !empty->ffprobeAvailable,
+            L"protocol.index_status_empty_reports_absent_media_tools",
+            empty ? std::wstring{ L"known=" } + std::to_wstring(empty->mediaToolsKnown)
+                    + L" ffmpeg=" + std::to_wstring(empty->ffmpegAvailable)
+                    + L" ffprobe=" + std::to_wstring(empty->ffprobeAvailable)
+                : std::wstring{ L"refused" });
         auto const single = decode(L"index_status_single_root",
             protocol::wire::ProtocolMinor);
         Check(single.has_value() && single->roots.size() == 1u,
@@ -11068,6 +11080,33 @@ namespace omni::diagnostics
                 L"first=" + std::to_wstring(multi->roots[0].excludedFiles)
                 + L" second=" + std::to_wstring(second.excludedFiles));
         }
+
+        // v44 media-tool tail: availability pair plus two optional paths.
+        auto const media = decode(L"index_status_media_tools",
+            protocol::wire::ProtocolMinor);
+        Check(media.has_value() && media->mediaToolsKnown,
+            L"protocol.index_status_media_tools_decodes",
+            media ? std::wstring{ L"decoded" } : std::wstring{ L"refused" });
+        if (media) {
+            Check(media->ffmpegAvailable && media->ffprobeAvailable,
+                L"protocol.index_status_media_tools_availability_is_read",
+                L"ffmpeg=" + std::to_wstring(media->ffmpegAvailable)
+                + L" ffprobe=" + std::to_wstring(media->ffprobeAvailable));
+            Check(media->ffmpegPath
+                    && *media->ffmpegPath == L"C:\\OmniRepere\\tpa\\ffmpeg.exe"
+                    && media->ffprobePath
+                    && *media->ffprobePath == L"C:\\OmniRepere\\tpa\\ffprobe.exe",
+                L"protocol.index_status_media_tool_paths_are_read",
+                media->ffmpegPath.value_or(L"<none>") + L" / "
+                + media->ffprobePath.value_or(L"<none>"));
+        }
+        // A v43 daemon ends the frame before the media tail.  The decoder must
+        // leave `mediaToolsKnown` false rather than reporting "not found".
+        auto const media_absent = decode(L"index_status_v43_multi_root", 43u);
+        Check(media_absent.has_value() && media_absent->roots.size() == 2u
+                && !media_absent->mediaToolsKnown,
+            L"protocol.index_status_v43_daemon_reports_unknown_media_tools",
+            media_absent ? std::wstring{ L"decoded" } : std::wstring{ L"refused: " } + decodeError);
 
         // The gate is worth pinning both ways: the released RC8 daemon already
         // wrote the pair at v41, so v41 must decode; a pre-RC8 v40 frame,

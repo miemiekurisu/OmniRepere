@@ -2264,6 +2264,23 @@ namespace omni::ipc
         status.heavyBackfillPendingRoots = reader.Varint();
         status.heavyBackfillRootsTotal = reader.Varint();
         status.heavyBackfillKnown = true;
+        // v44 media-tool tail.  A v43 daemon ends the frame right here and
+        // leaves `mediaToolsKnown` false; a frame that stops inside the group
+        // trips the reader's truncation check like every other trailing field.
+        if (protocolMinor >= MediaToolsMinor) {
+            if (reader.AtEnd()) {
+                return status;
+            }
+            status.mediaToolsKnown = reader.Byte() != 0;
+            status.ffmpegAvailable = reader.Byte() != 0;
+            status.ffprobeAvailable = reader.Byte() != 0;
+            if (reader.Byte() != 0) {
+                status.ffmpegPath = reader.String();
+            }
+            if (reader.Byte() != 0) {
+                status.ffprobePath = reader.String();
+            }
+        }
         // Every field above mirrors the Rust struct in order, so a correct peer
         // ends exactly here.  Anything left over means the per-record or
         // trailing layout drifted on one side; refusing beats returning a

@@ -521,6 +521,11 @@ mod tests {
                     sample_backfill_roots_total: 0,
                     heavy_backfill_pending_roots: 0,
                     heavy_backfill_roots_total: 0,
+                    media_tools_known: false,
+                    ffmpeg_available: false,
+                    ffprobe_available: false,
+                    ffmpeg_path: None,
+                    ffprobe_path: None,
                 },
             },
             Request::ObjectStatus { root_id, object_id } => Response::ObjectStatus {

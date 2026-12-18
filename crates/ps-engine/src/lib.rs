@@ -2182,6 +2182,11 @@ impl Drop for RestoreActiveGuard<'_> {
 pub struct Engine {
     started: Instant,
     data_dir: PathBuf,
+    /// v44: FFmpeg/FFprobe discovery with a bounded TTL. The per-second status
+    /// poll never re-walks PATH more often than [`MEDIA_TOOLS_TTL`], while a
+    /// binary the user just dropped into `tpa\` still appears without a daemon
+    /// restart.
+    media_tools: Mutex<Option<(Instant, ps_media::tools::MediaTools)>>,
     ranking: ps_config::SearchConfig,
     object: Arc<QueryCoordinator<TantivyBackend>>,
     content: Arc<QueryCoordinator<TantivyBackend>>,
@@ -4408,6 +4413,27 @@ fn classify_char_mention(text: &str, ch: char) -> CharMention {
     CharMention::NoiseOnly
 }
 
+/// Upper bound for a tool path echoed through `IndexStatus`. Anything longer
+/// (UNC paths on exotic setups) is omitted rather than truncated: a cut path
+/// is more misleading than "found, path not shown".
+const MEDIA_TOOL_PATH_MAX_BYTES: usize = 512;
+
+/// How often a status poll may re-run FFmpeg/FFprobe discovery. A 1 Hz GUI
+/// poll must not walk PATH twice a second, but a user who copies the binaries
+/// into `tpa\` should see the card turn green without restarting the daemon.
+const MEDIA_TOOLS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Display-only path projection for `IndexStatus` (v44). Empty and over-long
+/// paths become `None`; availability stays authoritative.
+fn media_tool_status_path(path: Option<&Path>) -> Option<String> {
+    let text = path?.to_string_lossy();
+    if text.is_empty() || text.len() > MEDIA_TOOL_PATH_MAX_BYTES {
+        None
+    } else {
+        Some(text.into_owned())
+    }
+}
+
 impl Engine {
     /// Opens (creating as needed) the engine planes under `data_dir`.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
@@ -4623,6 +4649,7 @@ impl Engine {
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
+            media_tools: Mutex::new(None),
             ranking,
             object,
             content,
@@ -5152,6 +5179,7 @@ impl Engine {
         let engine = Self {
             started: Instant::now(),
             data_dir: data_dir.to_path_buf(),
+            media_tools: Mutex::new(None),
             ranking,
             object,
             content,
@@ -12314,6 +12342,11 @@ impl Engine {
                 .map_err(|e| e.to_string())?;
             store.list_source_roots().map_err(|e| e.to_string())?
         };
+        // Tool discovery is cached for a bounded TTL. Consume the snapshot
+        // before the registry lock so every live root re-arms its optional
+        // FFmpeg/FFprobe backends when a binary appears in `tpa` or PATH —
+        // a dropped-in tool must not require a daemon restart.
+        let media_tools = self.media_tools_snapshot();
         let facts: HashMap<u64, IndexerStatusFacts> = {
             let registry = self
                 .indexers
@@ -12330,6 +12363,14 @@ impl Engine {
                 };
                 let (hash_reuses, hash_computes) = runtime.indexer.hash_reuse_stats();
                 let (hash_samples, hash_failures) = runtime.indexer.hash_activity_stats();
+                if runtime.indexer.refresh_media_tools(&media_tools) {
+                    tracing::info!(
+                        root = *root_id,
+                        ffmpeg = media_tools.ffmpeg_available(),
+                        ffprobe = media_tools.ffprobe_available(),
+                        "media tools became available; ffmpeg lanes armed"
+                    );
+                }
                 facts.insert(
                     *root_id,
                     IndexerStatusFacts {
@@ -12549,7 +12590,30 @@ impl Engine {
             sample_backfill_roots_total,
             heavy_backfill_pending_roots,
             heavy_backfill_roots_total,
+            media_tools_known: true,
+            ffmpeg_available: media_tools.ffmpeg_available(),
+            ffprobe_available: media_tools.ffprobe_available(),
+            ffmpeg_path: media_tool_status_path(media_tools.ffmpeg.as_deref()),
+            ffprobe_path: media_tool_status_path(media_tools.ffprobe.as_deref()),
         })
+    }
+
+    /// Cached tool discovery with a bounded TTL. The lock guards only a small
+    /// `(Instant, MediaTools)` pair and is never held across I/O beyond the
+    /// discovery itself, so a status poll cannot serialize behind inference.
+    fn media_tools_snapshot(&self) -> ps_media::tools::MediaTools {
+        let mut cache = self
+            .media_tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((checked, tools)) = cache.as_ref()
+            && checked.elapsed() < MEDIA_TOOLS_TTL
+        {
+            return tools.clone();
+        }
+        let tools = ps_media::tools::MediaTools::discover();
+        *cache = Some((Instant::now(), tools.clone()));
+        tools
     }
 
     /// KI-2026-11-01-08: per-object heavy-lane state, so "has this file been
@@ -25487,6 +25551,21 @@ mod tests {
         assert_eq!(status.heavy_in_flight, 0);
         assert_eq!(status.sample_backfill_pending_roots, 0);
         assert_eq!(status.sample_backfill_roots_total, 0);
+    }
+
+    #[test]
+    fn media_tool_status_path_omits_empty_and_overlong_values() {
+        assert_eq!(media_tool_status_path(None), None);
+        assert_eq!(media_tool_status_path(Some(Path::new(""))), None);
+
+        let at_limit = "a".repeat(MEDIA_TOOL_PATH_MAX_BYTES);
+        assert_eq!(
+            media_tool_status_path(Some(Path::new(&at_limit))),
+            Some(at_limit)
+        );
+
+        let over_limit = "a".repeat(MEDIA_TOOL_PATH_MAX_BYTES + 1);
+        assert_eq!(media_tool_status_path(Some(Path::new(&over_limit))), None);
     }
 
     // KI-2026-11-08-01: the sample-backfill lane must be observable per

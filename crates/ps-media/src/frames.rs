@@ -91,25 +91,10 @@ pub struct FfmpegFrames {
 
 impl FfmpegFrames {
     pub fn discover() -> Option<Self> {
-        const NAMES: &[&str] = if cfg!(windows) {
-            &["ffmpeg.exe", "ffmpeg"]
-        } else {
-            &["ffmpeg"]
-        };
-        if let Some(path) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path) {
-                for name in NAMES {
-                    let candidate = dir.join(name);
-                    if candidate.is_file() {
-                        return Some(Self {
-                            binary: candidate,
-                            wall: FRAMES_WALL,
-                        });
-                    }
-                }
-            }
-        }
-        None
+        crate::tools::discover_ffmpeg().map(|binary| Self {
+            binary,
+            wall: FRAMES_WALL,
+        })
     }
 
     /// Test/diag wiring with an explicit binary.

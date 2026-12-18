@@ -232,6 +232,10 @@ namespace winrt::OmniRepere::implementation
         // starts the dot at mid grey; the first probe replaces it with green or red.
         constexpr Windows::UI::Color LampGreen{ 255, 0x2E, 0x7D, 0x32 };
         constexpr Windows::UI::Color LampRed{ 255, 0xC6, 0x28, 0x28 };
+        // One half of the media-tool pair found: video probing may work while
+        // keyframe extraction does not (or the reverse).  Amber says "partial",
+        // which is neither a healthy green nor a dead red.
+        constexpr Windows::UI::Color LampAmber{ 255, 0xF5, 0x9E, 0x0B };
         constexpr Windows::UI::Color StatusNeutral{ 255, 0x8A, 0x93, 0xA3 };
         constexpr Windows::UI::Color StatusFailure{ 255, 0xC4, 0x2B, 0x1C };
 
@@ -375,6 +379,22 @@ namespace winrt::OmniRepere::implementation
                     AppendDiagnosticsLine(text, L"  " + lane.name
                         + L" | " + state + L" | " + lane.detail);
                 }
+            }
+
+            AppendDiagnosticsLine(text, L"== 外部依赖 ==");
+            if (!status.mediaToolsKnown) {
+                AppendDiagnosticsLine(text, L"  后台未报告 FFmpeg/FFprobe 状态"
+                    L"（服务未连接或版本过旧）。");
+            }
+            else {
+                AppendDiagnosticsLine(text, L"  ffmpeg: " + (status.ffmpegAvailable
+                    ? (status.ffmpegPath && !status.ffmpegPath->empty() ? *status.ffmpegPath
+                        : std::wstring{ L"已找到" })
+                    : std::wstring{ L"未找到" }));
+                AppendDiagnosticsLine(text, L"  ffprobe: " + (status.ffprobeAvailable
+                    ? (status.ffprobePath && !status.ffprobePath->empty() ? *status.ffprobePath
+                        : std::wstring{ L"已找到" })
+                    : std::wstring{ L"未找到" }));
             }
 
             AppendDiagnosticsLine(text, L"== 平台能力 ==");
@@ -815,6 +835,11 @@ namespace winrt::OmniRepere::implementation
                 snapshot.sampleBackfillKnown = index.sampleBackfillKnown;
                 snapshot.sampleBackfillPendingRoots = index.sampleBackfillPendingRoots;
                 snapshot.sampleBackfillRootsTotal = index.sampleBackfillRootsTotal;
+                snapshot.mediaToolsKnown = index.mediaToolsKnown;
+                snapshot.ffmpegAvailable = index.ffmpegAvailable;
+                snapshot.ffprobeAvailable = index.ffprobeAvailable;
+                snapshot.ffmpegPath = index.ffmpegPath.value_or(std::wstring{});
+                snapshot.ffprobePath = index.ffprobePath.value_or(std::wstring{});
                 snapshot.detail = L"索引服务已连接 · 服务版本 " + version;
             }
             catch (std::exception const& error) {
@@ -909,6 +934,18 @@ namespace winrt::OmniRepere::implementation
         bool modelDialogInFlight = false;
         Microsoft::UI::Xaml::Controls::ContentDialog modelDialog{ nullptr };
 
+        // Last lane policy the daemon confirmed (UI thread).  The save handler
+        // compares a draft against it to detect the "off -> on" transition that
+        // needs FFmpeg; every successful load or save repaints these.
+        bool savedVideoFrames = false;
+        std::uint64_t savedVideoAsrSeconds = 0;
+        // Media-tool availability from the latest probe (UI thread), so the
+        // save handler never blocks on a second round-trip while the user is
+        // waiting for the click to land.  Unknown means "do not prompt".
+        bool mediaToolsKnown = false;
+        bool ffmpegAvailable = false;
+        bool ffprobeAvailable = false;
+
         ~Implementation()
         {
             {
@@ -989,6 +1026,8 @@ namespace winrt::OmniRepere::implementation
                 L"AnalysisCaptionPromptBox",
                 L"SaveAnalysisLanesButton",
                 L"SaveAnalysisPromptButton",
+                L"MediaToolsDot", L"MediaToolsStatusText", L"MediaToolsDownloadButton",
+                L"MediaToolsOpenFolderButton", L"MediaToolsRecheckButton",
                 L"PreviewDefaultToggle", L"PreviewRememberToggle", L"PreviewHoverDelayCombo",
                 L"BlurHideToggle", L"InvokeSelectAllToggle", L"HotkeySummaryText",
                 L"VlmThreadsBox", L"VlmCtxTokensBox", L"VlmMaxNewTokensBox",
@@ -2226,10 +2265,16 @@ namespace winrt::OmniRepere::implementation
                     }
                     if (videoFrames.has_value()) {
                         window->AnalysisVideoFramesToggle().IsOn(*videoFrames);
+                        if (window->implementation) {
+                            window->implementation->savedVideoFrames = *videoFrames;
+                        }
                     }
                     if (videoAsrSeconds.has_value()) {
                         window->AnalysisAsrBox().Text(
                             winrt::hstring{ std::to_wstring(*videoAsrSeconds) });
+                        if (window->implementation) {
+                            window->implementation->savedVideoAsrSeconds = *videoAsrSeconds;
+                        }
                     }
                     if (concepts.has_value()) {
                         window->AnalysisConceptsToggle().IsOn(*concepts);
@@ -2711,28 +2756,79 @@ namespace winrt::OmniRepere::implementation
                 + std::to_wstring(ids.size()) + L" 个文件）";
             missingIds.insert(missingIds.end(), ids.begin(), ids.end());
         }
-        if (!missingIds.empty()) {
-            const winrt::weak_ref<SettingsWindow> weak = get_weak();
-            ShowModelDialog(L"缺少分析模型",
-                L"已开启的分析功能还缺少模型：" + missingText
-                    + L"\n下载功能包后才会产生分析结果。是否现在下载？",
-                L"保存并下载功能包", L"", L"仅保存，稍后下载",
-                [weak, l2, l2Clip, videoFrames, seconds, concepts, idleOnly, prompt,
-                    missingIds](ModelDialogChoice choice) {
-                    auto window = weak.get();
-                    if (!window) {
-                        return;
-                    }
-                    window->SubmitSetAnalysisLanes(l2, l2Clip, videoFrames, *seconds,
-                        concepts, idleOnly, prompt);
-                    if (choice == ModelDialogChoice::Primary) {
-                        window->SubmitModelDownloadForIds(missingIds);
-                    }
-                });
+        // The FFmpeg prompt only fires when this click crosses the "off -> on"
+        // boundary for a video lane; an already-enabled lane that was missing
+        // the tool at save time must not nag on every unrelated edit.  Unknown
+        // availability (old daemon / no probe yet) never prompts.
+        const bool needsToolsPrompt =
+            implementation->mediaToolsKnown
+            && (!implementation->ffmpegAvailable || !implementation->ffprobeAvailable)
+            && ((!implementation->savedVideoFrames && videoFrames)
+                || (implementation->savedVideoAsrSeconds == 0 && *seconds != 0));
+        const winrt::weak_ref<SettingsWindow> weak = get_weak();
+        // Everything after this point is one commit path shared by the fast
+        // path, the FFmpeg dialog and the model dialog: validate -> (prompt
+        // FFmpeg) -> (prompt models) -> write.  Only one ContentDialog can be
+        // up at a time, so the model prompt is nested behind the FFmpeg one.
+        auto commit = [weak, l2, l2Clip, videoFrames, seconds, concepts, idleOnly,
+                          prompt = std::move(prompt),
+                          missingText = std::move(missingText),
+                          missingIds = std::move(missingIds)]() mutable {
+            auto window = weak.get();
+            if (!window) {
+                return;
+            }
+            if (!missingIds.empty()) {
+                window->ShowModelDialog(L"缺少分析模型",
+                    L"已开启的分析功能还缺少模型：" + missingText
+                        + L"\n下载功能包后才会产生分析结果。是否现在下载？",
+                    L"保存并下载功能包", L"", L"仅保存，稍后下载",
+                    [weak, l2, l2Clip, videoFrames, seconds, concepts, idleOnly,
+                        prompt = std::move(prompt),
+                        missingIds = std::move(missingIds)](ModelDialogChoice choice) mutable {
+                        auto inner = weak.get();
+                        if (!inner) {
+                            return;
+                        }
+                        inner->SubmitSetAnalysisLanes(l2, l2Clip, videoFrames, *seconds,
+                            concepts, idleOnly, std::move(prompt));
+                        if (choice == ModelDialogChoice::Primary) {
+                            inner->SubmitModelDownloadForIds(std::move(missingIds));
+                        }
+                    });
+                return;
+            }
+            window->SubmitSetAnalysisLanes(l2, l2Clip, videoFrames, *seconds, concepts,
+                idleOnly, std::move(prompt));
+        };
+        if (!needsToolsPrompt) {
+            commit();
             return;
         }
-        SubmitSetAnalysisLanes(l2, l2Clip, videoFrames, *seconds, concepts, idleOnly,
-            std::move(prompt));
+        ShowModelDialog(L"缺少 FFmpeg",
+            L"已开启视频关键帧或视频 ASR，但没有检测到 FFmpeg/FFprobe。\n"
+            L"视频信息、关键帧、内封字幕与音轨分析需要这两个程序：请下载后把 "
+            L"ffmpeg.exe 与 ffprobe.exe 直接放进程序目录的 tpa 文件夹（只识别这一层，"
+            L"不扫描子目录），或让它们位于系统 PATH。\n"
+            L"继续保存会写入设置；在补齐工具前，视频分析不会产生结果。"
+            L"文件名、路径与全文搜索不受影响。",
+            L"打开下载页并保存", L"仍然保存", L"取消",
+            [weak, commit](ModelDialogChoice choice) mutable {
+                auto window = weak.get();
+                if (choice == ModelDialogChoice::Close || !window) {
+                    return;
+                }
+                if (choice == ModelDialogChoice::Primary) {
+                    const omni::platform::ShellOutcome outcome =
+                        omni::platform::ShellService::Current().OpenPath(
+                            L"https://ffmpeg.org/download.html");
+                    if (!outcome.Succeeded()) {
+                        window->RenderStatus(omni::platform::ShellService::DescribeFailure(
+                            outcome, L"无法打开 FFmpeg 下载页，请手动访问 ffmpeg.org"), true);
+                    }
+                }
+                commit();
+            });
     }
 
     void SettingsWindow::OnSaveAnalysisPromptClick(winrt::Windows::Foundation::IInspectable const&,
@@ -3744,6 +3840,59 @@ namespace winrt::OmniRepere::implementation
         SubmitServiceRestart();
     }
 
+    void SettingsWindow::OnMediaToolsDownloadClick(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        const omni::platform::ShellOutcome outcome =
+            omni::platform::ShellService::Current().OpenPath(L"https://ffmpeg.org/download.html");
+        if (!outcome.Succeeded()) {
+            RenderStatus(omni::platform::ShellService::DescribeFailure(
+                outcome, L"无法打开 FFmpeg 下载页"), true);
+            return;
+        }
+        RenderStatus(L"已打开 FFmpeg 下载页。下载后把 ffmpeg.exe 与 ffprobe.exe 放进程序目录的 "
+            L"tpa 文件夹，再点“重新检测”。", false);
+    }
+
+    void SettingsWindow::OnMediaToolsOpenFolderClick(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        const std::wstring exeDir = omni::gui::ExecutableDirectory();
+        if (exeDir.empty()) {
+            RenderStatus(L"无法确定程序目录，不能创建 tpa 文件夹。", true);
+            return;
+        }
+        const std::filesystem::path tpa = std::filesystem::path{ exeDir } / L"tpa";
+        std::error_code error;
+        std::filesystem::create_directories(tpa, error);
+        if (error && !std::filesystem::is_directory(tpa)) {
+            RenderStatus(L"无法创建 tpa 文件夹（错误码 "
+                + std::to_wstring(error.value()) + L"）。", true);
+            return;
+        }
+        const omni::platform::ShellOutcome outcome =
+            omni::platform::ShellService::Current().OpenPath(tpa.wstring());
+        if (!outcome.Succeeded()) {
+            RenderStatus(omni::platform::ShellService::DescribeFailure(
+                outcome, L"无法打开 tpa 文件夹"), true);
+            return;
+        }
+        RenderStatus(L"已打开 tpa 文件夹。把 ffmpeg.exe 与 ffprobe.exe 放进这一层即可，"
+            L"不需要 bin 子目录。", false);
+    }
+
+    void SettingsWindow::OnMediaToolsRecheckClick(
+        winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        // Discovery is cached in the daemon for a bounded TTL, so a click does
+        // not force a PATH walk; the 1 Hz strip repaints within that window.
+        RenderStatus(L"正在重新检测 FFmpeg/FFprobe（后台最多约 10 秒刷新一次）…", false);
+        SubmitServiceProbe();
+    }
+
     void SettingsWindow::SubmitServiceProbe()
     {
         PendingAction action;
@@ -3868,6 +4017,9 @@ namespace winrt::OmniRepere::implementation
         if (implementation) {
             implementation->lastServiceConnected = snapshot.connected;
         }
+        // The media card reads the same observation as the lamp above: one probe,
+        // one truth, so FFmpeg can never be reported green against a dead daemon.
+        RenderMediaToolsState(snapshot);
         // A load that raced the backend's startup leaves a transport failure in the action
         // line.  The green lamp then contradicts it forever, because the one second probe
         // deliberately never repaints StatusText.  Clear only a transport sentence, and only
@@ -4026,6 +4178,51 @@ namespace winrt::OmniRepere::implementation
                 ServiceRestartButton().Content(winrt::box_value(winrt::hstring{ L"重启服务" }));
             }
         }
+    }
+
+    void SettingsWindow::RenderMediaToolsState(ServiceSnapshot const& snapshot)
+    {
+        if (implementation) {
+            implementation->mediaToolsKnown = snapshot.mediaToolsKnown;
+            implementation->ffmpegAvailable = snapshot.ffmpegAvailable;
+            implementation->ffprobeAvailable = snapshot.ffprobeAvailable;
+        }
+        if (MediaToolsDot() == nullptr || MediaToolsStatusText() == nullptr) {
+            return;
+        }
+        Windows::UI::Color colour = StatusNeutral;
+        std::wstring text;
+        if (!snapshot.mediaToolsKnown) {
+            text = L"后台尚未报告 FFmpeg/FFprobe 状态（服务未连接或版本过旧）。";
+        }
+        else {
+            auto const lane = [](wchar_t const* name, bool available,
+                                  std::wstring const& path) {
+                std::wstring line{ name };
+                if (!available) {
+                    return line + L"：未找到";
+                }
+                line += L"：已找到";
+                if (!path.empty()) {
+                    line += L" · " + path;
+                }
+                return line;
+            };
+            text = lane(L"FFmpeg", snapshot.ffmpegAvailable, snapshot.ffmpegPath);
+            text += L"\n";
+            text += lane(L"FFprobe", snapshot.ffprobeAvailable, snapshot.ffprobePath);
+            if (snapshot.ffmpegAvailable && snapshot.ffprobeAvailable) {
+                colour = LampGreen;
+            }
+            else if (snapshot.ffmpegAvailable || snapshot.ffprobeAvailable) {
+                colour = LampAmber;
+            }
+            else {
+                colour = LampRed;
+            }
+        }
+        MediaToolsDot().Fill(LampBrush(colour));
+        MediaToolsStatusText().Text(winrt::hstring{ text });
     }
 
     void SettingsWindow::RenderModelStatus(std::vector<omni::ipc::ModelLane> const& lanes,

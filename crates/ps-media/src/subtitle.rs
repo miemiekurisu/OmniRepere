@@ -530,7 +530,7 @@ fn utf8_lossy_bounded(bytes: &[u8]) -> String {
 }
 
 /// Dynamic ffmpeg subtitle extraction backend (doc §31 MediaBackend
-/// family). Discovery mirrors ffprobe: PATH then fixed system paths,
+/// family). Discovery goes through [`crate::tools::discover_ffmpeg`],
 /// cold cost only.
 #[derive(Debug, Clone)]
 pub struct FfmpegSubtitleBackend {
@@ -540,25 +540,10 @@ pub struct FfmpegSubtitleBackend {
 
 impl FfmpegSubtitleBackend {
     pub fn discover() -> Option<Self> {
-        const NAMES: &[&str] = if cfg!(windows) {
-            &["ffmpeg.exe", "ffmpeg"]
-        } else {
-            &["ffmpeg"]
-        };
-        if let Some(path) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path) {
-                for name in NAMES {
-                    let candidate = dir.join(name);
-                    if candidate.is_file() {
-                        return Some(Self {
-                            binary: candidate,
-                            wall: EMBEDDED_SUBTITLE_WALL,
-                        });
-                    }
-                }
-            }
-        }
-        None
+        crate::tools::discover_ffmpeg().map(|binary| Self {
+            binary,
+            wall: EMBEDDED_SUBTITLE_WALL,
+        })
     }
 
     /// Test/diag wiring with an explicit binary.

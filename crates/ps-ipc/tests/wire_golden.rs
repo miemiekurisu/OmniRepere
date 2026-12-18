@@ -1272,6 +1272,21 @@ fn responses_text() -> String {
         ],
         ..IndexStatus::default()
     };
+    let media_status = IndexStatus {
+        media_tools_known: true,
+        ffmpeg_available: true,
+        ffprobe_available: true,
+        ffmpeg_path: Some("C:\\OmniRepere\\tpa\\ffmpeg.exe".to_owned()),
+        ffprobe_path: Some("C:\\OmniRepere\\tpa\\ffprobe.exe".to_owned()),
+        ..IndexStatus::default()
+    };
+    let multi_v43 = IndexStatus {
+        roots: vec![
+            golden_root_status(1, "z:\\", 7, 2, 5),
+            golden_root_status(2, "w:\\downloads\\complete\\", 13, 0, 3),
+        ],
+        ..IndexStatus::default()
+    };
     let multi_v42 = LegacyIndexStatusV42 {
         roots: vec![
             legacy_root_status(1, "z:\\", 7, 2),
@@ -1322,11 +1337,32 @@ fn responses_text() -> String {
         ("index_status_empty", empty),
         ("index_status_single_root", single),
         ("index_status_multi_root", multi),
+        ("index_status_media_tools", media_status),
     ] {
         let payload = postcard::to_allocvec(&Response::IndexInfo { status })
             .expect("index status response serializes");
         out.push_str(&format!("{name}|{}\n", hex(&payload)));
     }
+    // A v43 daemon ends the payload before the media-tool tail.  Serialize a
+    // real v44 status, then prove the suffix is exactly the five default media
+    // fields before cutting them off.  The result is byte-identical to what a
+    // v43 daemon wrote: every preceding field is unchanged by v44.
+    let mut v43_payload = postcard::to_allocvec(&Response::IndexInfo { status: multi_v43 })
+        .expect("v43 index response serializes");
+    let media_tail = postcard::to_allocvec(&(
+        false,
+        false,
+        false,
+        Option::<String>::None,
+        Option::<String>::None,
+    ))
+    .expect("default media tail serializes");
+    assert!(v43_payload.ends_with(&media_tail));
+    v43_payload.truncate(v43_payload.len() - media_tail.len());
+    out.push_str(&format!(
+        "index_status_v43_multi_root|{}\n",
+        hex(&v43_payload)
+    ));
     // A v42 daemon has no excluded-files field.  Reuse the real response
     // variant prefix, then append the legacy status bytes, so this fixture
     // cannot drift from the production enum discriminant.

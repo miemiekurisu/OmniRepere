@@ -920,6 +920,21 @@ pub struct IndexStatus {
     pub heavy_backfill_pending_roots: u64,
     #[serde(default)]
     pub heavy_backfill_roots_total: u64,
+    /// v44: FFmpeg/FFprobe discovery outcome for the optional media lanes.
+    /// `media_tools_known` is false when the daemon predates v44, so a client
+    /// can distinguish "not reported" from "not found". Paths are display-only,
+    /// bounded, and omitted when empty or over-long. Trailing additive fields
+    /// (ADR-IPC-WIRE-003).
+    #[serde(default)]
+    pub media_tools_known: bool,
+    #[serde(default)]
+    pub ffmpeg_available: bool,
+    #[serde(default)]
+    pub ffprobe_available: bool,
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
+    #[serde(default)]
+    pub ffprobe_path: Option<String>,
 }
 
 /// `heavy_enabled` defaults to `true`: an all-zero status must never read as
@@ -963,6 +978,11 @@ impl Default for IndexStatus {
             sample_backfill_roots_total: 0,
             heavy_backfill_pending_roots: 0,
             heavy_backfill_roots_total: 0,
+            media_tools_known: false,
+            ffmpeg_available: false,
+            ffprobe_available: false,
+            ffmpeg_path: None,
+            ffprobe_path: None,
         }
     }
 }
@@ -4841,6 +4861,11 @@ mod tests {
                 sample_backfill_roots_total: 5,
                 heavy_backfill_pending_roots: 1,
                 heavy_backfill_roots_total: 3,
+                media_tools_known: true,
+                ffmpeg_available: true,
+                ffprobe_available: false,
+                ffmpeg_path: Some("/usr/bin/ffmpeg".to_owned()),
+                ffprobe_path: None,
             },
         };
         let resp_back: Response =
@@ -4904,6 +4929,11 @@ mod tests {
             sample_backfill_roots_total: u64::MAX,
             heavy_backfill_pending_roots: u64::MAX,
             heavy_backfill_roots_total: u64::MAX,
+            media_tools_known: true,
+            ffmpeg_available: false,
+            ffprobe_available: true,
+            ffmpeg_path: None,
+            ffprobe_path: Some("C:/tpa/ffprobe.exe".to_owned()),
         };
         let bytes = postcard::to_allocvec(&status).unwrap();
         assert_eq!(postcard::from_bytes::<IndexStatus>(&bytes).unwrap(), status);
@@ -6630,6 +6660,11 @@ mod tests {
         assert_eq!(status.heavy_dropped_oldest, 0);
         assert_eq!(status.sample_backfill_pending_roots, 0);
         assert_eq!(status.sample_backfill_roots_total, 0);
+        assert!(!status.media_tools_known);
+        assert!(!status.ffmpeg_available);
+        assert!(!status.ffprobe_available);
+        assert!(status.ffmpeg_path.is_none());
+        assert!(status.ffprobe_path.is_none());
 
         // The heavy lane is on unless a client opts out, and the serde default
         // a field-omitting consumer gets has to agree with Default::default().

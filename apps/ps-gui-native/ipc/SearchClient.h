@@ -262,6 +262,14 @@ namespace omni::ipc
         bool heavyBackfillKnown{};
         std::uint64_t heavyBackfillPendingRoots{};
         std::uint64_t heavyBackfillRootsTotal{};
+        // v44 media-tool discovery.  `mediaToolsKnown` stays false when a v43
+        // daemon ends the frame before this group, so the Settings panel never
+        // renders "not found" from a field the peer could not answer.
+        bool mediaToolsKnown{};
+        bool ffmpegAvailable{};
+        bool ffprobeAvailable{};
+        std::optional<std::wstring> ffmpegPath;
+        std::optional<std::wstring> ffprobePath;
     };
 
     struct SearchRequest

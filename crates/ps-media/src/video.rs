@@ -6,8 +6,9 @@
 //!   (`-show_format -show_streams` only);
 //! - stdout capped (a by-layout-far-above-realistic 4 MiB) — anything
 //!   bigger aborts the read instead of buffering unbounded;
-//! - discovery is cold: 1 filename on PATH + 2 fixed-system paths; if no
-//!   candidate binary exists, callers degrade (row stays video-free),
+//! - discovery is cold via `crate::tools` (env override, then
+//!   `<exe_dir>\tpa`, then PATH, then fixed-system paths); if no candidate
+//!   binary exists, callers degrade (row stays video-free),
 //!   which is the same media-chip-never-breaks-upsert policy as 2C/2D;
 //! - ffprobe presence is cached per backend instance, never re-checked
 //!   per file.
@@ -102,34 +103,10 @@ pub struct FfprobeBackend {
 }
 
 impl FfprobeBackend {
-    /// Discover an ffprobe binary: `PATH` then fixed system locations.
+    /// Discover an ffprobe binary through [`crate::tools::discover_ffprobe`].
     /// Cold cost only — callers store the backend once per daemon.
     pub fn discover() -> Option<Self> {
-        // Windows needs the .exe suffix in the candidate path; Unix is bare.
-        const NAMES: &[&str] = if cfg!(windows) {
-            &["ffprobe.exe", "ffprobe"]
-        } else {
-            &["ffprobe"]
-        };
-        if let Some(path) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path) {
-                for name in NAMES {
-                    let candidate = dir.join(name);
-                    if is_executable(&candidate) {
-                        return Some(Self { binary: candidate });
-                    }
-                }
-            }
-        }
-        for path in [
-            PathBuf::from("/usr/bin/ffprobe"),
-            PathBuf::from("/usr/local/bin/ffprobe"),
-        ] {
-            if is_executable(&path) {
-                return Some(Self { binary: path });
-            }
-        }
-        None
+        crate::tools::discover_ffprobe().map(|binary| Self { binary })
     }
 
     pub fn new(binary: PathBuf) -> Self {
@@ -170,21 +147,6 @@ impl MediaBackend for FfprobeBackend {
     fn probe(&self, path: &Path) -> Result<VideoProbe, MediaError> {
         let text = self.run(path)?;
         parse_probe_json(&text)
-    }
-}
-
-fn is_executable(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        path.is_file()
-            && std::fs::metadata(path)
-                .map(|m| m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        path.is_file()
     }
 }
 
