@@ -11,6 +11,7 @@
 #include "insights/ServiceStatusLine.h"
 #include "RootSettingsItem.h"
 #include "insights/History.h"
+#include "insights/MediaToolsFolder.h"
 #include "insights/ModelDownload.h"
 #include "insights/ModelLaneSummary.h"
 #include "BackgroundService.h"
@@ -857,6 +858,18 @@ namespace winrt::OmniRepere::implementation
         // describe the previous root set, which is exactly the "new folder changed nothing"
         // report.  A failed probe is not a failed mutation: it only paints the lamp red and
         // leaves the action line for the mutation's own status text.
+        // The media card promises one concrete drop target: <exe_dir>\tpa.  Creating
+        // it belongs to the Settings page, never to discovery: the daemon's status
+        // probe stays read-only, so a 1 Hz poll cannot write into the install tree.
+        // An existing directory is left exactly as it is; only a genuinely missing
+        // one is created.  Callers surface `failure` in their own action line, so a
+        // read-only install reports the real reason instead of silently doing nothing.
+        std::optional<std::filesystem::path> EnsureMediaToolsFolder(std::wstring& failure)
+        {
+            return insights::EnsureMediaToolsFolderAt(
+                std::filesystem::path{ omni::gui::ExecutableDirectory() }, failure);
+        }
+
         void RefreshServiceSnapshot(omni::ipc::SearchClient& client,
             std::optional<ServiceSnapshot>& probe)
         {
@@ -2411,6 +2424,12 @@ namespace winrt::OmniRepere::implementation
         //  synchronously before the queued Load.  A missing daemon must not leave this switch
         //  greyed out or showing a stale value from the previous open.
         RefreshStartupRegistrationState();
+        // The media card tells the user to drop ffmpeg.exe into <exe_dir>\tpa, so that
+        // folder should exist before they go looking for it.  Best effort here: a
+        // read-only install must not turn simply opening Settings into an error, and
+        // each media action re-checks and reports a real creation failure itself.
+        std::wstring ignored;
+        EnsureMediaToolsFolder(ignored);
         SubmitLoad();
     }
 
@@ -3844,6 +3863,11 @@ namespace winrt::OmniRepere::implementation
         winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
+        std::wstring failure;
+        if (!EnsureMediaToolsFolder(failure)) {
+            RenderStatus(failure, true);
+            return;
+        }
         const omni::platform::ShellOutcome outcome =
             omni::platform::ShellService::Current().OpenPath(L"https://ffmpeg.org/download.html");
         if (!outcome.Succeeded()) {
@@ -3859,21 +3883,14 @@ namespace winrt::OmniRepere::implementation
         winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
-        const std::wstring exeDir = omni::gui::ExecutableDirectory();
-        if (exeDir.empty()) {
-            RenderStatus(L"无法确定程序目录，不能创建 tpa 文件夹。", true);
-            return;
-        }
-        const std::filesystem::path tpa = std::filesystem::path{ exeDir } / L"tpa";
-        std::error_code error;
-        std::filesystem::create_directories(tpa, error);
-        if (error && !std::filesystem::is_directory(tpa)) {
-            RenderStatus(L"无法创建 tpa 文件夹（错误码 "
-                + std::to_wstring(error.value()) + L"）。", true);
+        std::wstring failure;
+        const std::optional<std::filesystem::path> folder = EnsureMediaToolsFolder(failure);
+        if (!folder) {
+            RenderStatus(failure, true);
             return;
         }
         const omni::platform::ShellOutcome outcome =
-            omni::platform::ShellService::Current().OpenPath(tpa.wstring());
+            omni::platform::ShellService::Current().OpenPath(folder->wstring());
         if (!outcome.Succeeded()) {
             RenderStatus(omni::platform::ShellService::DescribeFailure(
                 outcome, L"无法打开 tpa 文件夹"), true);
@@ -3887,6 +3904,14 @@ namespace winrt::OmniRepere::implementation
         winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
+        // The recheck itself only refreshes the probe cache, but the user who
+        // clicks it is usually standing in front of a missing drop target.  Make
+        // sure it exists before the refresh sentence claims anything happened.
+        std::wstring failure;
+        if (!EnsureMediaToolsFolder(failure)) {
+            RenderStatus(failure, true);
+            return;
+        }
         // Discovery is cached in the daemon for a bounded TTL, so a click does
         // not force a PATH walk; the 1 Hz strip repaints within that window.
         RenderStatus(L"正在重新检测 FFmpeg/FFprobe（后台最多约 10 秒刷新一次）…", false);
@@ -4187,7 +4212,23 @@ namespace winrt::OmniRepere::implementation
             implementation->ffmpegAvailable = snapshot.ffmpegAvailable;
             implementation->ffprobeAvailable = snapshot.ffprobeAvailable;
         }
-        if (MediaToolsDot() == nullptr || MediaToolsStatusText() == nullptr) {
+        auto dot = MediaToolsDot();
+        auto status = MediaToolsStatusText();
+        if (dot == nullptr || status == nullptr) {
+            // A Pivot builds non-selected item content lazily.  A probe that lands
+            // before the Advanced tab exists must not leave the placeholder
+            // sentence on screen forever, so resolve the two elements from the
+            // page namescope by name and paint the observation anyway.
+            if (auto content = Content().try_as<Microsoft::UI::Xaml::FrameworkElement>()) {
+                if (dot == nullptr) {
+                    dot = content.FindName(L"MediaToolsDot").try_as<decltype(dot)>();
+                }
+                if (status == nullptr) {
+                    status = content.FindName(L"MediaToolsStatusText").try_as<decltype(status)>();
+                }
+            }
+        }
+        if (dot == nullptr || status == nullptr) {
             return;
         }
         Windows::UI::Color colour = StatusNeutral;
@@ -4221,8 +4262,8 @@ namespace winrt::OmniRepere::implementation
                 colour = LampRed;
             }
         }
-        MediaToolsDot().Fill(LampBrush(colour));
-        MediaToolsStatusText().Text(winrt::hstring{ text });
+        dot.Fill(LampBrush(colour));
+        status.Text(winrt::hstring{ text });
     }
 
     void SettingsWindow::RenderModelStatus(std::vector<omni::ipc::ModelLane> const& lanes,
@@ -4973,6 +5014,24 @@ namespace winrt::OmniRepere::implementation
         else if (name == L"RebuildIndexButton") {
             RebuildIndexButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
             RebuildIndexButton().Click({ self, &SettingsWindow::OnRebuildIndexClick });
+        }
+        else if (name == L"MediaToolsDownloadButton") {
+            MediaToolsDownloadButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            MediaToolsDownloadButton().Click({ self, &SettingsWindow::OnMediaToolsDownloadClick });
+        }
+        else if (name == L"MediaToolsOpenFolderButton") {
+            MediaToolsOpenFolderButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            MediaToolsOpenFolderButton().Click({ self, &SettingsWindow::OnMediaToolsOpenFolderClick });
+        }
+        else if (name == L"MediaToolsRecheckButton") {
+            MediaToolsRecheckButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            MediaToolsRecheckButton().Click({ self, &SettingsWindow::OnMediaToolsRecheckClick });
+        }
+        else if (name == L"MediaToolsDot") {
+            MediaToolsDot(target.as<Microsoft::UI::Xaml::Shapes::Ellipse>());
+        }
+        else if (name == L"MediaToolsStatusText") {
+            MediaToolsStatusText(target.as<Microsoft::UI::Xaml::Controls::TextBlock>());
         }
         else if (name == L"AnalysisLlmToggle") {
             AnalysisLlmToggle(target.as<Microsoft::UI::Xaml::Controls::ToggleSwitch>());

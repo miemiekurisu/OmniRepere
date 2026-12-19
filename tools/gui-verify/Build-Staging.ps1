@@ -184,6 +184,41 @@ function Get-Sha256([string]$Path) {
 $problems = New-Object 'System.Collections.Generic.List[string]'
 $artifacts = New-Object 'System.Collections.Generic.List[object]'
 
+# SettingsWindow.cpp owns a hand-written, name-based Connect specialization.
+# When a new XAML control or Click handler is added to the resource but not to
+# that table, the page still renders while the FFmpeg card's controls stay
+# unbound; the linker then drops the unreachable handlers and a hash check still
+# passes because the staged copy matches the broken build output.  Check the
+# source table first, then assert one literal that only those handlers introduce.
+$settingsSource = Join-Path $repo 'apps/ps-gui-native/SettingsWindow.cpp'
+foreach ($mediaName in @('MediaToolsDot', 'MediaToolsStatusText',
+        'MediaToolsDownloadButton', 'MediaToolsOpenFolderButton', 'MediaToolsRecheckButton')) {
+    $connectorPattern = 'name == L"' + $mediaName + '"'
+    if (-not (Select-String -LiteralPath $settingsSource -Pattern $connectorPattern -SimpleMatch -Quiet)) {
+        $problems.Add("SettingsWindow::Connect is missing $mediaName")
+    }
+}
+
+function Test-Utf16Literal([string]$Path, [string]$Literal) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $needle = [Text.Encoding]::Unicode.GetBytes($Literal)
+    if ($needle.Length -eq 0 -or $bytes.Length -lt $needle.Length) { return $false }
+    $limit = $bytes.Length - $needle.Length
+    for ($i = 0; $i -le $limit; $i++) {
+        if ($bytes[$i] -ne $needle[0]) { continue }
+        $matched = $true
+        for ($j = 1; $j -lt $needle.Length; $j++) {
+            if ($bytes[$i + $j] -ne $needle[$j]) { $matched = $false; break }
+        }
+        if ($matched) { return $true }
+    }
+    return $false
+}
+
+if (-not (Test-Utf16Literal $guiSource '正在重新检测 FFmpeg/FFprobe')) {
+    $problems.Add('GUI binary is missing the media-tool handlers; check SettingsWindow::Connect and rebuild the GUI')
+}
+
 $pairs = @(@{ name = 'OmniRepere.exe'; source = $guiSource }) +
     ($rustExes | ForEach-Object { @{ name = $_; source = (Join-Path $targetDir $_) } })
 foreach ($pair in $pairs) {

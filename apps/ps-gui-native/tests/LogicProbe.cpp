@@ -19,6 +19,7 @@
 #include "insights/KindGlyph.h"
 #include "insights/ModelDownload.h"
 #include "insights/ModelLaneSummary.h"
+#include "insights/MediaToolsFolder.h"
 #include "insights/LaunchStatus.h"
 #include "insights/Marquee.h"
 #include "insights/LauncherGeometry.h"
@@ -12625,6 +12626,57 @@ namespace omni::diagnostics
             L"prompt.default_text_as_row_needs_delete");
     }
 
+    // The Settings page creates <exe_dir>\tpa on first paint, but must not
+    // rewrite an existing drop target.  Exercise the real filesystem contract
+    // under _tmp instead of relying on the UI wiring alone.
+    void RunMediaToolsFolder()
+    {
+        std::wstring failure;
+        Check(!insights::EnsureMediaToolsFolderAt(std::filesystem::path{}, failure).has_value(),
+            L"mediatools.empty_install_directory_rejected");
+        Check(!failure.empty(), L"mediatools.empty_install_directory_has_reason");
+
+        std::error_code error;
+        std::filesystem::path const probeRoot =
+            std::filesystem::current_path(error) / L"_tmp" / L"logicprobe" / L"mediatools";
+        Check(!error, L"mediatools.probe_root_resolved");
+        std::filesystem::remove_all(probeRoot, error);
+        Check(!error, L"mediatools.probe_root_cleanup");
+
+        const auto first = insights::EnsureMediaToolsFolderAt(probeRoot, failure);
+        Check(first.has_value(), L"mediatools.missing_tpa_created");
+        Check(failure.empty(), L"mediatools.create_has_no_failure");
+        Check(first && std::filesystem::is_directory(*first, error),
+            L"mediatools.created_path_is_directory");
+
+        const std::filesystem::path sentinel = first ? *first / L"keep.txt" : probeRoot / L"keep.txt";
+        {
+            std::ofstream stream{ sentinel, std::ios::binary | std::ios::trunc };
+            stream << "keep";
+        }
+        const auto second = insights::EnsureMediaToolsFolderAt(probeRoot, failure);
+        Check(first.has_value() && second.has_value() && second->wstring() == first->wstring(),
+            L"mediatools.existing_tpa_is_returned_unchanged");
+        Check(std::filesystem::exists(sentinel, error), L"mediatools.existing_tpa_content_preserved");
+
+        std::filesystem::remove_all(probeRoot, error);
+        std::filesystem::create_directories(probeRoot, error);
+        Check(!error, L"mediatools.file_collision_root_created");
+        const std::filesystem::path collision = probeRoot / L"tpa";
+        {
+            std::ofstream stream{ collision, std::ios::binary | std::ios::trunc };
+            stream << "not a directory";
+        }
+        const auto blocked = insights::EnsureMediaToolsFolderAt(probeRoot, failure);
+        Check(!blocked.has_value(), L"mediatools.file_collision_rejected");
+        Check(!failure.empty(), L"mediatools.file_collision_has_reason");
+        Check(std::filesystem::is_regular_file(collision, error),
+            L"mediatools.file_collision_is_not_overwritten");
+
+        std::filesystem::remove_all(probeRoot, error);
+        Check(!error, L"mediatools.probe_artifacts_removed");
+    }
+
     // llama.cpp sizing panel: the client half of the five `analysis.vlm_*` runtime keys.
     //
     // The daemon refuses an out-of-range number rather than clamping it, so the panel has to
@@ -15731,6 +15783,7 @@ namespace omni::diagnostics
         };
         bool matched = run(L"breadcrumb", RunBreadcrumb);
         matched = run(L"searchcancel", TestSearchCancellationLogic) || matched;
+        matched = run(L"mediatools", RunMediaToolsFolder) || matched;
         matched = run(L"typefilter", TestTypeFilterLogic) || matched;
         matched = run(L"geometry", TestLauncherGeometryLogic) || matched;
         matched = run(L"launcherlayout", TestLauncherLayoutLogic) || matched;
