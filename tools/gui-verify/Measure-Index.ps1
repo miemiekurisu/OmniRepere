@@ -46,15 +46,22 @@ foreach ($path in @($config, $ps, $gui, $daemon)) {
 }
 . (Join-Path $StagingRoot 'staging-env.ps1')
 
-# The data root is part of the staged contract: Stage.ps1 writes the resolved
-# configuration-specific path into config.toml.  Read it back instead of
-# guessing, so ResetData can never clear the other configuration's index.
+# The data root is part of the staged contract.  Stage.ps1 writes a portable
+# relative `data` path so a copied staging tree keeps its own index; resolve it
+# against the staging root (not the caller's working directory) before any
+# ResetData operation.
 $configText = [System.IO.File]::ReadAllText($config)
 $dataDirMatch = [regex]::Match($configText, '(?m)^\s*data_dir\s*=\s*"([^"]+)"\s*$')
 if (-not $dataDirMatch.Success) {
     throw "config.toml has no [data].data_dir string: $config"
 }
-$dataDir = [System.IO.Path]::GetFullPath($dataDirMatch.Groups[1].Value)
+$rawDataDir = $dataDirMatch.Groups[1].Value
+$dataDir = if ([System.IO.Path]::IsPathRooted($rawDataDir)) {
+    [System.IO.Path]::GetFullPath($rawDataDir)
+}
+else {
+    [System.IO.Path]::GetFullPath((Join-Path $StagingRoot $rawDataDir))
+}
 if (-not $dataDir.StartsWith((Join-Path $repo '_tmp\staging') + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "staging data dir escaped _tmp/staging: $dataDir"
 }
