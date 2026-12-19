@@ -1,6 +1,7 @@
 #pragma once
 #include "SettingsWindow.g.h"
 #include "insights/ModelDownload.h"
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -139,6 +140,9 @@ namespace winrt::OmniRepere::implementation
         void OnToggleRootClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnSaveExcludesClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnBrowseRootClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnOnboardingAddFolderClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnOnboardingLaterClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
+        void OnOnboardingDismissClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnBrowseExcludeClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
         void OnHotkeyKeyDown(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::Input::KeyRoutedEventArgs const&);
         void OnSaveHotkeyClick(winrt::Windows::Foundation::IInspectable const&, Microsoft::UI::Xaml::RoutedEventArgs const&);
@@ -191,6 +195,8 @@ namespace winrt::OmniRepere::implementation
         // queue quietly: the user did not ask for this request, so a transient rejection must
         // not replace the action line with an error sentence.
         void SubmitRootsReload();
+        void SubmitDismissOnboarding();
+        void BrowseForRoot();
         void SubmitAddRoot(std::wstring const& root, std::wstring const& label);
         void AddRootFromInput();
         void SubmitRemoveRoot(std::int64_t rootId);
@@ -272,6 +278,7 @@ namespace winrt::OmniRepere::implementation
             std::wstring& path, std::wstring& failure);
         std::int64_t SelectedRootId();
         void RenderRoots(std::vector<omni::ipc::RootInfo> const& roots);
+        void RenderOnboarding(std::size_t rootCount, std::wstring const& state);
         void RenderStatus(std::wstring const& status, bool isError);
         // Paints the FFmpeg/FFprobe card from the same snapshot that drives the
         // service lamp, so the two can never describe different probes.

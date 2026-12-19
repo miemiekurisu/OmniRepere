@@ -6,10 +6,13 @@
 #include "tests/ShellProbe.h"
 #include "BackgroundService.h"
 #include "StagingEnvironment.h"
+#include "insights/Onboarding.h"
 #include "ipc/CrashGuard.h"
 #include <winrt/Microsoft.Windows.AppLifecycle.h>
 #include <thread>
 #include <iterator>
+#include <string>
+#include <vector>
 #include <winrt/Microsoft.UI.Xaml.Settings.h>
 
 using namespace winrt::OmniRepere;
@@ -137,13 +140,56 @@ namespace winrt::OmniRepere::implementation
         // second daemon.  The thread owns its own SearchClient (the client is non-copyable
         // and a pipe handle belongs to one thread), probes before doing anything, and holds
         // only a weak window reference so closing the API never strands a strong cycle.
+        // A manual first launch has no scan root and no visible launcher, so the only
+        // discoverable next step is Settings.  Offer the first-run card only after the
+        // daemon answers; login launches (--autostart) must never steal focus, and an
+        // explicit --settings already opens the same page.
+        const bool offerOnboarding = !autoStart && !openSettings;
         if (!g_autoStartAttempted.exchange(true)) {
             winrt::weak_ref<implementation::MainWindow> weak{ mainWindow };
             auto dispatcher = mainWindow->DispatcherQueue();
-            std::thread{ [weak, dispatcher]
+            std::thread{ [weak, dispatcher, offerOnboarding]
             {
                 omni::ipc::SearchClient client;
+                auto offerFirstRun = [&]
+                {
+                    if (!offerOnboarding) {
+                        return;
+                    }
+                    try {
+                        const std::wstring state =
+                            client.GetSetting(omni::insights::OnboardingSettingKey);
+                        if (omni::insights::IsOnboardingDone(state)) {
+                            return;
+                        }
+                        const std::vector<omni::ipc::RootInfo> roots = client.ListRoots();
+                        if (!omni::insights::ShouldOfferOnboarding(state, roots.size())) {
+                            return;
+                        }
+                        dispatcher.TryEnqueue([weak]
+                        {
+                            if (auto window = weak.get()) {
+                                window->ShowSettings();
+                            }
+                        });
+                    }
+                    catch (std::exception const& error) {
+                        OutputDebugStringW(
+                            L"OmniRepere: first-run onboarding probe failed: ");
+                        std::string message = error.what();
+                        if (message.size() > 400) {
+                            message.resize(400);
+                        }
+                        OutputDebugStringA(message.c_str());
+                        OutputDebugStringA("\n");
+                    }
+                    catch (...) {
+                        OutputDebugStringW(
+                            L"OmniRepere: first-run onboarding probe failed.\n");
+                    }
+                };
                 if (omni::gui::ProbeAlive(client)) {
+                    offerFirstRun();
                     return;
                 }
                 bool alreadyRunning = false;
@@ -156,6 +202,7 @@ namespace winrt::OmniRepere::implementation
                     return;
                 }
                 if (alreadyRunning) {
+                    offerFirstRun();
                     return;
                 }
                 dispatcher.TryEnqueue([weak]
@@ -165,6 +212,7 @@ namespace winrt::OmniRepere::implementation
                         window->EnsureHotkeyRegistered();
                     }
                 });
+                offerFirstRun();
             } }.detach();
         }
 

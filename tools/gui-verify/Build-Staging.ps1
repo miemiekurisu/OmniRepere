@@ -191,11 +191,17 @@ $artifacts = New-Object 'System.Collections.Generic.List[object]'
 # passes because the staged copy matches the broken build output.  Check the
 # source table first, then assert one literal that only those handlers introduce.
 $settingsSource = Join-Path $repo 'apps/ps-gui-native/SettingsWindow.cpp'
-foreach ($mediaName in @('MediaToolsDot', 'MediaToolsStatusText',
-        'MediaToolsDownloadButton', 'MediaToolsOpenFolderButton', 'MediaToolsRecheckButton')) {
-    $connectorPattern = 'name == L"' + $mediaName + '"'
+$settingsControls = @(
+    'OnboardingCard', 'OnboardingAddFolderButton',
+    'OnboardingLaterButton', 'OnboardingDismissButton',
+    'MediaToolsDot', 'MediaToolsStatusText',
+    'MediaToolsDownloadButton', 'MediaToolsOpenFolderButton',
+    'MediaToolsRecheckButton'
+)
+foreach ($controlName in $settingsControls) {
+    $connectorPattern = 'name == L"' + $controlName + '"'
     if (-not (Select-String -LiteralPath $settingsSource -Pattern $connectorPattern -SimpleMatch -Quiet)) {
-        $problems.Add("SettingsWindow::Connect is missing $mediaName")
+        $problems.Add("SettingsWindow::Connect is missing $controlName")
     }
 }
 

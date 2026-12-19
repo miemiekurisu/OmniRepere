@@ -21,6 +21,7 @@
 #include "insights/ModelLaneSummary.h"
 #include "insights/MediaToolsFolder.h"
 #include "insights/LaunchStatus.h"
+#include "insights/Onboarding.h"
 #include "insights/Marquee.h"
 #include "insights/LauncherGeometry.h"
 #include "insights/LauncherLayout.h"
@@ -11998,6 +11999,33 @@ namespace omni::diagnostics
             L"violations=" + std::to_wstring(drifting));
     }
 
+    void RunOnboarding()
+    {
+        Check(insights::ShouldOfferOnboarding(L"", 0u),
+            L"onboarding.empty_state_without_roots_is_offered");
+        Check(insights::ShouldOfferOnboarding(L"later", 0u),
+            L"onboarding.later_is_still_offered_on_the_next_launch");
+        Check(insights::ShouldOfferOnboarding(L"unexpected", 0u),
+            L"onboarding.unknown_state_is_treated_as_not_done");
+        Check(!insights::ShouldOfferOnboarding(L"done", 0u),
+            L"onboarding.done_is_never_offered");
+        Check(!insights::ShouldOfferOnboarding(L"", 1u),
+            L"onboarding.one_root_hides_the_card");
+        Check(!insights::ShouldOfferOnboarding(L"done", 1u),
+            L"onboarding.done_and_one_root_both_suppress");
+        Check(!insights::ShouldOfferOnboarding(
+            L"", std::numeric_limits<std::size_t>::max()),
+            L"onboarding.max_root_count_never_offers");
+        Check(insights::IsOnboardingDone(L"done"),
+            L"onboarding.done_marker_is_recognised");
+        Check(!insights::IsOnboardingDone(L"later"),
+            L"onboarding.later_is_not_done");
+        CheckEq(std::wstring{ insights::OnboardingSettingKey }, L"gui.onboarding",
+            L"onboarding.setting_key_is_stable");
+        CheckEq(std::wstring{ insights::OnboardingDoneValue }, L"done",
+            L"onboarding.done_value_is_stable");
+    }
+
     void RunLaunchStatus()
     {
         auto const caughtUp = []
@@ -15828,6 +15856,7 @@ namespace omni::diagnostics
         matched = run(L"protocol", RunProtocolContract) || matched;
         matched = run(L"renderpacing", RunRenderPacing) || matched;
         matched = run(L"launchstatus", RunLaunchStatus) || matched;
+        matched = run(L"onboarding", RunOnboarding) || matched;
         matched = run(L"indexstats", RunIndexStats) || matched;
         matched = run(L"previewsurface", RunPreviewSurface) || matched;
         matched = run(L"previewcache", RunPreviewCache) || matched;
@@ -15893,6 +15922,7 @@ namespace omni::diagnostics
             RunProtocolContract();
             RunRenderPacing();
             RunLaunchStatus();
+            RunOnboarding();
             RunIndexStats();
             RunPreviewSurface();
             RunPreviewCache();

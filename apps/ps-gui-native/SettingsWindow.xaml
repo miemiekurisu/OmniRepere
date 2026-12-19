@@ -23,10 +23,56 @@
                 <Grid>
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
                         <RowDefinition Height="*" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
-                    <Grid Grid.Row="0" Margin="0,0,0,14">
+                    <Border
+                        x:Name="OnboardingCard"
+                        AutomationProperties.AutomationId="OnboardingCard"
+                        Grid.Row="0"
+                        Margin="0,0,0,14"
+                        Padding="14,12"
+                        Background="#14808080"
+                        BorderBrush="#33808080"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Visibility="Collapsed">
+                        <StackPanel Spacing="8">
+                            <TextBlock FontSize="18" FontWeight="SemiBold" Text="欢迎使用 OmniRepere" />
+                            <TextBlock
+                                TextWrapping="Wrap"
+                                Text="先添加一个要索引的文件夹。轻索引会在后台运行，可以边索引边搜索；不需要一次配置完所有功能。" />
+                            <TextBlock
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                Text="默认热键 Alt+2 唤起搜索。不会自动全盘扫描，也不会自动下载模型或开启图片、视频深度分析。" />
+                            <TextBlock
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap"
+                                Text="视频缩略图、关键帧和音轨分析需要 FFmpeg：把 ffmpeg.exe 与 ffprobe.exe 放进程序目录下的 tpa 文件夹即可。" />
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                                <Button
+                                    x:Name="OnboardingAddFolderButton"
+                                    AutomationProperties.AutomationId="OnboardingAddFolderButton"
+                                    Content="添加文件夹…"
+                                    Click="OnOnboardingAddFolderClick" />
+                                <Button
+                                    x:Name="OnboardingLaterButton"
+                                    AutomationProperties.AutomationId="OnboardingLaterButton"
+                                    Content="稍后"
+                                    Click="OnOnboardingLaterClick" />
+                                <Button
+                                    x:Name="OnboardingDismissButton"
+                                    AutomationProperties.AutomationId="OnboardingDismissButton"
+                                    Content="不再显示"
+                                    Click="OnOnboardingDismissClick" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                    <Grid Grid.Row="1" Margin="0,0,0,14">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
@@ -64,7 +110,7 @@
                     <ListView
                         x:Name="RootList"
                         AutomationProperties.AutomationId="RootList"
-                        Grid.Row="1"
+                        Grid.Row="2"
                         SelectionMode="Single"
                         SelectionChanged="OnRootSelectionChanged">
                         <ListView.ItemContainerStyle>
@@ -104,7 +150,7 @@
                             </DataTemplate>
                         </ListView.ItemTemplate>
                     </ListView>
-                    <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8" Margin="0,14,0,0">
+                    <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8" Margin="0,14,0,0">
                         <Button x:Name="ToggleRootButton" Content="启用 / 暂停" IsEnabled="False" Click="OnToggleRootClick" />
                         <Button x:Name="RemoveRootButton" AutomationProperties.AutomationId="RemoveRootButton" Content="移除" IsEnabled="False" Click="OnRemoveRootClick" />
                         <Button x:Name="ReconcileRootButton" AutomationProperties.AutomationId="ReconcileRootButton" Content="整理" IsEnabled="False" Click="OnReconcileRootClick" />

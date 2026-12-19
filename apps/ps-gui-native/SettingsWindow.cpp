@@ -12,6 +12,7 @@
 #include "RootSettingsItem.h"
 #include "insights/History.h"
 #include "insights/MediaToolsFolder.h"
+#include "insights/Onboarding.h"
 #include "insights/ModelDownload.h"
 #include "insights/ModelLaneSummary.h"
 #include "BackgroundService.h"
@@ -111,6 +112,9 @@ namespace winrt::OmniRepere::implementation
             ModelDownloadStart,
             ModelDownloadCancel,
             ModelDownloadStatus,
+            // The welcome card owns one persistent answer ("do not show again").
+            // Its worker case writes the daemon-owned setting off the UI thread.
+            DismissOnboarding,
         };
 
         struct PendingAction
@@ -904,6 +908,11 @@ namespace winrt::OmniRepere::implementation
         // the next 1 Hz probe to arrive.
         bool serviceBusy = false;
         bool lastServiceConnected = false;
+        // Set when the person clicks "稍后" or "不再显示" in this window.  The
+        // daemon setting is the durable answer; this bit only keeps the card
+        // from reappearing on the next probe-driven root reload before the
+        // window is closed.
+        bool onboardingSessionHidden = false;
         // The global-pause button's label and its action are two views of one fact.  Keep the
         // fact here, written by the same render that paints the label, so a click never has to
         // parse the label back into a verb.
@@ -1039,6 +1048,8 @@ namespace winrt::OmniRepere::implementation
                 L"AnalysisCaptionPromptBox",
                 L"SaveAnalysisLanesButton",
                 L"SaveAnalysisPromptButton",
+                L"OnboardingCard", L"OnboardingAddFolderButton", L"OnboardingLaterButton",
+                L"OnboardingDismissButton",
                 L"MediaToolsDot", L"MediaToolsStatusText", L"MediaToolsDownloadButton",
                 L"MediaToolsOpenFolderButton", L"MediaToolsRecheckButton",
                 L"PreviewDefaultToggle", L"PreviewRememberToggle", L"PreviewHoverDelayCombo",
@@ -1183,6 +1194,10 @@ namespace winrt::OmniRepere::implementation
                 std::optional<bool> idleOnly;
                 std::optional<std::wstring> captionPrompt;
                 std::optional<std::wstring> diagnostics;
+                // Only set by actions that can change what the first-run card should
+                // say: Load, AddRoot and RemoveRoot.  Other actions must not repaint it
+                // from an empty local.
+                std::optional<std::wstring> onboardingState;
                 // Model tab.  Sizing rows are optional so a load that failed halfway cannot
                 // paint defaults over values the user already had; model status is separate
                 // because it is only ever learned from an explicit refresh.
@@ -1220,6 +1235,7 @@ namespace winrt::OmniRepere::implementation
                                     root.enabled });
                         }
                         roots = std::move(loadedRoots);
+                        onboardingState = client.GetSetting(insights::OnboardingSettingKey);
                         excludes = indexStatus.excludeDirs;
                         includeHidden = indexStatus.includeHidden;
                         paused = indexStatus.paused;
@@ -1339,12 +1355,28 @@ namespace winrt::OmniRepere::implementation
                     case ActionKind::AddRoot:
                         status = client.AddRoot(action.rootPath, action.label);
                         roots = client.ListRoots();
+                        if (roots && !roots->empty()) {
+                            // Adding the first root completes the one action the card teaches.
+                            // Persisting this is best effort: the addition already succeeded,
+                            // so a failed preference write must not be reported as a failed add.
+                            onboardingState = insights::OnboardingDoneValue;
+                            try {
+                                (void)client.PutSetting(insights::OnboardingSettingKey,
+                                    insights::OnboardingDoneValue);
+                            }
+                            catch (...) {
+                            }
+                        }
+                        else {
+                            onboardingState = client.GetSetting(insights::OnboardingSettingKey);
+                        }
                         excludes = client.GetExcludeDirs();
                         RefreshServiceSnapshot(client, probe);
                         break;
                     case ActionKind::RemoveRoot:
                         status = client.RemoveRoot(action.rootId);
                         roots = client.ListRoots();
+                        onboardingState = client.GetSetting(insights::OnboardingSettingKey);
                         excludes = client.GetExcludeDirs();
                         RefreshServiceSnapshot(client, probe);
                         break;
@@ -2087,6 +2119,19 @@ namespace winrt::OmniRepere::implementation
                         }
                         break;
                     }
+                    case ActionKind::DismissOnboarding:
+                    {
+                        // The card is already hidden on the UI thread; this write is what
+                        // makes "不再显示" survive the next launch.  A daemon failure is
+                        // surfaced through the normal action line and the card returns on
+                        // the next settings open rather than pretending it was saved.
+                        status = client.PutSetting(insights::OnboardingSettingKey,
+                            insights::OnboardingDoneValue);
+                        if (status.empty()) {
+                            status = L"首次使用提示已关闭";
+                        }
+                        break;
+                    }
                     case ActionKind::ServiceProbe:
                     {
                         // A poll reports its own failure as a red lamp.  It must not also
@@ -2198,6 +2243,7 @@ namespace winrt::OmniRepere::implementation
                     downloadSourceKind = std::move(downloadSourceKind),
                     downloadMirror = std::move(downloadMirror),
                     downloadFailure = std::move(downloadFailure),
+                    onboardingState = std::move(onboardingState),
                     raisePreferencesChanged,
                     probe, serviceProbe,
                     status = std::move(status), isError]
@@ -2212,6 +2258,9 @@ namespace winrt::OmniRepere::implementation
                     RenderingGuard const rendering{ window->implementation->renderingPreferences };
                     if (roots) {
                         window->RenderRoots(*roots);
+                    }
+                    if (roots && onboardingState) {
+                        window->RenderOnboarding(roots->size(), *onboardingState);
                     }
                     if (hotkey.has_value()) {
                         window->HotkeyBox().Text(winrt::hstring{ FormatHotkey(*hotkey) });
@@ -3384,6 +3433,11 @@ namespace winrt::OmniRepere::implementation
     void SettingsWindow::OnBrowseRootClick(winrt::Windows::Foundation::IInspectable const&,
         Microsoft::UI::Xaml::RoutedEventArgs const&)
     {
+        BrowseForRoot();
+    }
+
+    void SettingsWindow::BrowseForRoot()
+    {
         std::wstring path;
         std::wstring failure;
         if (!PickFolderWithNativeDialog(OwnerHandle(), L"选择要扫描的目录", path, failure))
@@ -3396,6 +3450,40 @@ namespace winrt::OmniRepere::implementation
         }
         NewRootBox().Text(winrt::hstring{ path });
         AddRootFromInput();
+    }
+
+    void SettingsWindow::OnOnboardingAddFolderClick(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        BrowseForRoot();
+    }
+
+    void SettingsWindow::OnOnboardingLaterClick(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation) {
+            return;
+        }
+        // "Later" is deliberately window-local: the card is eligible again on the
+        // next manual launch, but it must not flicker back while this window is
+        // still open.
+        implementation->onboardingSessionHidden = true;
+        if (OnboardingCard() != nullptr) {
+            OnboardingCard().Visibility(Microsoft::UI::Xaml::Visibility::Collapsed);
+        }
+    }
+
+    void SettingsWindow::OnOnboardingDismissClick(winrt::Windows::Foundation::IInspectable const&,
+        Microsoft::UI::Xaml::RoutedEventArgs const&)
+    {
+        if (!implementation) {
+            return;
+        }
+        implementation->onboardingSessionHidden = true;
+        if (OnboardingCard() != nullptr) {
+            OnboardingCard().Visibility(Microsoft::UI::Xaml::Visibility::Collapsed);
+        }
+        SubmitDismissOnboarding();
     }
 
     void SettingsWindow::OnBrowseExcludeClick(winrt::Windows::Foundation::IInspectable const&,
@@ -3538,6 +3626,13 @@ namespace winrt::OmniRepere::implementation
         PendingAction action;
         action.kind = ActionKind::Load;
         SettingsSubmitHelper::Submit(*this, std::move(action), nullptr, true);
+    }
+
+    void SettingsWindow::SubmitDismissOnboarding()
+    {
+        PendingAction action;
+        action.kind = ActionKind::DismissOnboarding;
+        SettingsSubmitHelper::Submit(*this, std::move(action), L"正在保存首次使用提示…");
     }
 
     void SettingsWindow::SubmitAddRoot(std::wstring const& root, std::wstring const& label)
@@ -3983,6 +4078,18 @@ namespace winrt::OmniRepere::implementation
     {
         auto item = RootList().SelectedItem().try_as<winrt::OmniRepere::RootSettingsItem>();
         return item ? item.RootId() : 0;
+    }
+
+    void SettingsWindow::RenderOnboarding(std::size_t rootCount, std::wstring const& state)
+    {
+        if (!implementation || OnboardingCard() == nullptr) {
+            return;
+        }
+        const bool visible = insights::ShouldOfferOnboarding(state, rootCount)
+            && !implementation->onboardingSessionHidden;
+        OnboardingCard().Visibility(visible
+            ? Microsoft::UI::Xaml::Visibility::Visible
+            : Microsoft::UI::Xaml::Visibility::Collapsed);
     }
 
     void SettingsWindow::RenderRoots(std::vector<omni::ipc::RootInfo> const& roots)
@@ -4878,6 +4985,23 @@ namespace winrt::OmniRepere::implementation
         else if (name == L"BrowseRootButton") {
             BrowseRootButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
             BrowseRootButton().Click({ self, &SettingsWindow::OnBrowseRootClick });
+        }
+        else if (name == L"OnboardingCard") {
+            OnboardingCard(target.as<Microsoft::UI::Xaml::Controls::Border>());
+        }
+        else if (name == L"OnboardingAddFolderButton") {
+            OnboardingAddFolderButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            OnboardingAddFolderButton().Click(
+                { self, &SettingsWindow::OnOnboardingAddFolderClick });
+        }
+        else if (name == L"OnboardingLaterButton") {
+            OnboardingLaterButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            OnboardingLaterButton().Click({ self, &SettingsWindow::OnOnboardingLaterClick });
+        }
+        else if (name == L"OnboardingDismissButton") {
+            OnboardingDismissButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
+            OnboardingDismissButton().Click(
+                { self, &SettingsWindow::OnOnboardingDismissClick });
         }
         else if (name == L"RefreshButton") {
             RefreshButton(target.as<Microsoft::UI::Xaml::Controls::Button>());
