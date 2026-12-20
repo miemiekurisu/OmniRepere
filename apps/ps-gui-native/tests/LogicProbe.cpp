@@ -1461,57 +1461,42 @@ namespace
         Check(layout::VisibleRowCount(std::numeric_limits<int>::max()) == layout::kVisibleRows,
             L"layout.rows_int_max_clamps");
 
-        // Guide 2.6 S4: expanded browsing is the same surface with more rows, so the difference
-        // between the two modes is a row count and nothing else.
-        Check(layout::kExpandedVisibleRows > layout::kVisibleRows,
-            L"layout.expanded_shows_more_rows");
-        Check(layout::VisibleRowsFor(false) == layout::kVisibleRows,
-            L"layout.rows_for_compact_is_the_guide_band");
-        Check(layout::VisibleRowsFor(true) == layout::kExpandedVisibleRows,
-            L"layout.rows_for_expanded_is_the_s4_capacity");
-
         // The bounding-box ceiling, restated from the constants so a retuned constant is caught.
         const int compactStandard = layout::kPillHeightDp + layout::kSlitDp + layout::kCardPaddingTopDp
             + layout::kTabRowHeightDp + layout::kVisibleRows * layout::kResultRowHeightDp
             + layout::kCardPaddingBottomDp;
-        Check(layout::SurfaceHeightCeilingDp(false, layout::kResultRowHeightDp) == compactStandard,
+        Check(layout::SurfaceHeightCeilingDp(layout::kResultRowHeightDp) == compactStandard,
             L"layout.ceiling_compact_standard_is_golden");
         const int compactDense = layout::kPillHeightDp + layout::kSlitDp + layout::kCardPaddingTopDp
             + layout::kTabRowHeightDp + layout::kVisibleRows * layout::kCompactRowHeightDp
             + layout::kCardPaddingBottomDp;
-        Check(layout::SurfaceHeightCeilingDp(false, layout::kCompactRowHeightDp) == compactDense,
+        Check(layout::SurfaceHeightCeilingDp(layout::kCompactRowHeightDp) == compactDense,
             L"layout.ceiling_compact_dense_is_golden");
-        const int expandedStandard = layout::kPillHeightDp + layout::kSlitDp + layout::kCardPaddingTopDp
-            + layout::kTabRowHeightDp + layout::kExpandedVisibleRows * layout::kResultRowHeightDp
-            + layout::kCardPaddingBottomDp;
-        Check(layout::SurfaceHeightCeilingDp(true, layout::kResultRowHeightDp) == expandedStandard,
-            L"layout.ceiling_expanded_standard_is_golden");
-        Check(layout::SurfaceHeightCeilingDp(true, layout::kCompactRowHeightDp)
-            > layout::SurfaceHeightCeilingDp(false, layout::kCompactRowHeightDp),
-            L"layout.ceiling_expanded_is_taller");
         // A row height that cannot be used is not an error the window host can act on: it falls
         // back to the standard row rather than collapsing the surface.
-        Check(layout::SurfaceHeightCeilingDp(false, 0) == compactStandard,
+        Check(layout::SurfaceHeightCeilingDp(0) == compactStandard,
             L"layout.ceiling_zero_row_falls_back");
-        Check(layout::SurfaceHeightCeilingDp(false, -60) == compactStandard,
+        Check(layout::SurfaceHeightCeilingDp(-60) == compactStandard,
             L"layout.ceiling_negative_row_falls_back");
-        Check(layout::SurfaceHeightCeilingDp(false, std::numeric_limits<int>::min()) == compactStandard,
+        Check(layout::SurfaceHeightCeilingDp(std::numeric_limits<int>::min()) == compactStandard,
             L"layout.ceiling_int_min_row_falls_back");
         // Widened multiply plus saturation: the exact row height where the product reaches the
         // ceiling, and one either side of it.
-        const int saturatingRow = (layout::kMaxSurfaceHeightDp - layout::kPillHeightDp
+        const int freeHeightDp = layout::kMaxSurfaceHeightDp - layout::kPillHeightDp
             - layout::kSlitDp - layout::kCardPaddingTopDp - layout::kTabRowHeightDp
-            - layout::kCardPaddingBottomDp) / layout::kExpandedVisibleRows;
-        Check(layout::SurfaceHeightCeilingDp(true, saturatingRow - 1) < layout::kMaxSurfaceHeightDp,
+            - layout::kCardPaddingBottomDp;
+        // The first row height whose product reaches the ceiling: a ceil division, because the
+        // previous floor division only landed on the boundary when the free height happened to be
+        // a multiple of the row count.
+        const int saturatingRow = (freeHeightDp + layout::kVisibleRows - 1) / layout::kVisibleRows;
+        Check(layout::SurfaceHeightCeilingDp(saturatingRow - 1) < layout::kMaxSurfaceHeightDp,
             L"layout.ceiling_just_below_saturation_is_exact");
-        Check(layout::SurfaceHeightCeilingDp(true, saturatingRow) == layout::kMaxSurfaceHeightDp,
+        Check(layout::SurfaceHeightCeilingDp(saturatingRow) == layout::kMaxSurfaceHeightDp,
             L"layout.ceiling_at_saturation");
-        Check(layout::SurfaceHeightCeilingDp(true, saturatingRow + 1) == layout::kMaxSurfaceHeightDp,
+        Check(layout::SurfaceHeightCeilingDp(saturatingRow + 1) == layout::kMaxSurfaceHeightDp,
             L"layout.ceiling_above_saturation_saturates");
-        Check(layout::SurfaceHeightCeilingDp(true, std::numeric_limits<int>::max())
+        Check(layout::SurfaceHeightCeilingDp(std::numeric_limits<int>::max())
             == layout::kMaxSurfaceHeightDp, L"layout.ceiling_int_max_row_saturates");
-        Check(layout::SurfaceHeightCeilingDp(false, std::numeric_limits<int>::max())
-            == layout::kMaxSurfaceHeightDp, L"layout.ceiling_compact_int_max_row_saturates");
 
         // Guide 6.1 with the preview open: the inspector column asks for a card body, and the ask is
         // only real when it exceeds what the result rows already pay for.
@@ -1567,7 +1552,7 @@ namespace
         // An inspector asking for exactly one screen of rows has to produce exactly the card the rows
         // would have produced, or the two halves of the geometry pass are measuring different boxes.
         Check(layout::PreviewSurfaceCeilingDp(layout::kVisibleRows * layout::kResultRowHeightDp)
-            == layout::SurfaceHeightCeilingDp(false, layout::kResultRowHeightDp),
+            == layout::SurfaceHeightCeilingDp(layout::kResultRowHeightDp),
             L"layout.preview_ceiling_matches_the_rows_it_replaces");
         Check(layout::PreviewSurfaceCeilingDp(201) > layout::PreviewSurfaceCeilingDp(200),
             L"layout.preview_ceiling_grows_with_the_demand");
@@ -1594,8 +1579,6 @@ namespace
             L"layout.page_window_int_max_pages_without_rows_is_no_rows");
         Check(layout::PagedRowWindow(1, layout::kVisibleRows) == layout::kVisibleRows,
             L"layout.page_window_first_page_is_one_viewport");
-        Check(layout::PagedRowWindow(1, layout::kExpandedVisibleRows) == layout::kExpandedVisibleRows,
-            L"layout.page_window_first_page_expanded_is_one_viewport");
         Check(layout::PagedRowWindow(2, layout::kVisibleRows)
             == 2 * layout::kVisibleRows, L"layout.page_window_second_page_is_two_viewports");
         Check(layout::PagedRowWindow(3, layout::kVisibleRows) > layout::PagedRowWindow(2, layout::kVisibleRows),
@@ -1635,7 +1618,7 @@ namespace
         Check(!layout::ShowsResultTray(1, 0), L"layout.tray_without_page_rows_shows_nothing");
         Check(!layout::ShowsResultTray(layout::kMaxRowWindow, -layout::kVisibleRows),
             L"layout.tray_with_negative_page_rows_shows_nothing");
-        Check(!layout::ShowsResultTray(layout::VisibleRowsFor(false), layout::VisibleRowsFor(false)),
+        Check(!layout::ShowsResultTray(layout::kVisibleRows, layout::kVisibleRows),
             L"layout.tray_full_page_needs_no_footer");
 
         // Where the next page has to be brought in.  A list that does not scroll is not "at the end",
@@ -1742,8 +1725,8 @@ namespace
         // for out of the rows -- so a full page stays a full page when the total turns up.
         Check(layout::kTrayHeightDp > 0 && layout::kTrayHeightDp < layout::kResultRowHeightDp,
             L"layout.tray_height_is_one_line_cheaper_than_a_row");
-        Check(layout::kMaxRowWindow > layout::kExpandedVisibleRows,
-            L"layout.row_window_cap_outranks_one_expanded_page");
+        Check(layout::kMaxRowWindow > layout::kVisibleRows,
+            L"layout.row_window_cap_outranks_one_page");
 
         // Guide 3.1: a short work area shortens what is visible under the anchor; it never moves the
         // surface up, and an unanswered monitor query is not a limit.
@@ -3986,7 +3969,7 @@ namespace
 
     void RunWorkspace()
     {
-        // The presentation rules behind the Full Search window (doc 14, 57, 59, 62, 63, 75).
+        // The presentation rules behind the search workspace (doc 14, 57, 59, 62, 63, 75).
         auto eq = [](wchar_t const* actual, wchar_t const* expected, wchar_t const* name)
         {
             CheckEq(std::wstring{ actual }, expected, name);
@@ -14541,34 +14524,31 @@ namespace omni::diagnostics
         // KI-2026-11-17-02: focus loss hides only when nothing holds the window.  Each gate alone
         // must keep it, the canonical happy case must hide it, and the exhaustive sweep proves the
         // predicate is exactly the conjunction -- no gate silently dropped, none inverted.
-        Check(dup::ShouldHideLauncherOnFocusLoss(true, false, true, false, false, false, false),
+        Check(dup::ShouldHideLauncherOnFocusLoss(true, true, false, false, false, false),
             L"batchpending/focus_loss_hides_when_unheld");
-        Check(!dup::ShouldHideLauncherOnFocusLoss(false, false, true, false, false, false, false),
+        Check(!dup::ShouldHideLauncherOnFocusLoss(false, true, false, false, false, false),
             L"batchpending/focus_loss_respects_opt_out");
-        Check(!dup::ShouldHideLauncherOnFocusLoss(true, true, true, false, false, false, false),
-            L"batchpending/focus_loss_keeps_expanded_browse");
-        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, false, false, false, false, false),
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, false, false, false, false),
             L"batchpending/focus_loss_ignores_hidden_window");
-        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, true, true, false, false, false),
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, true, true, false, false, false),
             L"batchpending/focus_loss_keeps_own_menu");
-        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, true, false, true, false, false),
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, true, false, true, false, false),
             L"batchpending/focus_loss_keeps_shell_menu");
-        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, true, false, false, true, false),
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, true, false, false, true, false),
             L"batchpending/focus_loss_keeps_pending_batch");
-        Check(!dup::ShouldHideLauncherOnFocusLoss(true, false, true, false, false, false, true),
+        Check(!dup::ShouldHideLauncherOnFocusLoss(true, true, false, false, false, true),
             L"batchpending/focus_loss_keeps_confirmation");
-        for (unsigned combo = 0; combo < 128u; ++combo) {
+        for (unsigned combo = 0; combo < 64u; ++combo) {
             const bool hideEnabled = (combo & 1u) != 0u;
-            const bool expandedBrowse = (combo & 2u) != 0u;
-            const bool windowVisible = (combo & 4u) != 0u;
-            const bool ownMenu = (combo & 8u) != 0u;
-            const bool shellMenu = (combo & 16u) != 0u;
-            const bool pending = (combo & 32u) != 0u;
-            const bool confirm = (combo & 64u) != 0u;
-            const bool expected = hideEnabled && !expandedBrowse && windowVisible && !ownMenu
-                && !shellMenu && !pending && !confirm;
-            Check(dup::ShouldHideLauncherOnFocusLoss(hideEnabled, expandedBrowse, windowVisible,
-                    ownMenu, shellMenu, pending, confirm) == expected,
+            const bool windowVisible = (combo & 2u) != 0u;
+            const bool ownMenu = (combo & 4u) != 0u;
+            const bool shellMenu = (combo & 8u) != 0u;
+            const bool pending = (combo & 16u) != 0u;
+            const bool confirm = (combo & 32u) != 0u;
+            const bool expected = hideEnabled && windowVisible && !ownMenu && !shellMenu
+                && !pending && !confirm;
+            Check(dup::ShouldHideLauncherOnFocusLoss(hideEnabled, windowVisible, ownMenu,
+                    shellMenu, pending, confirm) == expected,
                 L"batchpending/focus_loss_is_exact_conjunction",
                 L"combo=" + std::to_wstring(combo));
         }

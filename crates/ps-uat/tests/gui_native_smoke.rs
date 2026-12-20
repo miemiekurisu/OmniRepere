@@ -22,7 +22,7 @@ const APP_SMOKE_QUIT: u32 = 0x8000 + 37;
 const APP_SMOKE_HOTKEY: u32 = 0x8000 + 40;
 const APP_SMOKE_AUX_CLICK: u32 = 0x8000 + 41;
 const APP_SMOKE_CURSOR: u32 = 0x8000 + 52;
-const MAIN_TITLE: &str = "OmniRepere Quick Search";
+const MAIN_TITLE: &str = "OmniRepere";
 const FILTER_TITLE: &str = "更多筛选";
 
 struct ChildGuard(Child);
@@ -431,12 +431,12 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
     );
     assert!(
         status(&value, "hotkey_visible_after_aux"),
-        "Quick Search was not shown after aux lifecycle"
+        "search window was not shown after aux lifecycle"
     );
     assert!(status(&value, "startup"), "startup marker missing");
     assert!(
         status(&value, "visible"),
-        "Quick Search was not made visible"
+        "search window was not made visible"
     );
     assert!(
         status(&value, "hotkey_registered"),
@@ -446,7 +446,7 @@ fn native_process_smoke_passes_panels_hotkey_toggle_and_quit() {
         status(&value, "hotkey_event"),
         "global hotkey message was not processed"
     );
-    assert!(status(&value, "hidden"), "Quick Search was not hidden");
+    assert!(status(&value, "hidden"), "search window was not hidden");
     assert!(
         status(&value, "hidden_before_quit"),
         "hidden state was not maintained before quit"

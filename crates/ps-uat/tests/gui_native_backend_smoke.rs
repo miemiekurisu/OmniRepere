@@ -25,7 +25,7 @@ const APP_SMOKE_BUFFER: u32 = 0x8000 + 44;
 const APP_SMOKE_INSPECTOR: u32 = 0x8000 + 48;
 const APP_SMOKE_CONTEXT: u32 = 0x8000 + 53;
 const APP_SMOKE_AUX_OPEN: u32 = 0x8000 + 39;
-const MAIN_TITLE: &str = "OmniRepere Quick Search";
+const MAIN_TITLE: &str = "OmniRepere";
 const FILE_NAME: &str = "native_real_smoke_7f31c9.txt";
 const AUX_LIST_ID: i32 = 101;
 const AUX_COLLECTION_MEMBER_LIST_ID: i32 = 630;
@@ -398,10 +398,10 @@ fn native_process_search_reaches_real_daemon_pair() {
     assert_eq!(
         (window_center_x, window_center_y),
         (monitor_center_x, monitor_center_y),
-        "Quick Search is not centered on the cursor monitor: startup={startup}"
+        "search window is not centered on the cursor monitor: startup={startup}"
     );
     let hwnd = find_window(MAIN_TITLE);
-    assert!(!hwnd.is_null(), "Quick Search window was not found");
+    assert!(!hwnd.is_null(), "search window was not found");
     assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_SEARCH, 0, 0) },
         0,
@@ -451,7 +451,7 @@ fn native_process_search_reaches_real_daemon_pair() {
             .get("inspector_parent_matches")
             .and_then(serde_json::Value::as_bool),
         Some(true),
-        "Inspector must be embedded in the Full Search window: {inspector}"
+        "Inspector must be embedded in the search window: {inspector}"
     );
     assert_ne!(
         unsafe { PostMessageW(hwnd, APP_SMOKE_CONTEXT, 0, 0) },

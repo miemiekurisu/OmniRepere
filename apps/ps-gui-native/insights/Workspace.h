@@ -1,8 +1,8 @@
 #pragma once
-// Full Search window presentation models (doc 6.2, 14, 53, 57, 59, 62, 63, 75).
+// Search workspace presentation models (doc 6.2, 14, 53, 57, 59, 62, 63, 75).
 //
 // Like insights/Insights.h, this module depends on nothing but the standard library and the
-// IPC data model, so every rule the Full Search window applies is reviewable line by line and
+// IPC data model, so every rule the search workspace applies is reviewable line by line and
 // executable by the native probe without XAML, without a daemon and without a window.
 // Everything here is total: hostile backend data produces clamped output, never an exception
 // and never an unbounded allocation.
@@ -446,7 +446,7 @@ namespace omni::insights
     // Doc 34: the Empty / Error state of the result area.  "No Match" and "Index Incomplete" are
     // two different statements and the window must not blur them: the first says the index
     // answered and found nothing, the second says the index has not finished answering yet.  The
-    // other two states doc 34 lists are not Full Search empty states -- Source Offline is a fact
+    // other two states doc 34 lists are not search-surface empty states -- Source Offline is a fact
     // about a row (its own badge, and it cannot be opened) and Backend Restarting belongs to the
     // launcher, which is the window doc 34 requires to stay visible.
     enum class NoMatchHint : std::uint8_t

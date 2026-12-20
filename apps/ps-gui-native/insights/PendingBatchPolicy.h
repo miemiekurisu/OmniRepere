@@ -83,17 +83,17 @@ namespace omni::insights::duplicates
         return pinnedByPending && pendingObjectId != 0 && pendingObjectId == pinnedObjectId;
     }
 
-    // Guide 10.1: focus loss hides the compact launcher.  Three things hold the window and must
+    // Guide 10.1: focus loss hides the launcher.  Three things hold the window and must
     // keep it: a menu this window opened (its activation arrives after the pump returns), a
     // remembered batch verb whose census is still on the wire (hiding clears the query, which
     // advances candidateGeneration and discards the answer), and the modal confirmation this
     // window owns (hiding the owner would take the dialog with it).  A hidden window has nothing
     // left to hide.
-    inline bool ShouldHideLauncherOnFocusLoss(bool hideEnabled, bool expandedBrowse,
-        bool windowVisible, bool ownMenuInFlight, bool systemMenuTracking,
-        bool pendingBatchVerb, bool confirmationInFlight)
+    inline bool ShouldHideLauncherOnFocusLoss(bool hideEnabled, bool windowVisible,
+        bool ownMenuInFlight, bool systemMenuTracking, bool pendingBatchVerb,
+        bool confirmationInFlight)
     {
-        return hideEnabled && !expandedBrowse && windowVisible && !ownMenuInFlight
-            && !systemMenuTracking && !pendingBatchVerb && !confirmationInFlight;
+        return hideEnabled && windowVisible && !ownMenuInFlight && !systemMenuTracking
+            && !pendingBatchVerb && !confirmationInFlight;
     }
 }

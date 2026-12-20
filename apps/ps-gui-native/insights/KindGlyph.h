@@ -1,8 +1,8 @@
 #pragma once
-// Result-row icon mapping, shared by the launcher list and the Full Search list.
+// Result-row icon mapping for the launcher result list.
 //
-// The mapping used to be a file-local helper inside MainWindow.cpp, which meant a second
-// results list had either to copy the table or render different icons for the same file.
+// The mapping used to be a file-local helper inside MainWindow.cpp; it is now a pure table
+// so every view renders the same icon for the same file.
 // Like the rest of insights/, this depends on nothing but the standard library, so it is
 // reviewable line by line and executable by the native probe without XAML or a window.
 #include <cstdint>

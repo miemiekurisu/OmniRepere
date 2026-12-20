@@ -51,11 +51,6 @@ namespace winrt::OmniRepere::implementation
         // The one entry point for the preview switch: the checkbox and the shortcut both funnel here
         // so the flag, the control, the stored setting and the width cannot drift apart.
         void SetPreviewEnabled(bool enabled);
-        // Guide 2.6 S4: the compact/expanded pair is one surface with two viewport sizes.  This is
-        // the only writer of the expanded flag; the query, the type tab, the preview switch, the
-        // Active Result and any pinned duplicate group survive the change by not being touched here.
-        void SetExpandedBrowse(bool expanded);
-        void ToggleExpandedBrowse();
         // Guide 2.5/10.4: when "remember my last choice" is off, the switch is the configured default
         // rather than the last thing the user clicked.  One helper because three moments have to agree
         // (first show, every show, every settings save) and a fourth writing it differently is the
@@ -71,10 +66,6 @@ namespace winrt::OmniRepere::implementation
         // click, the tray menu item -- or the epoch when a caller has no honest moment to offer.  The
         // diagnostics show line is dated from it and reports -1 rather than inventing a start.
         void ShowLauncher(std::chrono::steady_clock::time_point invokedAt = {});
-        // Guide 2.6/9.2: the tray's expanded browsing entry enters the same surface already in the S4
-        // expanded browsing mode, so Esc may hide it directly instead of folding into a compact
-        // state the user never asked for.
-        void ShowLauncherExpanded(std::chrono::steady_clock::time_point invokedAt = {});
         void HideLauncher();
         void ShowSettings();
         void AdjustWindowBounds(int heightDp, bool animate = false, bool immediate = false);
@@ -456,7 +447,7 @@ namespace winrt::OmniRepere::implementation
         // ShowLauncher and the geometry pass are the only callers.
         void ApplyLauncherRegion();
         // The tallest card the surface may commit to right now: the shape ceiling for the current
-        // browsing mode and density, shortened -- never raised -- by the work area under the anchor
+        // density, shortened -- never raised -- by the work area under the anchor
         // (guide 3.1).  Insights LauncherLayout owns the arithmetic; this only resolves dpi and
         // monitor, which is why it lives on the window rather than in the pure table.
         int MaxSurfaceHeightDp();
@@ -569,9 +560,9 @@ namespace winrt::OmniRepere::implementation
         void ExpireHoverCollapse();
         void SetListScrolling(bool scrolling);
         void SetWindowFocused(bool focused);
-        // Guide 10.1/12: focus loss hides the compact surface when the user asked for that, and never
-        // hides the expanded one while it was opened as a browsing mode; a native shell menu or this
-        // window's own tracking menu counts as still-in-charge, so it cannot destroy its own host.
+        // Guide 10.1/12: focus loss hides the search surface when the user asked for that; a native
+        // shell menu or this window's own tracking menu counts as still-in-charge, so it cannot
+        // destroy its own host.
         void MaybeHideOnFocusLoss();
         // Guide 11: F6 moves accessible focus into the right column, and once focus is in the right
         // column Tab goes back to being focus navigation rather than the type-filter cycle.

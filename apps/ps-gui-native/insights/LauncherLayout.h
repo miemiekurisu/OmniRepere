@@ -48,10 +48,6 @@ namespace omni::insights::launcher
     inline constexpr int kCompactRowHeightDp = 46;
     // Guide 3.2 "about 7-8 visible results"; the rest scrolls.
     inline constexpr int kVisibleRows = 7;
-    // Guide 2.6 S4: expanded browsing is this same surface with more rows and a larger scroll
-    // capacity -- a viewport change, explicitly not a second window, so extra rows are the only
-    // difference between the two browsing modes.
-    inline constexpr int kExpandedVisibleRows = 16;
     // A dp height past this can only come from arithmetic that went wrong, not from a monitor.
     inline constexpr int kMaxSurfaceHeightDp = 4096;
     // Guide 2.4.3: a confirmed-empty answer is still a panel, and its height is "one message row".
@@ -148,25 +144,18 @@ namespace omni::insights::launcher
         return rowCount < 0 ? 0 : (rowCount < kVisibleRows ? rowCount : kVisibleRows);
     }
 
-    // Rows the viewport shows in each browsing mode: guide 3.2's "about 7-8 visible results" for the
-    // compact surface, and the larger scroll capacity guide 2.6 asks of the expanded one.
-    inline int VisibleRowsFor(bool expanded)
-    {
-        return expanded ? kExpandedVisibleRows : kVisibleRows;
-    }
-
     // Tallest legal bounding box -- pill, slit, card padding, tab strip and the rows -- for one
-    // browsing mode and row height.  The slit belongs to the box here, which is exactly what
+    // row height.  The slit belongs to the box here, which is exactly what
     // LauncherClientPixelSize adds to a committed content height, so a caller comparing against a
     // content height subtracts kSlitDp once and never twice.  Widened before multiplying and
     // saturated rather than wrapped: the row count is a constant today, but this is where a signed
     // overflow would hide if a density ever grew.
-    inline int SurfaceHeightCeilingDp(bool expanded, int rowHeightDp)
+    inline int SurfaceHeightCeilingDp(int rowHeightDp)
     {
         const long long row = rowHeightDp > 0 ? rowHeightDp : kResultRowHeightDp;
         const long long height = static_cast<long long>(kPillHeightDp) + kSlitDp
             + kCardPaddingTopDp + kTabRowHeightDp
-            + VisibleRowsFor(expanded) * row + kCardPaddingBottomDp;
+            + kVisibleRows * row + kCardPaddingBottomDp;
         if (height >= kMaxSurfaceHeightDp) {
             return kMaxSurfaceHeightDp;
         }

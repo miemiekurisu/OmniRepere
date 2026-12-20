@@ -6,9 +6,8 @@
 // store, never an exception and never an unbounded allocation.
 //
 // What the design document asks for, and therefore what this module does:
-//   * doc 24: Quick Search stays a blank box at zero query; the revisit surface lives in Full
-//     Search and offers Continue / Recent opened / Recent modified / Frequent / Pinned /
-//     Recent queries.
+//   * doc 24: the launcher stays a blank box at zero query; revisit features are not a
+//     zero-input home screen.
 //   * doc 42: the recordable events are query, open, favorite, result chosen and re-query.
 //     dwell is deliberately absent -- measuring it needs a resident timer, and doc 42 forbids
 //     resident high-frequency computation.  Personalisation here only makes a target easy to

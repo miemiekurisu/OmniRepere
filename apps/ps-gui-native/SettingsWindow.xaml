@@ -455,7 +455,6 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
-                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
                     <TextBlock
                         Grid.Column="0"
@@ -554,52 +553,42 @@
                     <TextBlock
                         Grid.Column="0"
                         Grid.Row="9"
-                        Text="Ctrl+Enter"
-                        TextWrapping="Wrap" />
-                    <TextBlock
-                        Grid.Column="1"
-                        Grid.Row="9"
-                        Text="同一界面紧凑 ↔ 扩展浏览"
-                        TextWrapping="Wrap" />
-                    <TextBlock
-                        Grid.Column="0"
-                        Grid.Row="10"
                         Text="Alt+P"
                         TextWrapping="Wrap" />
                     <TextBlock
                         Grid.Column="1"
-                        Grid.Row="10"
+                        Grid.Row="9"
                         Text="显示 / 隐藏右侧预览栏"
                         TextWrapping="Wrap" />
                     <TextBlock
                         Grid.Column="0"
-                        Grid.Row="11"
+                        Grid.Row="10"
                         Text="F6"
                         TextWrapping="Wrap" />
                     <TextBlock
                         Grid.Column="1"
-                        Grid.Row="11"
+                        Grid.Row="10"
                         Text="焦点进入右侧预览栏，再按返回搜索框"
                         TextWrapping="Wrap" />
                     <TextBlock
                         Grid.Column="0"
-                        Grid.Row="12"
+                        Grid.Row="11"
                         Text="Shift+F10  /  Menu"
                         TextWrapping="Wrap" />
                     <TextBlock
                         Grid.Column="1"
-                        Grid.Row="12"
+                        Grid.Row="11"
                         Text="活动结果的系统菜单"
                         TextWrapping="Wrap" />
                     <TextBlock
                         Grid.Column="0"
-                        Grid.Row="13"
+                        Grid.Row="12"
                         Text="Esc"
                         TextWrapping="Wrap" />
                     <TextBlock
                         Grid.Column="1"
-                        Grid.Row="13"
-                        Text="关闭菜单 → 返回紧凑 → 隐藏，一次退一层"
+                        Grid.Row="12"
+                        Text="关闭菜单 / 收起展开组 → 隐藏，一次退一层"
                         TextWrapping="Wrap" />
                         </Grid>
                     </ScrollViewer>

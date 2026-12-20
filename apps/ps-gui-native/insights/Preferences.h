@@ -1,5 +1,5 @@
 #pragma once
-// Settings shared by Quick Search, Full Search and Settings.  This stays pure logic: the daemon owns
+// Settings shared by the search surface and the Settings window.  This stays pure logic: the daemon owns
 // the stored values, the windows only own presentation, and every stored string is untrusted input.
 #include <array>
 #include <cstdint>

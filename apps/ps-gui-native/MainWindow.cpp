@@ -465,9 +465,6 @@ namespace winrt::OmniRepere::implementation
         constexpr int TraySettings = 0x9004;
         constexpr int TrayExit = 0x9003;
         constexpr int TrayToggleIndexing = 0x9006;
-        // Guide 9.2: the tray's expanded browsing entry enters S4 on the same surface, so it needs its own
-        // command id rather than a second ShowLauncher with a flag argument.
-        constexpr int TrayExpanded = 0x9007;
         // Guide v1.4.2 3.2 is the size authority and 3.1 the anchor authority, so every launcher
         // number is one row of the table in insights/LauncherLayout.h rather than a measurement.
         // The inset constants used to be how a 788 dp card got a 738 dp pill inside it; the window
@@ -502,10 +499,10 @@ namespace winrt::OmniRepere::implementation
         // The card owns kCardPaddingXp of inset and the row owns the rest of the ink inset, so the
         // two stay separate numbers instead of overwriting each other.
         constexpr int RowPaddingHorizontalDp = launcher::kCardPaddingXDp + 4;
-        // The tallest legal card is no longer a constant: it depends on the browsing mode (guide 2.6
-        // S4 shows more rows in the same window) and on the work area under the anchor (guide 3.1
-        // shortens the visible area rather than moving the surface), so MainWindow::MaxSurfaceHeightDp
-        // resolves it per call from insights::launcher::SurfaceHeightCeilingDp.
+        // The tallest legal card is not a constant: the row height and the work area under the
+        // anchor both move it (guide 3.1 shortens the visible area rather than moving the surface),
+        // so MainWindow::MaxSurfaceHeightDp resolves it per call from
+        // insights::launcher::SurfaceHeightCeilingDp.
         constexpr std::uint32_t VirtualKeyComma = 0xBC;
         constexpr std::uint32_t VirtualKeyTab = 0x09;
         // Everything between the tab strip and the card edge: the card's own vertical padding.
@@ -523,11 +520,11 @@ namespace winrt::OmniRepere::implementation
         // stuck on page one until the person lifted their fingers.  This cooldown is the second
         // door: after this much time the wheel may spend another page inside the same gesture.
         constexpr auto WheelPageCooldown = std::chrono::milliseconds{ 200 };
-        // The visible row count belongs to the browsing mode, so the geometry pass reads
-        // launcher::VisibleRowsFor(expandedBrowse) instead of a fixed cap.
+        // The visible row count is fixed by the design table, so the geometry pass reads
+        // launcher::kVisibleRows.
         //
         // It is a CEILING and not the number of live rows.  One page is what the card commits to
-        // showing (launcher::VisibleRowsFor), and the rest of an answer is paged in as the person
+        // showing (launcher::kVisibleRows), and the rest of an answer is paged in as the person
         // scrolls to the bottom; this constant is only the hard bound that stops "scroll" from
         // becoming "every row the daemon is allowed to name".  Measured, this was the tab-switch
         // cost: a fifty-row answer inside a seven-row viewport spent 27-73 ms clearing rows nobody
@@ -2204,16 +2201,7 @@ namespace winrt::OmniRepere::implementation
         // itself - the plate and the card are one in-app AcrylicBrush, the pill an opaque fill - so the
         // HWND never needs a SystemBackdrop, and its own corners stay with DWM.
         bool chromeExpanded{ true };
-        // Guide 2.6 S4: the expanded browsing mode.  It is a viewport flag, not a window: the list,
-        // the query, the type tab, the preview switch, the Active Result and any pinned duplicate
-        // group all survive a switch precisely because nothing but this flag and the ceiling change.
-        bool expandedBrowse{};
-        // Whether S4 came from the tray rather than from the compact surface.  Guide 2.6: an
-        // expanded state that has no compact state behind it must let Esc hide the window outright
-        // instead of folding into a compact surface nobody asked for.
-        bool expandedFromTray{};
-        // Guide 10.1: focus loss hides the compact surface by default; the expanded surface is the
-        // user's browsing mode and opt-out of that is what "扩展浏览态可关闭" means.
+        // Guide 10.1: focus loss hides the launcher when the user asked for that.
         bool blurHideOnFocusLoss{ true };
         // Guide 5.2/10.1: on invoke, select the retained query (default) or clear it.
         bool selectAllOnInvoke{ insights::DefaultInvokeSelectAll };
@@ -2237,9 +2225,6 @@ namespace winrt::OmniRepere::implementation
         // The operation keeps it alive, but this reference is the one cleared from the UI thread
         // when the answer lands, so a launcher closed mid-dialog releases it exactly once.
         Microsoft::UI::Xaml::Controls::ContentDialog duplicateConfirmDialog{ nullptr };
-        // The tray's expanded browsing entry is a request for the next ShowLauncher rather than a write
-        // to expandedBrowse, because ShowLauncher owns the reset that makes a fresh invoke compact.
-        bool openExpandedRequested{};
         // The pill brush captured from the XAML before the first shape switch, so switching back never
         // has to re-resolve a theme resource.
         Microsoft::UI::Xaml::Media::Brush pillBackground{ nullptr };
@@ -2940,7 +2925,7 @@ namespace winrt::OmniRepere::implementation
             SendMessageW(windowHandle, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon));
             SendMessageW(windowHandle, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon));
         }
-        wcscpy_s(tray.szTip, L"OmniRepere Quick Search");
+        wcscpy_s(tray.szTip, L"OmniRepere");
         implementation->trayAdded = Shell_NotifyIconW(NIM_ADD, &tray) != FALSE;
         std::wstring hotkey{ omni::insights::DefaultHotkey };
         try {
@@ -3476,10 +3461,6 @@ namespace winrt::OmniRepere::implementation
                 self->HideLauncher();
                 return 0;
             }
-            if (self != nullptr && HIWORD(wParam) == 0 && LOWORD(wParam) == TrayExpanded) {
-                self->ShowLauncherExpanded(std::chrono::steady_clock::now());
-                return 0;
-            }
             if (self != nullptr && HIWORD(wParam) == 0 && LOWORD(wParam) == TraySettings) {
                 self->ShowSettings();
                 return 0;
@@ -3582,16 +3563,7 @@ namespace winrt::OmniRepere::implementation
             // layer list (6.1 allows content preview only in the right column), so it no
             // longer claims the key.
             if (!CollapseActiveRow()) {
-                // Guide 11: the next layer down from a compact surface is the desktop, but from an
-                // expanded surface it is the compact surface -- unless it came straight from the
-                // tray, where there is no compact state to fold into (guide 2.6).
-                if (implementation != nullptr && implementation->expandedBrowse
-                    && !implementation->expandedFromTray) {
-                    SetExpandedBrowse(false);
-                }
-                else {
-                    HideLauncher();
-                }
+                HideLauncher();
             }
             return;
         }
@@ -3623,9 +3595,6 @@ namespace winrt::OmniRepere::implementation
             }
             return;
         }
-        // Ctrl+Enter is answered in the root tunneling pass next to Tab and Alt+P: guide 11 makes it
-        // the compact/expanded switch of this surface rather than a second meaning for Reveal (8),
-        // and a keystroke that means the same thing from every focus surface belongs on the root.
         if (control && key == Windows::System::VirtualKey::L) {
             arguments.Handled(true);
             SearchBox().Focus(FocusState::Keyboard);
@@ -3689,43 +3658,6 @@ namespace winrt::OmniRepere::implementation
         if (enabled) {
             WarmPreviewViewport();
         }
-    }
-
-    // Guide 2.6: compact and expanded are one surface with a different number of visible rows, not
-    // two windows.  Nothing here touches the query, the type tab, the preview switch, the Active
-    // Result, a pinned duplicate group or the scroll position -- the state the guide names as
-    // surviving the switch survives precisely because this writes a flag and a ceiling and then asks
-    // the one geometry pass to re-fit.
-    void MainWindow::SetExpandedBrowse(bool expanded)
-    {
-        if (!implementation || implementation->expandedBrowse == expanded) {
-            return;
-        }
-        implementation->expandedBrowse = expanded;
-        if (!expanded) {
-            // Folding back to compact retires the tray-origin path as well: from here Esc behaves as
-            // though the compact surface had always been the only one.
-            implementation->expandedFromTray = false;
-        }
-        // The geometry pass only ever shrinks towards a height it believes is final, and a mode
-        // switch is not a streamed batch -- the row count it reacts to is decided -- so it is
-        // committed now instead of being parked behind the settle pause.
-        const bool previousFinal = implementation->lastBatchFinal;
-        implementation->lastBatchFinal = true;
-        UpdateResultGeometry(false);
-        implementation->lastBatchFinal = previousFinal;
-    }
-
-    void MainWindow::ToggleExpandedBrowse()
-    {
-        if (!implementation) {
-            return;
-        }
-        // Guide 2.6 only forbids Esc folding into an invisible parent.  Once the user switches the
-        // mode by hand the compact surface is a state they can see and reach, so it becomes a legal
-        // Esc step and the tray origin no longer applies.
-        implementation->expandedFromTray = false;
-        SetExpandedBrowse(!implementation->expandedBrowse);
     }
 
     // Guide 2.5/10.4: written through the flag rather than through SetPreviewEnabled, because a value
@@ -3815,14 +3747,6 @@ namespace winrt::OmniRepere::implementation
         if (arguments.Key() == Windows::System::VirtualKey::P && IsAltModifierDown()) {
             arguments.Handled(true);
             SetPreviewEnabled(!implementation->previewEnabled);
-            return;
-        }
-        // Guide 11: Ctrl+Enter switches the same surface between compact and expanded browsing, and
-        // explicitly does not open another window.  Claimed from the root so it means one thing from
-        // the query box, the tab strip and the list alike.
-        if (arguments.Key() == Windows::System::VirtualKey::Enter && IsControlModifierDown()) {
-            arguments.Handled(true);
-            ToggleExpandedBrowse();
             return;
         }
         // Guide 11: F6 moves accessible focus into the right column -- when there is a right column.
@@ -3942,20 +3866,18 @@ namespace winrt::OmniRepere::implementation
         }
     }
 
-    // Guide 10.1/12: focus loss hides the compact surface when the user asked for that and nothing is
+    // Guide 10.1/12: focus loss hides the launcher when the user asked for that and nothing is
     // holding the window -- and a menu, whether the shell's or this window's own, is holding it.
     void MainWindow::MaybeHideOnFocusLoss()
     {
         if (!implementation || implementation->windowHandle == nullptr) {
             return;
         }
-        // The expanded surface is a browsing mode the user chose, so it keeps its place; guide 10.1
-        // makes "失焦自动隐藏" a compact-state default with an explicit opt-out for the expanded one.
         // KI-2026-11-17-02: a remembered batch verb and its confirmation are transient states of a
         // click that is still being carried out.  Hiding in either one would clear the query (the
         // census answer is then discarded by generation) or hide the owner of the modal dialog.
         const bool hide = omni::insights::duplicates::ShouldHideLauncherOnFocusLoss(
-            implementation->blurHideOnFocusLoss, implementation->expandedBrowse,
+            implementation->blurHideOnFocusLoss,
             IsWindowVisible(implementation->windowHandle) != FALSE,
             implementation->ownMenuInFlight,
             omni::platform::ShellService::IsSystemContextMenuTracking(),
@@ -4718,7 +4640,7 @@ namespace winrt::OmniRepere::implementation
         if (!tray) {
             return;
         }
-        const int pageRows = std::max(1, launcher::VisibleRowsFor(implementation->expandedBrowse));
+        const int pageRows = std::max(1, launcher::kVisibleRows);
         const std::size_t listed = implementation->listedHits.size();
         // "More" has two honest sources: rows already folded into the batch but not yet painted, and
         // a wire walk that can still return rows.  Reaching top-K is not a promise that a total
@@ -4806,7 +4728,7 @@ namespace winrt::OmniRepere::implementation
         if (!implementation || implementation->candidateHits.empty()) {
             return false;
         }
-        const int pageRows = std::max(1, launcher::VisibleRowsFor(implementation->expandedBrowse));
+        const int pageRows = std::max(1, launcher::kVisibleRows);
         const std::size_t window = std::min<std::size_t>(MaxRenderedResults,
             static_cast<std::size_t>(launcher::PagedRowWindow(
                 implementation->candidatePage, pageRows)));
@@ -5779,7 +5701,7 @@ namespace winrt::OmniRepere::implementation
         std::vector<SearchResult> const& source
             = pageExtension && heldBatch != nullptr ? *heldBatch : hits;
         implementation->projectedTotal = source.size();
-        const int pageRows = std::max(1, launcher::VisibleRowsFor(implementation->expandedBrowse));
+        const int pageRows = std::max(1, launcher::kVisibleRows);
         const std::size_t rowWindow = std::min<std::size_t>(MaxRenderedResults,
             static_cast<std::size_t>(launcher::PagedRowWindow(
                 implementation->candidatePage, pageRows)));
@@ -10508,10 +10430,9 @@ namespace winrt::OmniRepere::implementation
         implementation->highlightQuery.clear();
     }
 
-    // The tallest card the surface may commit to right now.  Guide 2.6 makes the ceiling a property
-    // of the browsing mode and guide 3.1 makes it a property of the space under the anchor, so
-    // neither half can be a constant any more; the arithmetic itself stays in the pure table so
-    // LogicProbe drives it without a window, and this only resolves scale and monitor.
+    // The tallest card the surface may commit to right now.  The row height and the space under the
+    // anchor both move it, so neither half can be a constant; the arithmetic itself stays in the
+    // pure table so LogicProbe drives it without a window, and this only resolves scale and monitor.
     int MainWindow::MaxSurfaceHeightDp()
     {
         if (!implementation) {
@@ -10547,7 +10468,7 @@ namespace winrt::OmniRepere::implementation
         // open -- the inspector column's own need to show what it holds.  The taller of the two
         // sets the design ceiling and the work area keeps the last word, so a demand that does not
         // fit degrades into a preview that scrolls rather than a card hanging off the screen.
-        int designHeightDp = launcher::SurfaceHeightCeilingDp(implementation->expandedBrowse, rowHeightDp);
+        int designHeightDp = launcher::SurfaceHeightCeilingDp(rowHeightDp);
         // The footer is ink the design table predates, and it is one bounded line.  Charging it to the
         // ceiling instead of to the rows is what lets a full page stay a full page when the total shows
         // up: taking it out of the rows would trade half a row of results for one line of text.
@@ -10737,7 +10658,7 @@ namespace winrt::OmniRepere::implementation
         // Counted over the rows rather than the batch: an open group puts copies on the card, and a
         // copy is a row that costs a row -- guide 7.2 says so in as many words by giving a copy the
         // same fixed height and the same semantics as an ordinary result.
-        const int pageRows = std::max(1, launcher::VisibleRowsFor(implementation->expandedBrowse));
+        const int pageRows = std::max(1, launcher::kVisibleRows);
         const int visibleRows = static_cast<int>(
             std::min<std::size_t>(implementation->realRowCount,
                 static_cast<std::size_t>(pageRows)));
@@ -11347,11 +11268,8 @@ namespace winrt::OmniRepere::implementation
             ShowStatus(hstring{ omni::platform::ShellService::DescribeFailure(outcome, L"无法打开该文件") });
             return;
         }
-        // Guide 2.6: the expanded surface is a browsing mode the user is still in, so opening a row
-        // leaves it up; the compact surface is a transient and retires as soon as it has done its job.
-        if (!implementation->expandedBrowse) {
-            HideLauncher();
-        }
+        // The launcher is a transient and retires as soon as opening a row has done its job.
+        HideLauncher();
     }
 
     void MainWindow::RevealSelectedResult()
@@ -12800,13 +12718,6 @@ namespace winrt::OmniRepere::implementation
             HideLauncher();
             return;
         }
-        // A fresh invoke is the compact surface (guide 2.6: S4 is entered by a command, not by the
-        // passage of time), except when the tray asked for it by name -- and then Esc has to hide
-        // rather than fold, because there is no compact state behind it.
-        const bool startExpanded = implementation->openExpandedRequested;
-        implementation->openExpandedRequested = false;
-        implementation->expandedBrowse = startExpanded;
-        implementation->expandedFromTray = startExpanded;
         // Guide 2.5/10.4: the surface the user is about to look at has to be the one the settings
         // describe, so a pinned preview default is re-applied on every show.
         ApplyPinnedPreviewDefault();
@@ -13683,22 +13594,6 @@ namespace winrt::OmniRepere::implementation
         implementation->revealTimer.Start();
     }
 
-    // Guide 9.2: the tray's expanded browsing entry enters S4 on this same surface.  A surface that is
-    // already on screen changes mode -- the user can see the compact state, so Esc may fold into it;
-    // a hidden one is placed directly in the expanded state, where Esc hides (guide 2.6).
-    void MainWindow::ShowLauncherExpanded(std::chrono::steady_clock::time_point invokedAt)
-    {
-        if (!implementation) {
-            return;
-        }
-        if (implementation->windowHandle != nullptr && IsWindowVisible(implementation->windowHandle)) {
-            SetExpandedBrowse(true);
-            return;
-        }
-        implementation->openExpandedRequested = true;
-        ShowLauncher(invokedAt);
-    }
-
     void MainWindow::HideLauncher()
     {
         if (!implementation) {
@@ -13922,8 +13817,6 @@ namespace winrt::OmniRepere::implementation
         }
         // 84: the tray is the only control surface available while the launcher is hidden.
         AppendMenuW(menu, MF_STRING, TrayShow, L"搜索");
-        // Guide 9.2: the expanded browsing mode is reachable from the tray as well as by Ctrl+Enter.
-        AppendMenuW(menu, MF_STRING, TrayExpanded, L"扩展浏览");
         AppendMenuW(menu, MF_STRING, TraySettings, L"设置");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, TrayToggleIndexing, paused ? L"继续索引" : L"暂停索引");

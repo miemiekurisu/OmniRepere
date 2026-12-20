@@ -81,7 +81,7 @@ Heavy task progress 18% · 6,448 / 36,081 completed · 29,633 remaining · 16 in
 
 ### 4. Search
 
-Press **Alt+2**, then type keywords. A space between words means AND; `|` means OR; a leading `-word` or `!word` excludes a term; quotes form a phrase; and `< >` groups terms. Use ↑ / ↓ to select a result, Enter to open it with the system default action, and → / ← to expand or collapse duplicate/similar groups. **Ctrl+Enter** toggles compact/extended browsing in the same window.
+Press **Alt+2**, then type keywords. A space between words means AND; `|` means OR; a leading `-word` or `!word` excludes a term; quotes form a phrase; and `< >` groups terms. Use ↑ / ↓ to select a result, Enter to open it with the system default action, and → / ← to expand or collapse duplicate/similar groups.
 
 ### 5. Optional: models and advanced analysis
 
@@ -120,7 +120,7 @@ Settings navigation: [Scan Locations](#scan-locations) · [Excluded Locations](#
 ### Invocation and Tray
 
 - The default global hotkey is **Alt+2**; it can be changed in "Settings → Shortcuts" (「设置 → 快捷键」).
-- Tray menu: **Extended Browsing**, **Settings**, **Pause Indexing / Resume Indexing**, and **Exit**.
+- Tray menu: **Search**, **Settings**, **Pause Indexing / Resume Indexing**, and **Exit**.
 - Hiding the search overlay does not exit the application; background indexing continues.
 - The exit label distinguishes "Exit OmniRepere (stop background services)" from "Exit OmniRepere (background services continue running)".
 
@@ -170,7 +170,6 @@ Settings navigation: [Scan Locations](#scan-locations) · [Excluded Locations](#
 | → / ← | Expand / collapse a duplicate or similar group |
 | Ctrl+A / C / V / X / Z | Standard text editing in the search box |
 | Ctrl+L | Focus the search box and select the query |
-| Ctrl+Enter | Toggle compact ↔ extended browsing in the same window |
 | Alt+P | Show / hide the right preview pane |
 | F6 | Move focus into the right preview pane; press again to return to the search box |
 | Esc | Close the current layer; an expanded group collapses first, and a second press hides the overlay |
