@@ -16,10 +16,6 @@ Many people assume that running multimodal large models locally requires an expe
 
 • **100% private, fully offline local inference**: All indexing, vectors, and model inference run on the local machine. It works without a network connection and never uploads private files or search records.
 
-- Current version: **1.1 Beta** (Windows x64, UAT validation build)
-- License: GPL-3.0-or-later
-- Architecture baseline: `ARCHITECTURE.md`; the authoritative design document is `documents/PersonalSearch_唯一权威架构设计与分期开发路线_v1.4_2026-09-23.md`
-
 > The current UAT GUI is in Simplified Chinese. This English README is a complete documentation translation. UI labels and sample output that appear in the application are retained in their original form where useful, often with an English explanation.
 
 [Features](#features) · [Quick Start](#quick-start) · [User Guide](#user-guide) · [Performance](#performance) · [Configuration and Data](#configuration-and-data) · [Build and Test](#build-and-test)
@@ -559,3 +555,23 @@ Development rules: all production code must follow `AGENTS.md`: line-by-line aud
 ## License
 
 This project is released under GPL-3.0-or-later; see `LICENSE`. Third-party dependency and model licenses are listed in `THIRD_PARTY.md` and `MODEL_BOM.json`. Model weights are not bundled with releases; verify each model's license and redistribution terms before use.
+
+## Third-Party License Notices
+
+OmniRepere is distributed under GPL-3.0-or-later and uses a number of third-party components under MIT and other permissive licenses. The MIT License requires the copyright notice and permission notice to be retained in all copies or substantial portions of the software; those notices remain in effect alongside the project's GPL-3.0-or-later license.
+
+The principal notices retained in the repository and release package are:
+
+- `THIRD_PARTY.md`: the complete third-party dependency inventory, license grouping, and packaging notes.
+- `third_party/llama.cpp/LICENSE`: the MIT notice for llama.cpp (Copyright (c) 2023-2026 The ggml authors); the release-package copy is `runtime/llama/LICENSE-llama.cpp`.
+- `third_party/tantivy-0.26.1/LICENSE`: the MIT notice for Tantivy (Copyright (c) 2018 by the project authors, as listed in the AUTHORS file).
+- `third_party/zune-jpeg-0.5.15/LICENSE-MIT`: the MIT notice for zune-jpeg; the same directory also retains the Apache-2.0 and Zlib texts.
+- `third_party/opencc/LICENSE`: the Apache-2.0 notice for the OpenCC `TSCharacters.txt` character table.
+- `third_party/msvc-runtime/LICENSE-MSVC-Redistributable.txt`: the MSVC C/C++ runtime notice. It is Microsoft Distributable Code, not MIT and not GPL.
+- `MODEL_BOM.json`: model sources, versions, checksums, and licenses.
+
+The MIT-licensed Rust crates listed in `THIRD_PARTY.md`, as well as the Microsoft C++/WinRT and WIL build dependencies, remain subject to their respective upstream licenses. `Microsoft.WindowsAppSDK` uses the Microsoft Software License Terms rather than MIT; its redistribution terms apply separately. When redistributing this project or a modified version, retain `LICENSE`, `THIRD_PARTY.md`, `MODEL_BOM.json`, and the license files listed above.
+
+## Acknowledgements
+
+Thanks to the maintainers of llama.cpp / ggml, Tantivy, zune-jpeg, OpenCC, Microsoft C++/WinRT, and WIL, and to the upstream authors of all Rust crates, OCR, CLIP, VLM, and ASR models and toolchains. OmniRepere's local search capabilities build on this open work.

@@ -16,10 +16,6 @@
 
 • 100% 绝对隐私，纯离线本地推理：所有索引、向量与模型推理全部在本机完成，断网可用，绝不上传任何私人文件与搜索记录。
 
-- 当前版本：**1.1 Beta**（Windows x64，UAT 验证包）
-- 许可证：GPL-3.0-or-later
-- 架构基线：`ARCHITECTURE.md`；权威设计文档见 `documents/PersonalSearch_唯一权威架构设计与分期开发路线_v1.4_2026-09-23.md`
-
 [功能概览](#功能概览) · [快速开始](#快速开始) · [使用指南](#使用指南) · [性能公示](#性能公示) · [配置与数据](#配置与数据) · [构建与测试](#构建与测试)
 
 ## 功能概览
@@ -560,4 +556,24 @@ pwsh tools/gui-verify/Unit.ps1
 
 ## 许可
 
-本项目以 GPL-3.0-or-later 发布，见 `LICENSE`。第三方依赖与模型许可见 `THIRD_PARTY.md` 与 `MODEL_BOM.json`。模型权重不随发布包分发，使用前请分别确认各模型的许可证与再分发条件。
+本项目以 GPL-3.0-or-later 发布，见 `LICENSE`。第三方依赖与模型许可证见 `THIRD_PARTY.md` 与 `MODEL_BOM.json`。模型权重不随发布包分发，使用前请分别确认各模型的许可证与再分发条件。
+
+## 第三方许可声明
+
+本项目以 GPL-3.0-or-later 发布，同时使用多个采用 MIT 等宽松许可证的第三方组件。MIT 许可证要求在所有副本或实质性部分中保留版权声明和许可声明；这些声明不因本项目采用 GPL-3.0-or-later 而失效。
+
+随仓库与发行包保留的主要声明包括：
+
+- `THIRD_PARTY.md`：完整第三方依赖清单、许可证归类和打包说明。
+- `third_party/llama.cpp/LICENSE`：llama.cpp 的 MIT 声明（Copyright (c) 2023-2026 The ggml authors）；发行包内副本为 `runtime/llama/LICENSE-llama.cpp`。
+- `third_party/tantivy-0.26.1/LICENSE`：Tantivy 的 MIT 声明（Copyright (c) 2018 by the project authors, as listed in the AUTHORS file）。
+- `third_party/zune-jpeg-0.5.15/LICENSE-MIT`：zune-jpeg 的 MIT 声明；同目录还保留 Apache-2.0 与 Zlib 文本。
+- `third_party/opencc/LICENSE`：OpenCC `TSCharacters.txt` 字符表的 Apache-2.0 声明。
+- `third_party/msvc-runtime/LICENSE-MSVC-Redistributable.txt`：MSVC C/C++ 运行库声明。它属于 Microsoft 可分发代码条款，不是 MIT，也不是 GPL。
+- `MODEL_BOM.json`：模型来源、版本、校验和与许可证。
+
+`THIRD_PARTY.md` 中列出的 MIT Rust crates 以及 Windows 构建使用的 Microsoft C++/WinRT、WIL，也分别遵循其上游许可证。`Microsoft.WindowsAppSDK` 使用 Microsoft Software License Terms，不是 MIT；其再分发条件需单独遵守。若重新分发本项目或其修改版，请一并保留 `LICENSE`、`THIRD_PARTY.md`、`MODEL_BOM.json` 及上述许可文件。
+
+## 致谢
+
+感谢 llama.cpp / ggml、Tantivy、zune-jpeg、OpenCC、Microsoft C++/WinRT 与 WIL 的维护者，以及所有 Rust crates、OCR、CLIP、VLM、ASR 模型和工具链的上游作者。OmniRepere 的本地搜索能力建立在这些开放工作之上。
