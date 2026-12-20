@@ -238,6 +238,12 @@ pub(crate) fn emit_under_root(
         if record.attributes & UsnRecord::FILE_ATTRIBUTE_DIRECTORY != 0 {
             continue;
         }
+        // AppleDouble sidecars are metadata, never content: hard-skip even
+        // when the caller opted hidden files in.
+        if crate::is_apple_double_name(std::ffi::OsStr::new(&record.name)) {
+            summary.files_skipped += 1;
+            continue;
+        }
         let hidden = record.name.starts_with('.')
             || record.attributes & UsnRecord::FILE_ATTRIBUTE_HIDDEN != 0;
         if hidden && !limits.include_hidden {
@@ -635,6 +641,31 @@ mod tests {
         assert_eq!(visitor.files[0].path, PathBuf::from("/tmp/root/leaf.txt"));
         assert_eq!(visitor.files[0].file_name, "leaf.txt");
         assert_eq!(visitor.files[0].extension, "txt");
+    }
+
+    #[test]
+    fn emit_apple_double_skipped_even_when_hidden_included() {
+        let dirs = dir_map(&[]);
+        let files = [
+            file_rec(1, ROOT, "._sidecar.mp4"),
+            file_rec(2, ROOT, "ok.txt"),
+        ];
+        let mut visitor = Collector { files: Vec::new() };
+        let mut limits = limits(10, 64);
+        limits.include_hidden = true;
+        let summary = emit_under_root(
+            &dirs,
+            files.into_iter(),
+            ROOT,
+            Path::new("/tmp/root"),
+            &limits,
+            &mut fake_meta,
+            &mut visitor,
+        );
+        assert_eq!(summary.files_visited, 1);
+        assert_eq!(summary.files_skipped, 1);
+        assert_eq!(visitor.files.len(), 1);
+        assert_eq!(visitor.files[0].file_name, "ok.txt");
     }
 
     #[test]

@@ -381,6 +381,12 @@ fn scan_walk_read_dir(
                 continue;
             }
             let file_name = file_name_lossy(&path);
+            // AppleDouble sidecars are metadata, never content: hard-skip
+            // even when the user opted hidden files in.
+            if is_apple_double_path(&path) {
+                summary.files_skipped += 1;
+                continue;
+            }
             // Hidden dirs AND files are skipped wholesale (privacy default);
             // event consumers apply the same rule so both stay consistent.
             let hidden =
@@ -466,6 +472,26 @@ pub(crate) fn hidden_attribute(path: &Path) -> bool {
         let _ = path;
         false // POSIX semantics come with the dot-prefix check
     }
+}
+
+/// macOS AppleDouble metadata sidecar (`._*`).
+///
+/// These files carry a resource fork / extended attributes for a sibling
+/// file; they never carry user content of their own. They are skipped
+/// unconditionally -- including when `include_hidden` opts ordinary dotfiles
+/// in -- so a media directory copied from a Mac cannot flood the index with
+/// empty `._movie.mkv` records. The check is a byte prefix so a non-UTF-8
+/// POSIX name still matches.
+#[must_use]
+pub fn is_apple_double_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._")
+}
+
+/// [`is_apple_double_name`] over a full path's final component. A path with
+/// no file name (a drive root, `..`) is never AppleDouble.
+#[must_use]
+pub fn is_apple_double_path(path: &Path) -> bool {
+    path.file_name().is_some_and(is_apple_double_name)
 }
 
 /// Display projection only — identity stays on `path: PathBuf` (doc §34).
@@ -692,6 +718,7 @@ mod tests {
         let root = tmp_root("dot-hidden-included");
         fs::write(root.join("visible.txt"), b"x").unwrap();
         fs::write(root.join(".hidden.txt"), b"x").unwrap();
+        fs::write(root.join("._movie.mkv"), b"x").unwrap();
         fs::create_dir_all(root.join(".config")).unwrap();
         fs::write(root.join(".config").join("inside.txt"), b"x").unwrap();
 
@@ -712,6 +739,10 @@ mod tests {
         assert_eq!(summary.files_visited, 3);
         assert!(visitor.files.contains(&".hidden.txt".to_owned()));
         assert!(visitor.files.contains(&"inside.txt".to_owned()));
+        assert!(
+            !visitor.files.iter().any(|name| name.starts_with("._")),
+            "AppleDouble sidecars stay hidden even with include_hidden"
+        );
     }
 
     #[cfg(windows)]

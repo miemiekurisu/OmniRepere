@@ -117,6 +117,12 @@ pub(crate) fn scan_walk(
                 continue;
             }
             let file_name = display_name(&entry.path);
+            // AppleDouble sidecars are metadata, never content: hard-skip
+            // even when the user opted hidden files in.
+            if crate::is_apple_double_path(&entry.path) {
+                summary.files_skipped += 1;
+                continue;
+            }
             // Hidden dirs AND files are skipped wholesale (privacy default);
             // event consumers apply the same rule so both stay consistent.
             let hidden = entry.hidden || file_name.starts_with('.');
@@ -509,8 +515,10 @@ mod tests {
         let root = tmp_root("windows-hidden-included");
         let visible = root.join("visible.txt");
         let hidden = root.join("hidden.txt");
+        let sidecar = root.join("._movie.mkv");
         fs::write(&visible, b"x").unwrap();
         fs::write(&hidden, b"x").unwrap();
+        fs::write(&sidecar, b"x").unwrap();
         let hidden_ok = Command::new("attrib")
             .args(["+h", &hidden.to_string_lossy()])
             .status()
@@ -536,6 +544,13 @@ mod tests {
                 .files
                 .iter()
                 .any(|path| path.ends_with("hidden.txt"))
+        );
+        assert!(
+            !collector
+                .files
+                .iter()
+                .any(|path| path.ends_with("._movie.mkv")),
+            "AppleDouble sidecars stay hidden even with include_hidden"
         );
     }
 

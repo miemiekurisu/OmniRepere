@@ -1600,6 +1600,63 @@ pub fn heavy_backfill_get(
     }
 }
 
+/// Cursor-row prefix for the video-cover self-heal sweep:
+/// `b'V' + u64_be(root)` -> [`VideoCoverBackfillCursor`]. `b'V'` is outside
+/// every existing plane prefix, so this is a purely additive key.
+pub const VIDEO_COVER_BACKFILL_PREFIX: u8 = b'V';
+
+/// Durable progress of the cover self-heal sweep.
+///
+/// Unlike the one-shot backfills this cursor never latches `done` forever:
+/// ffmpeg may be installed after a library was indexed, and a transient
+/// extraction failure deserves a later retry. `done_at_ms == 0` means a
+/// sweep is in progress from `next_object_id`; a non-zero value records when
+/// the last sweep finished, and the lane starts a new one only after its
+/// re-sweep interval has elapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VideoCoverBackfillCursor {
+    pub next_object_id: u64,
+    pub done_at_ms: u64,
+}
+
+impl VideoCoverBackfillCursor {
+    /// Fixed payload: u64 next id + u64 sweep-completed wall clock.
+    #[must_use]
+    pub fn encode(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&self.next_object_id.to_be_bytes());
+        out[8..].copy_from_slice(&self.done_at_ms.to_be_bytes());
+        out
+    }
+
+    /// `None` on a wrong width; a corrupt cursor restarts the sweep at 0.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let raw: [u8; 16] = bytes.try_into().ok()?;
+        Some(Self {
+            next_object_id: u64::from_be_bytes(raw[..8].try_into().ok()?),
+            done_at_ms: u64::from_be_bytes(raw[8..].try_into().ok()?),
+        })
+    }
+}
+
+pub fn video_cover_backfill_key(root_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(VIDEO_COVER_BACKFILL_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key
+}
+
+pub fn video_cover_backfill_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+) -> StateResult<Option<VideoCoverBackfillCursor>> {
+    match store.get(&video_cover_backfill_key(root_id))? {
+        Some(bytes) => Ok(VideoCoverBackfillCursor::decode(&bytes)),
+        None => Ok(None),
+    }
+}
+
 /// Removes one root's whole identity plane (root-removal parity with the
 /// `b'o'` plane purge); chunked deletes bound memory and reruns restart
 /// from the advanced cursor.
@@ -3479,6 +3536,40 @@ mod tests {
             );
         }
     );
+
+    timed_test!(video_cover_backfill_cursor_round_trips, 30, {
+        let one = video_cover_backfill_key(1);
+        assert_eq!(one.len(), 9);
+        assert_eq!(one[0], VIDEO_COVER_BACKFILL_PREFIX);
+        assert_ne!(one, video_cover_backfill_key(u64::MAX));
+        assert_ne!(VIDEO_COVER_BACKFILL_PREFIX, IDENTITY_PREFIX);
+        assert_ne!(VIDEO_COVER_BACKFILL_PREFIX, HEAVY_BACKFILL_PREFIX);
+        assert_ne!(VIDEO_COVER_BACKFILL_PREFIX, b'R');
+        assert_ne!(VIDEO_COVER_BACKFILL_PREFIX, b'D');
+
+        let dir = tmp_dir("video-cover-cursor");
+        let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+        assert_eq!(video_cover_backfill_get(store.as_ref(), 7).unwrap(), None);
+        let cursor = VideoCoverBackfillCursor {
+            next_object_id: u64::MAX,
+            done_at_ms: 1_700_000_000_123,
+        };
+        store
+            .put_batch(&[(video_cover_backfill_key(7), cursor.encode().to_vec())])
+            .unwrap();
+        assert_eq!(
+            video_cover_backfill_get(store.as_ref(), 7).unwrap(),
+            Some(cursor)
+        );
+        store
+            .put_batch(&[(video_cover_backfill_key(7), vec![9])])
+            .unwrap();
+        assert_eq!(
+            video_cover_backfill_get(store.as_ref(), 7).unwrap(),
+            None,
+            "a corrupt cursor restarts the sweep"
+        );
+    });
 
     timed_test!(
         identity_scan_starting_at_resumes_and_zero_chunk_scans_one,

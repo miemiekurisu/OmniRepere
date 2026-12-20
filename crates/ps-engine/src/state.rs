@@ -873,6 +873,91 @@ pub fn heavy_done_parse_key(key: &[u8]) -> Option<(u64, u64, u8)> {
 }
 
 // ---------------------------------------------------------------------------
+// Video cover self-heal policy markers
+// ---------------------------------------------------------------------------
+// `b'v' + be(root) + be(obj) -> fixed 27-byte marker`. The lane writes one
+// row per video it has verified or attempted, so a settled index does not
+// decode every cover on every sweep and a permanently frame-less file backs
+// off instead of retrying forever. `b'v'` sits outside every existing scan
+// range (`x`, `o`, `r`, `c`, `h`, `D`, `f`, `R`, `S`, `K`, `H`, `C`, `G`).
+pub const VIDEO_COVER_MARKER_PREFIX: u8 = b'v';
+pub const VIDEO_COVER_MARKER_VERSION: u8 = 1;
+pub const VIDEO_COVER_MARKER_LEN: usize = 27;
+/// The cover exists, decodes, and is visibly lit (or is the best a dark clip
+/// can offer).
+pub const VIDEO_COVER_STATUS_OK: u8 = 0;
+/// Extraction engaged but produced no decodable frames.
+pub const VIDEO_COVER_STATUS_NO_FRAMES: u8 = 1;
+/// Extraction or cover storage failed for a transient reason.
+pub const VIDEO_COVER_STATUS_FAILED: u8 = 2;
+
+/// One video's cover-policy outcome for a specific content version.
+///
+/// `size`/`mtime_ms` are the same stat pair the ingest freshness gate uses:
+/// a changed file invalidates the marker without touching the ingest path.
+/// `retry_at_ms` is only meaningful for non-OK statuses; it is precomputed
+/// with a bounded exponential backoff so the lane never hot-loops on a
+/// broken container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoCoverMarker {
+    pub size: u64,
+    pub mtime_ms: u64,
+    pub status: u8,
+    pub attempts: u8,
+    pub retry_at_ms: u64,
+}
+
+impl VideoCoverMarker {
+    #[must_use]
+    pub fn encode(&self) -> [u8; VIDEO_COVER_MARKER_LEN] {
+        let mut out = [0u8; VIDEO_COVER_MARKER_LEN];
+        out[0] = VIDEO_COVER_MARKER_VERSION;
+        out[1..9].copy_from_slice(&self.size.to_be_bytes());
+        out[9..17].copy_from_slice(&self.mtime_ms.to_be_bytes());
+        out[17] = self.status;
+        out[18] = self.attempts;
+        out[19..27].copy_from_slice(&self.retry_at_ms.to_be_bytes());
+        out
+    }
+
+    /// `None` on a wrong width/version or an unknown status byte: a corrupt
+    /// marker must cause a fresh verification, never a silent "done".
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let raw: [u8; VIDEO_COVER_MARKER_LEN] = bytes.try_into().ok()?;
+        if raw[0] != VIDEO_COVER_MARKER_VERSION {
+            return None;
+        }
+        let status = raw[17];
+        if status > VIDEO_COVER_STATUS_FAILED {
+            return None;
+        }
+        Some(Self {
+            size: u64::from_be_bytes(raw[1..9].try_into().ok()?),
+            mtime_ms: u64::from_be_bytes(raw[9..17].try_into().ok()?),
+            status,
+            attempts: raw[18],
+            retry_at_ms: u64::from_be_bytes(raw[19..27].try_into().ok()?),
+        })
+    }
+
+    /// True when the marker describes exactly this content version.
+    #[must_use]
+    pub fn matches(&self, size: u64, mtime_ms: u64) -> bool {
+        self.size == size && self.mtime_ms == mtime_ms
+    }
+}
+
+#[must_use]
+pub fn video_cover_marker_key(root_id: u64, object_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(17);
+    key.push(VIDEO_COVER_MARKER_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key.extend_from_slice(&object_id.to_be_bytes());
+    key
+}
+
+// ---------------------------------------------------------------------------
 // KI-CAP-1 targeted re-analysis queue (PR-5.0)
 // ---------------------------------------------------------------------------
 // `b'R' + be(root) + be(obj) -> [state, error_code]`.
@@ -1859,6 +1944,44 @@ mod tests {
         heavy_done_remove(store.as_ref(), 7, 99, HEAVY_DONE_KIND_VIDEO).unwrap();
         assert!(!heavy_done_exists(store.as_ref(), 7, 99, HEAVY_DONE_KIND_VIDEO).unwrap());
     });
+
+    #[test]
+    fn video_cover_marker_round_trips_and_rejects_corruption() {
+        let marker = VideoCoverMarker {
+            size: u64::MAX,
+            mtime_ms: 1_700_000_000_123,
+            status: VIDEO_COVER_STATUS_NO_FRAMES,
+            attempts: u8::MAX,
+            retry_at_ms: 42,
+        };
+        let bytes = marker.encode();
+        assert_eq!(bytes.len(), VIDEO_COVER_MARKER_LEN);
+        assert_eq!(VideoCoverMarker::decode(&bytes), Some(marker));
+        assert!(marker.matches(u64::MAX, 1_700_000_000_123));
+        assert!(!marker.matches(u64::MAX, 1_700_000_000_124));
+
+        assert_eq!(VideoCoverMarker::decode(&[]), None);
+        assert_eq!(VideoCoverMarker::decode(&bytes[..26]), None);
+        assert_eq!(VideoCoverMarker::decode(&[0u8; 28]), None);
+        let mut wrong_version = bytes;
+        wrong_version[0] = VIDEO_COVER_MARKER_VERSION + 1;
+        assert_eq!(VideoCoverMarker::decode(&wrong_version), None);
+        let mut wrong_status = bytes;
+        wrong_status[17] = VIDEO_COVER_STATUS_FAILED + 1;
+        assert_eq!(VideoCoverMarker::decode(&wrong_status), None);
+    }
+
+    #[test]
+    fn video_cover_marker_key_is_root_and_object_scoped() {
+        let one = video_cover_marker_key(1, 2);
+        assert_eq!(one.len(), 17);
+        assert_eq!(one[0], VIDEO_COVER_MARKER_PREFIX);
+        assert_ne!(one, video_cover_marker_key(1, 3));
+        assert_ne!(one, video_cover_marker_key(2, 2));
+        assert_ne!(one[0], b'x');
+        assert_ne!(one[0], b'h');
+        assert_ne!(one[0], b'D');
+    }
 
     timed_test!(bool_policy_codec_covers_all_byte_boundaries, 30, {
         let store = open_state_store(StateBackend::Redb, &tmp_dir("bool-policy")).unwrap();

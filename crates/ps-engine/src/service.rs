@@ -533,6 +533,20 @@ fn root_worker_loop(engine: Arc<Engine>, queue: Arc<RootTaskQueue>, stop: Arc<At
             || indexer.maintenance_cancelled(),
             || indexer.backfill_heavy_pending(),
         );
+        // Video-cover self-heal: derives missing, black, or LRU-evicted
+        // covers from the same bounded extractor ingest uses. The governor
+        // gate keeps it away from foreground search; the pass itself has a
+        // wall-clock ceiling and a per-pass repair count.
+        if engine.policy.decide(ps_exec::governor::Pool::Maintenance)
+            == ps_exec::governor::Decision::Run
+        {
+            run_video_cover_backfill_lane(
+                root_id,
+                &stop,
+                || indexer.maintenance_cancelled(),
+                || indexer.backfill_video_covers(),
+            );
+        }
         // PR-5.0: targeted re-analysis is its own bounded lane. One pass
         // drains at most `REANALYZE_DRAIN_PER_PASS` rows, so a request burst
         // can never displace ingest or search; a state-store fault is a
@@ -575,6 +589,34 @@ fn run_heavy_backfill_lane(
         return;
     }
     tracing::warn!(root = root_id, error = %e, "heavy backfill pass deferred");
+}
+
+/// Runs the video-cover self-heal pass for one maintenance pass.
+///
+/// Same failure contract as the other lanes: cancellation is shutdown, a
+/// state/extractor fault is a warning because the durable cursor and the
+/// per-object markers make the next pass a resume.
+fn run_video_cover_backfill_lane(
+    root_id: u64,
+    stop: &AtomicBool,
+    is_cancelled: impl Fn() -> bool,
+    pass: impl FnOnce() -> Result<u64, String>,
+) {
+    if stop.load(Ordering::SeqCst) || is_cancelled() {
+        return;
+    }
+    match pass() {
+        Ok(0) => {}
+        Ok(touched) => {
+            tracing::debug!(root = root_id, touched, "video cover self-heal pass");
+        }
+        Err(e) => {
+            if is_cancelled() {
+                return;
+            }
+            tracing::warn!(root = root_id, error = %e, "video cover self-heal pass deferred");
+        }
+    }
 }
 
 /// Runs the sample-backfill lane for one maintenance pass.
@@ -1979,6 +2021,87 @@ mod tests {
             },
         );
         assert_eq!(ran.get(), 3);
+    }
+
+    #[test]
+    fn video_cover_backfill_lane_reports_only_uncancelled_failures() {
+        use std::cell::Cell;
+
+        let stop = AtomicBool::new(false);
+        let cancelled = Cell::new(false);
+        let ran = Cell::new(0u32);
+
+        stop.store(true, Ordering::SeqCst);
+        run_video_cover_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(1)
+            },
+        );
+        assert_eq!(ran.get(), 0, "a stopped lane must not run the pass");
+        stop.store(false, Ordering::SeqCst);
+
+        cancelled.set(true);
+        run_video_cover_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(1)
+            },
+        );
+        assert_eq!(ran.get(), 0, "a cancelled lane must not run the pass");
+        cancelled.set(false);
+
+        // A real fault while idle takes the warning arm.
+        run_video_cover_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Err("boom".to_owned())
+            },
+        );
+        assert_eq!(ran.get(), 1);
+
+        // A fault that raced cancellation is shutdown, not a warning.
+        run_video_cover_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                cancelled.set(true);
+                Err("boom".to_owned())
+            },
+        );
+        assert_eq!(ran.get(), 2);
+        cancelled.set(false);
+
+        run_video_cover_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(0)
+            },
+        );
+        run_video_cover_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(3)
+            },
+        );
+        assert_eq!(ran.get(), 4);
     }
 
     #[test]

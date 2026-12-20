@@ -105,6 +105,36 @@ const HEAVY_BACKFILL_CHUNK: usize = 256;
 /// Heavy pending rows armed per pass. Every armed row is one durable commit
 /// plus one queue slot, so this stays far below the ingest batch budget.
 const HEAVY_BACKFILL_ROWS: usize = 128;
+/// Identity rows examined per video-cover self-heal pass. The per-row work is
+/// one stat plus one marker read for videos, so this window is wide enough to
+/// complete a full sweep quickly without holding the maintenance gate.
+const VIDEO_COVER_BACKFILL_CHUNK: usize = 512;
+/// Cover verifications/repairs per pass. Each repair may spawn up to two
+/// bounded ffmpeg reads, so this is deliberately far below the scan window.
+const VIDEO_COVER_BACKFILL_ROWS: usize = 8;
+/// Wall-clock ceiling for one cover pass. A slow network volume must not pin
+/// the root worker for an unbounded time; the durable cursor resumes.
+const VIDEO_COVER_BACKFILL_BUDGET_MS: u64 = 10_000;
+/// A completed sweep is not restarted until this interval elapses. This is
+/// the self-heal cadence for libraries indexed before ffmpeg was installed;
+/// a settled sweep costs one stat per video and no decodes.
+const VIDEO_COVER_SWEEP_INTERVAL_MS: u64 = 15 * 60 * 1_000;
+/// First retry delay after a frame-less/failed cover attempt. Doubles per
+/// attempt up to the cap below, so a permanently broken container cannot turn
+/// into a retry storm.
+const VIDEO_COVER_RETRY_BASE_MS: u64 = 60 * 60 * 1_000;
+const VIDEO_COVER_RETRY_MAX_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// Bounded exponential backoff for a failed cover attempt.
+///
+/// `attempts` is clamped before the shift and the multiply saturates, so a
+/// corrupt marker byte can never overflow the retry window.
+fn video_cover_retry_backoff_ms(attempts: u8) -> u64 {
+    let shift = u32::from(attempts.saturating_sub(1)).min(16);
+    VIDEO_COVER_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(VIDEO_COVER_RETRY_MAX_MS)
+}
 /// Lazy batch-size probe: the first `OCR_BATCH_MIN` plans of an upsert pass
 /// raise THIS indexer's mass-ingest hint, which clamps its OCR runs to the
 /// 2-thread tier. The drop path always clears it, including error returns, so
@@ -1824,13 +1854,22 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         for (path, kind) in events {
-            if !path.starts_with(&self.root_path)
-                || ps_fs::hidden_below_root(
-                    &self.root_path,
-                    path,
-                    self.include_hidden.load(Ordering::SeqCst),
-                )
-            {
+            if !path.starts_with(&self.root_path) {
+                continue;
+            }
+            // AppleDouble metadata never enters the index, but a Gone event
+            // must still reach the apply plan so an upgrade from a build that
+            // indexed `._*` can delete the stale row. Ordinary hidden paths
+            // keep the wholesale drop.
+            if ps_fs::is_apple_double_path(path) {
+                if *kind == PendingKind::Touch {
+                    continue;
+                }
+            } else if ps_fs::hidden_below_root(
+                &self.root_path,
+                path,
+                self.include_hidden.load(Ordering::SeqCst),
+            ) {
                 continue;
             }
             if pending.map.len() >= self.config.max_pending {
@@ -2657,6 +2696,212 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         Ok(enqueued)
     }
 
+    /// Background self-heal for video covers (UAT 2026-12-20).
+    ///
+    /// A cover is written only by the pass that decodes a keyframe. When that
+    /// pass could not run -- ffmpeg absent, extraction failed, an older build
+    /// picked a black lead-in, or the preview LRU evicted the entry -- the
+    /// thumbnail stayed broken forever because nothing re-derived it. This
+    /// lane closes that capability gap using the same bounded extraction and
+    /// brightness selection as ingest; it never re-runs heavy analysis.
+    ///
+    /// Bounded and restartable: at most [`VIDEO_COVER_BACKFILL_CHUNK`] rows
+    /// are examined and [`VIDEO_COVER_BACKFILL_ROWS`] objects touched per
+    /// pass, with a [`VIDEO_COVER_BACKFILL_BUDGET_MS`] wall ceiling. Markers
+    /// commit in the same batch as the cursor, so a crash re-checks at worst
+    /// an already-good cover. Markers are keyed by size+mtime, so a changed
+    /// file re-enters verification automatically. Failures back off
+    /// exponentially instead of retrying forever. No index DDL changes.
+    pub fn backfill_video_covers(&self) -> Result<u64, String> {
+        if !self.video_frames.load(Ordering::SeqCst)
+            || Self::media_backend(&self.frames_backend).is_none()
+        {
+            // Lane disengaged: no setting or no ffmpeg. The cursor is not
+            // advanced, so installing ffmpeg later resumes from the start.
+            return Ok(0);
+        }
+        let Some(previews) = self.preview_snapshot() else {
+            return Ok(0);
+        };
+        let now = now_unix_ms();
+        let cursor = crate::identity::video_cover_backfill_get(self.state.as_ref(), self.root_id)
+            .map_err(|e| format!("video cover cursor read: {e}"))?
+            .unwrap_or_default();
+        if cursor.done_at_ms != 0
+            && now.saturating_sub(cursor.done_at_ms) < VIDEO_COVER_SWEEP_INTERVAL_MS
+        {
+            return Ok(0);
+        }
+        let start_id = if cursor.done_at_ms == 0 {
+            cursor.next_object_id
+        } else {
+            0
+        };
+        let started = std::time::Instant::now();
+        let mut scan = crate::identity::IdentityScan::starting_at(
+            self.state.as_ref(),
+            self.root_id,
+            start_id,
+            VIDEO_COVER_BACKFILL_CHUNK,
+        );
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(VIDEO_COVER_BACKFILL_ROWS + 1);
+        let mut touched = 0usize;
+        let mut examined = 0usize;
+        let mut next = start_id;
+        let mut completed = false;
+        while examined < VIDEO_COVER_BACKFILL_CHUNK && touched < VIDEO_COVER_BACKFILL_ROWS {
+            if self.maintenance_cancelled() {
+                return Err(CANCELLED_PASS.to_string());
+            }
+            if started.elapsed().as_millis() >= u128::from(VIDEO_COVER_BACKFILL_BUDGET_MS) {
+                break;
+            }
+            let Some((object_id, record)) = scan
+                .next_row()
+                .map_err(|e| format!("video cover scan: {e}"))?
+            else {
+                completed = true;
+                break;
+            };
+            examined += 1;
+            next = object_id.saturating_add(1);
+            let path = crate::identity::identity_path(&record).to_path_buf();
+            let ext = path_extension(&path);
+            if !ps_media::video::is_video_ext(&ext) {
+                continue;
+            }
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                // Vanished or offline: reconcile owns the row; a cover cannot
+                // be derived without reading the source.
+                Err(_) => continue,
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let size = meta.len();
+            let mtime = mtime_ms(meta.modified().ok());
+            let marker_key = crate::state::video_cover_marker_key(self.root_id, object_id);
+            let previous = match self
+                .state
+                .get(&marker_key)
+                .map_err(|e| format!("video cover marker read: {e}"))?
+            {
+                Some(bytes) => crate::state::VideoCoverMarker::decode(&bytes),
+                None => None,
+            };
+            let cover_paths = [
+                previews.cover_entry_path(object_id),
+                previews.entry_path(object_id),
+            ];
+            let cover_present = cover_paths.iter().any(|cover| cover.exists());
+            if let Some(marker) = previous
+                && marker.matches(size, mtime)
+            {
+                if marker.status == crate::state::VIDEO_COVER_STATUS_OK {
+                    if cover_present {
+                        continue;
+                    }
+                    // The LRU evicted the entry: re-derive it.
+                } else if marker.retry_at_ms > now {
+                    continue;
+                }
+            }
+            // A queued heavy job will decode this video and write its cover;
+            // doing it here too would duplicate the read.
+            match crate::state::heavy_pending_exists(self.state.as_ref(), self.root_id, object_id) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => return Err(format!("video cover heavy probe: {e}")),
+            }
+            // Verify an existing entry before paying for extraction. A cover
+            // with no marker is either legacy (possibly a black lead-in) or
+            // written before this lane existed. A decode failure is treated
+            // as "needs repair", never as a reason to keep it.
+            let mut need_extract = !cover_present;
+            if cover_present {
+                let bright = cover_paths
+                    .iter()
+                    .filter(|cover| cover.exists())
+                    .any(|cover| {
+                        ps_media::photo::PhotoFrame::decode(cover)
+                            .map(|frame| {
+                                frame.brightness_summary().lit_percent >= VIDEO_COVER_LIT_PERCENT
+                            })
+                            .unwrap_or(false)
+                    });
+                need_extract = !bright;
+            }
+            if !need_extract {
+                rows.push((
+                    marker_key,
+                    crate::state::VideoCoverMarker {
+                        size,
+                        mtime_ms: mtime,
+                        status: crate::state::VIDEO_COVER_STATUS_OK,
+                        attempts: 0,
+                        retry_at_ms: 0,
+                    }
+                    .encode()
+                    .to_vec(),
+                ));
+                touched += 1;
+                continue;
+            }
+            let status = match self.video_keyframe_sample(&ext, &path) {
+                // Capability disappeared mid-pass: leave no marker so a later
+                // pass retries from scratch.
+                None => continue,
+                Some(frames) if frames.is_empty() => crate::state::VIDEO_COVER_STATUS_NO_FRAMES,
+                Some(frames) => {
+                    if self.store_video_cover(object_id, &frames) {
+                        crate::state::VIDEO_COVER_STATUS_OK
+                    } else {
+                        crate::state::VIDEO_COVER_STATUS_FAILED
+                    }
+                }
+            };
+            let attempts = previous
+                .filter(|marker| marker.matches(size, mtime))
+                .map_or(1, |marker| marker.attempts.saturating_add(1));
+            let retry_at_ms = if status == crate::state::VIDEO_COVER_STATUS_OK {
+                0
+            } else {
+                now.saturating_add(video_cover_retry_backoff_ms(attempts))
+            };
+            rows.push((
+                marker_key,
+                crate::state::VideoCoverMarker {
+                    size,
+                    mtime_ms: mtime,
+                    status,
+                    attempts: if status == crate::state::VIDEO_COVER_STATUS_OK {
+                        0
+                    } else {
+                        attempts
+                    },
+                    retry_at_ms,
+                }
+                .encode()
+                .to_vec(),
+            ));
+            touched += 1;
+        }
+        rows.push((
+            crate::identity::video_cover_backfill_key(self.root_id),
+            crate::identity::VideoCoverBackfillCursor {
+                next_object_id: if completed { 0 } else { next },
+                done_at_ms: if completed { now } else { 0 },
+            }
+            .encode()
+            .to_vec(),
+        ));
+        self.state
+            .put_batch(&rows)
+            .map_err(|e| format!("video cover state apply: {e}"))?;
+        Ok(u64::try_from(touched).unwrap_or(u64::MAX))
+    }
+
     /// Turns drained events into apply plans. Touch on a directory or a
     /// vanished path marks reconcile and takes no row-level action: Unix
     /// directory renames never re-emit children events, and stat misses
@@ -2679,10 +2924,12 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             .clone();
         for (path, kind) in drained {
             let object_id = path_object_id(&path);
-            if kind == PendingKind::Touch && exclusions.is_excluded(&path) {
+            if kind == PendingKind::Touch
+                && (ps_fs::is_apple_double_path(&path) || exclusions.is_excluded(&path))
+            {
                 // Discard the queued upsert; if a row survives from before the
-                // rule took effect, remove it so the excluded path leaves the
-                // index instead of being re-inserted.
+                // rule took effect, remove it so the excluded/AppleDouble path
+                // leaves the index instead of being re-inserted.
                 let old = self
                     .state_record(object_id)
                     .map_err(|e| format!("engine state: {e}"))?;
@@ -2868,8 +3115,9 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
     /// by `VIDEO_FRAMES_MAX` and stops at the first usable frame.
     ///
     /// Degrades silently: a cover is presentation sugar, never index
-    /// correctness.
-    fn store_video_cover(&self, object_id: u64, frames: &[ps_media::frames::FrameJpeg]) {
+    /// correctness. Returns true only when an entry was actually written, so
+    /// the self-heal lane can distinguish "covered" from "no decodable frame".
+    fn store_video_cover(&self, object_id: u64, frames: &[ps_media::frames::FrameJpeg]) -> bool {
         let mut best: Option<(
             ps_media::photo::FrameBrightness,
             ps_media::photo::PhotoFrame,
@@ -2891,7 +3139,7 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
                         available,
                         "video cover deferred under commit pressure"
                     );
-                    return;
+                    return false;
                 }
                 Err(e) => {
                     self.frame_errors.fetch_add(1, Ordering::Relaxed);
@@ -2911,13 +3159,17 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             }
         }
         let Some((_, decoded)) = best else {
-            return;
+            return false;
         };
         let Some(cache) = self.preview_snapshot() else {
-            return;
+            return false;
         };
-        if let Err(e) = cache.insert_cover(object_id, &decoded) {
-            tracing::debug!(error = %e, "video cover not stored");
+        match cache.insert_cover(object_id, &decoded) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::debug!(error = %e, "video cover not stored");
+                false
+            }
         }
     }
 
@@ -8564,6 +8816,62 @@ mod tests {
         );
         assert_eq!(indexer.indexed_files(), 1);
         assert_eq!(object_query(&indexer, "visible", 10).len(), 1);
+    });
+
+    timed_test!(apple_double_is_hard_blocked_at_enqueue_and_apply, 30, {
+        let root = tmp_dir("apple-double-block", "root");
+        write_file(&root, "visible.txt", "visible text");
+        let sidecar = write_file(&root, "._movie.mp4", "sidecar bytes");
+        let indexer = make_indexer("apple-double-block", &root);
+        indexer.include_hidden.store(true, Ordering::SeqCst);
+
+        indexer.enqueue(&[
+            (sidecar.clone(), PendingKind::Touch),
+            (root.join(".hidden.txt"), PendingKind::Touch),
+        ]);
+        assert_eq!(
+            indexer.pending_len(),
+            1,
+            "the AppleDouble touch is filtered; an ordinary hidden file still passes"
+        );
+        indexer.enqueue(&[(sidecar.clone(), PendingKind::Gone)]);
+        assert_eq!(
+            indexer.pending_len(),
+            2,
+            "a Gone must pass so a pre-upgrade sidecar row can be removed"
+        );
+
+        // A Touch can already be durable when a user upgrades from a build
+        // that indexed `._*`. The apply boundary must discard it and remove
+        // any stale file row instead of resurrecting the sidecar.
+        let object_id = path_object_id(&sidecar);
+        indexer
+            .state
+            .put_batch(&[(
+                crate::state::file_key(indexer.root_id(), object_id),
+                crate::state::FileRecord {
+                    size: 13,
+                    mtime_ms: 1,
+                    content_ver: 1,
+                    parser_ver: 1,
+                    seg_count: 0,
+                }
+                .encode()
+                .to_vec(),
+            )])
+            .unwrap();
+        let mut upserts = Vec::new();
+        let mut removes = Vec::new();
+        indexer
+            .plan_from_events(
+                vec![(sidecar.clone(), PendingKind::Touch)],
+                &mut upserts,
+                &mut removes,
+            )
+            .expect("apply plan");
+        assert!(upserts.is_empty());
+        assert_eq!(removes.len(), 1);
+        assert_eq!(removes[0].object_id, object_id);
     });
 
     fn assert_fresh_indexer_accessors(indexer: &Indexer<ObjBackend, ContentBackend>, root: &Path) {
@@ -18318,6 +18626,140 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             .expect("dark fallback decodes");
         assert!(fallback.brightness_summary().mean < 10);
     }
+
+    #[test]
+    fn video_cover_retry_backoff_is_bounded() {
+        assert_eq!(
+            video_cover_retry_backoff_ms(0),
+            VIDEO_COVER_RETRY_BASE_MS,
+            "a zero attempt count still waits one base interval"
+        );
+        assert_eq!(video_cover_retry_backoff_ms(1), VIDEO_COVER_RETRY_BASE_MS);
+        assert_eq!(
+            video_cover_retry_backoff_ms(2),
+            VIDEO_COVER_RETRY_BASE_MS * 2
+        );
+        assert_eq!(
+            video_cover_retry_backoff_ms(u8::MAX),
+            VIDEO_COVER_RETRY_MAX_MS,
+            "the shift is clamped and the result capped"
+        );
+    }
+
+    timed_test!(
+        video_cover_backfill_repairs_missing_and_legacy_dark_covers,
+        90,
+        {
+            if ps_media::track::discover_binary().is_none() {
+                eprintln!("skip: ffmpeg absent");
+                return;
+            }
+            let root = tmp_dir("cover-backfill", "root");
+            let mp4 = mux_synth_video_gop(&root, "clip", 3, 5);
+            let note = write_file(&root, "note.txt", "not a video");
+            let indexer = make_video_indexer("cover-backfill", &root);
+            let preview = Arc::new(
+                crate::Previews::open_generate(&tmp_dir("cover-backfill", "preview"))
+                    .expect("preview cache"),
+            );
+            indexer.set_preview_cache(Arc::clone(&preview));
+            put_identity_row(&indexer, &mp4, &bare_record(&mp4));
+            put_identity_row(&indexer, &note, &bare_record(&note));
+
+            let object_id = path_object_id(&mp4);
+            assert!(!preview.cover_entry_path(object_id).exists());
+            assert_eq!(
+                indexer.backfill_video_covers().expect("first sweep"),
+                1,
+                "one video repaired; the text row is skipped without a marker"
+            );
+            let cover = preview.cover_entry_path(object_id);
+            assert!(cover.exists(), "the missing cover is derived");
+            let frame = ps_media::photo::PhotoFrame::decode(&cover).expect("cover decodes");
+            assert!(
+                frame.brightness_summary().lit_percent >= VIDEO_COVER_LIT_PERCENT,
+                "the chosen frame is a lit one"
+            );
+            let marker_bytes = indexer
+                .state
+                .get(&crate::state::video_cover_marker_key(
+                    indexer.root_id(),
+                    object_id,
+                ))
+                .expect("marker read")
+                .expect("marker written");
+            let marker =
+                crate::state::VideoCoverMarker::decode(&marker_bytes).expect("marker decodes");
+            assert_eq!(marker.status, crate::state::VIDEO_COVER_STATUS_OK);
+            assert_eq!(
+                indexer.backfill_video_covers().expect("throttled"),
+                0,
+                "a completed sweep waits for the re-sweep interval"
+            );
+
+            // Legacy black cover: no marker and a forced sweep must decode the
+            // existing entry, reject it, and replace it from real frames.
+            indexer
+                .state
+                .remove_batch(&[
+                    crate::state::video_cover_marker_key(indexer.root_id(), object_id),
+                    crate::identity::video_cover_backfill_key(indexer.root_id()),
+                ])
+                .expect("marker reset");
+            let black = ps_media::photo::PhotoFrame::from_parts(32, 32, vec![0; 32 * 32 * 3])
+                .expect("black");
+            preview
+                .insert_cover(object_id, &black)
+                .expect("black cover");
+            assert_eq!(indexer.backfill_video_covers().expect("repair sweep"), 1);
+            let repaired =
+                ps_media::photo::PhotoFrame::decode(&preview.cover_entry_path(object_id))
+                    .expect("repaired cover decodes");
+            assert!(
+                repaired.brightness_summary().lit_percent >= VIDEO_COVER_LIT_PERCENT,
+                "a legacy black entry is replaced by a lit frame"
+            );
+        }
+    );
+
+    timed_test!(video_cover_backfill_backs_off_frame_less_files, 60, {
+        if ps_media::track::discover_binary().is_none() {
+            eprintln!("skip: ffmpeg absent");
+            return;
+        }
+        let root = tmp_dir("cover-backfill-broken", "root");
+        let broken = root.join("broken.mp4");
+        std::fs::write(&broken, b"this is not a video container").unwrap();
+        let indexer = make_video_indexer("cover-backfill-broken", &root);
+        let preview = Arc::new(
+            crate::Previews::open_generate(&tmp_dir("cover-backfill-broken", "preview"))
+                .expect("preview cache"),
+        );
+        indexer.set_preview_cache(Arc::clone(&preview));
+        put_identity_row(&indexer, &broken, &bare_record(&broken));
+        let object_id = path_object_id(&broken);
+
+        assert_eq!(indexer.backfill_video_covers().expect("first attempt"), 1);
+        let marker_bytes = indexer
+            .state
+            .get(&crate::state::video_cover_marker_key(
+                indexer.root_id(),
+                object_id,
+            ))
+            .expect("marker read")
+            .expect("failure marker written");
+        let marker = crate::state::VideoCoverMarker::decode(&marker_bytes).expect("marker decodes");
+        assert_eq!(marker.status, crate::state::VIDEO_COVER_STATUS_NO_FRAMES);
+        assert!(marker.retry_at_ms > now_unix_ms());
+
+        // Force a new sweep immediately: the backoff marker suppresses a
+        // second extraction, so a permanently broken file cannot hot-loop.
+        indexer
+            .state
+            .remove_batch(&[crate::identity::video_cover_backfill_key(indexer.root_id())])
+            .expect("cursor reset");
+        assert_eq!(indexer.backfill_video_covers().expect("backoff sweep"), 0);
+    });
 
     #[test]
     fn fanout_verdict_prefers_degraded_over_absent_lanes() {

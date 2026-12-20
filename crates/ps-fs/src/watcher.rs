@@ -143,6 +143,15 @@ pub fn hidden_below_root(root: &Path, path: &Path, include_hidden: bool) -> bool
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
+    // AppleDouble sidecars are hard-hidden regardless of the hidden-file
+    // opt-in: a watcher event must never resurrect `._*` after the scanner
+    // refused it.
+    if relative
+        .components()
+        .any(|c| crate::is_apple_double_name(c.as_os_str()))
+    {
+        return true;
+    }
     let dot_hidden = relative.components().any(|c| {
         c.as_os_str()
             .to_str()
@@ -799,6 +808,10 @@ mod tests {
             &root.join(".config").join("x"),
             true
         ));
+        assert!(
+            hidden_below_root(&root, &root.join("._sidecar.mp4"), true),
+            "AppleDouble is hard-hidden even with include_hidden"
+        );
         // parent-ish names don't hide
         assert!(!hidden_below_root(
             &root,
