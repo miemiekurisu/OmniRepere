@@ -170,6 +170,24 @@ pub struct PhotoMetrics {
     pub exposure: Option<u8>,
 }
 
+/// Cheap luma summary used where a full metric pass would be waste: a video
+/// cover only needs to know whether a frame carries any visible picture.
+/// `lit_percent` is the share of sampled pixels at or above
+/// [`FRAME_LIT_LUMA`], so a black lead-in scores zero while a letterboxed
+/// scene still scores by its picture area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FrameBrightness {
+    pub mean: u8,
+    pub lit_percent: u8,
+}
+
+/// Luma at or above which a sample counts as "lit" for
+/// [`PhotoFrame::brightness_summary`]. 24 is above video black/letterbox
+/// noise but below ordinary shadow detail.
+pub const FRAME_LIT_LUMA: u8 = 24;
+/// Cap on samples inspected by the summary; independent of decoded size.
+const BRIGHTNESS_SAMPLES: usize = 4096;
+
 /// Test/bench support: deterministic synthetic RGB raster (hue channel
 /// gradient) for downstream crate tests without re-depending on `image`.
 #[cfg(feature = "test-support")]
@@ -1931,6 +1949,44 @@ impl PhotoFrame {
         &self.rgb
     }
 
+    /// Allocation-free brightness summary over evenly spaced pixels.
+    ///
+    /// Sampling is capped at [`BRIGHTNESS_SAMPLES`], so this is O(4096) even
+    /// for a maximum-size decode and never copies the RGB plane. The luma
+    /// weights sum to 256, keeping the intermediate inside `u32`.
+    #[must_use]
+    pub fn brightness_summary(&self) -> FrameBrightness {
+        // `from_parts`/`decode` prove rgb.len() == w*h*3 and w,h > 0.
+        let pixels = self.rgb.len() / 3;
+        if pixels == 0 {
+            return FrameBrightness::default();
+        }
+        // Ceiling division keeps the sample count at or below the cap even
+        // just under a multiple of it (floor division would scan 8191 pixels).
+        let step = pixels.div_ceil(BRIGHTNESS_SAMPLES);
+        let mut sum: u64 = 0;
+        let mut lit: u64 = 0;
+        let mut count: u64 = 0;
+        let mut index = 0usize;
+        while index < pixels {
+            let offset = index * 3;
+            let r = u64::from(self.rgb[offset]);
+            let g = u64::from(self.rgb[offset + 1]);
+            let b = u64::from(self.rgb[offset + 2]);
+            let luma = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+            sum = sum.saturating_add(u64::from(luma));
+            if luma >= FRAME_LIT_LUMA {
+                lit = lit.saturating_add(1);
+            }
+            count = count.saturating_add(1);
+            index = index.saturating_add(step);
+        }
+        // count is at least one because pixels >= 1.
+        let mean = u8::try_from(sum / count).unwrap_or(255);
+        let lit_percent = u8::try_from(lit.saturating_mul(100) / count).unwrap_or(100);
+        FrameBrightness { mean, lit_percent }
+    }
+
     /// Dimension-preserved identity summary, one handed decode: keeps the
     /// frame's own dims (no re-open of the encoded file). Bounded threshold
     /// math and the 32×32 thumbnail live inside [`photo_metrics_of`].
@@ -2291,6 +2347,70 @@ mod tests {
         let empty = dir.join("empty.jpg");
         std::fs::write(&empty, []).unwrap();
         assert!(photo_header(&empty).is_err());
+    }
+
+    #[test]
+    fn brightness_summary_ignores_black_leadins_and_keeps_threshold_edges() {
+        let solid = |width: u32, height: u32, level: u8| {
+            let rgb = vec![level; usize::try_from(width * height * 3).expect("frame bytes")];
+            PhotoFrame::from_parts(width, height, rgb).expect("frame")
+        };
+        assert_eq!(
+            solid(8, 8, 0).brightness_summary(),
+            FrameBrightness {
+                mean: 0,
+                lit_percent: 0
+            }
+        );
+        assert_eq!(
+            solid(8, 8, 255).brightness_summary(),
+            FrameBrightness {
+                mean: 255,
+                lit_percent: 100
+            }
+        );
+        // The lit threshold is inclusive: 23 is shadow, 24 is picture.
+        assert_eq!(
+            solid(8, 8, FRAME_LIT_LUMA - 1)
+                .brightness_summary()
+                .lit_percent,
+            0
+        );
+        assert_eq!(
+            solid(8, 8, FRAME_LIT_LUMA).brightness_summary().lit_percent,
+            100
+        );
+        // Top half white, bottom half black: mean ~127 and half the samples lit.
+        let mut half = vec![0u8; 8 * 8 * 3];
+        for row in 0..4 {
+            for column in 0..8 {
+                let offset = (row * 8 + column) * 3;
+                half[offset..offset + 3].fill(255);
+            }
+        }
+        let half = PhotoFrame::from_parts(8, 8, half).expect("half frame");
+        let summary = half.brightness_summary();
+        assert!((127..=128).contains(&summary.mean), "mean {}", summary.mean);
+        assert_eq!(summary.lit_percent, 50);
+        // Large frames are sampled, not scanned: 128x64 = 8192 pixels with
+        // step 2 yields 4096 samples and the same all-black answer.
+        assert_eq!(
+            solid(128, 64, 0).brightness_summary(),
+            FrameBrightness::default()
+        );
+    }
+
+    #[test]
+    fn brightness_summary_of_an_invalid_empty_layout_is_zero() {
+        // Defensive branch: public constructors reject this, but the
+        // summary must still answer without indexing an empty plane.
+        let empty = PhotoFrame {
+            header: PhotoHeader::default(),
+            width: 0,
+            height: 0,
+            rgb: Vec::new(),
+        };
+        assert_eq!(empty.brightness_summary(), FrameBrightness::default());
     }
 
     #[test]

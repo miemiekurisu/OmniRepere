@@ -272,6 +272,22 @@ pub const VIDEO_VISUAL_SEG_OFFSET: usize = MAX_SEGMENTS_PER_FILE;
 /// visual docs can never accumulate beyond `SEGS_MAX` per video.
 pub const VIDEO_VISUAL_SEGS_MAX: usize = 64;
 
+/// A frame qualifies as a cover candidate when at least this share of its
+/// sampled pixels is lit. Black lead-ins, fade-ins and logo-only frames score
+/// near zero; ordinary scenes score far above this bar. The companion filter
+/// is only a preference: when every sampled frame is dark, the brightest one
+/// still wins so a legitimate night scene keeps a cover.
+const VIDEO_COVER_LIT_PERCENT: u8 = 20;
+
+/// Lexicographic cover ranking: visible area first, then mean luma. Ties keep
+/// the earlier frame because the caller only replaces on a strict win.
+fn cover_is_brighter(
+    candidate: ps_media::photo::FrameBrightness,
+    current: ps_media::photo::FrameBrightness,
+) -> bool {
+    (candidate.lit_percent, candidate.mean) > (current.lit_percent, current.mean)
+}
+
 /// Bound for the caption-sidecar default used by indexers that were built
 /// without an injected engine store (unit tests, tooling). Production always
 /// injects the shared `FileTextStore` via `with_captions_store`, so this
@@ -2838,40 +2854,64 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         }
     }
 
-    /// Video cover (4B-2 extension): the first bounded keyframe of a video
-    /// becomes the object's cached preview entry, so the existing photo
-    /// preview IPC serves videos without a protocol or cache-format change.
-    /// The frame is already in memory from the single ffmpeg fan-out; this
-    /// adds one bounded decode of one frame and one small JPEG write.
+    /// Video cover (4B-2 extension): one bounded keyframe of a video becomes
+    /// the object's cached preview entry, so the existing photo preview IPC
+    /// serves videos without a protocol or cache-format change.
+    ///
+    /// The first frame is deliberately not trusted. A very large share of
+    /// films open on black leader, distributor logos or a fade-in, and the
+    /// head keyframe window can be black for its entire four frames while the
+    /// mid-clip window carries a perfectly good picture (UAT 2026-12-20:
+    /// 4819 of 11597 covers were near-black). The extractor already hands us
+    /// both windows for the identity/caption lanes, so this picks the first
+    /// visibly lit frame and otherwise the brightest one. Decoding is bounded
+    /// by `VIDEO_FRAMES_MAX` and stops at the first usable frame.
+    ///
     /// Degrades silently: a cover is presentation sugar, never index
     /// correctness.
     fn store_video_cover(&self, object_id: u64, frames: &[ps_media::frames::FrameJpeg]) {
-        let Some(first) = frames.first() else {
+        let mut best: Option<(
+            ps_media::photo::FrameBrightness,
+            ps_media::photo::PhotoFrame,
+        )> = None;
+        for frame in frames {
+            let decoded = match ps_media::frames::decode_rgb_frame(
+                &frame.jpeg,
+                ps_media::photo::PHOTO_DECODE_MAX_PIXELS,
+                ps_media::photo::PHOTO_DECODE_MAX_AXIS,
+            ) {
+                Ok(decoded) => decoded,
+                Err(ps_media::frames::FrameError::ResourceLimit { need, available }) => {
+                    // Presentation sugar only. It never defers a plan, and it
+                    // is not a lane fault: the pass that owns the plan decides
+                    // on its own decode whether to retry.
+                    self.frame_resource_deferred.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(
+                        need,
+                        available,
+                        "video cover deferred under commit pressure"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    self.frame_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(error = %e, "video cover decode degraded");
+                    continue;
+                }
+            };
+            let brightness = decoded.brightness_summary();
+            if best
+                .as_ref()
+                .is_none_or(|(current, _)| cover_is_brighter(brightness, *current))
+            {
+                best = Some((brightness, decoded));
+            }
+            if brightness.lit_percent >= VIDEO_COVER_LIT_PERCENT {
+                break;
+            }
+        }
+        let Some((_, decoded)) = best else {
             return;
-        };
-        let decoded = match ps_media::frames::decode_rgb_frame(
-            &first.jpeg,
-            ps_media::photo::PHOTO_DECODE_MAX_PIXELS,
-            ps_media::photo::PHOTO_DECODE_MAX_AXIS,
-        ) {
-            Ok(frame) => frame,
-            Err(ps_media::frames::FrameError::ResourceLimit { need, available }) => {
-                // Presentation sugar only. It never defers a plan, and it is
-                // not a lane fault: the pass that owns the plan decides on
-                // its own decode whether to retry.
-                self.frame_resource_deferred.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(
-                    need,
-                    available,
-                    "video cover deferred under commit pressure"
-                );
-                return;
-            }
-            Err(e) => {
-                self.frame_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(error = %e, "video cover decode degraded");
-                return;
-            }
         };
         let Some(cache) = self.preview_snapshot() else {
             return;
@@ -18200,6 +18240,83 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         assert!(clamped.admit(base));
         assert!(!clamped.admit(base));
         assert!(clamped.admit(!base));
+    }
+
+    #[test]
+    fn cover_ranking_prefers_lit_area_then_luma_and_keeps_earlier_ties() {
+        use ps_media::photo::FrameBrightness;
+        let dark = FrameBrightness {
+            mean: 0,
+            lit_percent: 0,
+        };
+        let lit = FrameBrightness {
+            mean: 10,
+            lit_percent: 1,
+        };
+        assert!(cover_is_brighter(lit, dark));
+        assert!(!cover_is_brighter(dark, lit));
+        let brighter = FrameBrightness {
+            mean: 11,
+            lit_percent: 1,
+        };
+        assert!(cover_is_brighter(brighter, lit));
+        assert!(
+            !cover_is_brighter(lit, lit),
+            "a tie must not replace the earlier frame"
+        );
+    }
+
+    #[test]
+    fn video_cover_skips_black_leadins_and_keeps_a_dark_fallback() {
+        let root = tmp_dir("cover-select", "root");
+        let indexer = make_indexer("cover-select", &root);
+        let preview = Arc::new(
+            crate::Previews::open_generate(&tmp_dir("cover-select", "preview"))
+                .expect("preview cache"),
+        );
+        indexer.set_preview_cache(Arc::clone(&preview));
+        let frame = |level: u8| {
+            let rgb = vec![level; 32 * 32 * 3];
+            ps_media::photo::PhotoFrame::from_parts(32, 32, rgb).expect("frame")
+        };
+        let jpeg = |frame: &ps_media::photo::PhotoFrame| {
+            ps_media::photo::frame_jpeg_bounded(frame, 256, 75).expect("jpeg")
+        };
+        let black = frame(0);
+        let white = frame(255);
+        let frames = vec![
+            ps_media::frames::FrameJpeg {
+                index: 0,
+                jpeg: jpeg(&black),
+            },
+            // A corrupt frame must not abort the scan for later evidence.
+            ps_media::frames::FrameJpeg {
+                index: 1,
+                jpeg: b"not a jpeg".to_vec(),
+            },
+            ps_media::frames::FrameJpeg {
+                index: 2,
+                jpeg: jpeg(&white),
+            },
+        ];
+        indexer.store_video_cover(0x51, &frames);
+        let stored = ps_media::photo::PhotoFrame::decode(&preview.cover_entry_path(0x51))
+            .expect("stored cover decodes");
+        assert!(
+            stored.brightness_summary().mean > 200,
+            "the lit frame must win over the black lead-in"
+        );
+
+        // Every candidate dark: the brightest available frame still becomes
+        // the cover rather than leaving the slot empty.
+        let all_dark = vec![ps_media::frames::FrameJpeg {
+            index: 0,
+            jpeg: jpeg(&black),
+        }];
+        indexer.store_video_cover(0x52, &all_dark);
+        let fallback = ps_media::photo::PhotoFrame::decode(&preview.cover_entry_path(0x52))
+            .expect("dark fallback decodes");
+        assert!(fallback.brightness_summary().mean < 10);
     }
 
     #[test]
