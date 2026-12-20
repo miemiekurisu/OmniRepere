@@ -8874,6 +8874,44 @@ mod tests {
         assert_eq!(removes[0].object_id, object_id);
     });
 
+    timed_test!(
+        reconcile_complete_census_purges_stale_apple_double_row,
+        30,
+        {
+            // Upgrade path: an older build indexed a `._*` sidecar. The scanner
+            // now hard-skips it, so a complete census must treat the unseen row as
+            // deleted rather than leaving it searchable forever.
+            let root = tmp_dir("apple-double-reconcile", "root");
+            write_file(&root, "visible.txt", "visible text");
+            let sidecar = write_file(&root, "._movie.mp4", "sidecar bytes");
+            let indexer = make_indexer("apple-double-reconcile", &root);
+            indexer.include_hidden.store(true, Ordering::SeqCst);
+
+            let object_id = path_object_id(&sidecar);
+            indexer
+                .state
+                .put_batch(&[(
+                    crate::state::file_key(indexer.root_id(), object_id),
+                    crate::state::FileRecord {
+                        size: 13,
+                        mtime_ms: 1,
+                        content_ver: 1,
+                        parser_ver: 1,
+                        seg_count: 0,
+                    }
+                    .encode()
+                    .to_vec(),
+                )])
+                .unwrap();
+
+            let report = indexer.reconcile().expect("reconcile");
+            assert_eq!(report.deleted, 1);
+            assert_eq!(indexer.indexed_files(), 1);
+            assert_eq!(indexer.state_record(object_id).unwrap(), None);
+            assert!(object_query(&indexer, "sidecar", 10).is_empty());
+        }
+    );
+
     fn assert_fresh_indexer_accessors(indexer: &Indexer<ObjBackend, ContentBackend>, root: &Path) {
         assert_eq!(indexer.root_id(), 1);
         assert_eq!(indexer.root_path(), root);
