@@ -1,5 +1,7 @@
 # OmniRepere
 
+简体中文 | [English](README.en.md)
+
 找一个几年前随手拍的视频、一张没命名的截图、一段录音，或者一份深埋在文件夹里的 PDF/Office 文档，到底要翻多久？
 
 为了彻底终结“翻文件夹噩梦”，我从零开发了 OmniRepere ——一款人人可用的本地大模型多模态搜索引擎。按下搜索快捷键随时呼出，无论文件散落在本地磁盘、移动硬盘还是 NAS 网络共享里，文档、图片、视频、音频通通纳入统一索引，实现毫秒级“以文搜图、以文搜视频、语音搜内容、全文直达”。
@@ -13,6 +15,10 @@
 • 轻重索引搭配，极低资源消耗：轻量级文件名与全文索引优先建立、毫秒响应；大模型深度理解走独立重任务队列，按需启用、空闲即卸载，后台常驻内存仅约 90 MB，真正做到不卡顿、不抢资源。
 
 • 100% 绝对隐私，纯离线本地推理：所有索引、向量与模型推理全部在本机完成，断网可用，绝不上传任何私人文件与搜索记录。
+
+- 当前版本：**1.1 Beta**（Windows x64，UAT 验证包）
+- 许可证：GPL-3.0-or-later
+- 架构基线：`ARCHITECTURE.md`；权威设计文档见 `documents/PersonalSearch_唯一权威架构设计与分期开发路线_v1.4_2026-09-23.md`
 
 [功能概览](#功能概览) · [快速开始](#快速开始) · [使用指南](#使用指南) · [性能公示](#性能公示) · [配置与数据](#配置与数据) · [构建与测试](#构建与测试)
 
@@ -30,7 +36,7 @@
 
 ### 1. 解压即用
 
-发布包无需安装器。把 `OmniRepere-1.1.0-beta-win64.zip` 解压到任意可写目录，得到：
+发布包无需安装器。UAT 验证包名为 `OmniRepere-1.1.0-beta-uat-win64.zip`；正式发布包名为 `OmniRepere-1.1.0-beta-win64.zip`。两者目录结构一致，默认均不含模型权重。解压到任意可写目录后得到：
 
 ```text
 OmniRepere\
@@ -40,19 +46,19 @@ OmniRepere\
   personal-queryd.exe       查询服务
   ps.exe                    命令行诊断工具
   runtime\                  llama.cpp、sherpa-onnx、onnxruntime
-  tpa\                      可选第三方工具：ffmpeg.exe、ffprobe.exe
-  models\                   模型（首次为空，按需下载）
+  models\                   模型（不随包分发，开始下载时创建）
   data\                     索引、状态、日志、预览缓存（首次启动自动创建）
+  tpa\                      可选第三方工具目录（首次检测时自动创建）
   config.toml               配置
 ```
 
 程序自包含：MSVC C/C++ 运行库随包分发（声明见包内 `LICENSE-MSVC-Redistributable.txt`），无需预装 Visual C++ 运行库。索引、模型与运行时数据都保存在解压目录内（仅“随 Windows 登录启动”会写入当前用户的注册表项）。
 
-**FFmpeg 例外**：发布包不包含 FFmpeg / FFprobe。仅文件名、路径和全文搜索不需要 FFmpeg；视频信息、关键帧、内封字幕和视频音轨 ASR 需要你自行下载 Windows 构建，并把 `ffmpeg.exe`、`ffprobe.exe` 直接放进程序目录下的 `tpa\`（推荐），或让它们位于系统 `PATH`。详见 [FFmpeg 外部依赖](#ffmpeg-外部依赖)。
+**FFmpeg 例外**：发布包不包含 FFmpeg / FFprobe。仅文件名、路径和全文搜索不需要 FFmpeg；视频信息、关键帧、内封字幕和视频音轨 ASR 需要你自行下载 Windows 构建，并把 `ffmpeg.exe`、`ffprobe.exe` 直接放进程序目录下的 `tpa\`（推荐），或让它们位于系统 `PATH`。`tpa\` 无需手动新建，外部依赖检测会自动创建该目录。详见 [FFmpeg 外部依赖](#ffmpeg-外部依赖)。
 
 ### 2. 首次启动
 
-双击 `OmniRepere.exe`。GUI 会在同一目录自动拉起后台服务，首次启动会创建 `data\`。托盘图标出现即表示程序已驻留；默认热键 **Alt+2** 唤起搜索浮层。
+双击 `OmniRepere.exe`。GUI 会在同一目录自动拉起后台服务，首次启动会创建 `data\`；开始下载模型时创建 `models\`；检测外部工具时创建 `tpa\`。托盘图标出现即表示程序已驻留；默认热键 **Alt+2** 唤起搜索浮层。
 
 首次手动启动且没有任何扫描位置时，会自动打开「设置 → 扫描位置」并显示“开始使用”卡片；登录启动（随 Windows 启动）不会弹窗。
 
@@ -529,6 +535,12 @@ OmniRepere 不随发布包分发 FFmpeg / FFprobe。它们用于读取视频容�
 ```powershell
 pwsh tools/gui-verify/Build-Staging.ps1 -Configuration Release -SelfContained
 pwsh tools/gui-verify/Run-Staging.ps1 -Configuration Release
+```
+
+生成 UAT 应用包（不含模型）：
+
+```powershell
+pwsh tools/gui-verify/Package.ps1 -Configuration Release -Version 1.1.0-beta-uat -OutRoot _tmp/artifacts/uat-YYYYMMDD -WithoutModels
 ```
 
 只构建 Rust 后端：
