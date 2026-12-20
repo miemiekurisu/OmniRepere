@@ -90,6 +90,14 @@ const SAMPLE_BACKFILL_CHUNK: usize = 256;
 /// `2 × SAMPLE_WINDOW_BYTES` (128 KiB), keeping the lane far below a cold
 /// scan and well under the interactive-search budget.
 const SAMPLE_BACKFILL_ROWS: usize = 32;
+/// Identity rows examined per SimHash re-fingerprint pass. One TextStore
+/// body is read per row and dropped before the next, so this window bounds
+/// the lane's read volume without holding the whole plane in memory.
+const SIMHASH_BACKFILL_CHUNK: usize = 2_048;
+/// Rows rewritten per SimHash pass. Re-fingerprinting is CPU-only over an
+/// already-stored body, but the pass still commits a bounded batch and yields
+/// so interactive search always wins.
+const SIMHASH_BACKFILL_ROWS: usize = 512;
 /// Identity rows examined per heavy-lane backfill pass. Probing pending and
 /// completion markers is two state reads per row, so the pass walks far fewer
 /// rows than the sample lane and relies on the loop's cadence for throughput.
@@ -1758,13 +1766,14 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
         self.apply_removes(&removes, false)
             .map_err(|e| format!("purge removes failed: {e}"))?;
         // Backfill cursors live outside the object plane, so `apply_removes`
-        // never touches them. A purged root must restart both sweeps from
-        // zero: a stale `done` latch would otherwise suppress the sample and
-        // heavy lanes forever after a remove-root + re-add.
+        // never touches them. A purged root must restart every sweep from
+        // zero: a stale `done` latch would otherwise suppress the sample,
+        // heavy and SimHash lanes forever after a remove-root + re-add.
         self.state
             .remove_batch(&[
                 crate::identity::heavy_backfill_key(self.root_id),
                 crate::identity::sample_backfill_key(self.root_id),
+                crate::identity::simhash_backfill_key(self.root_id),
             ])
             .map_err(|e| format!("purge backfill cursors failed: {e}"))?;
         self.indexed_files.store(0, Ordering::Relaxed);
@@ -2395,6 +2404,105 @@ impl<OB: SearchBackend, CB: SearchBackend> Indexer<OB, CB> {
             groups.apply(self.state.as_ref(), &deltas);
         }
         Ok(sampled)
+    }
+
+    /// Recomputes the content SimHash from the stored TextStore body for every
+    /// identity row in this root. The fingerprint normalization is part of the
+    /// durable similarity contract: after it changes, old rows would otherwise
+    /// keep their old digests forever and mix two incomparable distance
+    /// spaces. The sweep is bounded, restartable and idempotent, and it runs
+    /// in the same maintenance lane as the other backfills.
+    ///
+    /// A row whose body is missing is left with no digest (`None`): similarity
+    /// is an enhancement over exact-copy detection, and "no evidence" is
+    /// safer than retaining a digest computed from text this build cannot
+    /// reproduce. A TextStore read fault takes the same path and is logged at
+    /// debug level; advancing the cursor keeps one broken body from pinning
+    /// the whole plane.
+    pub fn backfill_simhas(&self) -> Result<u64, String> {
+        self.backfill_simhas_with(|id| self.textstore.get(id).map_err(|e| e.to_string()))
+    }
+
+    /// Reader seam for [`Indexer::backfill_simhas`]: tests inject body-read
+    /// failures here without racing a real TextStore.
+    fn backfill_simhas_with<F>(&self, mut read: F) -> Result<u64, String>
+    where
+        F: FnMut(ContentId) -> Result<Vec<u8>, String>,
+    {
+        let mut cursor =
+            match crate::identity::simhash_backfill_get(self.state.as_ref(), self.root_id) {
+                Ok(Some(cursor)) => cursor,
+                // Absent or corrupt: restart the sweep from object 0. Restarting
+                // is idempotent (already-current rows compare equal and are
+                // skipped) and a corrupt cursor must never decode a bogus
+                // position.
+                Ok(None) => crate::identity::SimHashBackfillCursor::default(),
+                Err(e) => return Err(format!("simhash backfill cursor read: {e}")),
+            };
+        if cursor.done {
+            return Ok(0);
+        }
+        let mut scan = crate::identity::IdentityScan::starting_at(
+            self.state.as_ref(),
+            self.root_id,
+            cursor.next_object_id,
+            SIMHASH_BACKFILL_CHUNK,
+        );
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(SIMHASH_BACKFILL_ROWS + 1);
+        let mut changed = 0u64;
+        let mut examined = 0usize;
+        while examined < SIMHASH_BACKFILL_CHUNK && changed < SIMHASH_BACKFILL_ROWS as u64 {
+            if self.maintenance_cancelled() {
+                return Err(CANCELLED_PASS.to_string());
+            }
+            let Some((object_id, mut record)) = scan
+                .next_row()
+                .map_err(|e| format!("simhash backfill scan: {e}"))?
+            else {
+                cursor.done = true;
+                tracing::info!(
+                    root = self.root_id,
+                    examined,
+                    changed,
+                    "simhash backfill latched done"
+                );
+                break;
+            };
+            examined += 1;
+            // Advance past every examined row, including unreadable ones: a
+            // permanently broken body must not pin the cursor and starve the
+            // rest of the plane (no infinite retry).
+            cursor.next_object_id = object_id.saturating_add(1);
+            let next = match read(ContentId(object_id)) {
+                Ok(body) => crate::text_fp::simhash(&String::from_utf8_lossy(&body)).0,
+                Err(e) => {
+                    tracing::debug!(
+                        root = self.root_id,
+                        object = object_id,
+                        error = %e,
+                        "simhash backfill body read skipped; digest cleared"
+                    );
+                    None
+                }
+            };
+            if record.sim_hash == next {
+                continue;
+            }
+            record.sim_hash = next;
+            rows.push((
+                crate::identity::identity_key(self.root_id, object_id),
+                record.encode(),
+            ));
+            changed = changed.saturating_add(1);
+        }
+        rows.push((
+            crate::identity::simhash_backfill_key(self.root_id),
+            cursor.encode().to_vec(),
+        ));
+        self.state
+            .put_batch(&rows)
+            .map_err(|e| format!("simhash backfill state apply: {e}"))?;
+        Ok(changed)
     }
 
     /// Arms durable heavy-pending rows for photo/video objects that the async
@@ -14186,7 +14294,7 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
     }
 
     #[test]
-    fn purge_clears_sample_and_heavy_backfill_cursors() {
+    fn purge_clears_sample_heavy_and_simhash_backfill_cursors() {
         let dir = tmp_dir("ps-engine", "backfill-purge");
         let root = dir.join("corpus");
         std::fs::create_dir_all(&root).expect("corpus");
@@ -14196,6 +14304,10 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
             ..Default::default()
         };
         let sample = crate::identity::SampleBackfillCursor {
+            done: true,
+            ..Default::default()
+        };
+        let simhash = crate::identity::SimHashBackfillCursor {
             done: true,
             ..Default::default()
         };
@@ -14210,11 +14322,21 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
                     crate::identity::sample_backfill_key(indexer.root_id),
                     sample.encode().to_vec(),
                 ),
+                (
+                    crate::identity::simhash_backfill_key(indexer.root_id),
+                    simhash.encode().to_vec(),
+                ),
             ])
             .unwrap();
         indexer.purge().expect("purge");
         assert!(heavy_backfill_cursor(&indexer).is_none());
         assert!(backfill_cursor(&indexer).is_none());
+        assert!(
+            crate::identity::simhash_backfill_get(indexer.state.as_ref(), indexer.root_id)
+                .unwrap()
+                .is_none(),
+            "a purged root must restart the SimHash sweep"
+        );
     }
 
     #[test]
@@ -17521,6 +17643,130 @@ rice pickled cucumber kimchi side dish broth noodles baguette";
         );
         assert!(cursor.done, "the sweep finished past the only row");
         assert_eq!(indexer.hash_activity_stats(), (0, 1));
+    }
+
+    // ---- SimHash re-fingerprint backfill lane ----
+
+    #[test]
+    fn simhash_backfill_recomputes_from_textstore_and_latches_done() {
+        let dir = tmp_dir("ps-engine", "simhash-backfill");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let file = write_file(&root, "subtitles.srt", "placeholder");
+        let indexer = make_indexer("simhash-backfill", &root);
+        let body = "春夏秋冬风花雪月山川湖海日月星辰江河草木飞鸟走兽";
+        indexer
+            .textstore
+            .put(ContentId(path_object_id(&file)), body.as_bytes())
+            .expect("body");
+        let mut record = bare_record(&file);
+        record.sim_hash = Some(u64::MAX);
+        put_identity_row(&indexer, &file, &record);
+
+        assert_eq!(indexer.backfill_simhas().unwrap(), 1);
+        let stored = identity_of(&indexer, &file).unwrap();
+        assert_eq!(stored.sim_hash, crate::text_fp::simhash(body).0);
+        assert!(stored.sim_hash.is_some());
+        assert!(
+            crate::identity::simhash_backfill_get(indexer.state.as_ref(), indexer.root_id())
+                .unwrap()
+                .expect("cursor")
+                .done
+        );
+        assert_eq!(indexer.backfill_simhas().unwrap(), 0, "done is idempotent");
+    }
+
+    #[test]
+    fn simhash_backfill_clears_digest_when_body_is_missing() {
+        let dir = tmp_dir("ps-engine", "simhash-backfill-missing");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let file = root.join("gone.txt");
+        let indexer = make_indexer("simhash-backfill-missing", &root);
+        let mut record = bare_record(&file);
+        record.sim_hash = Some(u64::MAX);
+        put_identity_row(&indexer, &file, &record);
+
+        assert_eq!(indexer.backfill_simhas().unwrap(), 1);
+        assert_eq!(
+            identity_of(&indexer, &file).unwrap().sim_hash,
+            None,
+            "no body means no similarity claim"
+        );
+    }
+
+    #[test]
+    fn simhash_backfill_read_failure_clears_and_advances() {
+        let dir = tmp_dir("ps-engine", "simhash-backfill-readfail");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let file = root.join("broken.txt");
+        let indexer = make_indexer("simhash-backfill-readfail", &root);
+        let mut record = bare_record(&file);
+        record.sim_hash = Some(u64::MAX);
+        put_identity_row(&indexer, &file, &record);
+
+        let changed = indexer
+            .backfill_simhas_with(|_| Err("injected read failure".to_owned()))
+            .expect("a skipped body is not a pass failure");
+        assert_eq!(changed, 1);
+        assert_eq!(identity_of(&indexer, &file).unwrap().sim_hash, None);
+        let cursor =
+            crate::identity::simhash_backfill_get(indexer.state.as_ref(), indexer.root_id())
+                .unwrap()
+                .expect("cursor");
+        assert!(cursor.next_object_id > 0);
+        assert!(cursor.done);
+    }
+
+    #[test]
+    fn simhash_backfill_cancellation_returns_cancelled_pass_without_a_cursor() {
+        let dir = tmp_dir("ps-engine", "simhash-backfill-cancel");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let indexer = make_indexer("simhash-backfill-cancel", &root);
+        indexer.cancel_maintenance();
+
+        assert_eq!(indexer.backfill_simhas().unwrap_err(), CANCELLED_PASS);
+        assert!(
+            crate::identity::simhash_backfill_get(indexer.state.as_ref(), indexer.root_id())
+                .unwrap()
+                .is_none(),
+            "cancellation must not commit progress"
+        );
+    }
+
+    #[test]
+    fn simhash_backfill_respects_the_row_budget_and_resumes() {
+        let dir = tmp_dir("ps-engine", "simhash-backfill-budget");
+        let root = dir.join("corpus");
+        std::fs::create_dir_all(&root).expect("corpus");
+        let indexer = make_indexer("simhash-backfill-budget", &root);
+        let count = SIMHASH_BACKFILL_ROWS + 1;
+        for i in 0..count {
+            let file = root.join(format!("f{i:04}.txt"));
+            let mut record = bare_record(&file);
+            record.sim_hash = Some(u64::MAX);
+            put_identity_row(&indexer, &file, &record);
+        }
+
+        assert_eq!(
+            indexer.backfill_simhas().unwrap(),
+            SIMHASH_BACKFILL_ROWS as u64
+        );
+        assert!(
+            !crate::identity::simhash_backfill_get(indexer.state.as_ref(), indexer.root_id())
+                .unwrap()
+                .expect("cursor")
+                .done
+        );
+        assert_eq!(indexer.backfill_simhas().unwrap(), 1);
+        assert!(
+            crate::identity::simhash_backfill_get(indexer.state.as_ref(), indexer.root_id())
+                .unwrap()
+                .expect("cursor")
+                .done
+        );
     }
 
     #[test]

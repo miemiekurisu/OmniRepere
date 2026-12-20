@@ -11,6 +11,10 @@ const CJK_SHINGLE: usize = 4;
 /// Hard feature budget per document; above it a deterministic stride
 /// samples so the digest stays a stable function of the whole body.
 const MAX_FEATURES: usize = 24_000;
+/// Below this many distinct features the 64-bit majority vote is dominated
+/// by hash noise; "similar" would be a claim the evidence cannot support.
+/// Exact-copy detection is unaffected (it uses the content token).
+const MIN_FEATURES: usize = 8;
 /// Near-duplicate hamming threshold for 64-bit SimHash (~0.85+ JS
 /// distance at the canonical threshold of 3).
 /// Near-duplicate verdict band for the 64-bit SimHash. 6 bits ≈ 9%
@@ -108,11 +112,29 @@ pub fn shingles(body: &str) -> Vec<u64> {
     features
 }
 
+/// Unicode punctuation is a separator, not a word character. Subtitles are
+/// dense with ellipses (`…`, U+2026) and CJK/fullwidth punctuation; leaving
+/// them in the word stream turns every line into repeated `…` shingles, and
+/// that shared filler dominates the SimHash bit vote (unrelated subtitle
+/// files then land at distance 0).
 fn is_punct(c: char) -> bool {
     c.is_ascii_punctuation()
         || matches!(
             c,
-            '，' | '。' | '、' | '！' | '？' | '；' | '：' | '\u{201C}' | '\u{201D}'
+            '\u{00B7}'
+                | '\u{2010}'..='\u{2027}'
+                | '\u{2030}'..='\u{205E}'
+                | '\u{3001}'..='\u{3003}'
+                | '\u{3008}'..='\u{3011}'
+                | '\u{3014}'..='\u{301F}'
+                | '\u{30FB}'
+                | '\u{FE10}'..='\u{FE19}'
+                | '\u{FE30}'..='\u{FE4F}'
+                | '\u{FE50}'..='\u{FE6F}'
+                | '\u{FF01}'..='\u{FF0F}'
+                | '\u{FF1A}'..='\u{FF20}'
+                | '\u{FF3B}'..='\u{FF40}'
+                | '\u{FF5B}'..='\u{FF65}'
         )
 }
 
@@ -124,6 +146,12 @@ fn flush_word(
     features: &mut Vec<u64>,
 ) {
     if word.is_empty() {
+        return;
+    }
+    // A token with no letter/digit/CJK carries no lexical evidence. Emoji,
+    // math symbols and residual marks would otherwise become shingle words.
+    if !word.chars().any(|c| c.is_alphanumeric() || is_cjk(c)) {
+        word.clear();
         return;
     }
     if window.len() == WORD_SHINGLE {
@@ -160,16 +188,8 @@ fn shingle_cjk(run: &mut Vec<char>, features: &mut Vec<u64>) {
 /// stride — no RNG, so restarts digest identically).
 #[must_use]
 pub fn simhash(body: &str) -> SimHash {
-    let mut features = shingles(body);
-    if features.len() > MAX_FEATURES {
-        let stride = features.len().div_ceil(MAX_FEATURES);
-        features = features
-            .into_iter()
-            .step_by(stride)
-            .take(MAX_FEATURES)
-            .collect();
-    }
-    if features.is_empty() {
+    let features = bounded_features(body);
+    if features.len() < MIN_FEATURES {
         return SimHash(None);
     }
     let mut totals = [0i64; 64];
@@ -189,6 +209,25 @@ pub fn simhash(body: &str) -> SimHash {
         }
     }
     SimHash(Some(digest))
+}
+
+/// Normalizes, deduplicates and bounds the feature stream. Duplicate shingles
+/// are the same evidence; counting them again lets a repeated filler token
+/// outvote the actual content. Sorting first also makes the stride sample
+/// deterministic over the feature set rather than over document position.
+fn bounded_features(body: &str) -> Vec<u64> {
+    let mut features = shingles(body);
+    features.sort_unstable();
+    features.dedup();
+    if features.len() > MAX_FEATURES {
+        let stride = features.len().div_ceil(MAX_FEATURES);
+        features = features
+            .into_iter()
+            .step_by(stride)
+            .take(MAX_FEATURES)
+            .collect();
+    }
+    features
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,5 +505,57 @@ mod tests {
         for (scalar, expected) in cases {
             assert_eq!(is_cjk(scalar), expected, "U+{:04X}", u32::from(scalar));
         }
+    }
+
+    #[test]
+    fn ellipsis_is_a_separator_not_a_word() {
+        assert_eq!(simhash("……").0, None);
+        assert_eq!(simhash("皇上……").0, None, "two CJK chars cannot shingle");
+        assert_eq!(simhash("…… 皇上 ……").0, None);
+        assert_eq!(simhash("皇上……皇上……皇上……皇上……").0, None);
+    }
+
+    #[test]
+    fn ellipsis_dense_unrelated_subtitles_stay_far() {
+        let palace = "皇上… 皇上… 你不能这样… 来人啊… 把他带下去… \
+                      今天宫里很热闹… 大家都来看灯… 晚上还有戏班… 我们一起去… \
+                      这道菜太咸了… 换一道… 朕要出宫… 谁也不许拦着…";
+        let garage = "发动机… 温度太高了… 先检查冷却液… 再把风扇拆下来… \
+                      螺栓要按对角顺序拧紧… 最后接上诊断仪… 读一下故障码… \
+                      如果还是报警… 检查水温传感器… 再路试一圈… 回来复检…";
+        let dh = simhash(palace).hamming(simhash(garage));
+        assert!(
+            dh.is_some_and(|d| d > SIMHASH_HAMMING_MAX),
+            "ellipsis-dense subtitles must not collapse: {dh:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_features_dedup_and_minimum() {
+        // A repeated CJK 4-gram is one feature, not 64 weighted votes.
+        let repeated = "春夏秋冬…".repeat(64);
+        assert_eq!(bounded_features(&repeated).len(), 1);
+        assert_eq!(simhash(&repeated).0, None);
+
+        // 11 distinct words -> 7 word 5-grams; 12 -> 8 (MIN_FEATURES edge).
+        let seven = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+        let eight = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+        assert_eq!(bounded_features(seven).len(), 7);
+        assert_eq!(bounded_features(eight).len(), 8);
+        assert_eq!(simhash(seven).0, None);
+        assert!(simhash(eight).0.is_some());
+    }
+
+    #[test]
+    fn punctuation_ranges_cover_cjk_and_fullwidth_marks() {
+        for c in [
+            '…', '，', '。', '、', '！', '？', '；', '：', '“', '”', '（', '）', '《', '》', '·',
+            '・', '！',
+        ] {
+            assert!(is_punct(c), "U+{:04X} must be punctuation", u32::from(c));
+        }
+        assert!(!is_punct('中'));
+        assert!(!is_punct('a'));
+        assert!(!is_punct('1'));
     }
 }

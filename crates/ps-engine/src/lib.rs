@@ -2324,6 +2324,10 @@ pub struct Engine {
     /// disk so it never runs backwards across restarts — both `prune` and the
     /// reader key on it.
     dup_next: AtomicU64,
+    /// Set when identity SimHashes changed without a content-group revision
+    /// move (the one-time re-fingerprint backfill). Forces one publication so
+    /// the query mirror's similar badges cannot stay stale.
+    dup_plane_dirty: AtomicBool,
     /// §8.3.1 CancelSearch: frame-request-id → live search cancel tokens.
     /// Collisions among concurrent same-id searches flip every token under
     /// that id (documented worst case); the map total is hard-capped.
@@ -4658,6 +4662,7 @@ impl Engine {
             ingest_plane: true,
             dup_published: AtomicU64::new(u64::MAX),
             dup_next: AtomicU64::new(dup_seed),
+            dup_plane_dirty: AtomicBool::new(false),
             state,
             textstore,
             timeline,
@@ -5192,6 +5197,7 @@ impl Engine {
             ingest_plane: false,
             dup_published: AtomicU64::new(u64::MAX),
             dup_next: AtomicU64::new(0),
+            dup_plane_dirty: AtomicBool::new(false),
             // Read-only textstore: evidence snippets read the ingest-written
             // bodies without ever mutating the shared tree (ADR-EXEC-002).
             // A missing tree degrades to an empty in-memory store so the
@@ -10878,6 +10884,21 @@ impl Engine {
             .add_source_root(root, label)
             .map_err(|e| e.to_string())?;
         let root_id_u = u64::try_from(root_id).unwrap_or(u64::MAX);
+        // A freshly minted root has no identity rows yet; every row this
+        // build writes already carries the current SimHash normalization.
+        // Latching the re-fingerprint cursor here keeps a fresh install from
+        // re-reading the whole TextStore after its first indexing run. An
+        // upgraded index has no such cursor and therefore sweeps once.
+        let simhash_cursor = identity::SimHashBackfillCursor {
+            next_object_id: 0,
+            done: true,
+        };
+        self.state
+            .put_batch(&[(
+                identity::simhash_backfill_key(root_id_u),
+                simhash_cursor.encode().to_vec(),
+            )])
+            .map_err(|e| e.to_string())?;
         state::state_set_root(
             self.state.as_ref(),
             root_id_u,
@@ -10942,7 +10963,13 @@ impl Engine {
             return Ok(None);
         }
         let revision = self.content_groups.revision();
-        if revision == self.dup_published.load(Ordering::SeqCst) {
+        // A re-fingerprint backfill changes identity hashes without moving
+        // the content-group revision; the force flag gives that lane exactly
+        // one publication so the query mirror's similar badges cannot stay
+        // stale. `swap` leaves a concurrent mark intact: a mark that arrives
+        // during this publication sets the flag again for the next interval.
+        let forced = self.dup_plane_dirty.swap(false, Ordering::SeqCst);
+        if revision == self.dup_published.load(Ordering::SeqCst) && !forced {
             return Ok(None);
         }
         // `fetch_add` wrap needs 2^64 publications (one per interval: >> 10^11
@@ -10965,10 +10992,20 @@ impl Engine {
                 Ok(Some(report))
             }
             Err(e) => {
+                if forced {
+                    self.dup_plane_dirty.store(true, Ordering::SeqCst);
+                }
                 tracing::warn!(error = %e, "duplicate plane publication failed");
                 Err(e)
             }
         }
+    }
+
+    /// Marks the published duplicate-plane snapshot stale even when no
+    /// content group moved. The one-time SimHash re-fingerprint lane uses it
+    /// so the query mirror's similar badges are rebuilt from the new digests.
+    pub fn mark_dup_plane_dirty(&self) {
+        self.dup_plane_dirty.store(true, Ordering::SeqCst);
     }
 
     /// Background lexical segment governance for both planes (doc §38C):
@@ -28263,6 +28300,25 @@ mod tests {
             .add_root(&local.to_string_lossy(), "local")
             .expect("a normal folder must still register");
         assert!(allowed > 0);
+    }
+
+    #[test]
+    fn add_root_latches_simhash_backfill_done_for_a_fresh_root() {
+        let engine = make_engine("simhash-fresh-root");
+        let corpus = tmp_dir("ps-engine", "simhash-fresh-root-corpus");
+        std::fs::create_dir_all(&corpus).expect("corpus dir");
+        let root_id = engine
+            .add_root(&corpus.to_string_lossy(), "fresh")
+            .expect("root added");
+        let root_id_u = u64::try_from(root_id).expect("root id fits u64");
+        let cursor = identity::simhash_backfill_get(engine.state.as_ref(), root_id_u)
+            .expect("cursor read")
+            .expect("a fresh root carries a latched cursor");
+        assert!(
+            cursor.done,
+            "fresh rows already use the current fingerprint"
+        );
+        assert_eq!(cursor.next_object_id, 0);
     }
 
     // ---- KI-2026-11-16-06: the maintenance registry reads a bounded snapshot.

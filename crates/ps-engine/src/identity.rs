@@ -1491,6 +1491,59 @@ pub fn sample_backfill_get(
     }
 }
 
+/// Cursor-row prefix for the content-fingerprint backfill:
+/// `b'K' + u64_be(root_id)` -> [`SimHashBackfillCursor`]. `b'K'` is outside
+/// every other plane prefix (`x`, `o`, `r`, `c`, `h`, `D`, `f`, `n`, `S`,
+/// `H`, `R`, `C`, `G`), so this is a purely additive key: no existing reader
+/// sees it.
+pub const SIMHASH_BACKFILL_PREFIX: u8 = b'K';
+
+/// Durable progress of the SimHash re-fingerprint sweep. Changing the
+/// fingerprint normalization necessarily changes every stored digest; this
+/// cursor walks the identity plane once, recomputes from the TextStore body,
+/// and latches `done` so a settled index never re-reads the whole plane on
+/// every maintenance tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SimHashBackfillCursor {
+    pub next_object_id: u64,
+    pub done: bool,
+}
+
+impl SimHashBackfillCursor {
+    /// Fixed payload: u64 next id + one done byte.
+    #[must_use]
+    pub fn encode(&self) -> [u8; 9] {
+        encode_backfill_cursor(self.next_object_id, self.done)
+    }
+
+    /// `None` on a wrong width or a non-boolean flag byte: a corrupt cursor
+    /// restarts the sweep instead of decoding into a surprising position.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        decode_backfill_cursor(bytes).map(|(next_object_id, done)| Self {
+            next_object_id,
+            done,
+        })
+    }
+}
+
+pub fn simhash_backfill_key(root_id: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    key.push(SIMHASH_BACKFILL_PREFIX);
+    key.extend_from_slice(&root_id.to_be_bytes());
+    key
+}
+
+pub fn simhash_backfill_get(
+    store: &dyn EngineStateStore,
+    root_id: u64,
+) -> StateResult<Option<SimHashBackfillCursor>> {
+    match store.get(&simhash_backfill_key(root_id))? {
+        Some(bytes) => Ok(SimHashBackfillCursor::decode(&bytes)),
+        None => Ok(None),
+    }
+}
+
 /// Cursor-row prefix for the heavy-lane backfill: `b'H' + u64_be(root)` ->
 /// [`HeavyBackfillCursor`]. `b'H'` sorts above the `b'D'` completion markers
 /// and below `b'R'` re-analysis rows, so it lands outside every other scan
@@ -3285,6 +3338,72 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 sample_backfill_get(store.as_ref(), 7).unwrap(),
+                None,
+                "a corrupt cursor restarts the sweep"
+            );
+        }
+    );
+
+    // ---- SimHash re-fingerprint backfill plumbing (cursor, key) ----
+
+    timed_test!(simhash_backfill_cursor_codec_rejects_corruption, 30, {
+        let cursor = SimHashBackfillCursor {
+            next_object_id: u64::MAX,
+            done: true,
+        };
+        let bytes = cursor.encode();
+        assert_eq!(bytes.len(), 9);
+        assert_eq!(&bytes[..8], &u64::MAX.to_be_bytes());
+        assert_eq!(bytes[8], 1);
+        assert_eq!(SimHashBackfillCursor::decode(&bytes), Some(cursor));
+        assert_eq!(SimHashBackfillCursor::decode(&bytes[..8]), None);
+        assert_eq!(SimHashBackfillCursor::decode(&[0u8; 10]), None);
+        let mut bad_flag = bytes;
+        bad_flag[8] = 2;
+        assert_eq!(SimHashBackfillCursor::decode(&bad_flag), None);
+        let zero = SimHashBackfillCursor::decode(&SimHashBackfillCursor::default().encode());
+        assert_eq!(zero, Some(SimHashBackfillCursor::default()));
+    });
+
+    timed_test!(simhash_backfill_key_is_root_scoped_and_prefixed, 30, {
+        let one = simhash_backfill_key(1);
+        let max = simhash_backfill_key(u64::MAX);
+        assert_eq!(one.len(), 9);
+        assert_eq!(one[0], SIMHASH_BACKFILL_PREFIX);
+        assert_eq!(&one[1..], &1u64.to_be_bytes());
+        assert_ne!(one, max, "each root owns its own cursor");
+        assert_ne!(SIMHASH_BACKFILL_PREFIX, IDENTITY_PREFIX);
+        assert_ne!(SIMHASH_BACKFILL_PREFIX, SAMPLE_BACKFILL_PREFIX);
+        assert_ne!(SIMHASH_BACKFILL_PREFIX, HEAVY_BACKFILL_PREFIX);
+        assert_ne!(SIMHASH_BACKFILL_PREFIX, b'D');
+        assert_ne!(SIMHASH_BACKFILL_PREFIX, b'R');
+        assert_ne!(SIMHASH_BACKFILL_PREFIX, b'C');
+        assert_ne!(SIMHASH_BACKFILL_PREFIX, b'G');
+    });
+
+    timed_test!(
+        simhash_backfill_get_reads_cursor_and_restarts_on_corruption,
+        30,
+        {
+            let dir = tmp_dir("simhash-backfill-cursor");
+            let store = open_state_store(StateBackend::Redb, &dir).unwrap();
+            assert_eq!(simhash_backfill_get(store.as_ref(), 7).unwrap(), None);
+            let cursor = SimHashBackfillCursor {
+                next_object_id: 42,
+                done: false,
+            };
+            store
+                .put_batch(&[(simhash_backfill_key(7), cursor.encode().to_vec())])
+                .unwrap();
+            assert_eq!(
+                simhash_backfill_get(store.as_ref(), 7).unwrap(),
+                Some(cursor)
+            );
+            store
+                .put_batch(&[(simhash_backfill_key(7), vec![9])])
+                .unwrap();
+            assert_eq!(
+                simhash_backfill_get(store.as_ref(), 7).unwrap(),
                 None,
                 "a corrupt cursor restarts the sweep"
             );

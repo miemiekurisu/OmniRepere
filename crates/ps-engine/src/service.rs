@@ -511,6 +511,19 @@ fn root_worker_loop(engine: Arc<Engine>, queue: Arc<RootTaskQueue>, stop: Arc<At
             || indexer.maintenance_cancelled(),
             || indexer.backfill_samples(),
         );
+        // SimHash re-fingerprint: one bounded pass per maintenance tick until
+        // the durable cursor latches. A digest change is not a content-group
+        // move, so force one duplicate-plane publication or the query mirror
+        // keeps showing stale similar badges.
+        let simhash_changed = run_simhash_backfill_lane(
+            root_id,
+            &stop,
+            || indexer.maintenance_cancelled(),
+            || indexer.backfill_simhas(),
+        );
+        if simhash_changed > 0 {
+            engine.mark_dup_plane_dirty();
+        }
         // Heavy backfill arms pending rows for media objects the async lanes
         // never saw (indexes built before them, or files whose bytes never
         // changed). Same cancel-safe/idempotent contract as the sample lane.
@@ -586,6 +599,33 @@ fn run_sample_backfill_lane(
         return;
     }
     tracing::warn!(root = root_id, error = %e, "sample backfill pass deferred");
+}
+
+/// Runs the SimHash re-fingerprint lane for one maintenance pass.
+///
+/// Same cancel-safe contract as [`run_sample_backfill_lane`]: a stop or
+/// cancellation is shutdown and stays silent, and a fault is a warning because
+/// the durable cursor makes the next pass a resume. Returns the number of
+/// identity rows whose digest changed so the caller can force one duplicate
+/// plane republication.
+fn run_simhash_backfill_lane(
+    root_id: u64,
+    stop: &AtomicBool,
+    is_cancelled: impl Fn() -> bool,
+    pass: impl FnOnce() -> Result<u64, String>,
+) -> u64 {
+    if stop.load(Ordering::SeqCst) || is_cancelled() {
+        return 0;
+    }
+    match pass() {
+        Ok(changed) => changed,
+        Err(e) => {
+            if !is_cancelled() {
+                tracing::warn!(root = root_id, error = %e, "simhash backfill pass deferred");
+            }
+            0
+        }
+    }
 }
 
 /// Duplicate-plane publication cadence. One pass reads every group row, so it
@@ -1939,6 +1979,67 @@ mod tests {
             },
         );
         assert_eq!(ran.get(), 3);
+    }
+
+    #[test]
+    fn simhash_backfill_lane_returns_changes_and_only_reports_real_failures() {
+        use std::cell::Cell;
+
+        let stop = AtomicBool::new(false);
+        let cancelled = Cell::new(false);
+        let ran = Cell::new(0u32);
+
+        stop.store(true, Ordering::SeqCst);
+        let changed = run_simhash_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(9)
+            },
+        );
+        assert_eq!(changed, 0);
+        assert_eq!(ran.get(), 0, "a stopped lane must not run the pass");
+        stop.store(false, Ordering::SeqCst);
+
+        cancelled.set(true);
+        let changed = run_simhash_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(9)
+            },
+        );
+        assert_eq!(changed, 0);
+        assert_eq!(ran.get(), 0, "a cancelled lane must not run the pass");
+        cancelled.set(false);
+
+        let changed = run_simhash_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Err("boom".to_owned())
+            },
+        );
+        assert_eq!(changed, 0, "a failure has no rows to publish");
+        assert_eq!(ran.get(), 1);
+
+        let changed = run_simhash_backfill_lane(
+            1,
+            &stop,
+            || cancelled.get(),
+            || {
+                ran.set(ran.get() + 1);
+                Ok(3)
+            },
+        );
+        assert_eq!(changed, 3);
+        assert_eq!(ran.get(), 2);
     }
 
     // Boundary: the probe pass must fire exactly once per interval, including
