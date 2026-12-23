@@ -570,14 +570,21 @@ function New-ApplicationTree {
     Add-Config -AppDir $appDir
     Add-ReleaseDocs -AppDir $appDir
     if (-not $IncludeModels) {
+        # The application archive relies on the in-app downloader; there is no
+        # companion models archive in this release line, so the note must not
+        # tell users to look for one.
         $note = @"
 OmniRepere $Version (application only)
 
 This archive intentionally omits models/.  Lightweight index and search work
-without it; heavy analysis lanes stay unavailable until the companion pack
-OmniRepere-$Version-models-win64.zip is extracted into the folder holding
-OmniRepere.exe so that OmniRepere\models\ exists.  MODEL_BOM.json lists the
-exact model files and their hashes.
+without them.  To enable OCR, image/video analysis, or other AI features, open
+Settings -> Models & Inference and download a feature bundle or individual
+models.  The app creates OmniRepere\models\ and verifies every file with
+SHA-256; MODEL_BOM.json lists the exact files and hashes.
+
+FFmpeg and FFprobe are not bundled either.  Video keyframes, thumbnail
+extraction and embedded-audio ASR need both binaries in OmniRepere\tpa\ (the
+folder is created automatically) or on PATH.
 "@
         [System.IO.File]::WriteAllText(
             (Join-Path $appDir 'MODELS-NOT-INCLUDED.txt'),
