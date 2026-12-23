@@ -2,6 +2,8 @@
 
 [简体中文](README.md) | English
 
+> **v0.0.5 — Initial binary release (Windows x64)** · [Download](https://github.com/miemiekurisu/OmniRepere/releases/tag/v0.0.5)
+
 How long does it take to find a video casually shot years ago, an unnamed screenshot, a voice recording, or a PDF/Office document buried deep in a folder?
 
 To put an end to the "folder-hunting nightmare," I built OmniRepere from scratch: a multimodal search engine powered by local large models that anyone can use. Invoke it at any time with the search hotkey. Whether files are scattered across a local disk, an external drive, or a NAS share, documents, images, videos, and audio all go into one unified index, enabling millisecond-level text-to-image and text-to-video search, spoken-content search, and direct full-text hits.
@@ -16,7 +18,7 @@ Many people assume that running multimodal large models locally requires an expe
 
 • **100% private, fully offline local inference**: All indexing, vectors, and model inference run on the local machine. It works without a network connection and never uploads private files or search records.
 
-> The current UAT GUI is in Simplified Chinese. This English README is a complete documentation translation. UI labels and sample output that appear in the application are retained in their original form where useful, often with an English explanation.
+> The current GUI is in Simplified Chinese. This English README is a complete documentation translation. UI labels and sample output that appear in the application are retained in their original form where useful, often with an English explanation.
 
 [Features](#features) · [Quick Start](#quick-start) · [User Guide](#user-guide) · [Performance](#performance) · [Configuration and Data](#configuration-and-data) · [Build and Test](#build-and-test)
 
@@ -34,7 +36,7 @@ Many people assume that running multimodal large models locally requires an expe
 
 ### 1. Unpack and run
 
-No installer is required. The UAT validation package is named `OmniRepere-1.1.0-beta-uat-win64.zip`; the regular release package is named `OmniRepere-1.1.0-beta-win64.zip`. Both have the same directory layout and do not include model weights by default. Unpack either package into any writable directory to get:
+No installer is required. `v0.0.5` is the initial binary release for Windows x64. The binary package is named `OmniRepere-v0.0.5-win64-binary.zip`; the source archive is named `OmniRepere-v0.0.5-src.zip`. The binary package does not include model weights by default. Unpack it into any writable directory to get:
 
 ```text
 OmniRepere\
@@ -226,7 +228,7 @@ Duplicate / similar groups also have the group operations described above. Delet
 - **Enable preview pane by default**, **Remember the last preview selection**, and **Hover preview refresh delay**.
 - **Hide search overlay when focus is lost**, **Select previous query when invoked**, and **Reduce animations**.
 - **Fuzzy search**, **Semantic search**, and **Index hidden files**.
-- Local search history is not enabled in this Beta (the related entry points are hidden). Hiding the overlay does not retain the last query; the next invocation starts with an empty query.
+- Local search history is not enabled in this release (the related entry points are hidden). Hiding the overlay does not retain the last query; the next invocation starts with an empty query.
 
 ### Advanced Analysis
 
@@ -530,10 +532,10 @@ pwsh tools/gui-verify/Build-Staging.ps1 -Configuration Release -SelfContained
 pwsh tools/gui-verify/Run-Staging.ps1 -Configuration Release
 ```
 
-Create the UAT application package (without models):
+Create the release binary package (without models):
 
 ```powershell
-pwsh tools/gui-verify/Package.ps1 -Configuration Release -Version 1.1.0-beta-uat -OutRoot _tmp/artifacts/uat-YYYYMMDD -WithoutModels
+pwsh tools/gui-verify/Package.ps1 -Configuration Release -Version v0.0.5 -OutRoot _tmp/artifacts/v0.0.5 -WithoutModels
 ```
 
 Build only the Rust backend:

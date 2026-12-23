@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
-    [string]$Version = '1.1.0-beta',
+    [string]$Version = 'v0.0.5',
     [string]$OutRoot,
     # Emit the all-in-one bundle (application + models in one archive).  The
     # default emits an application archive plus a separate models pack, so a
@@ -610,7 +610,7 @@ Extract this archive into the folder that holds OmniRepere.exe so the tree
 becomes OmniRepere\models\... .  The supervisor resolves models/ relative to
 its own executable, so no configuration change is needed.
 
-The application archive (OmniRepere-$Version-win64.zip) is fully usable
+The application archive (OmniRepere-$Version-win64-binary.zip) is fully usable
 without this pack: lightweight index and search keep working, and heavy
 analysis lanes report a missing-model error until models/ is present.
 
@@ -774,8 +774,9 @@ function Emit-PackageResult {
         [Parameter(Mandatory)][string]$RepoRootDir,
         [bool]$ContentsAtRoot = $false
     )
-    $zipPath = Join-Path $OutRoot ($PackageName + '-win64.zip')
-    $manifestPath = Join-Path $OutRoot ($PackageName + '-manifest.json')
+    $zipStem = if ($Variant -eq 'application') { $PackageName + '-win64-binary' } else { $PackageName + '-win64' }
+    $zipPath = Join-Path $OutRoot ($zipStem + '.zip')
+    $manifestPath = Join-Path $OutRoot ($zipStem + '-manifest.json')
     New-Manifest -RootDir $RepoRootDir -ManifestPath $manifestPath -Variant $Variant
     New-Zip -Source $RootDir -ZipPath $zipPath -ContentsAtRoot $ContentsAtRoot
     Assert-ZipLayout -ZipPath $zipPath -Variant $Variant

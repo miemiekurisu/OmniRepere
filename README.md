@@ -2,6 +2,8 @@
 
 简体中文 | [English](README.en.md)
 
+> **v0.0.5 — 初始二进制发布（Windows x64）** · [下载发布包](https://github.com/miemiekurisu/OmniRepere/releases/tag/v0.0.5)
+
 找一个几年前随手拍的视频、一张没命名的截图、一段录音，或者一份深埋在文件夹里的 PDF/Office 文档，到底要翻多久？
 
 为了彻底终结“翻文件夹噩梦”，我从零开发了 OmniRepere ——一款人人可用的本地大模型多模态搜索引擎。按下搜索快捷键随时呼出，无论文件散落在本地磁盘、移动硬盘还是 NAS 网络共享里，文档、图片、视频、音频通通纳入统一索引，实现毫秒级“以文搜图、以文搜视频、语音搜内容、全文直达”。
@@ -32,7 +34,7 @@
 
 ### 1. 解压即用
 
-发布包无需安装器。UAT 验证包名为 `OmniRepere-1.1.0-beta-uat-win64.zip`；正式发布包名为 `OmniRepere-1.1.0-beta-win64.zip`。两者目录结构一致，默认均不含模型权重。解压到任意可写目录后得到：
+发布包无需安装器。`v0.0.5` 是初始二进制发布（initial binary release，Windows x64）。成品包名为 `OmniRepere-v0.0.5-win64-binary.zip`，源码归档为 `OmniRepere-v0.0.5-src.zip`。成品包默认不含模型权重。解压到任意可写目录后得到：
 
 ```text
 OmniRepere\
@@ -227,7 +229,7 @@ OmniRepere\
 - **预览栏默认启用**、**记忆上次的预览选择**、**悬停刷新预览延迟**。
 - **失去焦点后自动隐藏搜索浮层**、**唤起时全选上次查询**、**减少动画效果**。
 - **模糊搜索**、**语义搜索**、**索引隐藏文件**。
-- 本地搜索历史在当前 Beta 中未启用（相关入口已隐藏）；关闭浮层不会保留上一次查询，第二次唤起从空查询开始。
+- 本地搜索历史在当前版本中未启用（相关入口已隐藏）；关闭浮层不会保留上一次查询，第二次唤起从空查询开始。
 
 ### 高级分析
 
@@ -532,10 +534,10 @@ pwsh tools/gui-verify/Build-Staging.ps1 -Configuration Release -SelfContained
 pwsh tools/gui-verify/Run-Staging.ps1 -Configuration Release
 ```
 
-生成 UAT 应用包（不含模型）：
+生成发布二进制包（不含模型）：
 
 ```powershell
-pwsh tools/gui-verify/Package.ps1 -Configuration Release -Version 1.1.0-beta-uat -OutRoot _tmp/artifacts/uat-YYYYMMDD -WithoutModels
+pwsh tools/gui-verify/Package.ps1 -Configuration Release -Version v0.0.5 -OutRoot _tmp/artifacts/v0.0.5 -WithoutModels
 ```
 
 只构建 Rust 后端：

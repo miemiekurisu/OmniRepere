@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "ps-asr"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "libc",
  "ps-media",
@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "ps-bench"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "ps-business"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "rusqlite",
  "thiserror 2.0.20",
@@ -2128,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "ps-cli"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "ps-concepts"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "rusqlite",
  "thiserror 2.0.20",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "ps-config"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
@@ -2156,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "ps-daemon"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "ps-config",
@@ -2170,11 +2170,11 @@ dependencies = [
 
 [[package]]
 name = "ps-domain"
-version = "1.1.0"
+version = "0.0.5"
 
 [[package]]
 name = "ps-engine"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -2210,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "ps-engine-state"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "crc32fast",
  "redb",
@@ -2219,14 +2219,14 @@ dependencies = [
 
 [[package]]
 name = "ps-eval"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ps-exec"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "libc",
  "ps-config",
@@ -2235,7 +2235,7 @@ dependencies = [
 
 [[package]]
 name = "ps-fs"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "notify",
  "proptest",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "ps-indexd"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "ps-business",
@@ -2262,7 +2262,7 @@ dependencies = [
 
 [[package]]
 name = "ps-ipc"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "interprocess",
  "libc",
@@ -2277,7 +2277,7 @@ dependencies = [
 
 [[package]]
 name = "ps-log"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -2285,7 +2285,7 @@ dependencies = [
 
 [[package]]
 name = "ps-media"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "image",
  "ps-exec",
@@ -2295,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "ps-model"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "image",
  "ndarray",
@@ -2310,7 +2310,7 @@ dependencies = [
 
 [[package]]
 name = "ps-ocr-bench"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "ps-fs",
  "ps-media",
@@ -2319,7 +2319,7 @@ dependencies = [
 
 [[package]]
 name = "ps-queryd"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "anyhow",
  "ps-config",
@@ -2333,7 +2333,7 @@ dependencies = [
 
 [[package]]
 name = "ps-search"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "ps-exec",
  "ps-fs",
@@ -2344,14 +2344,14 @@ dependencies = [
 
 [[package]]
 name = "ps-text"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "ps-uat"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "process-wrap",
  "ps-config",
@@ -2363,7 +2363,7 @@ dependencies = [
 
 [[package]]
 name = "ps-vectors"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "proptest",
  "thiserror 2.0.20",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "ps-vectors-bench"
-version = "1.1.0"
+version = "0.0.5"
 dependencies = [
  "hnsw_rs",
  "ps-vectors",
@@ -4248,7 +4248,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "xtask"
-version = "1.1.0"
+version = "0.0.5"
 
 [[package]]
 name = "xxhash-rust"

@@ -46,7 +46,7 @@ Workspace in-code third-party dependency inventory.
   stack (`wgpu`, `ash`, `glow`, `accesskit*`, `winit`, `softbuffer`) left the graph, so the counts below
   dropped accordingly. `deny.toml` was tightened in the same commit (2 stale advisory ignores and
   3 unmatched license allowances removed).
-- **Regenerated 2026-11-18** for the 1.1.0-beta release: workspace crates now report 1.1.0;
+- **Regenerated 2026-11-18**. The 0.0.5 release reports workspace crates at 0.0.5;
   the registry dependency graph is unchanged from the 2026-10-18 pass (403 registry crates).
 
 | License | Crates |
