@@ -6872,7 +6872,7 @@ mod tests {
             Ok(())
         );
         // Plain http is allowed on purpose: a LAN mirror is a legitimate use.
-        assert_eq!(check("http://192.168.1.9/{path}/{revision}/{repo}"), Ok(()));
+        assert_eq!(check("http://127.0.0.1/{path}/{revision}/{repo}"), Ok(()));
         assert_eq!(
             check("ftp://mirror.invalid/{repo}/{revision}/{path}"),
             invalid

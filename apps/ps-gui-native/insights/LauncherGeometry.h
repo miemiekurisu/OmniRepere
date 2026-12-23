@@ -4,7 +4,7 @@
 //
 // Everything keeps one fixed window and replaces the list inside it, which is why it never looks
 // undecided.  This launcher has two shapes instead of one -- the pill of
-// documents/效果图/蓝色流韵中的极简搜索栏.png while the box is empty, and the result card once it
+// the reference design while the box is empty, and the result card once it
 // carries a query -- so it has to resize somewhere, and the question this file answers is exactly
 // where.  Answer: at the two shape changes, and nowhere in between.
 //

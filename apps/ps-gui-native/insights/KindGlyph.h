@@ -19,14 +19,14 @@ namespace omni::insights
     wchar_t const* ResultGlyph(std::wstring const& kind, std::wstring const& path);
 
     // Chip colour for the same classification, so a row says "PDF" or "spreadsheet" at a glance
-    // the way documents/效果图 does instead of leaving every glyph a bare outline.  The value is
+    // the way the reference design does instead of leaving every glyph a bare outline.  The value is
     // 0x00RRGGBB: the alpha byte is deliberately zero because the caller owns the alpha it draws
     // with, which keeps this table reviewable as pure colour data and testable without XAML.
     // Unknown input falls through to the neutral grey rather than to a family colour, so a new
     // extension can never silently claim to be a Word document.
     std::uint32_t ResultGlyphTint(std::wstring const& kind, std::wstring const& path);
 
-    // Human-readable type for the same classification, because documents/效果图 writes
+    // Human-readable type for the same classification, because the reference design writes
     // "Microsoft Word 文档 (.docx)" in the inspector while the backend only ever reports the
     // business kind `file` plus an extension.  A known business kind wins over the extension, the
     // extension wins over the generic fallback, and every input yields a non-empty name so the

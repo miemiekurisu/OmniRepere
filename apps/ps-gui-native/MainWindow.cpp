@@ -6076,7 +6076,7 @@ namespace winrt::OmniRepere::implementation
         if (item.KindText() != kindText) {
             item.KindText(kindText);
         }
-        // documents/效果图 always draws 修改时间 and 大小, but the query plane answers both as
+        // The reference design always draws 修改时间 and 大小, but the query plane answers both as
         // absent on the launcher path.  The backend value wins whenever it exists; otherwise the
         // row asks the bounded stat worker for the file it is about to display and fills in from
         // the cache on a later pass, so nothing here blocks the UI thread.

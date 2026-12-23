@@ -1,7 +1,7 @@
 //! Project-native CPU benchmark for the text-embedding lane.
 //!
 //! Closes the release gate recorded in
-//! `documents/pre_release/...整合方案_2026-11-23.md` (B7 / C2 line 209):
+//! the pre-release retrieval audit (B7 / C2):
 //! "ps-model 自有 CPU benchmark（release / int8 / intra=1）：query p50/p95 +
 //! FlatExact 扫描端到端 << 800 ms".
 //!

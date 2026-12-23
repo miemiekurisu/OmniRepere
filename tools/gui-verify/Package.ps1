@@ -301,7 +301,7 @@ $($versions -join [Environment]::NewLine)
 
 function Add-ReleaseDocs {
     param([Parameter(Mandatory)][string]$AppDir)
-    foreach ($doc in @('README.md', 'LICENSE', 'THIRD_PARTY.md', 'MODEL_BOM.json', 'CHANGELOG.md')) {
+    foreach ($doc in @('README.md', 'LICENSE', 'THIRD_PARTY.md', 'MODEL_BOM.json')) {
         $docPath = Join-Path $repo $doc
         if (-not (Test-Path -LiteralPath $docPath -PathType Leaf)) {
             throw "release document missing: $docPath"

@@ -564,9 +564,9 @@ if ($SelfTest) {
         'index paused=false object_docs=719 content_docs=4006 pending=0 heavy=0',
         'generations object=1424 content=1390',
         'scan expected_total=725 skipped_total=8 (roots may nest)',
-        '#1 ↻no 🤖up files=687 expected=695 skipped=8 denied=0 hashes=0c/0r offline=no path=E:\Pictures',
-        '#2 ↻no 🤖up files=5 expected=5 skipped=0 denied=0 hashes=0c/0r offline=no path=Z:\Library\电影3\Paranormal Activity (2007)',
-        '#3 ↻yes 🤖up files=10 expected=100 skipped=0 denied=0 hashes=0c/0r offline=no path=E:\New'
+        '#1 ↻no 🤖up files=687 expected=695 skipped=8 denied=0 hashes=0c/0r offline=no path=E:\Fixtures\Pictures',
+        '#2 ↻no 🤖up files=5 expected=5 skipped=0 denied=0 hashes=0c/0r offline=no path=Z:\Media\Sample',
+        '#3 ↻yes 🤖up files=10 expected=100 skipped=0 denied=0 hashes=0c/0r offline=no path=E:\Fixtures\New'
     )) -join "`n"
     $parsed = ConvertFrom-IndexStatus $sampleStatus
     $bench = ConvertFrom-Benchmark 'benchmark query="img" n=3 p50_ms=15.391 p95_ms=483.420 p99_ms=483.420 generation=1424 last_hits=20'

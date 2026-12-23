@@ -4,7 +4,7 @@
 // The daemon answers with `indexedSize`/`indexedMtimeMs` only when the process that served the
 // query can also read the metadata store.  It cannot (the ingest plane holds it under an
 // exclusive lock), so on the launcher path those two fields are always absent while
-// documents/效果图 always draws 修改时间 and 大小.  doc §7 allows disk access from the
+// the reference design always draws 修改时间 and 大小.  doc §7 allows disk access from the
 // GUI as long as it happens in a bounded worker, so the launcher stats the file it is about to
 // draw: a backend value always wins, and only rows that are actually rendered are ever probed.
 //

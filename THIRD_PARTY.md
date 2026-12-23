@@ -42,7 +42,7 @@ Workspace in-code third-party dependency inventory.
 - Gates: `deny.toml` (licenses/bans/sources/advisories); `cargo deny --offline check`
   all-green on 2026-10-18 (advisories/bans/licenses/sources ok). Pre-existing duplicate-version
   warnings remain and are not gating.
-- **Regenerated 2026-10-18** after the egui/winit frontend was retired to `legacy/`: the GPU/accessibility
+- **Regenerated 2026-10-18** after the egui/winit frontend was retired: the GPU/accessibility
   stack (`wgpu`, `ash`, `glow`, `accesskit*`, `winit`, `softbuffer`) left the graph, so the counts below
   dropped accordingly. `deny.toml` was tightened in the same commit (2 stale advisory ignores and
   3 unmatched license allowances removed).
@@ -90,5 +90,5 @@ while Windows App SDK ships under the Microsoft Software License Terms. Redistri
 of the WinAppSDK binaries together with a GPL-3.0 work must be legally reviewed before the
 first official distribution (see the legal-review gate in AGENTS.md).
 
-The retired Rust frontends (`legacy/ps-gui`, `legacy/ps-gui-native`) are excluded from the Cargo
+The retired Rust frontends are excluded from the Cargo
 workspace and are not part of any shipped artifact, so their dependency graph is not inventoried.

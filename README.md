@@ -112,7 +112,7 @@ OmniRepere\
 
 ## 使用指南
 
-设置页的逐项截图与说明见下文；完整版见 [设置页图解](documents/GUI指南/settings/README.md)。
+设置页的逐项截图与说明见下文。
 
 设置页导航：[扫描位置](#扫描位置) · [排除位置](#排除位置) · [偏好](#偏好) · [快捷键](#快捷键) · [高级](#高级分析) · [模型与推理](#模型与推理) · [FFmpeg 外部依赖](#ffmpeg-外部依赖) · [底部状态栏](#底部状态栏)
 
@@ -158,7 +158,7 @@ OmniRepere\
 
 ### 快捷键
 
-![快捷键设置](documents/GUI指南/settings/screenshots/04_shortcuts.png)
+![快捷键设置](assets/settings/04_shortcuts.png)
 
 | 快捷键 | 作用 |
 |---|---|
@@ -199,9 +199,9 @@ OmniRepere\
 
 ### 扫描位置
 
-![扫描位置设置](documents/GUI指南/settings/screenshots/01_scan_locations.png)
+![扫描位置设置](assets/settings/01_scan_locations.png)
 
-- 支持本地磁盘、移动硬盘、映射盘与 UNC 网络共享；映射盘按驱动器字母显示（如 `Z:\Library`），不暴露服务器地址。
+- 支持本地磁盘、移动硬盘、映射盘与 UNC 网络共享；映射盘按驱动器字母显示（如 `Z:\Media`），不暴露服务器地址。
 - 每个根目录的状态包含：已索引文件数、普查期望数、跳过数、是否离线。
 - 根目录操作：
   - **启用 / 暂停**：暂停后不再监听和更新该位置，已有索引保留。
@@ -212,7 +212,7 @@ OmniRepere\
 
 ### 排除位置
 
-![排除位置设置](documents/GUI指南/settings/screenshots/02_exclude_locations.png)
+![排除位置设置](assets/settings/02_exclude_locations.png)
 
 - 每行一个绝对目录路径，最多 **64 条**，保存后持久化到引擎状态库。
 - 排除规则是**硬规则**：优先于扫描位置；保存后后台会逐步收敛，并把已经索引的该目录记录清除（不删除原文件）。
@@ -221,7 +221,7 @@ OmniRepere\
 
 ### 偏好
 
-![偏好设置](documents/GUI指南/settings/screenshots/03_preferences.png)
+![偏好设置](assets/settings/03_preferences.png)
 
 - **随 Windows 登录启动**：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `OmniReperePersonalSearch`，命令带 `--autostart`；关闭开关会删除该值。
 - **预览栏默认启用**、**记忆上次的预览选择**、**悬停刷新预览延迟**。
@@ -231,7 +231,7 @@ OmniRepere\
 
 ### 高级分析
 
-![高级分析设置](documents/GUI指南/settings/screenshots/05_advanced_analysis.png)
+![高级分析设置](assets/settings/05_advanced_analysis.png)
 
 “高级分析（重资源）”页包含总开关与逐项通道：
 
@@ -254,7 +254,7 @@ OmniRepere\
 为搜索索引客观描述画面：先写可辨认的主体与动作，再补充最有区分度的2–4项细节，如环境、数量、颜色、外观、服饰、物品、背景或位置关系。用描述紧凑具体，不允许空泛概括；看不清的略过，不猜测、不转写文字、不加前缀。
 ```
 
-![分析提示词与诊断](documents/GUI指南/settings/screenshots/05b_advanced_prompt_diagnostics.png)
+![分析提示词与诊断](assets/settings/05b_advanced_prompt_diagnostics.png)
 
 - **视频抽帧**：每个视频最多 8 帧（前段 4 帧 + 中段 4 帧），宽 512 px，JPEG 单帧 ≤512 KB，整段输出 ≤4 MB；短视频不取中段。
 - **视频语音识别时长**可配置（0 表示关闭，上限 3600 秒）；默认关闭。
@@ -273,7 +273,7 @@ OmniRepere\
 - 模型文件全部位于 `models\`，不会写到解压目录之外。
 - 模型下载不包含 FFmpeg / FFprobe；它们是独立外部依赖，见 [FFmpeg 外部依赖](#ffmpeg-外部依赖)。
 
-![llama-server 参数](documents/GUI指南/settings/screenshots/06_models_runtime.png)
+![llama-server 参数](assets/settings/06_models_runtime.png)
 
 | 功能包 | 模型 | 体积 |
 |---|---|---|
@@ -291,11 +291,11 @@ OmniRepere\
 - 全部六个功能包合计约 1,422 MB。模型不随发布包分发，首次使用需自行下载。
 - 模型 SHA-256 与许可证见 `MODEL_BOM.json` 和 `THIRD_PARTY.md`。
 
-![模型下载](documents/GUI指南/settings/screenshots/07_models_download.png)
+![模型下载](assets/settings/07_models_download.png)
 
-![模型状态](documents/GUI指南/settings/screenshots/08_model_status.png)
+![模型状态](assets/settings/08_model_status.png)
 
-![六通道实时状态](documents/GUI指南/settings/screenshots/10_six_channel_status.png)
+![六通道实时状态](assets/settings/10_six_channel_status.png)
 
 ### FFmpeg 外部依赖
 
@@ -320,13 +320,13 @@ OmniRepere 不随发布包分发 FFmpeg / FFprobe。它们用于读取视频容�
 
 ### 底部状态栏
 
-![底部状态栏](documents/GUI指南/settings/screenshots/09_status_bar.png)
+![底部状态栏](assets/settings/09_status_bar.png)
 
 - 服务连接灯：绿灯表示查询后端已连接；红灯表示后台索引服务未连接。
 - 轻任务显示总文件数、已索引数和跳过数；重任务显示已完成数 / 总数。两条进度相互独立。
 - “重启服务”用于后台仍在运行但未连接的情况；“关闭服务 / 启动服务”按当前连接状态切换。
 
-更多设置项说明见 [设置页图解](documents/GUI指南/settings/README.md)。
+以上为当前设置页说明。
 
 ### 随 Windows 登录启动
 

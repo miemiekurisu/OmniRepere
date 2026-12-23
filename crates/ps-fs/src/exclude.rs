@@ -1010,29 +1010,29 @@ mod tests {
     fn rule_keys_cover_both_drive_and_unc_spellings() {
         let mapped = vec![MappedDrive {
             letter: u16::from(b'W'),
-            target: PathBuf::from(r"\\192.168.2.29\share"),
+            target: PathBuf::from(r"\\192.0.2.10\share"),
         }];
         // A UNC rule covers the drive path the scanner actually sees.
         let unc_rule = rule_keys(
-            Path::new(r"\\192.168.2.29\share\downloads\complete\other\526"),
+            Path::new(r"\\192.0.2.10\share\fixtures\media\526"),
             true,
             &mapped,
         );
-        let drive_path = parts_of(Path::new(r"W:\downloads\complete\other\526\a.jpg"), true);
+        let drive_path = parts_of(Path::new(r"W:\fixtures\media\526\a.jpg"), true);
         assert!(unc_rule.iter().any(|key| is_prefix(key, &drive_path)));
         // Component boundaries still hold: 5260 is a different directory.
-        let sibling = parts_of(Path::new(r"W:\downloads\complete\other\5260\a.jpg"), true);
+        let sibling = parts_of(Path::new(r"W:\fixtures\media\5260\a.jpg"), true);
         assert!(!unc_rule.iter().any(|key| is_prefix(key, &sibling)));
         // The reverse spelling works too.
-        let drive_rule = rule_keys(Path::new(r"W:\downloads\complete\other\526"), true, &mapped);
+        let drive_rule = rule_keys(Path::new(r"W:\fixtures\media\526"), true, &mapped);
         let unc_path = parts_of(
-            Path::new(r"\\192.168.2.29\share\downloads\complete\other\526\a.jpg"),
+            Path::new(r"\\192.0.2.10\share\fixtures\media\526\a.jpg"),
             true,
         );
         assert!(drive_rule.iter().any(|key| is_prefix(key, &unc_path)));
         // Drive letters fold like any other component.
-        let lower_rule = rule_keys(Path::new(r"w:\downloads"), true, &mapped);
-        let upper_path = parts_of(Path::new(r"W:\downloads\a.jpg"), true);
+        let lower_rule = rule_keys(Path::new(r"w:\fixtures"), true, &mapped);
+        let upper_path = parts_of(Path::new(r"W:\fixtures\a.jpg"), true);
         assert!(lower_rule.iter().any(|key| is_prefix(key, &upper_path)));
     }
 

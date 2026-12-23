@@ -14893,7 +14893,7 @@ namespace omni::diagnostics
             L"http://x",
             // A plain-HTTP LAN mirror is legal, and it is the only shape that measures
             // the http scheme length: "http:" alone would put the authority at the slash.
-            L"http://192.168.1.10:8080/mirror",
+            L"http://127.0.0.1:8080/mirror",
             L"https://hf-mirror.com/",
             L"https://mirror.internal:8443",
             L"https://mirror.example.cn/prefix",

@@ -1,10 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [string[]]$Roots = @(
-        'E:\Pictures',
-        'Z:\Library\电影3\Paranormal Activity (2007)',
-        'Y:\data1\complete\music'
-    ),
+    [string[]]$Roots = @(),
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
     [string]$StagingRoot,
     [switch]$NoGui,

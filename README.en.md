@@ -113,7 +113,7 @@ Processes communicate over named-pipe IPC. The GUI does not hold business author
 
 ## User Guide
 
-Screenshots and explanations for each settings page follow. See the full [Settings Guide](documents/GUI指南/settings/README.md).
+Screenshots and explanations for each settings page follow.
 
 Settings navigation: [Scan Locations](#scan-locations) · [Excluded Locations](#excluded-locations) · [Preferences](#preferences) · [Keyboard Shortcuts](#keyboard-shortcuts) · [Advanced Analysis](#advanced-analysis) · [Models and Inference](#models-and-inference) · [FFmpeg External Dependency](#ffmpeg-external-dependency) · [Bottom Status Bar](#bottom-status-bar)
 
@@ -158,7 +158,7 @@ Settings navigation: [Scan Locations](#scan-locations) · [Excluded Locations](#
 
 ### Keyboard Shortcuts
 
-![Shortcut settings](documents/GUI指南/settings/screenshots/04_shortcuts.png)
+![Shortcut settings](assets/settings/04_shortcuts.png)
 
 | Shortcut | Action |
 |---|---|
@@ -198,9 +198,9 @@ Duplicate / similar groups also have the group operations described above. Delet
 - The preview cache is capped at 256 MiB, evicts by LRU, and can be rebuilt at any time without affecting the index.
 ### Scan Locations
 
-![Scan locations settings](documents/GUI指南/settings/screenshots/01_scan_locations.png)
+![Scan locations settings](assets/settings/01_scan_locations.png)
 
-- Supports local disks, removable drives, mapped drives, and UNC network shares. Mapped drives are shown by drive letter (for example `Z:\Library`) and do not expose the server address.
+- Supports local disks, removable drives, mapped drives, and UNC network shares. Mapped drives are shown by drive letter (for example `Z:\Media`) and do not expose the server address.
 - Each root's status includes indexed file count, expected count from the census, skipped count, and whether it is offline.
 - Root operations:
   - **Enable / Pause**: pausing stops watching and updating that location; the existing index is retained.
@@ -211,7 +211,7 @@ Duplicate / similar groups also have the group operations described above. Delet
 
 ### Excluded Locations
 
-![Excluded locations settings](documents/GUI指南/settings/screenshots/02_exclude_locations.png)
+![Excluded locations settings](assets/settings/02_exclude_locations.png)
 
 - One absolute directory path per line, up to **64 entries**, persisted to the engine state database after saving.
 - Exclusion rules are **hard rules**: they take precedence over scan locations. After saving, the background converges progressively and removes already-indexed records for that directory (without deleting the original files).
@@ -220,7 +220,7 @@ Duplicate / similar groups also have the group operations described above. Delet
 
 ### Preferences
 
-![Preferences settings](documents/GUI指南/settings/screenshots/03_preferences.png)
+![Preferences settings](assets/settings/03_preferences.png)
 
 - **Start with Windows**: writes to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` under the value name `OmniReperePersonalSearch`, with `--autostart` in the command. Turning the switch off deletes the value.
 - **Enable preview pane by default**, **Remember the last preview selection**, and **Hover preview refresh delay**.
@@ -230,7 +230,7 @@ Duplicate / similar groups also have the group operations described above. Delet
 
 ### Advanced Analysis
 
-![Advanced analysis settings](documents/GUI指南/settings/screenshots/05_advanced_analysis.png)
+![Advanced analysis settings](assets/settings/05_advanced_analysis.png)
 
 The "Advanced Analysis (resource-heavy)" page contains a master switch and individual channels:
 
@@ -255,7 +255,7 @@ The "Advanced Analysis (resource-heavy)" page contains a master switch and indiv
 
 (English meaning: describe the image objectively for search indexing: first state the recognizable subject and action, then add the two to four most distinguishing details such as environment, count, color, appearance, clothing, objects, background, or spatial relationships. Keep the description compact and concrete; do not use vague summaries. Omit anything unclear; do not guess, do not transcribe text, and do not add a prefix.)
 
-![Analysis prompt and diagnostics](documents/GUI指南/settings/screenshots/05b_advanced_prompt_diagnostics.png)
+![Analysis prompt and diagnostics](assets/settings/05b_advanced_prompt_diagnostics.png)
 
 - **Video frame sampling**: up to 8 frames per video (4 from the early segment and 4 from the middle segment), 512 px wide, JPEG at no more than 512 KB per frame and no more than 4 MB for the whole batch. Short videos do not sample the middle segment.
 - **Video speech-recognition duration** is configurable (0 disables it; maximum 3600 seconds); disabled by default.
@@ -273,7 +273,7 @@ Settings affect only files indexed afterward. To re-analyze existing files, run 
 - All model files live in `models\` and are never written outside the unpacked directory.
 - Model downloads do not include FFmpeg / FFprobe; those are separate external dependencies. See [FFmpeg External Dependency](#ffmpeg-external-dependency).
 
-![llama-server settings](documents/GUI指南/settings/screenshots/06_models_runtime.png)
+![llama-server settings](assets/settings/06_models_runtime.png)
 
 | Feature bundle | Model | Size |
 |---|---|---|
@@ -291,11 +291,11 @@ Notes:
 - All six feature bundles total about 1,422 MB. Models are not bundled with releases and must be downloaded on first use.
 - Model SHA-256 hashes and licenses are listed in `MODEL_BOM.json` and `THIRD_PARTY.md`.
 
-![Model downloads](documents/GUI指南/settings/screenshots/07_models_download.png)
+![Model downloads](assets/settings/07_models_download.png)
 
-![Model status](documents/GUI指南/settings/screenshots/08_model_status.png)
+![Model status](assets/settings/08_model_status.png)
 
-![Six-channel live status](documents/GUI指南/settings/screenshots/10_six_channel_status.png)
+![Six-channel live status](assets/settings/10_six_channel_status.png)
 
 ### FFmpeg External Dependency
 
@@ -320,13 +320,13 @@ Notes:
 
 ### Bottom Status Bar
 
-![Bottom status bar](documents/GUI指南/settings/screenshots/09_status_bar.png)
+![Bottom status bar](assets/settings/09_status_bar.png)
 
 - Service connection light: green means the query backend is connected; red means the background indexing service is not connected.
 - Light tasks show total files, indexed files, and skipped files. Heavy tasks show completed / total. The two progress indicators are independent.
 - "Restart service" is for the case where the backend is still running but not connected. "Stop service / Start service" toggles according to the current connection state.
 
-For more settings, see the [Settings Guide](documents/GUI指南/settings/README.md).
+The settings descriptions above cover the current settings pages.
 
 ### Start with Windows
 
